@@ -468,7 +468,7 @@ fn v2_socket_sync_checkpoint_keeps_terminal_byte_effect_and_original_ofd() {
         .start_file_call(287, args, &mut memory, 1, &Arc::downgrade(&target))
         .unwrap()
     {
-        IoAttempt::SocketCheckpoint(call) => call,
+        IoAttempt::SocketCheckpoint(call) => *call,
         _ => panic!("only the absent canonical sync provider may defer"),
     };
     let mut bytes = [0; 8];

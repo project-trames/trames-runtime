@@ -70,8 +70,8 @@ pub mod perf;
 mod resource_limits;
 pub use descriptor_factory::{DescriptorFactory, PreparedDescriptor, PreparedPair};
 pub use resource_limits::{
-    DescriptorCeiling, DescriptorLimit, FileSizeLimit, FixedLimits, MemoryResourceLimits,
-    MutableLimits, TaskLimit,
+    AioLimits, AioReservation, DescriptorCeiling, DescriptorLimit, FileSizeLimit, FixedLimits,
+    MemoryResourceLimits, MutableLimits, TaskLimit,
 };
 mod open_handle;
 pub use open_handle::OfdIdentity;
@@ -91,9 +91,17 @@ pub use disk_io::{DiskRead, DiskReadCache, DiskReadJob, DiskSync, DiskSyncJob};
 mod direct_io;
 mod native_images;
 pub use direct_io::{NativeEvent, NativeEvents};
+#[cfg(all(target_os = "none", feature = "kernel-link"))]
+mod cache_probe;
+mod file_access;
 mod file_accounting;
 mod file_cache;
+#[cfg(all(target_os = "none", feature = "kernel-link"))]
+pub use cache_probe::check_file_cache;
+#[cfg(all(target_os = "none", feature = "kernel-link"))]
+pub use storage::link_probe::check_private_store;
 mod file_data;
+use file_access::{DataAccess, DataResources};
 mod file_work;
 mod output_resources;
 mod shared_account;
@@ -230,6 +238,7 @@ use core::{
 pub use file_actor::{FileActorScope, FileActorSnapshot};
 pub use linux_namespace::{NamespaceProjection, PidfdNamespaces, SharedNamespaceSnapshot};
 pub use pseudo::{FdInfo, ProcessInfo, RuntimeInfo};
+pub use resource_io::byte_attempt;
 // Resource lifetime changes invalidate cached epoll/direct capabilities.
 // Mutable OFD status is shared separately and needs no cache invalidation.
 static FD_FLAGS_REVISION: AtomicU64 = AtomicU64::new(0);
@@ -551,7 +560,12 @@ impl Inode {
         self.state.try_borrow()
     }
     fn borrow_mut(&self) -> InodeWrite<'_> {
-        let mut state_guard = self.state.borrow_mut();
+        self.begin_edit(self.state.borrow_mut())
+    }
+    fn begin_edit<'a>(
+        &'a self,
+        mut state_guard: trames_shared::sync::RwLockWriteGuard<'a, Node>,
+    ) -> InodeWrite<'a> {
         let canonical = state_guard.file_metadata();
         state_guard.mode = canonical.mode;
         state_guard.times = canonical.times;
@@ -998,6 +1012,29 @@ impl ProcRefresh {
     }
 }
 
+// Path rendering is a read of the accepted mount graph and fs_struct.
+// Observing a process through procfs never creates a task, namespace or fd table.
+struct PathDisplay<'a> {
+    task: Option<&'a Vfs>,
+    fs: &'a FsHandle,
+    paths: &'a fs_context::PathStore,
+    mounts: &'a Option<MountNamespace>,
+    mount_registry: &'a mounts::Registry,
+    nodes: Option<Arc<MetadataCell<pseudo::PseudoNodes>>>,
+}
+impl Vfs {
+    fn display(&self) -> PathDisplay<'_> {
+        PathDisplay {
+            task: Some(self),
+            fs: &self.fs,
+            paths: &self.context.paths,
+            mounts: &self.mounts,
+            mount_registry: &self.mount_registry,
+            nodes: None,
+        }
+    }
+}
+
 pub struct Vfs {
     pub monotonic: trames_shared::monotonic::Monotonic,
     // Compatibility embedders retain their source at the original task root.
@@ -1096,20 +1133,39 @@ impl Vfs {
         self.clone_with_resources(shared, false)
     }
     pub fn clone_with_resources(&self, shared_files: bool, shared_fs: bool) -> Self {
+        self.project_resources(shared_files, shared_fs, None)
+    }
+    // A resolver observes the original Files, fs and limits. Only a task fork
+    // owns another membership, signal target or pid reference.
+    fn project_resources(
+        &self,
+        shared_files: bool,
+        shared_fs: bool,
+        resolver: Option<path_queries::Authority>,
+    ) -> Self {
+        let observing = resolver.is_some();
         Self {
             compat_uring_source: Default::default(),
-            signal_reader: RefCell::new(self.signal_reader.borrow().clone()),
+            signal_reader: if observing {
+                Default::default()
+            } else {
+                self.signal_reader.clone()
+            },
             task_namespace_publication: OnceCell::new(),
-            query: self.query.clone(),
+            query: resolver.or_else(|| self.query.clone()),
             network: self.network.clone(),
             native_services: self.native_services.clone(),
             fs: self.fs.clone(),
-            fds: if shared_files {
+            fds: if observing {
+                DescriptorTable::default()
+            } else if shared_files {
                 self.fds.shared()
             } else {
                 self.fds.clone()
             },
-            context: if shared_fs {
+            context: if observing {
+                self.context.observer()
+            } else if shared_fs {
                 self.context.shared()
             } else {
                 self.context.clone()
@@ -1121,7 +1177,11 @@ impl Vfs {
             sem_undo: self.sem_undo.clone(),
             cgroup_namespace: self.cgroup_namespace.clone(),
             pid_ns: self.pid_ns.clone(),
-            pid_identity: self.pid_identity.clone(),
+            pid_identity: if observing {
+                None
+            } else {
+                self.pid_identity.clone()
+            },
             pid_children: self.pid_children.clone(),
             mounts: self.mounts.clone(),
             mount_registry: self.mount_registry.clone(),
@@ -1129,7 +1189,11 @@ impl Vfs {
             credentials: self.credentials.clone(),
             namei_policy: self.namei_policy.clone(),
             task_limit: self.task_limit.clone(),
-            pseudo: self.pseudo.clone(),
+            pseudo: if observing {
+                self.resolver_pseudo()
+            } else {
+                self.pseudo.clone()
+            },
             kernel_log: self.kernel_log.clone(),
             binder: self.binder.clone(),
             cgroups: self.cgroups.clone(),
@@ -1137,20 +1201,40 @@ impl Vfs {
             pid: self.pid,
             lock_owner: self.lock_owner,
             record_locks: self.record_locks.clone(),
-            file_size_limit: self.file_size_limit.fork(),
-            memory_resource_limits: self.memory_resource_limits.fork(),
-            file_size_signal: self.file_size_signal.clone(),
+            file_size_limit: if observing {
+                self.file_size_limit.clone()
+            } else {
+                self.file_size_limit.fork()
+            },
+            memory_resource_limits: if observing {
+                self.memory_resource_limits.clone()
+            } else {
+                self.memory_resource_limits.fork()
+            },
+            file_size_signal: Cell::new(!observing && self.file_size_signal.get()),
             monotonic: self.monotonic.clone(),
             next_open: self.next_open.clone(),
-            proc_accessed: self.proc_accessed.clone(),
-            proc_refresh: self.proc_refresh.clone(),
+            proc_accessed: Cell::new(!observing && self.proc_accessed.get()),
+            proc_refresh: if observing {
+                Cell::new(ProcRefresh::Independent)
+            } else {
+                self.proc_refresh.clone()
+            },
             source_observed: Cell::new(None),
             ptys: self.ptys.clone(),
             embedding_terminal: self.embedding_terminal.clone(),
-            controlling: self.controlling.get().map_or_else(Default::default, |s| {
-                trames_shared::Published::from(Arc::new(s.fork()))
-            }),
-            terminal_task: Default::default(),
+            controlling: if observing {
+                trames_shared::Published::from(self.controlling_state())
+            } else {
+                self.controlling.get().map_or_else(Default::default, |s| {
+                    trames_shared::Published::from(Arc::new(s.fork()))
+                })
+            },
+            terminal_task: if observing {
+                self.terminal_task.clone()
+            } else {
+                Default::default()
+            },
             bridge: self.bridge.clone(),
         }
     }

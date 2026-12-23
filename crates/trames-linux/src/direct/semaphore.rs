@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use file::FileCopyout;
 use trames_vfs::{
     sysv_semaphore::{Operation, Request, MAX_OPS},
     DescriptorFactory,
@@ -9,13 +10,13 @@ pub(super) fn control(
     f: &DescriptorFactory,
     n: u32,
     a: [u64; 6],
-    mem: &mut impl CpuMemory,
+    mem: &impl CpuMemory,
     pid: u32,
-) -> Result<u64, Errno> {
+) -> Result<FileCopyout, Errno> {
     if n == 190 {
         return f
             .semaphore_get(a[0] as i32, a[1] as u32, a[2] as u32)
-            .map(u64::from);
+            .map(|id| FileCopyout::count(id.into()));
     }
     let cmd = a[2] as u32 & !0x100;
     let id = a[0] as u32;
@@ -23,7 +24,7 @@ pub(super) fn control(
         return Err(Errno(22));
     }
     if cmd == 0 {
-        return f.semaphore_remove(id).map(|()| 0);
+        return f.semaphore_remove(id).map(|()| FileCopyout::count(0));
     }
     let (result, bytes) = if matches!(cmd, 3 | 19) {
         f.semaphore_info(cmd == 19)
@@ -65,10 +66,9 @@ pub(super) fn control(
     } else {
         bytes
     };
-    if !bytes.is_empty() {
-        mem.write(a[3], &bytes).map_err(|_| Errno(14))?;
-    }
-    Ok(result)
+    let mut copy = FileCopyout::count(result);
+    copy.append(a[3], bytes);
+    Ok(copy)
 }
 pub(super) fn import(
     f: &DescriptorFactory,

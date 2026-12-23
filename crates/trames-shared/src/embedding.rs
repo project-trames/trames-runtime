@@ -15,6 +15,7 @@ pub enum IdleReason {
     Executor,
     Control,
     Resource,
+    // Wire diagnostics use the 64-CPU word containing the reporting CPU.
     Queue {
         running: u64,
         sleeping: u64,
@@ -86,6 +87,10 @@ pub trait EmbeddingDriver: IoWake {
     fn executors(&self) -> Option<Arc<dyn Executors>> {
         None
     }
+    /// Synchronous hint under the binding borrow, like io_pending.
+    fn current_slot(&self) -> Option<usize> {
+        None
+    }
     /// The bootstrap CPU is the only known slot until the platform
     /// advertises the rest of its online set.
     fn execution_slots(&self) -> core::num::NonZeroUsize {
@@ -104,6 +109,10 @@ pub trait EmbeddingDriver: IoWake {
 
 crate::thread_local! {
     static CURRENT: RefCell<Option<Arc<dyn EmbeddingDriver>>> = const { RefCell::new(None) };
+}
+
+pub fn current_slot() -> Option<usize> {
+    CURRENT.with(|state| state.borrow().as_ref()?.current_slot())
 }
 
 pub fn execution_slots() -> usize {
@@ -165,6 +174,24 @@ impl EmbeddingWait {
             resources: Vec::new(),
             deadline: None,
         })
+    }
+    /// Re-arm this executor's private idle signal, never a task subscription.
+    /// Only the registered lane and its single selected notifier can acquire
+    /// the signal, by strong reference. The lane has been disarmed before
+    /// reentry. A sender which already fired cannot fire again, but one
+    /// selected during timeout can still be about to send its first edge.
+    /// Leave that generation behind in the latter case.
+    pub fn arm_idle(slot: &mut Option<Self>, deadline: Option<Instant>) -> io::Result<()> {
+        if slot.as_ref().is_none_or(|last| {
+            let signal = last.signal();
+            !signal.ready() && Arc::strong_count(signal) != 1
+        }) {
+            *slot = Some(Self::new()?);
+        }
+        let wait = slot.as_mut().unwrap();
+        wait.begin();
+        wait.deadline = deadline;
+        Ok(())
     }
     pub fn wake(&self) -> Arc<EmbeddingWake> {
         self.wake.clone()

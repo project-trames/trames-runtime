@@ -29,7 +29,7 @@ impl<C: Cpu> Kernel<C> {
         a: [u64; 6],
         io: &mut impl GuestOutput,
     ) -> Result<Option<u64>, Errno> {
-        if p.retained_poll.is_some()
+        if p.io.held().poll().is_some()
             || p.linux
                 .vfs
                 .direct_descriptors()
@@ -136,7 +136,7 @@ impl<C: Cpu> Kernel<C> {
             // PID reuse or a preceding signal/exit cannot apply an old wake to
             // a different wait. Stopped tasks retain the ticket until SIGCONT.
             if !p.stopped()
-                && matches!(&p.state, State::Futex { wait, .. } if alloc::sync::Arc::ptr_eq(&wait.ticket, &ticket))
+                && matches!(&p.state, State::Waiting(crate::run_queue::WaitState::Futex { wait, .. }) if alloc::sync::Arc::ptr_eq(&wait.ticket, &ticket))
             {
                 let value = ticket.value();
                 p.state = State::Ready;
@@ -170,7 +170,7 @@ impl<C: Cpu> Kernel<C> {
         match result {
             core::ops::ControlFlow::Continue(result) => result.map(Some),
             core::ops::ControlFlow::Break(wait) => {
-                p.state = State::Child(wait);
+                p.state = State::Waiting(crate::run_queue::WaitState::Child(wait));
                 Ok(None)
             }
         }
@@ -190,7 +190,7 @@ impl<C: Cpu> Kernel<C> {
             &p.signals.io,
             &trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target)),
         );
-        p.state = State::Signal(wait);
+        p.state = State::Waiting(crate::run_queue::WaitState::Signal(wait));
         Ok(None)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -222,7 +222,7 @@ impl<C: Cpu> Kernel<C> {
             &p.signals.io,
             &trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target)),
         );
-        p.state = State::Signal(wait);
+        p.state = State::Waiting(crate::run_queue::WaitState::Signal(wait));
         Ok(None)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -254,7 +254,7 @@ impl<C: Cpu> Kernel<C> {
             &p.signals.io,
             &trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target)),
         );
-        p.state = State::Signal(wait);
+        p.state = State::Waiting(crate::run_queue::WaitState::Signal(wait));
         Ok(None)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -286,7 +286,7 @@ impl<C: Cpu> Kernel<C> {
             &p.signals.io,
             &trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target)),
         );
-        p.state = State::Signal(wait);
+        p.state = State::Waiting(crate::run_queue::WaitState::Signal(wait));
         Ok(None)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -319,7 +319,7 @@ impl<C: Cpu> Kernel<C> {
             &p.signals.io,
             &trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target)),
         );
-        p.state = State::Signal(wait);
+        p.state = State::Waiting(crate::run_queue::WaitState::Signal(wait));
         Ok(None)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -358,12 +358,15 @@ impl<C: Cpu> Kernel<C> {
             &p.signals.io,
             &trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target)),
         );
-        p.state = State::Signal(wait);
+        p.state = State::Waiting(crate::run_queue::WaitState::Signal(wait));
         Ok(None)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub(super) fn resume_event(&mut self, p: &mut Process<C>) -> bool {
-        if matches!(p.state, State::Delivery(_)) {
+        if matches!(
+            p.state,
+            State::Waiting(crate::run_queue::WaitState::Delivery(_))
+        ) {
             let pid = p.signals.io.tid();
             return match self.resume_delivery(pid, p) {
                 Ok(progress) => progress,
@@ -373,7 +376,7 @@ impl<C: Cpu> Kernel<C> {
                 }
             };
         }
-        if let State::Child(wait) = &p.state {
+        if let State::Waiting(crate::run_queue::WaitState::Child(wait)) = &p.state {
             if !wait.ready(&p.children, p.linux.vfs.pid_namespace(), p.group()) {
                 return false;
             }
@@ -396,7 +399,7 @@ impl<C: Cpu> Kernel<C> {
             }
             return false;
         }
-        if let State::Signal(wait) = &p.state {
+        if let State::Waiting(crate::run_queue::WaitState::Signal(wait)) = &p.state {
             if !wait.ready(&p.signals.io) {
                 return false;
             }
@@ -415,14 +418,14 @@ impl<C: Cpu> Kernel<C> {
             }
             return false;
         }
-        if let State::Page(wait) = &p.state {
+        if let State::Waiting(crate::run_queue::WaitState::Page(wait, _)) = &p.state {
             if wait.ready() {
                 p.state = State::Ready;
                 return true;
             }
             return false;
         }
-        if let State::Barrier(wait) = &p.state {
+        if let State::Waiting(crate::run_queue::WaitState::Barrier(wait)) = &p.state {
             if let Some(value) = wait.finish() {
                 p.cpu.set_syscall_result(value);
                 p.trace.record(p.cpu.syscall_result());
@@ -431,7 +434,7 @@ impl<C: Cpu> Kernel<C> {
             }
             return false;
         }
-        if let State::Policy(wait) = &p.state {
+        if let State::Waiting(crate::run_queue::WaitState::Policy(wait)) = &p.state {
             if let Some(result) = wait.run() {
                 p.cpu.set_syscall_result(result.unwrap_or_else(error));
                 p.trace.record(p.cpu.syscall_result());
@@ -440,7 +443,7 @@ impl<C: Cpu> Kernel<C> {
             }
             return false;
         }
-        if let State::Namespace(wait) = &p.state {
+        if let State::Waiting(crate::run_queue::WaitState::Namespace(wait)) = &p.state {
             if let Some((state, result)) = wait.run() {
                 p.linux.vfs.adopt_task_namespaces(state);
                 p.signals.io.credentials().publish_pidfd_resources(
@@ -461,7 +464,8 @@ impl<C: Cpu> Kernel<C> {
             return false;
         }
 
-        if let State::Completion(release) = &p.state {
+        if let State::Waiting(crate::run_queue::WaitState::Completion(completion)) = &p.state {
+            let release = &completion.release;
             if release.resumable(|| p.signals.io.trace_stopped()) {
                 if p.signals
                     .io
@@ -478,57 +482,21 @@ impl<C: Cpu> Kernel<C> {
             return false;
         }
         match p.state {
-            State::Futex { ref wait, .. } if wait.woken() => {
+            State::Waiting(crate::run_queue::WaitState::Futex { ref wait, .. }) if wait.woken() => {
                 let value = wait.value();
                 p.state = State::Ready;
                 p.cpu.set_syscall_result(value);
                 p.trace.record(p.cpu.syscall_result());
                 true
             }
-            State::Futex {
+            State::Waiting(crate::run_queue::WaitState::Futex {
                 ref wait,
                 deadline: Some(ref d),
-            } if d.host().is_some_and(|d| Instant::now() >= d) && wait.timeout() => {
+            }) if d.host().is_some_and(|d| Instant::now() >= d) && wait.timeout() => {
                 p.state = State::Ready;
                 p.cpu.set_syscall_result(error(Errno(110)));
                 p.trace.record(p.cpu.syscall_result());
                 true
-            }
-            State::Sigwait {
-                mask,
-                info,
-                deadline,
-            } => {
-                let wait =
-                    crate::run_queue::SignalWait::new(trames_kernel::signal::SignalWait::Timed {
-                        mask,
-                        info,
-                        deadline,
-                    });
-                p.signals.begin_io();
-                let result = wait.check(
-                    &p.signals.io,
-                    &mut p.memory,
-                    p.linux.vfs.pid_namespace(),
-                    None,
-                );
-                p.signals.finish_io();
-                if let Some(value) = result {
-                    p.cpu.set_syscall_result(value.unwrap_or_else(error));
-                    p.trace.record(p.cpu.syscall_result());
-                    p.state = State::Ready;
-                    true
-                } else {
-                    wait.bind(
-                        &p.signals.io,
-                        &trames_shared::IoSignal::new(
-                            p.signals.io.tid(),
-                            Arc::downgrade(&self.byte_target),
-                        ),
-                    );
-                    p.state = State::Signal(wait);
-                    false
-                }
             }
             _ => false,
         }
@@ -561,7 +529,8 @@ impl<C: Cpu> Kernel<C> {
                         wait,
                         deadline,
                     }) => {
-                        p.state = State::Futex { wait, deadline };
+                        p.state =
+                            State::Waiting(crate::run_queue::WaitState::Futex { wait, deadline });
                         Ok(None)
                     }
                     crate::futex_entry::Ready::Wait(_) => unreachable!("futex registration"),
@@ -595,7 +564,7 @@ impl<C: Cpu> Kernel<C> {
                     &p.signals.io,
                     &trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target)),
                 );
-                p.state = State::Signal(wait);
+                p.state = State::Waiting(crate::run_queue::WaitState::Signal(wait));
                 Ok(None)
             }
             _ => Err(Errno(38)),

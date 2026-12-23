@@ -30,6 +30,23 @@ impl Turn {
         }
     }
 
+    pub(super) fn unstarted(
+        &self,
+        source: &DirectSyscalls,
+        call: RetainedSocket,
+        signal: Arc<IoSignal>,
+        binding: IoSubscription,
+    ) -> IoAttempt {
+        let mut call = IoCall::from_socket(call);
+        // A control operation can select a new transport. Run it before
+        // subscribing to that transport. Data I/O can subscribe and retry
+        // directly under one admission on the existing endpoint.
+        if self.control {
+            call.held.interlock = accepted::Interlock::Admission;
+        }
+        source.park(Parked::new(call, signal, vec![binding]))
+    }
+
     // A ring request can change execution target. Forward one release to
     // its existing resource continuation, even if release precedes arm.
     pub(super) fn uring(
@@ -54,11 +71,18 @@ impl Turn {
     }
 }
 
-pub(super) fn blocked(mut pending: PendingIo, binding: IoSubscription) -> IoAttempt {
+// A deciding retry already has a transport. Keep its progress and re-arm
+// the same operation directly when the current owner releases it.
+#[cfg(target_os = "none")]
+pub(super) fn blocked(
+    source: &DirectSyscalls,
+    mut pending: Parked,
+    binding: IoSubscription,
+) -> IoAttempt {
     pending._subscriptions.clear();
     pending._subscriptions.push(binding);
     pending.resource_deadline = None;
-    IoAttempt::Blocked(pending)
+    source.park(pending)
 }
 
 #[derive(Default)]
@@ -74,6 +98,9 @@ struct Retry {
     _binding: IoSubscription,
 }
 impl trames_shared::ResourceWait for Retry {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         self.signal.ready()
     }
@@ -111,7 +138,7 @@ mod tests {
                 let binding = turn
                     .enter(&signal, || panic!("entered busy endpoint"))
                     .unwrap_err();
-                let pending = blocked(direct.socket_pending(call, signal.clone(), &wake), binding);
+                let pending = turn.unstarted(&direct, call, signal.clone(), binding);
                 let ring = || {
                     let mut wait = None;
                     assert_eq!(
@@ -132,10 +159,11 @@ mod tests {
         let IoAttempt::Blocked(pending) = pending else {
             panic!("expected admission wait")
         };
+        assert!(!pending.held.task_operand());
         assert!(signal.ready() && early.0.ready() && resumed.ready() && late.ready());
         vfs.close(fd).unwrap();
         assert_eq!(vfs.socket(2, 2, 0).unwrap(), fd);
-        let turn = pending.retained_socket.unwrap().turn().unwrap();
+        let turn = pending.call.held.socket().unwrap().turn().unwrap();
         assert!(Arc::ptr_eq(&socket, &turn.socket));
         assert!(turn.enter(&signal, || ()).is_ok());
     }

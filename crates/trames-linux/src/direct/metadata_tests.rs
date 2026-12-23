@@ -45,16 +45,17 @@ fn cpu_clock_keeps_original_observation_and_copied_prefix_through_page_wait() {
     );
     assert_eq!(memory.read_u64(0x2ff8).unwrap(), 2);
     let wait = parked(&source, 113, args, &mut memory, &wake);
-    let old = wait.file_pending().unwrap();
+    assert!(wait.held.task_operand() && wait.file_pending_ref().is_none());
+    let old = Arc::downgrade(&wait.signal);
     task.account(Duration::new(11, 77), 1);
     memory.write(0x2ff8, &99u64.to_le_bytes()).unwrap();
     page.finish();
     assert_eq!(value(source.resume(wait, &mut memory)), Ok(0));
     assert_eq!(memory.read_u64(0x2ff8).unwrap(), 99);
     assert_eq!(memory.read_u64(0x3000).unwrap(), 123);
-    assert_eq!(
-        value(source.start_retained_file(old, 113, args, &mut memory, 1, &Arc::downgrade(&wake))),
-        Err(Errno(4))
+    assert!(
+        old.upgrade().is_none(),
+        "a retired wake must not own the task operand"
     );
 }
 #[test]
@@ -237,23 +238,20 @@ fn uts_input_keeps_original_namespace_fragments_and_scalar_width_across_copy_wai
         );
         assert_eq!(uts.names(), old);
         let wait = parked(&source, number, args, &mut memory, &wake);
-        let retired = wait.file_pending().unwrap();
+        assert!(wait.held.task_operand() && wait.file_pending_ref().is_none());
+        let stale = wait.signal.clone();
+        let retired = Arc::downgrade(&wait.signal);
         memory.write(0x2ffe, b"zz").unwrap();
         page.finish();
         memory.write(0x3000, b"cdef").unwrap();
         assert_eq!(value(source.resume(wait, &mut memory)), Ok(0));
         assert_eq!(uts.names()[usize::from(number == 162)], b"abcdef");
         uts.set(number == 162, b"later").unwrap();
-        assert_eq!(
-            value(source.start_retained_file(
-                retired,
-                number,
-                args,
-                &mut memory,
-                1,
-                &Arc::downgrade(&wake)
-            )),
-            Err(Errno(4))
+        stale.notify();
+        drop(stale);
+        assert!(
+            retired.upgrade().is_none(),
+            "a retired wake must not own the task operand"
         );
         assert_eq!(uts.names()[usize::from(number == 162)], b"later");
     }
@@ -320,30 +318,32 @@ fn sysinfo_samples_once_and_keeps_output_prefix_and_original_statistics_across_w
     );
 }
 #[test]
-fn entropy_retains_accepted_bytes_handles_partial_faults_and_cancels_old_snapshots() {
+fn entropy_retains_accepted_bytes_handles_partial_faults_and_retires_the_old_wake() {
     for cancel in [false, true] {
         let (mut memory, page, wake) = fixture();
         let source = DirectSyscalls::default();
         let args = [0x2ffe, 8, 4, 0, 0, 0];
         assert_eq!(source.invoke_entropy(args, &mut memory), None);
         let wait = parked(&source, 278, args, &mut memory, &wake);
-        let retired = wait.file_pending().unwrap();
+        assert!(wait.held.task_operand() && wait.file_pending_ref().is_none());
+        let stale = wait.signal.clone();
+        let retired = Arc::downgrade(&wait.signal);
+        memory.write(0x2ffe, b"zz").unwrap();
         if cancel {
             wait.cancel_copies();
+            page.finish();
+        } else {
+            page.finish();
+            assert_eq!(value(source.resume(wait, &mut memory)), Ok(8));
         }
-        memory.write(0x2ffe, b"zz").unwrap();
-        page.finish();
-        assert_eq!(
-            value(source.resume(wait, &mut memory)),
-            if cancel { Err(Errno(4)) } else { Ok(8) }
-        );
         assert_eq!(memory.read_array::<2>(0x2ffe).unwrap(), *b"zz");
         if cancel {
             assert_eq!(memory.read_array::<6>(0x3000).unwrap(), [0; 6]);
         }
         let before = memory.read_array::<6>(0x3000).unwrap();
-        let _ =
-            source.start_retained_file(retired, 278, args, &mut memory, 1, &Arc::downgrade(&wake));
+        stale.notify();
+        drop(stale);
+        assert!(retired.upgrade().is_none());
         assert_eq!(memory.read_array::<6>(0x3000).unwrap(), before);
     }
     let (mut memory, _page, _wake) = fixture();

@@ -1,0 +1,15 @@
+boot,phase,start_mib,end_mib
+g945,1-blob_decode,750.2,897.8
+g945,2-blob_decode,1116.3,1272.4
+g945,3-blob_decode,1447.1,1589.9
+g945,4-blob_decode,1704.4,1850.6
+g945,5-blob_decode,1744.8,1894.3
+g945,6-blob_decode,1604.0,1751.6
+g945,7-blob_decode,1924.0,2066.9
+g965,1-blob_decode,713.7,865.4
+g965,2-blob_decode,1031.2,1186.2
+g965,3-blob_decode,1373.8,1515.0
+g965,4-blob_decode,1548.1,1689.2
+g965,5-blob_decode,1587.2,1727.6
+g965,6-blob_decode,1438.2,1580.3
+g965,7-blob_decode,1786.6,1929.0

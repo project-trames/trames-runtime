@@ -22,10 +22,11 @@ impl<C: Cpu> Kernel<C> {
         io: &mut impl GuestOutput,
         proc_waits: &mut Vec<super::proc::ProcReadWait<C>>,
     ) -> Result<bool, RuntimeError> {
-        let _custody = match tasks::admit(&checkpoint.jobs, &epoch.io_target) {
+        let route = epoch.checkpoint_route(&checkpoint);
+        let _custody = match tasks::admit(&checkpoint.jobs, &route) {
             Ok(custody) => custody,
             Err(wait) => {
-                epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+                route.defer(checkpoint, wait);
                 return Ok(true);
             }
         };
@@ -48,11 +49,11 @@ impl<C: Cpu> Kernel<C> {
             drop(job.work.memory.take());
             job.work.cpu.clear_exclusive();
         }
-        let lifecycle_only = checkpoint.jobs.iter().any(|job| job.checkpoint.is_some())
+        let lifecycle_only = checkpoint.jobs.iter().any(|job| job.checkpoint().is_some())
             && checkpoint
                 .jobs
                 .iter()
-                .filter(|job| job.checkpoint.is_some())
+                .filter(|job| job.checkpoint().is_some())
                 .all(|job| job.structural_call().is_some_and(|call| call.task()));
         if checkpoint.proc_reads && !lifecycle_only {
             let mut wait = self.proc_read_wait();
@@ -62,8 +63,8 @@ impl<C: Cpu> Kernel<C> {
                 let memory = &self.processes.read(&job.work.pid).memory;
                 if ids.insert(memory.coordinator_ownership().0) {
                     wait.subscriptions
-                        .push(memory.subscribe_parallel_idle(&wait.signal));
-                    pending |= !memory.parallel_views_quiescent();
+                        .push(memory.subscribe_last_task(&wait.signal));
+                    pending |= !memory.tasks_idle();
                 }
             }
             if pending {
@@ -79,18 +80,18 @@ impl<C: Cpu> Kernel<C> {
             self.process_exits(Some(epoch))?;
             let metadata = checkpoint.proc_reads
                 || !checkpoint.mm_only
-                || checkpoint.jobs.iter().any(|job| job.checkpoint.is_some());
+                || checkpoint.jobs.iter().any(|job| job.checkpoint().is_some());
             let mut created = Vec::new();
             let mut committed = alloc::collections::BTreeSet::new();
             for job in checkpoint.jobs.iter().filter(|_| metadata) {
                 let p = &mut self.processes.get_mut(&job.work.pid).unwrap();
                 let id = p.memory.coordinator_ownership().0;
                 if committed.insert(id) {
-                    if !p.memory.parallel_views_quiescent() {
+                    if !p.memory.tasks_idle() {
                         if !lifecycle_only {
                             return Ok(false);
                         }
-                        p.memory.commit_retired_parallel()?;
+                        p.memory.publish_retiring()?;
                         if checkpoint.proc_reads {
                             // Clone/exec can proceed with an accepted external
                             // borrower. Preserve the original mm's pending read;
@@ -103,7 +104,7 @@ impl<C: Cpu> Kernel<C> {
                                 .request_read(p.memory.memory_report());
                         }
                     } else {
-                        p.memory.commit_parallel()?;
+                        p.memory.publish_joined()?;
                         if checkpoint.proc_reads {
                             assert!(p.memory.activate_proc_reads());
                         }
@@ -133,10 +134,10 @@ impl<C: Cpu> Kernel<C> {
                     .as_ref()
                     .is_some_and(|s| s.io_signals.lifecycle().termination().is_some())
                 {
-                    job.checkpoint = None;
+                    job.complete_checkpoint();
                     continue;
                 }
-                let Some(outcome) = job.checkpoint.take() else {
+                let Some(outcome) = job.take_checkpoint() else {
                     continue;
                 };
                 assert!(matches!(outcome, SliceOutcome::Syscall { .. }));
@@ -144,37 +145,38 @@ impl<C: Cpu> Kernel<C> {
                 let mut p = self.processes.checkout(&pid).expect("paused task");
                 p.linux.vfs.sync_task_namespaces();
 
-                p.cpu = core::mem::take(&mut job.work.cpu);
+                job.work.cpu.transfer_to(&mut p.cpu);
                 let control = p.signals.io.lifecycle().enter(&p.signals.io, pid);
                 p.state = State::Ready;
                 if p.seccomp.mode() != 0 {
                     let entry = job
-                        .seccomp_entry
+                        .entry
+                        .decision
                         .take()
-                        .unwrap_or_else(|| p.seccomp.entry_cpu(&p.cpu));
+                        .unwrap_or_else(|| p.seccomp.entry_cpu(&*p.cpu));
                     let allowed = entry.allowed();
-                    p.seccomp_entry = Some(entry);
+                    p.entry.decision = Some(entry);
                     if !allowed {
                         // Signal/kill/broker effects retain their full owner
                         // boundary. Preserve this entry and its BPF result for
                         // the ordinary joined call, without replaying either.
-                        job.checkpoint = Some(outcome);
-                        job.work.cpu = core::mem::take(&mut p.cpu);
+                        job.request_checkpoint(outcome);
+                        p.cpu.transfer_to(&mut job.work.cpu);
                         self.processes.insert(pid, p);
                         return Ok(false);
                     }
                 }
                 if matches!(
-                    crate::structural::Call::from_cpu(&p.cpu),
+                    crate::structural::Call::from_cpu(&*p.cpu),
                     Some(crate::structural::Call::Clone | crate::structural::Call::Clone3)
                 ) {
                     // Copy actual signal state before inheriting it. Mapping
                     // custody alone did not need this task-state handoff.
                     p.signals.finish_io();
-                    let a = args(&p.cpu);
+                    let a = args(&*p.cpu);
                     let call_began = Instant::now();
                     p.trace = core::mem::take(&mut job.work.trace);
-                    let number = crate::profile::number(&p.cpu);
+                    let number = crate::profile::number(&*p.cpu);
                     self.call(pid, &mut p, number, a, io);
                     job.work.trace = core::mem::take(&mut p.trace);
                     self.vm_checkpoint_time[3] += call_began.elapsed();
@@ -190,35 +192,28 @@ impl<C: Cpu> Kernel<C> {
                         assert!(self.processes.contains_key(&child));
                         created.push(child);
                     }
-                    if let State::Completion(release) = &p.state {
-                        let wait = crate::run_queue::CompletionWait::new(release.clone());
-                        if let Some(snapshot) = &job.work.syscalls {
-                            wait.bind(
-                                &snapshot.io_signals,
-                                snapshot.io_wake.as_ref().expect("bound parent"),
-                            );
-                        }
-                        job.waiting = Some(crate::run_queue::WaitState::Completion(wait));
-                    }
+                    p.bind_parent_wait(job);
                     p.signals.begin_io();
-                    job.work.cpu = core::mem::take(&mut p.cpu);
+                    p.cpu.transfer_to(&mut job.work.cpu);
                     control.finish(job.stop_hold());
                     self.processes.insert(pid, p);
                     continue;
                 }
-                let call = crate::structural::Call::from_cpu(&p.cpu)
+                let call = crate::structural::Call::from_cpu(&*p.cpu)
                     .and_then(|call| call.memory())
                     .expect("original memory operation");
                 let number = call.number();
-                let args = core::array::from_fn(|i| crate::profile::argument(&p.cpu, i));
+                let args = core::array::from_fn(|i| crate::profile::argument(&*p.cpu, i));
                 self.vm_checkpoint_calls[call.index()] += 1;
                 let call_began = Instant::now();
                 p.trace = core::mem::take(&mut job.work.trace);
                 self.call(pid, &mut p, number, args, io);
                 job.work.trace = core::mem::take(&mut p.trace);
                 self.vm_checkpoint_time[3] += call_began.elapsed();
-                if number == 1 && p.byte_wait.is_some() {
-                    job.io = p.byte_wait.take();
+                if number == 1 && p.io.waiting().is_some() {
+                    job.io =
+                        p.io.take_wait()
+                            .map_or(crate::run_queue::Io::Idle, crate::run_queue::Io::Armed);
                     p.state = State::Ready;
                 }
                 assert!(matches!(p.state, State::Ready), "mapping call cannot park");
@@ -226,7 +221,7 @@ impl<C: Cpu> Kernel<C> {
                 // The compatibility handler can finish the accepted operation,
                 // but it cannot execute a subsequent guest instruction. Native
                 // batching exists only on the original execution worker.
-                job.work.cpu = core::mem::take(&mut p.cpu);
+                p.cpu.transfer_to(&mut job.work.cpu);
                 control.finish(job.stop_hold());
                 if let Some(task) = p.signals.io.cgroup() {
                     task.acknowledge();
@@ -253,8 +248,8 @@ impl<C: Cpu> Kernel<C> {
                     .iter()
                     .map(|&(pid, slot)| {
                         let mut view =
-                            Box::new(self.processes.read(&pid).memory.current_parallel_view()?);
-                        C::prepare_hardware_view(&mut view);
+                            Box::new(C::Access::retained(&self.processes.read(&pid).memory)?);
+                        C::bind_access(&mut view);
                         Some((pid, slot, view))
                     })
                     .collect();
@@ -263,12 +258,13 @@ impl<C: Cpu> Kernel<C> {
                 };
                 views
             } else {
-                let Some(views) = self.prepare_views(&members, lifecycle_only) else {
+                let Some(views) = self.attach_tasks(&members, lifecycle_only) else {
                     return Ok(false); // changed to an excluded backing; join once
                 };
                 views
             };
-            self.admit_private_views(&mut views);
+            let active: BTreeMap<_, _> = checkpoint.access_capabilities().collect();
+            self.admit_software(&mut views, |id| active.get(&id).copied().unwrap_or(false));
             let mut files = trames_vfs::FileEpoch::default();
             let mut urings = trames_linux::UringEpoch::default();
             let mut network = trames_vfs::NetworkEpoch::default();
@@ -467,13 +463,18 @@ impl<C: Cpu> Kernel<C> {
                             .unwrap_or(true)
                 }
                 State::Ready | State::Gpu { .. } | State::Blocked(..) => true,
-                State::ClockSleep(ref w) => w.ready(),
-                State::Sleep(d, _) => d <= now,
-                State::Futex { ref deadline, .. } => deadline
+                State::Waiting(crate::run_queue::WaitState::ClockSleep(ref w)) => w.ready(),
+                State::Waiting(crate::run_queue::WaitState::Sleep {
+                    deadline: d,
+                    remaining: _,
+                }) => d <= now,
+                State::Waiting(crate::run_queue::WaitState::Futex { ref deadline, .. }) => deadline
                     .as_ref()
                     .and_then(|d| d.host())
                     .is_some_and(|d| d <= now),
-                State::Sigwait { deadline, .. } => deadline.is_some_and(|d| d <= now),
+                State::Waiting(crate::run_queue::WaitState::Signal(ref wait)) => {
+                    wait.deadline().is_some_and(|d| d <= now)
+                }
                 _ => false,
             }
         }))
@@ -698,7 +699,7 @@ mod tests {
         k.syscall(2, &mut child, 220, [0x10b00, 0, 0, 0, 0, 0], &mut output)
             .unwrap();
         let mut peer = k.processes.get_mut(&3).unwrap();
-        peer.state = State::Suspend(0);
+        peer.suspend_for_test();
         peer.linux.trace = true; // manually excluded original task, with diagnostics enabled
         drop(peer);
         k.processes.insert(2, child);
@@ -1102,7 +1103,7 @@ mod tests {
         assert_eq!(p.cpu.x(0), error(Errno(13)));
         assert!(p.memory.read_array::<1>(0x8000).is_ok());
         assert_eq!(p.seccomp.evaluations(), 1);
-        assert!(p.seccomp_entry.is_none());
+        assert!(p.entry.decision.is_none());
         assert_eq!(k.vm_local_syscalls, 0);
     }
     #[test]
@@ -1176,10 +1177,7 @@ mod tests {
         assert_eq!(k.parallel_rounds, 1);
         assert_eq!(k.vm_checkpoint_groups, 0);
         assert_eq!(k.parallel_memory.metrics.full_rebuilds, 2);
-        assert!(k
-            .processes
-            .values()
-            .all(|p| p.memory.parallel_views_quiescent()));
+        assert!(k.processes.values().all(|p| p.memory.tasks_idle()));
         let limit = k.instructions + 1000;
         assert!(matches!(
             k.drive(&mut trames_linux::CapturedOutput::default(), limit),
@@ -1316,10 +1314,7 @@ mod tests {
             assert!(k.cohort_return_syscalls.is_empty());
             assert_eq!(k.service_requests, 0);
             assert_eq!(k.serviced_syscalls, 0);
-            assert!(k
-                .processes
-                .values()
-                .all(|p| p.memory.parallel_views_quiescent()));
+            assert!(k.processes.values().all(|p| p.memory.tasks_idle()));
         }
     }
     #[test]
@@ -1546,7 +1541,7 @@ mod tests {
         code(&mut a, &[0xd4000001, 0xf9000120, 0x14000000]); // read, save result, spin
         a.cpu.set_x(9, 0x2000);
         a.cpu.set_x(8, 63);
-        put_args(&mut a.cpu, [fd as u64, 0x1000, 24, 0, 0, 0]);
+        put_args(&mut *a.cpu, [fd as u64, 0x1000, 24, 0, 0, 0]);
         let mut b = a.fork();
         b.tgid = 2;
         b.vm_id = 2;
@@ -1566,7 +1561,7 @@ mod tests {
                 .unwrap();
             code(&mut b, &[0xd4000001, 0x14000000]);
             b.cpu.set_x(8, 63);
-            put_args(&mut b.cpu, [reader as u64, 0x1000, 1, 0, 0, 0]);
+            put_args(&mut *b.cpu, [reader as u64, 0x1000, 1, 0, 0, 0]);
         }
         let mut io = Roundtrip {
             checks: 0,
@@ -1578,7 +1573,7 @@ mod tests {
         };
         if start_parked {
             for (id, p) in [(1, &mut a), (2, &mut b)] {
-                let arguments = args(&p.cpu);
+                let arguments = args(&*p.cpu);
                 p.cpu.pc += 4; // as if the read SVC has already retired
                 k.call(id, p, 63, arguments, &mut io);
                 assert!(matches!(p.state, State::Blocked(63, _)));
@@ -1726,7 +1721,7 @@ mod tests {
                 map(&mut p, 0x2000, completed.clone(), None);
                 p.cpu.set_x(9, 0x2000 + (id as u64 - 1) * 8);
                 k.call(id, &mut p, 63, [reader as u64, 0x1000, 1, 0, 0, 0], &mut io);
-                assert!(p.byte_wait.is_some());
+                assert!(p.io.waiting().is_some());
                 p.linux.vfs.close(reader).unwrap();
                 assert_eq!(p.linux.vfs.eventfd(9, O_NONBLOCK).unwrap(), reader);
                 k.processes.insert(id, p);
@@ -1745,7 +1740,7 @@ mod tests {
             assert_eq!(k.worker_direct_syscalls, 2);
             assert_eq!(k.service_requests, 0);
             for (id, mut p) in k.processes.iter_mut() {
-                assert!(p.retained_byte.is_none());
+                assert!(p.io.held().byte().is_none());
                 if id == 1 {
                     assert_eq!(p.linux.vfs.read(reader, 8).unwrap(), 9u64.to_le_bytes());
                 } else {

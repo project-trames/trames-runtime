@@ -48,7 +48,8 @@ fn main() {
                 cpu.pc = base;
                 cpu.set_x(2, loops);
                 let start = Instant::now();
-                let result = cpu.run_scheduled(&mut engine, &mut view, expected + 1, !cooperative);
+                let result =
+                    cpu.run_scheduled(&mut engine, &mut view, Some(expected + 1), !cooperative);
                 let ns = start.elapsed().as_nanos();
                 assert!(
                     matches!(result, SliceOutcome::Syscall { instructions } if instructions == expected),

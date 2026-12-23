@@ -12,12 +12,23 @@ pub(crate) mod clock;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod engine;
 pub(crate) mod features;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "aarch64",
+    not(feature = "guest-amd64")
+))]
 mod machine;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(crate) mod space;
-mod tables;
+mod registers;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) mod space;
+#[cfg(any(test, not(feature = "guest-amd64")))]
+mod tables;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "aarch64",
+    not(feature = "guest-amd64")
+))]
 pub(crate) use machine::probe;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

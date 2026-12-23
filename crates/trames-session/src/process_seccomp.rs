@@ -114,14 +114,14 @@ impl Seccomp {
     }
     pub(super) fn admit_birth(
         &self,
-        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
+        target: impl FnOnce() -> alloc::sync::Weak<dyn trames_shared::IoWake>,
         pid: u32,
     ) -> Result<trames_shared::Admission<Vec<alloc::sync::Weak<Policy>>>, super::tasks::AdmissionWait>
     {
         if let Some(permit) = self.group.try_admit() {
             return Ok(permit);
         }
-        let signal = trames_shared::IoSignal::new(pid, target.clone());
+        let signal = trames_shared::IoSignal::new(pid, target());
         let subscriptions = vec![self.group.subscribe(&signal)];
         self.group.try_admit().ok_or(super::tasks::AdmissionWait {
             signal,
@@ -139,18 +139,16 @@ impl Seccomp {
         number: u32,
         pc: u64,
         args: [u64; 6],
-        saved: &mut Option<EntryDecision>,
-    ) {
+        saved: Option<&EntryDecision>,
+    ) -> bool {
         use trames_kernel::seccomp::entry::Dispatch;
         let status = self
             .entries
-            .dispatch(Call { number, pc, args }, saved.as_ref().map(|e| &e.0));
-        if status != Dispatch::Restored {
-            *saved = None;
-        }
+            .dispatch(Call { number, pc, args }, saved.map(|e| &e.0));
         if status == Dispatch::Evaluated {
             self.note_evaluation();
         }
+        status == Dispatch::Restored
     }
     pub(crate) fn denied_entry(&self) -> Option<EntryDecision> {
         self.entries.denied().map(EntryDecision)
@@ -416,7 +414,8 @@ impl<C: Cpu> Kernel<C> {
         args: [u64; 6],
     ) -> bool {
         let entry = p
-            .seccomp_entry
+            .entry
+            .decision
             .take()
             .filter(|entry| {
                 entry
@@ -428,7 +427,7 @@ impl<C: Cpu> Kernel<C> {
                     .entry_decision(number, p.cpu.program_counter(), args)
             });
         if entry.allowed() {
-            p.seccomp_entry = Some(entry);
+            p.entry.decision = Some(entry);
             return false;
         }
         if let Some(value) = entry.completed() {
@@ -716,7 +715,7 @@ mod tests {
                     )
                     .unwrap();
                 p.cpu.set_x(8, number as u64);
-                put_args(&mut p.cpu, [u64::MAX; 6]);
+                put_args(&mut *p.cpu, [u64::MAX; 6]);
                 p.signals.io.scheduling.set_affinity(3);
                 if let Some(value) = policy {
                     p.seccomp
@@ -831,7 +830,7 @@ mod tests {
             p.linux.vfs.credentials.caps.no_new_privs.set();
             p.bind_signals();
             p.cpu.set_x(8, 277);
-            put_args(&mut p.cpu, [1, 1, 0x1800, 0, 0, 0]);
+            put_args(&mut *p.cpu, [1, 1, 0x1800, 0, 0, 0]);
             for (n, w) in [0xd4000001u32, 0xaa0003f9, 0x14000000].iter().enumerate() {
                 p.memory
                     .write_array(0x4000 + n as u64 * 4, w.to_le_bytes())
@@ -1066,11 +1065,11 @@ mod tests {
             )
             .unwrap();
         p.cpu.set_x(8, 277);
-        put_args(&mut p.cpu, [1, 1, 0x1800, 0, 0, 0]);
+        put_args(&mut *p.cpu, [1, 1, 0x1800, 0, 0, 0]);
         p.signals.io.scheduling.set_affinity(1);
         let mut peer = p.fork();
         peer.tgid = 2;
-        peer.cpu = Cpu::new(0x4f00, 0x9000);
+        *peer.cpu = Cpu::new(0x4f00, 0x9000);
         let group = p.seccomp.birth_group();
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -1091,7 +1090,8 @@ mod tests {
             .unwrap());
         assert!(matches!(
             k.processes.read(&1).state,
-            State::Policy(_) | State::Barrier(_)
+            State::Waiting(crate::run_queue::WaitState::Policy(_))
+                | State::Waiting(crate::run_queue::WaitState::Barrier(_))
         ));
         assert_eq!(k.processes.read(&2).cpu.x(28), 77);
         assert_eq!(k.worker_syscalls, 1);
@@ -1288,7 +1288,7 @@ mod tests {
                 let mut peer = p.fork();
                 peer.tgid = 2;
                 peer.family.set_parent(1);
-                peer.cpu = Cpu::new(0x4f00, 0x9000);
+                *peer.cpu = Cpu::new(0x4f00, 0x9000);
                 let mut k = kernel();
                 k.cpu_count = 2;
                 k.workers = crate::workers::Pool::new(slots);
@@ -1374,7 +1374,7 @@ mod tests {
                 )
                 .unwrap();
             let args = [0x1234, 2, 3, 4, 5, 6];
-            put_args(&mut p.cpu, args);
+            put_args(&mut *p.cpu, args);
             p.cpu.set_x(8, 56);
             p.seccomp.push(Arc::new(
                 Filter::validate(vec![i(6, 0, 0, 0x30055)]).unwrap(),
@@ -1391,7 +1391,7 @@ mod tests {
             let mut peer = p.fork();
             peer.tgid = 2;
             peer.family.set_parent(1);
-            peer.cpu = Cpu::new(0x4004, 0x9000);
+            *peer.cpu = Cpu::new(0x4004, 0x9000);
             let mut k = kernel();
             k.cpu_count = 2;
             k.workers = crate::workers::Pool::new(slots);
@@ -1495,7 +1495,7 @@ mod tests {
             peer.children = subject.children.clone();
             peer.wait_event = subject.wait_event.clone();
             peer.share_process_context(&subject);
-            peer.cpu = Cpu::new(0x4004, 0x9000);
+            *peer.cpu = Cpu::new(0x4004, 0x9000);
             let mut foreign = process();
             foreign
                 .memory
@@ -1517,7 +1517,13 @@ mod tests {
             k.processes.insert(1, foreign);
             k.processes.insert(2, subject);
             k.processes.insert(3, peer);
-            for _ in 0..4 {
+            // The instruction budget belongs to all three tasks. A host
+            // preemption can let the independent loop spend an entire epoch
+            // before the filtered thread first runs. Bound delivery after
+            // its actual entry, and retain a timeout for starvation.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut delivery_epochs = 0;
+            loop {
                 assert!(k
                     .parallel_epoch(
                         &mut trames_linux::CapturedOutput::default(),
@@ -1525,11 +1531,23 @@ mod tests {
                         true
                     )
                     .unwrap());
-                if matches!(k.processes.read(&2).state, State::Zombie(_)) {
+                let target = k.processes.read(&2);
+                if matches!(target.state, State::Zombie(_)) {
                     break;
                 }
+                if target.seccomp.evaluations() != 0 {
+                    delivery_epochs += 1;
+                }
+                assert!(delivery_epochs < 4 && Instant::now() < deadline,
+                        "action={action:x} strict={strict} decisions={} delivery_epochs={delivery_epochs}",
+                        target.seccomp.evaluations());
             }
             let signal = if strict { 9 } else { 31 };
+            assert_eq!(
+                k.processes.read(&2).seccomp.evaluations(),
+                1,
+                "action={action:x} strict={strict}"
+            );
             assert!(
                 matches!(k.processes.read(&2).state,State::Zombie(s) if s==signal),
                 "action={action:x} strict={strict}"
@@ -1564,7 +1582,7 @@ mod tests {
             .unwrap(),
         ));
         let args = [11, 0, 0, 0, 0, 0];
-        policy.dispatch_entry(172, 0x4004, args, &mut None);
+        policy.dispatch_entry(172, 0x4004, args, None);
         assert!(policy.entry_decision(172, 0x4004, args).allowed());
         assert_eq!(policy.evaluations(), 1);
         let changed = [12, 0, 0, 0, 0, 0];
@@ -1696,7 +1714,7 @@ mod tests {
                 let mut peer = p.fork();
                 peer.tgid = 2;
                 peer.family.set_parent(1);
-                peer.cpu = Cpu::new(0x4f00, 0x9000);
+                *peer.cpu = Cpu::new(0x4f00, 0x9000);
                 let mut k = kernel();
                 k.cpu_count = 2;
                 k.workers = crate::workers::Pool::new(2);
@@ -1873,7 +1891,10 @@ mod tests {
                 let mut child = p.fork();
                 child.tgid = 42;
                 child.family.set_parent(1);
-                child.state = State::Sleep(Instant::now() + Duration::from_secs(60), 0);
+                child.state = State::Waiting(crate::run_queue::WaitState::Sleep {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    remaining: 0,
+                });
                 let mut k = kernel();
                 k.cpu_count = 2;
                 k.workers = crate::workers::Pool::new(2);
@@ -1933,7 +1954,7 @@ mod tests {
             let fd = p.linux.vfs.socket(2, 1, 0).unwrap();
             p.memory.write_array(0x1000, 4u32.to_le_bytes()).unwrap();
             p.cpu.set_x(8, 209);
-            put_args(&mut p.cpu, [fd as u64, 6, 1, 0x1100, 0x1000, 0]);
+            put_args(&mut *p.cpu, [fd as u64, 6, 1, 0x1100, 0x1000, 0]);
             p.seccomp.push(Arc::new(
                 Filter::validate(vec![i(6, 0, 0, if allowed { ALLOW } else { 0x5000d })]).unwrap(),
             ));
@@ -1954,16 +1975,13 @@ mod tests {
                 limits: None,
                 timers: None,
 
-                saved_wait_mask: Default::default(),
+                restore_on_return: Default::default(),
                 io_signals: Default::default(),
                 io_routes: Default::default(),
                 io_wake: None,
                 seccomp: p.seccomp.clone(),
                 task_ids: Default::default(),
-                parent_id: 0,
-                credential_ids: [0; 4],
                 started: Instant::now(),
-                processor: 0,
                 cpus: 4,
                 profile: false,
 
@@ -1976,8 +1994,8 @@ mod tests {
                     .with_network(p.linux.vfs.direct_network()),
                 futex: Default::default(),
             };
-            assert!(!snapshot.admit(&p.cpu));
-            assert_eq!(snapshot.invoke(&p.cpu, &mut p.memory), None);
+            assert!(!snapshot.admit(&*p.cpu));
+            assert_eq!(snapshot.invoke(&*p.cpu, &mut p.memory, 0), None);
             assert_eq!(p.seccomp.evaluations(), 0);
             let mut k = super::super::tests::kernel();
             k.call(
@@ -2072,7 +2090,7 @@ mod tests {
                                 trames_memory::Permissions::RX,
                             )
                             .unwrap();
-                        p.cpu = Cpu::new(0x4000, 0);
+                        *p.cpu = Cpu::new(0x4000, 0);
                         p.signals.io.scheduling.set_affinity(3);
                         if let Some(decision) = decision {
                             p.seccomp.push(Arc::new(
@@ -2146,7 +2164,7 @@ mod tests {
         let mut p = super::super::tests::process();
         p.cpu.pc = 0x4004;
         p.seccomp = policy.clone();
-        p.seccomp_entry = Some(policy.entry_decision(215, p.cpu.pc, args));
+        p.entry.decision = Some(policy.entry_decision(215, p.cpu.pc, args));
         p.seccomp.push(Arc::new(
             Filter::validate(vec![i(6, 0, 0, 0x0005_000d)]).unwrap(),
         ));
@@ -2164,7 +2182,7 @@ mod tests {
             "accepted entry is not evaluated against a later policy"
         );
         assert!(p.memory.read_array::<1>(0x8000).is_err());
-        assert!(p.seccomp_entry.is_none());
+        assert!(p.entry.decision.is_none());
         let other = policy.fork();
         assert!(
             policy
@@ -2199,16 +2217,13 @@ mod tests {
                 limits: None,
                 timers: None,
 
-                saved_wait_mask: Default::default(),
+                restore_on_return: Default::default(),
                 io_signals: Default::default(),
                 io_routes: Default::default(),
                 io_wake: None,
                 seccomp: p.seccomp.clone(),
                 task_ids: Default::default(),
-                parent_id: 0,
-                credential_ids: [0; 4],
                 started: Instant::now(),
-                processor: 0,
                 cpus: 4,
                 profile: false,
 
@@ -2229,8 +2244,8 @@ mod tests {
                 (25, [fd as u64, 1030, 160, 0, 0, 0]),
             ] {
                 p.cpu.set_x(8, number as u64);
-                put_args(&mut p.cpu, args);
-                assert!(!snapshot.admit(&p.cpu));
+                put_args(&mut *p.cpu, args);
+                assert!(!snapshot.admit(&*p.cpu));
                 assert_eq!(p.linux.vfs.flags(160), Err(Errno(9)));
                 assert_eq!(p.linux.vfs.flags(200), Err(Errno(9)));
                 assert!(p.linux.vfs.flags(fd).is_ok());
@@ -2266,7 +2281,7 @@ mod tests {
                 p.memory
                     .write_array(0x8220, (1u64 << 11).to_le_bytes())
                     .unwrap();
-                p.signals.io_directory.publish(&p.signals.io, 1, 1, 1, 0, 0);
+                p.signals.io_directory.publish_task(&p.signals.io, 1, 1, 1);
                 let timers = Arc::new(trames_kernel::timers::Timers::default());
                 timers
                     .call(
@@ -2291,9 +2306,9 @@ mod tests {
                     110 => [id, 0, output, 0, 0, 0],
                     _ => unreachable!(),
                 };
-                p.cpu = Cpu::new(0x4000, 0);
+                *p.cpu = Cpu::new(0x4000, 0);
                 p.cpu.set_x(8, number);
-                put_args(&mut p.cpu, args);
+                put_args(&mut *p.cpu, args);
                 p.seccomp.push(Arc::new(
                     Filter::validate(vec![i(6, 0, 0, decision)]).unwrap(),
                 ));
@@ -2314,7 +2329,7 @@ mod tests {
                     limits: None,
                     timers: Some(timers),
 
-                    saved_wait_mask: Default::default(),
+                    restore_on_return: Default::default(),
                     io_signals: p.signals.io.clone(),
                     io_routes: trames_kernel::signal::IoRoutes {
                         directory: p.signals.io_directory.clone(),
@@ -2323,10 +2338,7 @@ mod tests {
                     io_wake: None,
                     seccomp: p.seccomp.clone(),
                     task_ids: Default::default(),
-                    parent_id: 0,
-                    credential_ids: [0; 4],
                     started: Instant::now(),
-                    processor: 0,
                     cpus: 4,
                     profile: false,
 
@@ -2345,7 +2357,7 @@ mod tests {
                     crate::workers::Work {
                         task: None,
                         pid: 1,
-                        cpu: core::mem::take(&mut p.cpu),
+                        cpu: p.cpu.take(),
                         memory: Some(Box::new(
                             p.memory.parallel_view(&mut Default::default()).unwrap(),
                         )),
@@ -2367,22 +2379,25 @@ mod tests {
                     Some(crate::workers::Event::EpochStopped(0))
                 ));
                 let done = epoch.drain().pop().unwrap();
-                p.memory.commit_parallel().unwrap();
+                p.memory.publish_joined().unwrap();
                 p.cpu = done.cpu;
                 assert_eq!(p.seccomp.evaluations(), 1);
                 if decision == ALLOW {
                     assert_eq!(p.cpu.x(19), 0);
-                    assert_eq!(done.io_waits, 0);
-                    assert_eq!(done.serviced_syscalls, 0);
+                    assert_eq!(done.stats.io_waits, 0);
+                    assert_eq!(done.stats.serviced_syscalls, 0);
                     assert_eq!(task.context.lock().unwrap().wait_mask, None);
                     assert_eq!(task.mask(), 0);
                 } else {
                     assert!(
-                        done.seccomp_entry.is_none(),
+                        done.entry.decision.is_none(),
                         "pure denial completes on its worker"
                     );
-                    assert!(matches!(done.outcome, Some(SliceOutcome::Yield { .. })));
-                    assert_eq!(done.syscalls, 1);
+                    assert!(matches!(
+                        done.entry.outcome,
+                        Some(SliceOutcome::Yield { .. })
+                    ));
+                    assert_eq!(done.stats.syscalls, 1);
                     assert_eq!(p.cpu.x(19), error(Errno(123)));
                     assert_eq!(p.seccomp.evaluations(), 1);
                     assert_eq!(task.mask(), 0);
@@ -2433,9 +2448,9 @@ mod tests {
                     22 => [ep as u64, 0x8300, 1, 3600000, mask, 8],
                     _ => [ep as u64, 0x8300, 1, 0x8000, mask, 8],
                 };
-                p.cpu = Cpu::new(0x4000, 0);
+                *p.cpu = Cpu::new(0x4000, 0);
                 p.cpu.set_x(8, number);
-                put_args(&mut p.cpu, args);
+                put_args(&mut *p.cpu, args);
                 p.seccomp.push(Arc::new(
                     Filter::validate(vec![i(6, 0, 0, decision)]).unwrap(),
                 ));
@@ -2456,16 +2471,13 @@ mod tests {
                     limits: None,
                     timers: None,
 
-                    saved_wait_mask: Default::default(),
+                    restore_on_return: Default::default(),
                     io_signals: p.signals.io.clone(),
                     io_routes: Default::default(),
                     io_wake: None,
                     seccomp: p.seccomp.clone(),
                     task_ids: Default::default(),
-                    parent_id: 0,
-                    credential_ids: [0; 4],
                     started: Instant::now(),
-                    processor: 0,
                     cpus: 4,
                     profile: false,
 
@@ -2485,7 +2497,7 @@ mod tests {
                     crate::workers::Work {
                         task: None,
                         pid: 1,
-                        cpu: core::mem::take(&mut p.cpu),
+                        cpu: p.cpu.take(),
                         memory: Some(Box::new(
                             p.memory.parallel_view(&mut Default::default()).unwrap(),
                         )),
@@ -2510,22 +2522,25 @@ mod tests {
                     Some(crate::workers::Event::EpochStopped(0))
                 ));
                 let done = epoch.drain().pop().unwrap();
-                p.memory.commit_parallel().unwrap();
+                p.memory.publish_joined().unwrap();
                 p.cpu = done.cpu;
                 assert_eq!(p.seccomp.evaluations(), 1);
                 if decision == ALLOW {
                     assert_eq!(p.cpu.x(19), 0);
-                    assert_eq!(done.io_waits, 1);
-                    assert_eq!(done.serviced_syscalls, 0);
+                    assert_eq!(done.stats.io_waits, 1);
+                    assert_eq!(done.stats.serviced_syscalls, 0);
                     assert_eq!(task.context.lock().unwrap().wait_mask, None);
                     assert_eq!(task.mask(), 0);
                 } else {
                     assert!(
-                        done.seccomp_entry.is_none(),
+                        done.entry.decision.is_none(),
                         "pure denial completes on its worker"
                     );
-                    assert!(matches!(done.outcome, Some(SliceOutcome::Yield { .. })));
-                    assert_eq!(done.syscalls, 1);
+                    assert!(matches!(
+                        done.entry.outcome,
+                        Some(SliceOutcome::Yield { .. })
+                    ));
+                    assert_eq!(done.stats.syscalls, 1);
                     assert_eq!(p.cpu.x(19), error(Errno(123)));
                     assert_eq!(p.seccomp.evaluations(), 1);
                     assert_eq!(task.mask(), 0);
@@ -2562,9 +2577,9 @@ mod tests {
                 } else {
                     [1, 0, 0x8000, 0, 0, 0]
                 };
-                p.cpu = Cpu::new(0x4000, 0);
+                *p.cpu = Cpu::new(0x4000, 0);
                 p.cpu.set_x(8, number);
-                put_args(&mut p.cpu, args);
+                put_args(&mut *p.cpu, args);
                 p.seccomp.push(Arc::new(
                     Filter::validate(vec![i(6, 0, 0, decision)]).unwrap(),
                 ));
@@ -2585,16 +2600,13 @@ mod tests {
                     limits: None,
                     timers: None,
 
-                    saved_wait_mask: Default::default(),
-                    io_signals: Default::default(),
+                    restore_on_return: Default::default(),
+                    io_signals: p.signals.io.clone(),
                     io_routes: Default::default(),
                     io_wake: None,
                     seccomp: p.seccomp.clone(),
                     task_ids: Default::default(),
-                    parent_id: 0,
-                    credential_ids: [0; 4],
                     started: Instant::now(),
-                    processor: 0,
                     cpus: 4,
                     profile: false,
 
@@ -2614,7 +2626,7 @@ mod tests {
                         audio: None,
                         gpu: None,
                         pid: 1,
-                        cpu: core::mem::take(&mut p.cpu),
+                        cpu: p.cpu.take(),
                         memory: Some(Box::new(
                             p.memory.parallel_view(&mut Default::default()).unwrap(),
                         )),
@@ -2635,20 +2647,26 @@ mod tests {
                 ));
                 let done = epoch.drain().pop().unwrap();
                 assert_eq!(p.seccomp.evaluations(), 1);
-                p.memory.commit_parallel().unwrap();
+                p.memory.publish_joined().unwrap();
                 p.cpu = done.cpu;
                 if decision == ALLOW {
-                    assert_eq!((done.waits, done.resumes, done.syscalls), (1, 1, 1));
+                    assert_eq!(
+                        (done.stats.waits, done.stats.resumes, done.stats.syscalls),
+                        (1, 1, 1)
+                    );
                     assert_eq!((p.cpu.x(19), p.cpu.x(8)), (0, number));
-                    assert!(done.seccomp_entry.is_none());
+                    assert!(done.entry.decision.is_none());
                 } else {
-                    assert_eq!(done.waits, 0);
+                    assert_eq!(done.stats.waits, 0);
                     assert!(
-                        done.seccomp_entry.is_none(),
+                        done.entry.decision.is_none(),
                         "pure denial completes on its worker"
                     );
-                    assert!(matches!(done.outcome, Some(SliceOutcome::Yield { .. })));
-                    assert_eq!(done.syscalls, 1);
+                    assert!(matches!(
+                        done.entry.outcome,
+                        Some(SliceOutcome::Yield { .. })
+                    ));
+                    assert_eq!(done.stats.syscalls, 1);
                     assert_eq!(p.cpu.x(19), error(Errno(123)));
                     assert_eq!(p.seccomp.evaluations(), 1);
                     assert_eq!(p.cpu.x(0), error(Errno(123)));
@@ -2698,9 +2716,9 @@ mod tests {
                     trames_memory::Permissions::RX,
                 )
                 .unwrap();
-            p.cpu = Cpu::new(0x4000, 0);
+            *p.cpu = Cpu::new(0x4000, 0);
             p.cpu.set_x(8, number);
-            put_args(&mut p.cpu, args);
+            put_args(&mut *p.cpu, args);
             p.seccomp.push(Arc::new(
                 Filter::validate(vec![i(6, 0, 0, decision)]).unwrap(),
             ));
@@ -2721,16 +2739,13 @@ mod tests {
                 limits: None,
                 timers: None,
 
-                saved_wait_mask: Default::default(),
-                io_signals: Default::default(),
+                restore_on_return: Default::default(),
+                io_signals: p.signals.io.clone(),
                 io_routes: Default::default(),
                 io_wake: None,
                 seccomp: p.seccomp.clone(),
                 task_ids: Default::default(),
-                parent_id: 0,
-                credential_ids: [0; 4],
                 started: Instant::now(),
-                processor: 0,
                 cpus: 4,
                 profile: false,
 
@@ -2748,7 +2763,7 @@ mod tests {
                 task: None,
                 audio: None,
                 pid: 1,
-                cpu: core::mem::take(&mut p.cpu),
+                cpu: p.cpu.take(),
                 memory: Some(Box::new(
                     p.memory.parallel_view(&mut Default::default()).unwrap(),
                 )),
@@ -2762,12 +2777,15 @@ mod tests {
             pool.dispatch(0, work).unwrap();
             let done = pool.complete().unwrap();
             assert_eq!(p.seccomp.evaluations(), 1, "one entry decision");
-            p.memory.commit_parallel().unwrap();
+            p.memory.publish_joined().unwrap();
             p.cpu = done.cpu;
             if owner && decision == ALLOW {
-                assert!(matches!(done.outcome, Some(SliceOutcome::Syscall { .. })));
+                assert!(matches!(
+                    done.entry.outcome,
+                    Some(SliceOutcome::Syscall { .. })
+                ));
                 assert!(p.linux.vfs.flags(fd).is_ok(), "no deferred FD effect");
-                p.seccomp_entry = Some(done.seccomp_entry.expect("exact deferred entry"));
+                p.entry.decision = Some(done.entry.decision.expect("exact deferred entry"));
                 super::super::tests::kernel().call(
                     1,
                     &mut p,
@@ -2776,12 +2794,15 @@ mod tests {
                     &mut trames_linux::CapturedOutput::default(),
                 );
                 assert_eq!(p.seccomp.evaluations(), 1, "owner must consume decision");
-                assert!(p.seccomp_entry.is_none());
+                assert!(p.entry.decision.is_none());
             } else {
-                assert!(matches!(done.outcome, Some(SliceOutcome::Yield { .. })));
-                assert!(done.seccomp_entry.is_none());
-                assert_eq!(done.syscalls, 1);
-                assert_eq!(done.fd_syscalls, u64::from(decision == ALLOW));
+                assert!(matches!(
+                    done.entry.outcome,
+                    Some(SliceOutcome::Yield { .. })
+                ));
+                assert!(done.entry.decision.is_none());
+                assert_eq!(done.stats.syscalls, 1);
+                assert_eq!(done.stats.fd_syscalls, u64::from(decision == ALLOW));
             }
             if decision != ALLOW {
                 assert_eq!(p.cpu.x(0), error(Errno(123)));
@@ -2815,7 +2836,14 @@ mod tests {
             p.memory.write_array(0x1800, 1u32.to_le_bytes()).unwrap();
             p.memory.write_array(0x1808, 42u64.to_le_bytes()).unwrap();
             let fd = if number == 21 { ep } else { notify };
-            let words = [0xd2800000u32 | (fd << 5), 0xd4000001, 0x17fffffe];
+            // MOV x0, fd | SVC | BR x9 | B .  Switch x9 at the epoch
+            // boundary to drain outstanding calls without issuing more.
+            let words = [
+                0xd2800000u32 | (fd << 5),
+                0xd4000001,
+                0xd61f0120,
+                0x14000000,
+            ];
             for (index, word) in words.into_iter().enumerate() {
                 p.memory
                     .write_array(0x4000 + index as u64 * 4, word.to_le_bytes())
@@ -2828,8 +2856,9 @@ mod tests {
                     trames_memory::Permissions::RX,
                 )
                 .unwrap();
-            p.cpu = Cpu::new(0x4000, 0);
+            *p.cpu = Cpu::new(0x4000, 0);
             p.cpu.set_x(8, number);
+            p.cpu.set_x(9, 0x4000);
             if number == 21 {
                 p.cpu.set_x(1, 3);
                 p.cpu.set_x(2, watched as u64);
@@ -2853,6 +2882,62 @@ mod tests {
             assert!(kernel
                 .parallel_epoch(&mut trames_linux::CapturedOutput::default(), 100_000, true)
                 .unwrap());
+            // Each loop retires MOV, SVC and BR. The bounded epoch can stop
+            // after admission while the original operation is still waiting
+            // for a nested epoll or an inotify resource. Count SVCs directly
+            // from the retired instructions and the two partial iterations.
+            let mut issued = kernel.instructions;
+            let mut pending = 0;
+            for pid in [1, 2] {
+                let p = kernel.processes.read(&pid);
+                match p.cpu.pc {
+                    0x4000 => {}
+                    0x4004 => issued -= 1,
+                    0x4008 => issued += 1,
+                    pc => panic!("unexpected control loop PC {pc:#x}"),
+                }
+                if let State::Blocked(n, args) = p.state {
+                    assert_eq!(n as u64, number);
+                    assert_eq!(p.cpu.pc, 0x4008);
+                    assert!(
+                        p.io.waiting().is_some()
+                            || (p.file_entry == Some((p.cpu.pc, n, args))
+                                && (p.io.held().file().is_some()
+                                    || p.io.held().file_checkpoint().is_some()))
+                    );
+                    pending += 1;
+                }
+            }
+            assert_eq!(issued % 3, 0);
+            let issued = issued / 3;
+            assert_eq!(kernel.processes.read(&1).seccomp.evaluations(), issued);
+            assert_eq!(kernel.syscalls + pending, issued);
+
+            // Stop new entries without changing any accepted call's PC,
+            // arguments or number. A task between calls can go straight to
+            // the terminal branch. Let both finish via ordinary dispatch.
+            for pid in [1, 2] {
+                let p = &mut *kernel.processes.get_mut(&pid).unwrap();
+                p.cpu.set_x(9, 0x400c);
+                if p.cpu.pc != 0x4008 {
+                    p.cpu.pc = 0x400c;
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while kernel.processes.values().any(|p| p.cpu.pc != 0x400c) {
+                assert!(Instant::now() < deadline, "retained control did not finish");
+                let limit = kernel.instructions + 20_000;
+                assert!(kernel
+                    .parallel_epoch(&mut trames_linux::CapturedOutput::default(), limit, true)
+                    .unwrap());
+            }
+            assert_eq!(kernel.syscalls, issued);
+            assert!(kernel.processes.values().all(|p| {
+                matches!(p.state, State::Ready)
+                    && p.io.waiting().is_none()
+                    && p.file_entry.is_none()
+                    && p.entry.decision.is_none()
+            }));
             assert_eq!(
                 kernel.processes.read(&1).seccomp.evaluations(),
                 kernel.syscalls
@@ -2926,7 +3011,7 @@ mod tests {
                 let memory = p.memory.share();
                 let mut peer = p.fork_with_memory(memory);
                 peer.tgid = 2;
-                peer.cpu = Cpu::new(0x4500, 0x9000);
+                *peer.cpu = Cpu::new(0x4500, 0x9000);
                 let mut k = kernel();
                 k.cpu_count = 2;
                 k.workers = crate::workers::Pool::new(2);
@@ -2999,7 +3084,7 @@ mod tests {
                 let memory = p.memory.share();
                 let mut peer = p.fork_with_memory(memory);
                 peer.tgid = 2;
-                peer.cpu = Cpu::new(0x4500, 0x9000);
+                *peer.cpu = Cpu::new(0x4500, 0x9000);
                 let mut k = kernel();
                 k.cpu_count = 2;
                 k.workers = crate::workers::Pool::new(2);
@@ -3127,7 +3212,7 @@ mod tests {
                 let shared_memory = p.memory.share();
                 let mut peer = p.fork_with_memory(shared_memory);
                 peer.tgid = 2;
-                peer.cpu = Cpu::new(0x4500, 0x9000);
+                *peer.cpu = Cpu::new(0x4500, 0x9000);
                 peer.family.set_parent(1);
                 let mut k = kernel();
                 k.cpu_count = 2;
@@ -3232,7 +3317,7 @@ mod tests {
                         trames_memory::Permissions::RX,
                     )
                     .unwrap();
-                p.cpu = Cpu::new(0x4000, 0);
+                *p.cpu = Cpu::new(0x4000, 0);
                 p.signals.io.scheduling.set_affinity((1 << slots) - 1);
                 p.seccomp.push(Arc::new(
                     Filter::validate(vec![i(6, 0, 0, decision)]).unwrap(),
@@ -3317,7 +3402,7 @@ mod tests {
                         trames_memory::Permissions::RX,
                     )
                     .unwrap();
-                p.cpu = Cpu::new(0x4000, 0);
+                *p.cpu = Cpu::new(0x4000, 0);
                 p.signals.io.scheduling.set_affinity((1 << slots) - 1);
                 p.seccomp.push(Arc::new(
                     Filter::validate(vec![i(6, 0, 0, decision)]).unwrap(),
@@ -3393,7 +3478,7 @@ mod tests {
                     trames_memory::Permissions::RX,
                 )
                 .unwrap();
-            p.cpu = Cpu::new(0x4000, 0);
+            *p.cpu = Cpu::new(0x4000, 0);
             p.cpu.set_x(1, 0x1234);
             p.cpu.set_x(2, 0x1800);
             p.signals.io.scheduling.set_affinity(3);
@@ -3471,7 +3556,7 @@ mod tests {
                     trames_memory::Permissions::RX,
                 )
                 .unwrap();
-            p.cpu = Cpu::new(0x4000, 0);
+            *p.cpu = Cpu::new(0x4000, 0);
             p.signals.io.scheduling.set_affinity(3);
             p.seccomp.push(Arc::new(
                 Filter::validate(vec![i(6, 0, 0, decision)]).unwrap(),
@@ -3595,7 +3680,7 @@ mod tests {
                         trames_memory::Permissions::RX,
                     )
                     .unwrap();
-                p.cpu = Cpu::new(0x4000, 0);
+                *p.cpu = Cpu::new(0x4000, 0);
                 p.signals.io.scheduling.set_affinity(3);
                 if let Some(decision) = decision {
                     p.seccomp.push(Arc::new(
@@ -3663,7 +3748,7 @@ mod tests {
                 trames_memory::Permissions::RX,
             )
             .unwrap();
-        p.cpu = Cpu::new(0x4000, 0);
+        *p.cpu = Cpu::new(0x4000, 0);
         p.signals.io.scheduling.set_affinity(15);
         p.seccomp
             .push(Arc::new(Filter::validate(vec![i(6, 0, 0, ALLOW)]).unwrap()));
@@ -3723,16 +3808,13 @@ mod tests {
             limits: None,
             timers: None,
 
-            saved_wait_mask: Default::default(),
+            restore_on_return: Default::default(),
             io_signals: Default::default(),
             io_routes: Default::default(),
             io_wake: None,
             seccomp: Default::default(),
             task_ids: Default::default(),
-            parent_id: 0,
-            credential_ids: [0; 4],
             started: Instant::now(),
-            processor: 0,
             cpus: 4,
             profile: false,
 
@@ -3808,7 +3890,7 @@ mod tests {
                     trames_memory::Permissions::RX,
                 )
                 .unwrap();
-            p.cpu = Cpu::new(0x4000, 0);
+            *p.cpu = Cpu::new(0x4000, 0);
             p.signals.io.scheduling.set_affinity(15);
             p.seccomp.push(Arc::new(
                 Filter::validate(vec![i(6, 0, 0, decision)]).unwrap(),
@@ -4207,9 +4289,9 @@ mod tests {
                 trames_memory::Permissions::RX,
             )
             .unwrap();
-        p.cpu = Cpu::new(0x4000, 0);
+        *p.cpu = Cpu::new(0x4000, 0);
         p.cpu.set_x(8, 63);
-        put_args(&mut p.cpu, [read as u64, 0x1000, 4, 0, 0, 0]);
+        put_args(&mut *p.cpu, [read as u64, 0x1000, 4, 0, 0, 0]);
         p.signals.io.scheduling.set_affinity(3);
         p.seccomp.set_strict();
         let peer = p.fork();
@@ -4257,9 +4339,9 @@ mod tests {
                 trames_memory::Permissions::RX,
             )
             .unwrap();
-        p.cpu = Cpu::new(0x4000, 0);
+        *p.cpu = Cpu::new(0x4000, 0);
         p.cpu.set_x(8, 63);
-        put_args(&mut p.cpu, [read as u64, 0x1000, 8, 0, 0, 0]);
+        put_args(&mut *p.cpu, [read as u64, 0x1000, 8, 0, 0, 0]);
         p.signals.io.scheduling.set_affinity(3);
         p.seccomp.push(Arc::new(
             Filter::validate(vec![i(6, 0, 0, 0x5007b)]).unwrap(),
@@ -4308,7 +4390,7 @@ mod tests {
                 let [fd, _] = p.linux.vfs.pipe(0).unwrap();
                 p.memory.write_array(0x1000, 1u32.to_le_bytes()).unwrap();
                 p.cpu.set_x(8, number);
-                put_args(&mut p.cpu, [fd as u64, command, argument, 0, 0, 0]);
+                put_args(&mut *p.cpu, [fd as u64, command, argument, 0, 0, 0]);
                 p.seccomp.push(Arc::new(
                     Filter::validate(vec![i(6, 0, 0, if allowed { ALLOW } else { 0x5007b })])
                         .unwrap(),
@@ -4330,16 +4412,13 @@ mod tests {
                     limits: None,
                     timers: None,
 
-                    saved_wait_mask: Default::default(),
+                    restore_on_return: Default::default(),
                     io_signals: Default::default(),
                     io_routes: Default::default(),
                     io_wake: None,
                     seccomp: p.seccomp.clone(),
                     task_ids: Default::default(),
-                    parent_id: 0,
-                    credential_ids: [0; 4],
                     started: Instant::now(),
-                    processor: 0,
                     cpus: 4,
                     profile: false,
 
@@ -4354,7 +4433,7 @@ mod tests {
                 if number == 29 {
                     // Status ioctls now retain their own entry decision and
                     // input-copy cursor instead of the legacy scalar route.
-                    let entry = snapshot.task_entry(&p.cpu).unwrap();
+                    let entry = snapshot.task_entry(&*p.cpu).unwrap();
                     assert_eq!(entry.allowed(), allowed);
                     if allowed {
                         let mut call = trames_kernel::signal::FdControlCall::new(
@@ -4367,9 +4446,9 @@ mod tests {
                         assert_eq!(call.check(&mut p.memory), Some(Ok(0)));
                     }
                 } else {
-                    assert_eq!(snapshot.admit(&p.cpu), allowed);
+                    assert_eq!(snapshot.admit(&*p.cpu), allowed);
                     if allowed {
-                        assert_eq!(snapshot.invoke(&p.cpu, &mut p.memory), Some(0));
+                        assert_eq!(snapshot.invoke(&*p.cpu, &mut p.memory, 0), Some(0));
                     }
                 }
                 assert_eq!(p.linux.vfs.flags(fd).unwrap() & bit != 0, allowed);
@@ -4383,7 +4462,7 @@ mod tests {
             let fd = p.linux.vfs.open_at(-100, b"/lock", 0x42, 0o600).unwrap();
             let other = p.linux.vfs.open_at(-100, b"/lock", 2, 0).unwrap();
             p.cpu.set_x(8, 32);
-            put_args(&mut p.cpu, [fd as u64, 6, 0, 0, 0, 0]);
+            put_args(&mut *p.cpu, [fd as u64, 6, 0, 0, 0, 0]);
             p.seccomp.push(Arc::new(
                 Filter::validate(vec![i(6, 0, 0, if allowed { ALLOW } else { 0x5007b })]).unwrap(),
             ));
@@ -4405,16 +4484,13 @@ mod tests {
                 limits: None,
                 timers: None,
 
-                saved_wait_mask: Default::default(),
+                restore_on_return: Default::default(),
                 io_signals: Default::default(),
                 io_routes: Default::default(),
                 io_wake: None,
                 seccomp: p.seccomp.clone(),
                 task_ids: Default::default(),
-                parent_id: 0,
-                credential_ids: [0; 4],
                 started: Instant::now(),
-                processor: 0,
                 cpus: 4,
                 profile: false,
 
@@ -4427,9 +4503,9 @@ mod tests {
                     .with_files(epoch.capture(&p.linux.vfs, true)),
                 futex: Default::default(),
             };
-            assert_eq!(snapshot.admit(&p.cpu), allowed);
+            assert_eq!(snapshot.admit(&*p.cpu), allowed);
             if allowed {
-                assert_eq!(snapshot.invoke(&p.cpu, &mut p.memory), Some(0));
+                assert_eq!(snapshot.invoke(&*p.cpu, &mut p.memory, 0), Some(0));
             }
             assert_eq!(
                 p.linux.vfs.flock(other, 6),
@@ -4439,8 +4515,8 @@ mod tests {
             p.linux.vfs.flock(fd, 5).unwrap();
             p.linux.vfs.flock(other, 5).unwrap();
             p.cpu.set_x(1, 2); // A blocking conversion must not drop the SH lock.
-            assert_eq!(snapshot.admit(&p.cpu), allowed);
-            assert_eq!(snapshot.invoke(&p.cpu, &mut p.memory), None);
+            assert_eq!(snapshot.admit(&*p.cpu), allowed);
+            assert_eq!(snapshot.invoke(&*p.cpu, &mut p.memory, 0), None);
             assert_eq!(p.linux.vfs.flock(other, 6), Err(Errno(11)));
             epoch.finish();
         }
@@ -4451,7 +4527,7 @@ mod tests {
         for allowed in [false, true] {
             let mut p = super::super::tests::process();
             p.cpu.set_x(8, 214);
-            put_args(&mut p.cpu, [0; 6]);
+            put_args(&mut *p.cpu, [0; 6]);
             p.seccomp.push(Arc::new(
                 Filter::validate(vec![i(6, 0, 0, if allowed { ALLOW } else { 0x5007b })]).unwrap(),
             ));
@@ -4472,16 +4548,13 @@ mod tests {
                 limits: None,
                 timers: None,
 
-                saved_wait_mask: Default::default(),
+                restore_on_return: Default::default(),
                 io_signals: Default::default(),
                 io_routes: Default::default(),
                 io_wake: None,
                 seccomp: p.seccomp.clone(),
                 task_ids: Default::default(),
-                parent_id: 0,
-                credential_ids: [0; 4],
                 started: Instant::now(),
-                processor: 0,
                 cpus: 4,
                 profile: false,
 
@@ -4493,14 +4566,14 @@ mod tests {
                 direct: Default::default(),
                 futex: Default::default(),
             };
-            assert_eq!(snapshot.admit(&p.cpu), allowed);
+            assert_eq!(snapshot.admit(&*p.cpu), allowed);
             if allowed {
-                assert_eq!(snapshot.invoke(&p.cpu, &mut p.memory), Some(0xa000));
+                assert_eq!(snapshot.invoke(&*p.cpu, &mut p.memory, 0), Some(0xa000));
             }
             let before = p.linux.heap_context();
             p.cpu.set_x(0, 0xb000);
-            assert!(!snapshot.admit(&p.cpu));
-            assert_eq!(snapshot.invoke(&p.cpu, &mut p.memory), None);
+            assert!(!snapshot.admit(&*p.cpu));
+            assert_eq!(snapshot.invoke(&*p.cpu, &mut p.memory, 0), None);
             assert_eq!(p.linux.heap_context(), before);
         }
     }
@@ -4511,7 +4584,7 @@ mod tests {
             let mut p = super::super::tests::process();
             p.signals.actions.set_handler(10, 0x5000);
             p.cpu.set_x(8, 134);
-            put_args(&mut p.cpu, [10, 0, 0x1000, 8, 0, 0]);
+            put_args(&mut *p.cpu, [10, 0, 0x1000, 8, 0, 0]);
             p.seccomp.push(Arc::new(
                 Filter::validate(vec![i(6, 0, 0, if allowed { ALLOW } else { 0x5007b })]).unwrap(),
             ));
@@ -4532,16 +4605,13 @@ mod tests {
                 limits: None,
                 timers: None,
 
-                saved_wait_mask: Default::default(),
+                restore_on_return: Default::default(),
                 io_signals: Default::default(),
                 io_routes: Default::default(),
                 io_wake: None,
                 seccomp: p.seccomp.clone(),
                 task_ids: Default::default(),
-                parent_id: 0,
-                credential_ids: [0; 4],
                 started: Instant::now(),
-                processor: 0,
                 cpus: 4,
                 profile: false,
 
@@ -4553,20 +4623,20 @@ mod tests {
                 direct: Default::default(),
                 futex: Default::default(),
             };
-            assert!(!snapshot.admit(&p.cpu));
-            assert_eq!(snapshot.task_entry(&p.cpu).unwrap().allowed(), allowed);
+            assert!(!snapshot.admit(&*p.cpu));
+            assert_eq!(snapshot.task_entry(&*p.cpu).unwrap().allowed(), allowed);
             if allowed {
-                assert_eq!(snapshot.invoke(&p.cpu, &mut p.memory), Some(0));
+                assert_eq!(snapshot.invoke(&*p.cpu, &mut p.memory, 0), Some(0));
             }
             assert_eq!(
                 p.memory.read_u64(0x1000).unwrap(),
                 if allowed { 0x5000 } else { 0 }
             );
             p.cpu.set_x(1, 0x1100);
-            assert!(!snapshot.admit(&p.cpu));
-            assert_eq!(snapshot.task_entry(&p.cpu).unwrap().allowed(), allowed);
+            assert!(!snapshot.admit(&*p.cpu));
+            assert_eq!(snapshot.task_entry(&*p.cpu).unwrap().allowed(), allowed);
             if allowed {
-                assert_eq!(snapshot.invoke(&p.cpu, &mut p.memory), Some(0));
+                assert_eq!(snapshot.invoke(&*p.cpu, &mut p.memory, 0), Some(0));
             }
             assert_eq!(
                 p.signals.actions.get(10).handler,
@@ -4581,7 +4651,7 @@ mod tests {
             let mut p = super::super::tests::process();
             p.memory.write_array(0x1000, *b"worker").unwrap();
             p.cpu.set_x(8, 161);
-            put_args(&mut p.cpu, [0x1000, 6, 0, 0, 0, 0]);
+            put_args(&mut *p.cpu, [0x1000, 6, 0, 0, 0, 0]);
             p.seccomp.push(Arc::new(
                 Filter::validate(vec![i(6, 0, 0, if allowed { ALLOW } else { 0x5007b })]).unwrap(),
             ));
@@ -4602,16 +4672,13 @@ mod tests {
                 limits: None,
                 timers: None,
 
-                saved_wait_mask: Default::default(),
+                restore_on_return: Default::default(),
                 io_signals: Default::default(),
                 io_routes: Default::default(),
                 io_wake: None,
                 seccomp: p.seccomp.clone(),
                 task_ids: Default::default(),
-                parent_id: 0,
-                credential_ids: [0; 4],
                 started: Instant::now(),
-                processor: 0,
                 cpus: 4,
                 profile: false,
 
@@ -4623,16 +4690,16 @@ mod tests {
                 direct: Default::default(),
                 futex: Default::default(),
             };
-            assert_eq!(snapshot.admit(&p.cpu), allowed);
+            assert_eq!(snapshot.admit(&*p.cpu), allowed);
             if allowed {
                 let mut view = p.memory.parallel_view(&mut Default::default()).unwrap();
-                assert_eq!(snapshot.invoke(&p.cpu, &mut view), Some(0));
+                assert_eq!(snapshot.invoke(&*p.cpu, &mut view, 0), Some(0));
                 assert_eq!(p.linux.vfs.uts_name(false), b"worker");
                 p.linux.vfs.set_uts_name(false, b"visible").unwrap();
                 p.cpu.set_x(8, 160);
-                put_args(&mut p.cpu, [0x1000, 0, 0, 0, 0, 0]);
-                assert!(snapshot.admit(&p.cpu));
-                assert_eq!(snapshot.invoke(&p.cpu, &mut view), Some(0));
+                put_args(&mut *p.cpu, [0x1000, 0, 0, 0, 0, 0]);
+                assert!(snapshot.admit(&*p.cpu));
+                assert_eq!(snapshot.invoke(&*p.cpu, &mut view, 0), Some(0));
                 assert_eq!(
                     trames_memory::CpuMemory::read_array::<8>(&view, 0x1000 + 65).unwrap(),
                     *b"visible\0"
@@ -4651,7 +4718,7 @@ mod tests {
                 .map(0x20000, 4096, trames_memory::Permissions::RW)
                 .unwrap();
             p.cpu.set_x(8, 116);
-            put_args(&mut p.cpu, [4, 0x20000, 4096, 0, 0, 0]);
+            put_args(&mut *p.cpu, [4, 0x20000, 4096, 0, 0, 0]);
             p.seccomp.push(Arc::new(
                 Filter::validate(vec![i(6, 0, 0, if allowed { ALLOW } else { 0x5007b })]).unwrap(),
             ));
@@ -4672,16 +4739,13 @@ mod tests {
                 limits: None,
                 timers: None,
 
-                saved_wait_mask: Default::default(),
+                restore_on_return: Default::default(),
                 io_signals: Default::default(),
                 io_routes: Default::default(),
                 io_wake: None,
                 seccomp: p.seccomp.clone(),
                 task_ids: Default::default(),
-                parent_id: 0,
-                credential_ids: [0; 4],
                 started: Instant::now(),
-                processor: 0,
                 cpus: 4,
                 profile: false,
 
@@ -4694,16 +4758,19 @@ mod tests {
                     .with_kernel_log(p.linux.vfs.kernel_log_capability()),
                 futex: Default::default(),
             };
-            assert_eq!(snapshot.admit(&p.cpu), allowed);
+            assert_eq!(snapshot.admit(&*p.cpu), allowed);
             if allowed {
                 let mut view = p.memory.parallel_view(&mut Default::default()).unwrap();
-                put_args(&mut p.cpu, [2, 0x20000, 4096, 0, 0, 0]);
-                assert!(snapshot.admit(&p.cpu));
-                put_args(&mut p.cpu, [4, 0x20fff, 2, 0, 0, 0]);
-                assert_eq!(snapshot.invoke(&p.cpu, &mut view), Some(error(Errno(14))));
+                put_args(&mut *p.cpu, [2, 0x20000, 4096, 0, 0, 0]);
+                assert!(snapshot.admit(&*p.cpu));
+                put_args(&mut *p.cpu, [4, 0x20fff, 2, 0, 0, 0]);
+                assert_eq!(
+                    snapshot.invoke(&*p.cpu, &mut view, 0),
+                    Some(error(Errno(14)))
+                );
                 assert!(!p.linux.vfs.syslog(3, 4096).unwrap().is_empty());
-                put_args(&mut p.cpu, [4, 0x20000, 4096, 0, 0, 0]);
-                let length = snapshot.invoke(&p.cpu, &mut view).unwrap();
+                put_args(&mut *p.cpu, [4, 0x20000, 4096, 0, 0, 0]);
+                let length = snapshot.invoke(&*p.cpu, &mut view, 0).unwrap();
                 assert!(length > 0 && length < 4096);
                 let mut bytes = vec![0; length as usize];
                 trames_memory::CpuMemory::read(&view, 0x20000, &mut bytes).unwrap();
@@ -4723,7 +4790,7 @@ mod tests {
             let shared = p.linux.vfs.clone_with_resources(false, true);
             let fork = p.linux.vfs.clone();
             p.cpu.set_x(8, 166);
-            put_args(&mut p.cpu, [0o1077, 0, 0, 0, 0, 0]);
+            put_args(&mut *p.cpu, [0o1077, 0, 0, 0, 0, 0]);
             p.seccomp.push(Arc::new(
                 Filter::validate(vec![i(6, 0, 0, if allowed { ALLOW } else { 0x5007b })]).unwrap(),
             ));
@@ -4744,16 +4811,13 @@ mod tests {
                 limits: None,
                 timers: None,
 
-                saved_wait_mask: Default::default(),
+                restore_on_return: Default::default(),
                 io_signals: Default::default(),
                 io_routes: Default::default(),
                 io_wake: None,
                 seccomp: p.seccomp.clone(),
                 task_ids: Default::default(),
-                parent_id: 0,
-                credential_ids: [0; 4],
                 started: Instant::now(),
-                processor: 0,
                 cpus: 4,
                 profile: false,
 
@@ -4765,9 +4829,9 @@ mod tests {
                 direct: Default::default(),
                 futex: Default::default(),
             };
-            assert_eq!(snapshot.admit(&p.cpu), allowed);
+            assert_eq!(snapshot.admit(&*p.cpu), allowed);
             if allowed {
-                assert_eq!(snapshot.invoke(&p.cpu, &mut p.memory), Some(0o022));
+                assert_eq!(snapshot.invoke(&*p.cpu, &mut p.memory, 0), Some(0o022));
             }
             assert_eq!(shared.umask(), if allowed { 0o077 } else { 0o022 });
             assert_eq!(fork.umask(), 0o022);
@@ -4788,7 +4852,7 @@ mod tests {
                 bytes[16..24].copy_from_slice(&1u64.to_le_bytes());
                 p.memory.write_array(0x1000, bytes).unwrap();
                 p.cpu.set_x(8, 25);
-                put_args(&mut p.cpu, [fd as u64, command, 0x1000, 0, 0, 0]);
+                put_args(&mut *p.cpu, [fd as u64, command, 0x1000, 0, 0, 0]);
                 p.seccomp.push(Arc::new(
                     Filter::validate(vec![i(6, 0, 0, if allowed { ALLOW } else { 0x5007b })])
                         .unwrap(),
@@ -4811,16 +4875,13 @@ mod tests {
                     limits: None,
                     timers: None,
 
-                    saved_wait_mask: Default::default(),
+                    restore_on_return: Default::default(),
                     io_signals: Default::default(),
                     io_routes: Default::default(),
                     io_wake: None,
                     seccomp: p.seccomp.clone(),
                     task_ids: Default::default(),
-                    parent_id: 0,
-                    credential_ids: [0; 4],
                     started: Instant::now(),
-                    processor: 0,
                     cpus: 4,
                     profile: false,
 
@@ -4834,9 +4895,9 @@ mod tests {
                         .with_lock_context(p.linux.vfs.record_lock_context(p.tgid)),
                     futex: Default::default(),
                 };
-                assert_eq!(snapshot.admit(&p.cpu), allowed);
+                assert_eq!(snapshot.admit(&*p.cpu), allowed);
                 if allowed {
-                    assert_eq!(snapshot.invoke(&p.cpu, &mut p.memory), Some(0));
+                    assert_eq!(snapshot.invoke(&*p.cpu, &mut p.memory, 0), Some(0));
                 }
                 if command == 6 {
                     let mut other = p.linux.vfs.normalize_lock(fd, 1, 0, 0, 1).unwrap();
@@ -4877,7 +4938,7 @@ mod tests {
                 trames_memory::Permissions::RX,
             )
             .unwrap();
-        p.cpu = Cpu::new(0x4000, 0);
+        *p.cpu = Cpu::new(0x4000, 0);
         p.signals.io.scheduling.set_affinity(3);
         p.seccomp.push(Arc::new(
             Filter::validate(vec![i(6, 0, 0, 0x5007b)]).unwrap(),
@@ -4914,7 +4975,7 @@ mod tests {
                 0x9abc,
                 0xdef0,
             ];
-            put_args(&mut p.cpu, args);
+            put_args(&mut *p.cpu, args);
             p.cpu.set_x(8, number as u64);
             p.cpu.pc = 0x4004;
             p.seccomp.push(Arc::new(

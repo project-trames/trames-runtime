@@ -7,10 +7,13 @@ license.workspace = true
 
 [features]
 default = []
+# Explicit opt-in by software executors only. Native hardware has no
+# frozen mapping or per-worker translation dependency.
+software-execution = []
 # Per-worker read-route diagnostics, absent from production.
-interpreter-stats = []
+interpreter-stats = ["software-execution"]
 # Only native code producers need dynamic signal fixups and entry-scoped aliases.
-native-code = []
+native-code = ["software-execution"]
 # Manual diagnostics only; no counters or benchmarks in production defaults.
 bench-internals = ["native-code"]
 
@@ -21,6 +24,11 @@ required-features = ["bench-internals"]
 [[example]]
 name = "memory-ownership-bench"
 required-features = ["bench-internals"]
+
+# Integration tests exercise both execution modes. This edge is absent
+# from the independent, production-only hardware dependency graphs.
+[dev-dependencies]
+trames-memory = { path = ".", features = ["software-execution"] }
 
 [dependencies]
 trames-execution = { path = "../trames-execution" }

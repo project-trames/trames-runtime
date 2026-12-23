@@ -8,7 +8,7 @@ use core::{
     marker::PhantomData,
     ops::{Deref, DerefMut},
     sync::atomic::{
-        AtomicBool, AtomicUsize,
+        AtomicUsize,
         Ordering::{AcqRel, Acquire, Relaxed, Release},
     },
 };
@@ -85,8 +85,13 @@ impl Drop for Pin<'_> {
     }
 }
 
+// High half issues tickets and low half names the current owner. One
+// word lets try_lock validate both in a single acquire even after wrap.
+// Only pinned CPUs may queue, so the live ticket set cannot wrap onto itself.
+const NEXT: usize = 1 << (usize::BITS / 2);
+const OWNER: usize = NEXT - 1;
 pub struct SpinLock<T> {
-    held: AtomicBool,
+    tickets: AtomicUsize,
     data: UnsafeCell<T>,
 }
 
@@ -99,7 +104,7 @@ unsafe impl<T: Send> Sync for SpinLock<T> {}
 impl<T> SpinLock<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            held: AtomicBool::new(false),
+            tickets: AtomicUsize::new(0),
             data: UnsafeCell::new(value),
         }
     }
@@ -111,37 +116,50 @@ impl<T> SpinLock<T> {
     /// On failure release any outer guards before yielding or retrying.
     pub fn try_lock<'a>(&'a self, cpu: &'a Preemption, retries: u8) -> Option<Guard<'a, T>> {
         let pin = cpu.pin();
-        if self
-            .held
-            .compare_exchange(false, true, Acquire, Relaxed)
-            .is_ok()
-        {
-            return Some(Guard {
-                lock: self,
-                _pin: pin,
-            });
-        }
-        for _ in 0..retries {
-            core::hint::spin_loop();
-            if !self.held.load(Relaxed)
+        for attempt in 0..=retries {
+            if attempt != 0 {
+                core::hint::spin_loop();
+            }
+            let state = self.tickets.load(Relaxed);
+            let ticket = state / NEXT;
+            // Never reserve a ticket on a failed opportunistic acquisition.
+            if state & OWNER == ticket
                 && self
-                    .held
-                    .compare_exchange(false, true, Acquire, Relaxed)
+                    .tickets
+                    .compare_exchange(state, state.wrapping_add(NEXT), Acquire, Relaxed)
                     .is_ok()
             {
                 return Some(Guard {
                     lock: self,
+                    ticket,
                     _pin: pin,
                 });
             }
         }
         None
     }
+
+    /// Only for non-sleeping queue bookkeeping. The number of predecessors
+    /// is bounded by the number of executing CPUs, including across wrap.
+    #[cfg(not(feature = "hosted"))]
+    pub(crate) fn queue_guard<'a>(&'a self, cpu: &'a Preemption) -> Guard<'a, T> {
+        let pin = cpu.pin();
+        let ticket = self.tickets.fetch_add(NEXT, Relaxed) / NEXT;
+        while self.tickets.load(Acquire) & OWNER != ticket {
+            core::hint::spin_loop();
+        }
+        Guard {
+            lock: self,
+            ticket,
+            _pin: pin,
+        }
+    }
 }
 
 #[must_use]
 pub struct Guard<'a, T> {
     lock: &'a SpinLock<T>,
+    ticket: usize,
     _pin: Pin<'a>,
 }
 impl<T> Deref for Guard<'_, T> {
@@ -159,7 +177,12 @@ impl<T> DerefMut for Guard<'_, T> {
 }
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
-        self.lock.held.store(false, Release);
+        // Clear the low half on wrap without carrying into the issuer.
+        if self.ticket == OWNER {
+            self.lock.tickets.fetch_sub(OWNER, Release);
+        } else {
+            self.lock.tickets.fetch_add(1, Release);
+        }
         // Field drop restores the previous nesting level after publication.
     }
 }
@@ -212,4 +235,66 @@ impl Idle {
         }
         self.0.swap(0, Acquire) & Self::PENDING != 0
     }
+}
+
+#[cfg(all(test, not(feature = "hosted")))]
+#[test]
+fn queued_waiters_cannot_be_overtaken_and_try_does_not_leave_a_hole() {
+    extern crate std;
+    let mut gate = SpinLock::new(0u32);
+    *gate.tickets.get_mut() = (OWNER - 1) * NEXT + (OWNER - 1);
+    let cpu = Preemption::new();
+    let owner = gate.queue_guard(&cpu);
+    std::thread::scope(|s| {
+        for i in 0..4 {
+            let lock = &gate;
+            s.spawn(move || {
+                let peer = Preemption::new();
+                let mut guard = lock.queue_guard(&peer);
+                assert!(peer.disabled());
+                assert_eq!(*guard, i);
+                *guard += 1;
+            });
+            while gate.tickets.load(Relaxed) / NEXT != i as usize {
+                std::thread::yield_now();
+            }
+            let peer = Preemption::new();
+            assert!(gate.try_lock(&peer, 8).is_none());
+            assert!(!peer.disabled());
+        }
+        drop(owner);
+    });
+    assert!(!cpu.disabled());
+    assert_eq!(*gate.try_lock(&cpu, 0).unwrap(), 4);
+}
+
+#[cfg(test)]
+#[test]
+fn idle_handoff_needs_an_interrupt_only_after_arming() {
+    let idle = Idle::new();
+    let no_sleep = || panic!("a pending wake must prevent sleep");
+    assert!(!idle.notify());
+    assert!(idle.wait_with_poll(|_| panic!("already pending"), no_sleep));
+
+    // Both observing the wake inside the poll and racing its last check
+    // must consume the published event without an architectural sleep.
+    for observed in [true, false] {
+        assert!(idle.wait_with_poll(
+            |word| {
+                assert!(!word.notify());
+                observed
+            },
+            no_sleep,
+        ));
+        assert!(!idle.has_pending());
+    }
+    assert!(idle.wait_with_poll(
+        |_| false,
+        || {
+            assert!(idle.notify());
+            assert!(!idle.notify());
+        },
+    ));
+    assert!(!idle.has_pending());
+    assert!(!idle.wait_with_poll(|_| false, || {}));
 }

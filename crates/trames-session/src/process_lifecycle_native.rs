@@ -2,7 +2,7 @@
 //! Exceptional native access uses original task/mm custody on an existing CPU.
 //! Only the affected bytes quiesce; context/device waits retain their source job.
 use super::*;
-use trames_accel::native::{Error, Registry, Return};
+use trames_accel::native::{Cache, Error, Invocation, Return};
 
 impl<C: Cpu> Lifecycle<C> {
     pub(super) fn native_calls(
@@ -15,23 +15,23 @@ impl<C: Cpu> Lifecycle<C> {
         if !checkpoint
             .jobs
             .iter()
-            .any(|job| matches!(job.checkpoint, Some(SliceOutcome::NativeCall { .. })))
+            .any(|job| matches!(job.checkpoint(), Some(SliceOutcome::NativeCall { .. })))
         {
             return;
         }
-        let mut registry = Registry::default();
+        let mut cache = Cache::default();
         for job in &mut checkpoint.jobs {
             let Some(SliceOutcome::NativeCall {
                 pc,
                 module,
                 function,
                 ..
-            }) = job.checkpoint.as_ref()
+            }) = job.checkpoint()
             else {
                 continue;
             };
             let (pc, module, function) = (*pc, *module, *function);
-            job.checkpoint = None;
+            job.complete_checkpoint();
             let original = job
                 .work
                 .task
@@ -44,35 +44,22 @@ impl<C: Cpu> Lifecycle<C> {
                 job.work.control.refund(1);
                 continue;
             }
-            let _memory_scope = p
-                .signals
-                .io
-                .cgroup()
-                .map(trames_vfs::CgroupTask::memory_scope);
-            let began = Instant::now();
-            p.signals.io.proc_view.begin_accounting(began, slot);
-            let _execution = job.domain.as_ref().expect("native mm").enter_scoped(slot);
-            let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
-            let a = crate::profile::native_arguments(&job.work.cpu);
-            // A changed backing may invalidate a stub observation. Retry before
-            // effects with the same bounded rule as solo execution; an unstable
-            // entry becomes its original guest fault, never an owner handoff.
-            let mut attempt = invoke(
-                p,
-                &job.work,
-                &mut registry,
-                pc,
-                module,
-                function,
-                a,
-                epoch,
-                &mut job.stats.gpu,
-            );
-            for _ in 0..2 {
-                if !matches!(attempt, crate::gpu::Attempt::Checkpoint) {
-                    break;
-                }
-                attempt = invoke(
+            let current = p.signals.io.clone();
+            current.kernel_stack.run(|| {
+                let _memory_scope = p
+                    .signals
+                    .io
+                    .cgroup()
+                    .map(trames_vfs::CgroupTask::memory_scope);
+                let execution = ExecutionTime::begin(p, slot);
+                let _execution = job.domain.as_ref().expect("native mm").enter_scoped(slot);
+                let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
+                let a = crate::profile::native_arguments(&*job.work.cpu);
+                // A changed backing may invalidate a stub observation. Retry before
+                // effects with the same bounded rule as solo execution; an unstable
+                // entry becomes its original guest fault, never an owner handoff.
+                let mut registry = cache.worker(&mut job.stats.native);
+                let mut attempt = invoke(
                     p,
                     &job.work,
                     &mut registry,
@@ -83,62 +70,70 @@ impl<C: Cpu> Lifecycle<C> {
                     epoch,
                     &mut job.stats.gpu,
                 );
-            }
-            match attempt {
-                crate::gpu::Attempt::Complete(Ok(value)) => {
-                    crate::profile::complete_native(
-                        &mut job.work.cpu,
-                        pc,
-                        value.value,
-                        value.fallback,
-                    );
-                    job.stats.instructions += 1;
-                }
-                crate::gpu::Attempt::Blocked(pending) => {
-                    // Compile/fence acceptance retires exactly once. Waiting
-                    // for the context before acceptance returns the reservation.
-                    if pending.compile.is_some() {
-                        job.stats.instructions += 1;
-                    } else {
-                        job.work.control.refund(1);
+                for _ in 0..2 {
+                    if !matches!(attempt, crate::gpu::Attempt::Checkpoint) {
+                        break;
                     }
-                    p.signals.io.proc_view.waiting(true);
-                    job.stats.gpu.waits += 1;
-                    job.gpu_pending = Some(pending);
+                    attempt = invoke(
+                        p,
+                        &job.work,
+                        &mut registry,
+                        pc,
+                        module,
+                        function,
+                        a,
+                        epoch,
+                        &mut job.stats.gpu,
+                    );
                 }
-                failed => {
-                    let error = match failed {
-                        crate::gpu::Attempt::Complete(Err(error)) => error,
-                        crate::gpu::Attempt::Checkpoint => Error::InvalidEntry,
-                        _ => unreachable!(),
-                    };
-                    job.work.control.refund(1);
-                    job.pending_cpu = Some(crate::profile::SliceOutcome::Fault(
-                        crate::workers::native_fault(
-                            &mut job.work.cpu,
-                            error,
+                match attempt {
+                    crate::gpu::Attempt::Complete(Ok(value)) => {
+                        crate::profile::complete_native(
+                            &mut *job.work.cpu,
                             pc,
-                            module,
-                            function,
-                            &mut job.stats.rejected_native,
-                        ),
-                    ));
+                            value.value,
+                            value.fallback,
+                        );
+                        job.stats.instructions += 1;
+                    }
+                    crate::gpu::Attempt::Blocked(pending) => {
+                        // Compile/fence acceptance retires exactly once. Waiting
+                        // for the context before acceptance returns the reservation.
+                        if pending.compile.is_some() {
+                            job.stats.instructions += 1;
+                        } else {
+                            job.work.control.refund(1);
+                        }
+                        p.signals.io.proc_view.waiting(true);
+                        job.stats.gpu.waits += 1;
+                        job.gpu_pending = Some(pending);
+                    }
+                    failed => {
+                        let error = match failed {
+                            crate::gpu::Attempt::Complete(Err(error)) => error,
+                            crate::gpu::Attempt::Checkpoint => Error::InvalidEntry,
+                            _ => unreachable!(),
+                        };
+                        job.work.control.refund(1);
+                        job.entry.outcome = Some(crate::profile::SliceOutcome::Fault(
+                            crate::workers::native_fault(
+                                &mut *job.work.cpu,
+                                error,
+                                pc,
+                                module,
+                                function,
+                                &mut job.stats.rejected_native,
+                            ),
+                        ));
+                    }
                 }
-            }
-            p.memory.memory_report();
-            control.finish(job.stop_hold());
-            if let Some(cgroup) = p.signals.io.cgroup() {
-                cgroup.acknowledge();
-            }
-            let elapsed = began.elapsed();
-            p.signals.io.finish_accounting(began, elapsed, slot);
-            job.stats.cpu_times[slot] += elapsed;
-            job.stats.elapsed += elapsed;
-            report.time[3] += elapsed;
-            registry.metrics.worker_calls = registry.metrics.calls;
-            job.stats
-                .native
-                .merge(core::mem::take(&mut registry.metrics));
+                p.memory.memory_report();
+                control.finish(job.stop_hold());
+                if let Some(cgroup) = p.signals.io.cgroup() {
+                    cgroup.acknowledge();
+                }
+                report.time[3] += execution.finish(&mut job.stats);
+            });
         }
     }
 }
@@ -147,7 +142,7 @@ impl<C: Cpu> Lifecycle<C> {
 fn invoke<C: Cpu>(
     p: &mut Process<C>,
     work: &crate::workers::Work<C>,
-    registry: &mut Registry,
+    registry: &mut Invocation<'_>,
     pc: u64,
     module: u64,
     function: u64,
@@ -322,7 +317,7 @@ mod tests {
         p.memory
             .protect(0x5000, PAGE_SIZE, Permissions::RX)
             .unwrap();
-        p.cpu = Cpu::new(0x4000, 0);
+        *p.cpu = Cpu::new(0x4000, 0);
         p.cpu.set_native_calls(true);
         p.cpu.set_x(0, 0x2000);
         p.cpu.set_x(1, 7);
@@ -335,7 +330,7 @@ mod tests {
         let epoch = Epoch::with_events(control.clone(), k.workers.events(), false);
         epoch.bind_lifecycle(Lifecycle::capture(k));
         let ids: Vec<_> = k.processes.iter().map(|(id, _)| (id, 0)).collect();
-        for (id, _, view) in k.prepare_parallel_views(&ids).unwrap() {
+        for (id, _, view) in k.attach_cohort(&ids).unwrap() {
             epoch.add(k.capture_worker(
                 id,
                 view,
@@ -385,7 +380,8 @@ mod tests {
                 assert_eq!(k.serviced_syscalls, 0);
                 if !unstable {
                     assert_eq!(
-                        k.instructions + done.iter().map(|done| done.instructions).sum::<u64>(),
+                        k.instructions
+                            + done.iter().map(|done| done.stats.instructions).sum::<u64>(),
                         8
                     );
                 }
@@ -464,7 +460,7 @@ mod tests {
             .unwrap();
         foreign.tgid = 4;
         foreign.set_group(4);
-        foreign.cpu = Cpu::new(0x4000, 0);
+        *foreign.cpu = Cpu::new(0x4000, 0);
         let foreign_family = foreign.family.clone();
         k.processes.insert(4, foreign);
         k.publish_io_tasks(None);
@@ -520,7 +516,12 @@ mod tests {
             done.iter().all(|done| done.thread_exit.is_some()),
             "returned: {:?}; families {:?}/{:?}",
             done.iter()
-                .map(|done| (done.pid, done.thread_exit, done.cpu.pc, done.instructions))
+                .map(|done| (
+                    done.pid,
+                    done.thread_exit,
+                    done.cpu.pc,
+                    done.stats.instructions
+                ))
                 .collect::<Vec<_>>(),
             family.status(),
             foreign_family.status()
@@ -528,11 +529,11 @@ mod tests {
         assert_eq!(family.status(), Some(42 << 8));
         assert_eq!(foreign_family.status(), Some(7 << 8));
         assert_eq!(
-            k.instructions + done.iter().map(|done| done.instructions).sum::<u64>(),
+            k.instructions + done.iter().map(|done| done.stats.instructions).sum::<u64>(),
             12
         );
         assert_eq!(
-            k.worker_gpu_calls + done.iter().map(|done| done.gpu.calls).sum::<u64>(),
+            k.worker_gpu_calls + done.iter().map(|done| done.stats.gpu.calls).sum::<u64>(),
             1
         );
         assert_eq!(k.vm_checkpoint_groups, 1);
@@ -615,12 +616,12 @@ mod tests {
                     assert_eq!(caller.cpu.pc, 0x400c);
                     assert_eq!(caller.cpu.x(0), 0x2000);
                     assert!(matches!(
-                        caller.outcome,
+                        caller.entry.outcome,
                         Some(SliceOutcome::NativeCall { .. })
                     ));
                     let task = k.processes.handle(&1).unwrap();
                     let p = &mut *task.write();
-                    p.memory.commit_parallel().unwrap();
+                    p.memory.publish_joined().unwrap();
                     assert_eq!(p.memory.read_array::<128>(0x2000).unwrap(), [0; 128]);
                 }
                 assert!(epoch.collect_lifecycle(&mut k).is_none());
@@ -696,7 +697,12 @@ mod tests {
                 k.vm_checkpoint_groups,
                 family.status(),
                 done.iter()
-                    .map(|d| (d.pid, d.thread_exit, d.cpu.pc, format!("{:?}", d.outcome)))
+                    .map(|d| (
+                        d.pid,
+                        d.thread_exit,
+                        d.cpu.pc,
+                        format!("{:?}", d.entry.outcome)
+                    ))
                     .collect::<Vec<_>>()
             );
             assert_eq!(family.status(), Some(4));

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Check Send and Sync through the shared root's physical write grants,
+// including the original charge and budget graph, as in trames-memory.
+#![recursion_limit = "512"]
 //! x86-64 hardware control code and four-level page tables. No interpreter,
 //! hypervisor handles, Linux syscall implementation or runtime ISA selection.
 pub mod checkpoint;

@@ -70,7 +70,7 @@ fn b1() {
         BYTES / 4096
     );
     drop(v);
-    m.commit_parallel().unwrap();
+    m.publish_joined().unwrap();
 }
 fn b2(n: usize) {
     for mode in ["guarded", "exclusive", "readonly"] {
@@ -143,7 +143,7 @@ fn b2(n: usize) {
             black_box(sum)
         );
         drop((v, peer));
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
     }
 }
 fn parallel_case(workers: usize, n: usize, shared: bool) {
@@ -195,7 +195,7 @@ fn parallel_case(workers: usize, n: usize, shared: bool) {
         .map(|j| j.join().unwrap())
         .fold(0u64, u64::wrapping_add);
     let seconds = at.elapsed().as_secs_f64();
-    m.commit_parallel().unwrap();
+    m.publish_joined().unwrap();
     if shared {
         for r in 0..workers {
             assert_eq!(m.read_u64(BASE + (r * 64) as u64).unwrap(), 42 + n as u64);

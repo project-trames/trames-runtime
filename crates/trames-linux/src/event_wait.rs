@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One accepted event wait: original resources, copied sets/mask and deadline.
-use crate::{
-    direct,
-    poll::{Poll, PollOutput},
-    RetainedPoll, RetainedSelect,
-};
+use crate::{direct, poll::Poll, RetainedPoll, RetainedSelect};
 use alloc::sync::Arc;
 use core::time::Duration;
 use trames_memory::CpuMemory;
@@ -254,7 +250,31 @@ impl RetainedWait {
             }),
             _ => return None,
         };
-        Some(Ok(Self {
+        Some(Ok(Self::accepted(
+            fds,
+            number,
+            args,
+            (deadline, mask, remaining, timeout_write),
+            sources,
+        )))
+    }
+    pub(crate) fn captured_poll(
+        fds: &DirectFds,
+        args: [u64; 6],
+        parameters: (Option<Instant>, Option<u64>, u64, bool),
+        poll: RetainedPoll,
+    ) -> Self {
+        Self::accepted(fds, 73, args, parameters, Sources::Poll(poll))
+    }
+    fn accepted(
+        fds: &DirectFds,
+        number: u32,
+        args: [u64; 6],
+        parameters: (Option<Instant>, Option<u64>, u64, bool),
+        sources: Sources,
+    ) -> Self {
+        let (deadline, mask, remaining, timeout_write) = parameters;
+        Self {
             clock: fds.monotonic().clone(),
             dynamic_sources: sources.dynamic(),
             sources,
@@ -265,7 +285,7 @@ impl RetainedWait {
             remaining,
             timeout_write,
             copy: Default::default(),
-        }))
+        }
     }
     pub fn prepare_joined(
         vfs: &Vfs,
@@ -334,11 +354,11 @@ impl RetainedWait {
             Sources::Epoll(fd) => fd.epoll_accepted_revision().is_some(),
         }
     }
-    pub fn output(
+    fn output(
         &self,
         joined: bool,
         mut owner: impl FnMut(u32, &OfdIdentity, u16) -> Result<u16, Errno>,
-    ) -> Result<(u64, PollOutput), Errno> {
+    ) -> Result<(), Errno> {
         self.output_inner(
             joined,
             |fd, id, _, events| owner(fd, id, events),
@@ -350,7 +370,7 @@ impl RetainedWait {
         vfs: &Vfs,
         pending: u64,
         mut special: impl FnMut(&trames_vfs::FdKind, u16) -> Result<Option<(u16, [u64; 2])>, Errno>,
-    ) -> Result<(u64, PollOutput), Errno> {
+    ) -> Result<(), Errno> {
         if matches!(&self.sources, Sources::Epoll(_)) {
             self.output_inner(
                 true,
@@ -373,15 +393,15 @@ impl RetainedWait {
             &mut trames_vfs::EpollDelivery,
             usize,
         ) -> Result<(), trames_vfs::EpollPrepareError>,
-    ) -> Result<(u64, PollOutput), Errno> {
+    ) -> Result<(), Errno> {
         let mut observations = trames_vfs::EpollObservations::default();
         let _previous_blocked;
         let mut copy = self.copy.lock().unwrap();
         if let Some(result) = copy.result {
-            return result.map(|count| (count, Vec::new()));
+            return result.map(|_| ());
         }
-        if let Some(count) = copy.count {
-            return Ok((count, Vec::new()));
+        if copy.count.is_some() {
+            return Ok(());
         }
         _previous_blocked = copy.blocked.take();
         copy.needs_owner = false;
@@ -394,16 +414,26 @@ impl RetainedWait {
             copy.blocked = Some(blocked);
             return Err(Errno(11));
         }
+        // Freeze only the accepted delivery. A speculative empty scan has
+        // no user output and must not allocate a replay record per descriptor.
         let ready = match &self.sources {
             Sources::Poll(p) => p.ready_with(joined, owner).map(|rows| {
-                (
-                    rows.iter().filter(|(_, r)| *r != 0).count() as u64,
-                    rows.into_iter()
-                        .map(|(a, r)| (a, r.to_le_bytes().to_vec()))
-                        .collect(),
-                )
+                let count = rows.iter().filter(|(_, r)| *r != 0).count() as u64;
+                if count != 0 || self.expired() {
+                    for (address, bits) in rows {
+                        copy.output.capture(address, &bits.to_le_bytes());
+                    }
+                    copy.count = Some(count);
+                }
             }),
-            Sources::Select(s) => s.ready_with(joined, owner),
+            Sources::Select(s) => s.ready_with(joined, owner).map(|(count, outputs)| {
+                if count != 0 || self.expired() {
+                    for (address, bytes) in outputs {
+                        copy.output.capture(address, &bytes);
+                    }
+                    copy.count = Some(count);
+                }
+            }),
             Sources::Epoll(fd) => {
                 if copy.delivery.is_none() {
                     copy.delivery = Some(fd.epoll_delivery()?);
@@ -422,37 +452,32 @@ impl RetainedWait {
                         trames_vfs::EpollPrepareError::Error(error) => return Err(error),
                     }
                 }
-                let mut outputs = Vec::with_capacity(delivery.len() * 2);
-                for (i, (events, data)) in delivery.events().enumerate() {
-                    let address = self.args[1] + i as u64 * crate::epoll_abi::SIZE;
-                    outputs.push((address, events.to_le_bytes().to_vec()));
-                    outputs.push((
-                        address + crate::epoll_abi::DATA,
-                        data.to_le_bytes().to_vec(),
-                    ));
+                let count = delivery.len() as u64;
+                if count != 0 || self.expired() {
+                    let Copy {
+                        delivery, output, ..
+                    } = &mut *copy;
+                    for (i, (events, data)) in delivery.as_ref().unwrap().events().enumerate() {
+                        let address = self.args[1] + i as u64 * crate::epoll_abi::SIZE;
+                        output.capture(address, &events.to_le_bytes());
+                        output.capture(address + crate::epoll_abi::DATA, &data.to_le_bytes());
+                    }
+                    copy.count = Some(count);
                 }
-                Ok((delivery.len() as u64, outputs))
+                Ok(())
             }
         };
-        let (count, outputs) = match ready {
-            Err(Errno(95)) => {
-                copy.needs_owner = true;
-                return Err(Errno(95));
-            }
-            result => result?,
-        };
-        if count != 0 || self.expired() {
-            for (address, bytes) in &outputs {
-                copy.output.capture(*address, bytes);
-            }
-            copy.count = Some(count);
-            Ok((count, Vec::new()))
-        } else {
+        if let Err(Errno(95)) = ready {
+            copy.needs_owner = true;
+        }
+        ready?;
+        if copy.count.is_none() {
             let delivery = copy.delivery.take();
             drop(copy);
             drop(delivery);
-            Ok((count, outputs))
+            return Err(Errno(11));
         }
+        Ok(())
     }
     pub fn host_deadline(&self) -> Option<Instant> {
         self.deadline.and_then(|d| self.clock.host_deadline(d))
@@ -460,27 +485,23 @@ impl RetainedWait {
     pub fn expired(&self) -> bool {
         self.deadline.is_some_and(|d| self.clock.now() >= d)
     }
-    pub fn copy_output(
-        &self,
-        memory: &mut impl CpuMemory,
-        count: u64,
-        outputs: PollOutput,
-    ) -> Result<u64, Errno> {
+    /// A short poll accepted all rows before copying revents. Only retain
+    /// the unwritten suffix if a page wait interrupts the copy.
+    pub(crate) fn defer_poll_output(&self, count: u64, start: u64, results: &[u16]) {
+        let mut copy = self.copy.lock().unwrap();
+        copy.count = Some(count);
+        for (i, bits) in results.iter().enumerate() {
+            copy.output
+                .capture(start + 8 * i as u64, &bits.to_le_bytes());
+        }
+    }
+    fn copy_output(&self, memory: &mut impl CpuMemory) -> Result<u64, Errno> {
         let mut copy = self.copy.lock().unwrap();
         if let Some(result) = copy.result {
             return result;
         }
         if let Some(result) = copy.copied {
             return result;
-        }
-        if copy.count.is_none() && count == 0 && !self.expired() {
-            return Err(Errno(11));
-        }
-        if copy.count.is_none() {
-            for (address, bytes) in outputs {
-                copy.output.capture(address, &bytes);
-            }
-            copy.count = Some(count);
         }
         let mut result = copy
             .output
@@ -505,8 +526,8 @@ impl RetainedWait {
         result
     }
     pub fn check(&self, memory: &mut impl CpuMemory) -> Result<u64, Errno> {
-        let (count, outputs) = self.output(false, |_, _, _| Err(Errno(95)))?;
-        self.copy_output(memory, count, outputs)
+        self.output(false, |_, _, _| Err(Errno(95)))?;
+        self.copy_output(memory)
     }
     pub fn check_owned(
         &self,
@@ -515,8 +536,8 @@ impl RetainedWait {
         pending: u64,
         special: impl FnMut(&trames_vfs::FdKind, u16) -> Result<Option<(u16, [u64; 2])>, Errno>,
     ) -> Result<u64, Errno> {
-        let (count, output) = self.output_owned(vfs, pending, special)?;
-        self.copy_output(memory, count, output)
+        self.output_owned(vfs, pending, special)?;
+        self.copy_output(memory)
     }
     pub(crate) fn needs_owner(&self) -> bool {
         self.copy.lock().unwrap().needs_owner

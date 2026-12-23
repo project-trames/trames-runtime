@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Logical namespace transactions. Byte images are built only at open/compact.
 use super::*;
+mod publication;
+#[cfg(any(target_os = "none", test))]
+pub(super) use publication::Publication;
 pub(super) const MAGIC: &[u8; 8] = b"TRMWAL02";
 pub(super) const CHECKPOINT_BYTES: u64 = 8 << 20;
 pub(super) const CHECKPOINT_RECORDS: u64 = 4096;
@@ -611,6 +614,14 @@ impl ManifestSnapshot {
             wal_present: false,
             uncertain: false,
             wal_file: None,
+            #[cfg(any(target_os = "none", test))]
+            directory: None,
+            #[cfg(any(target_os = "none", test))]
+            removal: None,
+            #[cfg(any(target_os = "none", test))]
+            opening: None,
+            #[cfg(any(target_os = "none", test))]
+            publication: None,
             scratch: Vec::with_capacity(512),
             operations: Vec::with_capacity(8),
         }
@@ -704,23 +715,102 @@ impl ManifestSnapshot {
         Ok(())
     }
 }
-impl DiskStore {
-    pub(super) fn remove_object(&self, ino: u64) -> Result<()> {
-        // Keep the data name occupied until all old sidecars are gone.
-        for file in [Key::Grant(ino), Key::Data(ino)] {
-            match self.io.remove(file) {
+#[cfg(any(target_os = "none", test))]
+pub(super) struct DirectorySync {
+    which: Directory,
+    generation: u64,
+    request: Arc<provider::device::Submission>,
+}
+pub(super) struct Removal {
+    inode: u64,
+    data: bool,
+    #[cfg(any(target_os = "none", test))]
+    issued: Option<Arc<provider::device::Submission>>,
+}
+impl Removal {
+    fn new(inode: u64) -> Self {
+        Self {
+            inode,
+            data: false,
+            #[cfg(any(target_os = "none", test))]
+            issued: None,
+        }
+    }
+    fn advance(&mut self, disk: &DiskStore, _queued: bool) -> Result<()> {
+        // The data name stays occupied until all old sidecars are gone.
+        loop {
+            let key = if self.data {
+                Key::Data(self.inode)
+            } else {
+                Key::Grant(self.inode)
+            };
+            #[cfg(any(target_os = "none", test))]
+            if _queued && self.issued.is_none() && resource_io::can_suspend() {
+                if let Some(channel) = disk.io.page_channel().filter(|c| c.async_writes()) {
+                    self.issued = Some(provider::device::Submission::remove(channel, key)?);
+                }
+            }
+            #[cfg(any(target_os = "none", test))]
+            let result = if let Some(request) = &self.issued {
+                request.wait_ready()?;
+                self.issued
+                    .take()
+                    .unwrap()
+                    .take()
+                    .expect("one removal owner")
+                    .map(drop)
+            } else {
+                disk.io.remove(key)
+            };
+            #[cfg(not(any(target_os = "none", test)))]
+            let result = disk.io.remove(key);
+            match result {
                 Ok(()) => {
-                    self.objects_generation.fetch_add(1, Ordering::Relaxed);
+                    disk.objects_generation.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(Errno(2)) => {}
                 Err(error) => return Err(error),
             }
+            if self.data {
+                return Ok(());
+            }
+            self.data = true;
+        }
+    }
+}
+impl DiskStore {
+    pub(super) fn remove_object(&self, ino: u64) -> Result<()> {
+        Removal::new(ino).advance(self, false)
+    }
+    fn remove_current(&self, _state: &mut ManifestSnapshot, ino: u64) -> Result<()> {
+        #[cfg(any(target_os = "none", test))]
+        {
+            let mut job = _state.removal.take().unwrap_or_else(|| Removal::new(ino));
+            assert_eq!(job.inode, ino);
+            let result = job.advance(self, true);
+            if result.is_err() && (job.data || resource_io::waiting()) {
+                _state.removal = Some(job);
+            }
+            result
+        }
+        #[cfg(not(any(target_os = "none", test)))]
+        self.remove_object(ino)
+    }
+    fn finish_removal(&self, _state: &mut ManifestSnapshot) -> Result<()> {
+        #[cfg(any(target_os = "none", test))]
+        if let Some(job) = &_state.removal {
+            self.objects
+                .reclaim(job.inode, |n| self.remove_current(_state, n))?;
         }
         Ok(())
     }
-    fn reclaim_retired(&self) -> Result<()> {
-        self.objects.sweep(|ino| self.remove_object(ino))?;
-        self.sync_objects()
+    pub(super) fn reclaim(&self, state: &mut ManifestSnapshot, ino: u64) -> Result<()> {
+        self.finish_removal(state)?;
+        self.objects.reclaim(ino, |n| self.remove_current(state, n))
+    }
+    fn sweep(&self, state: &mut ManifestSnapshot) -> Result<()> {
+        self.finish_removal(state)?;
+        self.objects.sweep(|ino| self.remove_current(state, ino))
     }
     pub(super) fn sync_dirty_objects(&self) -> Result<()> {
         let files = self.objects.files();
@@ -733,9 +823,39 @@ impl DiskStore {
         if let Some(log) = state.wal_file.as_mut() {
             return if clear { log.clear() } else { Ok(()) };
         }
+        #[cfg(any(target_os = "none", test))]
+        {
+            if state.opening.is_none() && resource_io::can_suspend() {
+                state.opening = self.io.begin_journal(clear)?;
+            }
+            if let Some(opening) = state.opening.as_ref() {
+                opening.wait()?;
+                let reset = opening.clear;
+                let (file, position) = state.opening.take().unwrap().take().inspect_err(|_| {
+                    // A lost reset-open reply may already have truncated the WAL.
+                    state.uncertain |= reset;
+                })?;
+                self.install_journal(state, file, position)?;
+                // A compactor can inherit an earlier append-open after
+                // the initiating mutation was cancelled. Reset it once.
+                if clear && !reset {
+                    state.wal_file.as_mut().unwrap().clear()?;
+                }
+                return Ok(());
+            }
+        }
         let (file, position) = self.io.open_journal(clear)?;
+        self.install_journal(state, file, position)
+    }
+    fn install_journal(
+        &self,
+        state: &mut ManifestSnapshot,
+        file: Box<dyn provider::RecordIo>,
+        position: provider::Position,
+    ) -> Result<()> {
         if !state.wal_present {
             self.directory_generation.fetch_add(1, Ordering::Relaxed);
+            state.wal_present = true;
         }
         // Install before reporting a failed reset. An uncertain cursor must
         // stop subsequent publication, even on the very first open.
@@ -744,22 +864,72 @@ impl DiskStore {
             .insert(LogFile::new(file))
             .positioned(position, true)
     }
+    #[cfg(any(target_os = "none", test))]
+    fn join_directory(&self, state: &mut ManifestSnapshot) -> Result<()> {
+        if let Some(active) = &state.directory {
+            active.request.wait_ready()?;
+            let active = state.directory.take().unwrap();
+            active
+                .request
+                .take()
+                .expect("one directory barrier owner")?;
+            let synced = match active.which {
+                Directory::Objects => &self.objects_synced,
+                Directory::Root => &self.directory_synced,
+            };
+            synced.fetch_max(active.generation, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    fn flush_directory(&self, _state: &mut ManifestSnapshot, which: Directory) -> Result<()> {
+        #[cfg(any(target_os = "none", test))]
+        {
+            self.join_directory(_state)?;
+            if let Some(channel) = self
+                .io
+                .page_channel()
+                .filter(|c| c.async_writes() && resource_io::can_suspend())
+            {
+                let (generation, synced) = match which {
+                    Directory::Objects => (&self.objects_generation, &self.objects_synced),
+                    Directory::Root => (&self.directory_generation, &self.directory_synced),
+                };
+                let generation = generation.load(Ordering::Relaxed);
+                if synced.load(Ordering::Relaxed) < generation {
+                    let request = provider::device::Submission::directory(channel, which)?;
+                    _state.directory = Some(DirectorySync {
+                        which,
+                        generation,
+                        request,
+                    });
+                    self.join_directory(_state)?;
+                }
+                return Ok(());
+            }
+        }
+        match which {
+            Directory::Objects => self.sync_objects(),
+            Directory::Root => self.sync_directory(),
+        }
+    }
     pub(super) fn flush_journal(&self, state: &mut ManifestSnapshot) -> Result<()> {
         if state.failed() {
             return Err(Errno(5));
         }
-        self.sync_objects()?;
+        self.flush_directory(state, Directory::Objects)?;
         if let Some(log) = state.wal_file.as_mut() {
             if log.flush()? {
                 #[cfg(test)]
                 self.sync_trace.lock().unwrap().push("wal");
             }
         }
-        self.sync_directory()?;
-        self.reclaim_retired()
+        self.flush_directory(state, Directory::Root)?;
+        self.sweep(state)?;
+        self.flush_directory(state, Directory::Objects)
     }
     pub(super) fn flush_namespace(&self) -> Result<()> {
         let mut checkpoint = self.checkpoint.acquire()?;
+        self.resume_publication(&mut checkpoint)?;
         if let Some(state) = checkpoint.as_mut() {
             self.flush_journal(state)?;
         }
@@ -783,6 +953,15 @@ impl DiskStore {
         if state.as_ref().is_some_and(ManifestSnapshot::failed) {
             return Err(Errno(5));
         }
+        #[cfg(any(target_os = "none", test))]
+        if let Some(current) = state.as_mut() {
+            // A renamed manifest may replace only a known journal prefix.
+            // A late sequential write must never reach a truncated cursor.
+            if let Some(log) = &mut current.wal_file {
+                log.drain()?;
+            }
+            self.join_directory(current)?;
+        }
         let image = Image::decode(&bytes)?;
         // A mount and a filesystem sync both present a full snapshot. Only
         // elide publication for an unchanged private manifest. Always drain
@@ -798,29 +977,8 @@ impl DiskStore {
                 return Ok(());
             }
         }
-        let permit = cgroup::admit_io(bytes.len() as u64, true).map_err(host_errno)?;
         self.sync_dirty_objects()?;
-        let root_error = self.commit_admitted(state, &bytes, permit)?;
-        // Rename has committed this image. A directory-flush failure leaves
-        // its sequence available for recovery against the retained old journal.
-        if let Some(current) = state.as_mut() {
-            current.checkpointed = false;
-            current.image = image;
-        } else {
-            *state = Some(ManifestSnapshot::new(image));
-        }
-        if let Some(error) = root_error {
-            return Err(error);
-        }
-        self.sync_directory()?;
-        let state = state.as_mut().unwrap();
-        self.prepare_journal(state, true)?;
-        self.wal_bytes.store(0, Ordering::Relaxed);
-        self.wal_records.store(0, Ordering::Relaxed);
-        self.sync_directory()?;
-        self.reclaim_retired()?;
-        state.checkpointed = true;
-        Ok(())
+        self.publish(state, image, bytes)
     }
     fn append_transaction(
         &self,
@@ -852,24 +1010,31 @@ impl DiskStore {
         let undo = state
             .image
             .apply(state.operations.drain(..), sequence, next, limits)?;
-        let result = state.wal_file.as_mut().unwrap().append(
-            state.scratch.len(),
-            |file| {
-                io_write::write_all(file, &state.scratch, permit).map_err(host_errno)?;
+        let log = state.wal_file.as_mut().unwrap();
+        let append = || {
+            #[cfg(any(target_os = "none", test))]
+            if log.queued() {
+                return log.enqueue(&mut state.scratch, permit);
+            }
+            log.append(
+                state.scratch.len(),
+                |file| {
+                    io_write::write_all(file, &state.scratch, permit).map_err(host_errno)?;
+                    #[cfg(test)]
+                    if self
+                        .wal_failures
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                        .is_ok()
+                    {
+                        return Err(Errno(5));
+                    }
+                    Ok(())
+                },
                 #[cfg(test)]
-                if self
-                    .wal_failures
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                    .is_ok()
-                {
-                    return Err(Errno(5));
-                }
-                Ok(())
-            },
-            #[cfg(test)]
-            &self.wal_rollback_failures,
-        );
-        let end = match result {
+                &self.wal_rollback_failures,
+            )
+        };
+        let end = match append() {
             Ok(end) => end,
             Err(error) => {
                 state.image.rollback(undo);
@@ -909,6 +1074,7 @@ impl Filesystem {
             return Ok(());
         }
         let mut checkpoint = disk.checkpoint.acquire()?;
+        disk.resume_publication(&mut checkpoint)?;
         if checkpoint.is_none() {
             drop(checkpoint);
             return self.checkpoint_full(None);
@@ -969,6 +1135,10 @@ impl Drop for Filesystem {
         let paths = core::mem::replace(&mut self.paths, BTreeMap::new().into());
         let checkpoint = disk.checkpoint.clone();
         checkpoint.finish(move |snapshot| {
+            if let Err(error) = disk.resume_publication(snapshot) {
+                trames_shared::eprintln!("trames: private store publication failed: {}", error.0);
+                return;
+            }
             let Some(state) = snapshot.as_mut() else {
                 return;
             };

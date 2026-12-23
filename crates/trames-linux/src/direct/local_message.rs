@@ -428,7 +428,7 @@ impl DirectSyscalls {
         target: &Weak<dyn IoWake>,
     ) -> Option<IoAttempt> {
         let fd = self.descriptors.get(args[0] as u32)?;
-        if !fd.is_unix() || matches!(number, 206 | 207) && fd.local_kind() == 1 {
+        if !fd.is_unix() {
             return None;
         }
         Some(match self.prepare_local_fd(&fd, number, args, memory) {
@@ -1032,7 +1032,7 @@ mod tests {
     }
     #[test]
     fn parked_unix_receive_rechecks_new_page_wait_before_dequeue() {
-        for (kind, number) in [(1, 212), (5, 212), (2, 207), (2, 243)] {
+        for (kind, number) in [(1, 207), (1, 212), (5, 212), (2, 207), (2, 243)] {
             let mut v = Vfs::default();
             let [tx, rx] = v.socketpair(1, kind, 0).unwrap();
             let [carried, peer] = v.socketpair(1, 1, 0).unwrap();
@@ -1443,7 +1443,7 @@ mod tests {
             d.start(211, args, &mut m, 1, &Arc::downgrade(&target), None)
                 .unwrap(),
         );
-        let file = wait.retained_byte.clone().unwrap();
+        let file = wait.held.byte().cloned().unwrap();
         drop(wait);
         let files = v.shared_files();
         std::thread::spawn(move || files.close(event, 1).unwrap().unwrap())
@@ -1478,7 +1478,7 @@ mod tests {
             d.start(212, args, &mut m, 1, &Arc::downgrade(&target), None)
                 .unwrap(),
         );
-        let file = wait.retained_byte.clone().unwrap();
+        let file = wait.held.byte().cloned().unwrap();
         drop(wait);
         let owner = v.retain_uring_fd(rx).unwrap();
         assert!(owner.ofd_identity() == file.ofd_identity());
@@ -1643,7 +1643,7 @@ mod tests {
                 d.start(recv_number, args, &mut m, 1, &Arc::downgrade(&target), None)
                     .unwrap(),
             );
-            let file = wait.retained_byte.clone().unwrap();
+            let file = wait.held.byte().cloned().unwrap();
             drop(wait);
             // Freeze outputs once; neither an edited iovec nor changed capacity
             // may redirect copyout after wait/owner handoff.
@@ -1744,10 +1744,7 @@ mod tests {
                 .unwrap();
             if flags == 0 {
                 let mut wait = blocked(attempt);
-                assert_eq!(
-                    wait.retained_byte.as_ref().unwrap().interrupted(&mut m),
-                    Some(Ok(1))
-                );
+                assert_eq!(wait.held.byte().unwrap().interrupted(&mut m), Some(Ok(1)));
                 wait.deadline = Some(Instant::now());
                 assert!(matches!(d.resume(wait, &mut m), IoAttempt::Complete(Ok(1))));
             } else {
@@ -2002,10 +1999,7 @@ mod tests {
                 .unwrap();
             if flags == 0 {
                 let wait = blocked(attempt);
-                assert_eq!(
-                    wait.retained_byte.as_ref().unwrap().interrupted(&mut m),
-                    Some(Ok(2))
-                );
+                assert_eq!(wait.held.byte().unwrap().interrupted(&mut m), Some(Ok(2)));
             } else {
                 assert!(matches!(attempt, IoAttempt::Complete(Ok(2))));
             }

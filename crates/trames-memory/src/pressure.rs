@@ -982,6 +982,9 @@ struct MemoryWait {
     stalled: PressureStall,
 }
 impl trames_shared::ResourceWait for MemoryWait {
+    fn event_only(&self) -> bool {
+        self.resource.event_only()
+    }
     fn ready(&self) -> bool {
         let ready = self.resource.ready();
         if ready {
@@ -1001,10 +1004,12 @@ impl trames_shared::ResourceWait for MemoryWait {
 }
 impl Memory {
     pub fn memory_pressure(&self, host: Option<PressureSource>) -> Arc<MemoryPressure> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().memory_pressure(host);
         }
         let total = self
+            .owner
+            .mm
             .account
             .total
             .as_ref()
@@ -1041,6 +1046,8 @@ impl Memory {
     }
     pub(super) fn record_pressure_scan(&self, inspected: u64) {
         if let Some(pressure) = self
+            .owner
+            .mm
             .account
             .total
             .as_ref()
@@ -1051,6 +1058,8 @@ impl Memory {
     }
     pub(super) fn scan_pressure_pages(&self) -> u64 {
         let Some(pressure) = self
+            .owner
+            .mm
             .account
             .total
             .as_ref()
@@ -1062,12 +1071,13 @@ impl Memory {
         // reclaiming, rather than productive application work in PSI FULL.
         let _reclaim = CgroupMemoryTarget::pressure_task().map(|task| task.stall());
         let frames = self
+            .owner
             .frames
             .iter()
             .flatten()
             .filter(|page| page.charge.resident())
             .count();
-        let anonymous = self.anonymous.resident_count();
+        let anonymous = self.owner.anonymous.resident_count();
         let inspected = (frames + anonymous) as u64;
         pressure.scans.fetch_add(inspected, Ordering::Relaxed);
         inspected
@@ -1348,6 +1358,10 @@ mod tests {
             let domain = memory.memory_pressure((!bounded).then(constant));
             let monitor = domain.monitor(b"some 1 2000000", true).unwrap();
             assert_eq!(memory.async_faults_possible(), bounded);
+            // Both task handles must observe the original allocation domain.
+            let sibling = memory.share();
+            assert_eq!(memory.async_faults_possible(), bounded);
+            assert_eq!(sibling.async_faults_possible(), bounded);
             let mut registry = parallel::Registry::default();
             let view = memory.parallel_view(&mut registry).unwrap();
             assert_eq!(view.async_faults_possible(), bounded);
@@ -1511,7 +1525,7 @@ mod tests {
             view.write_array(at, [7u8]).unwrap();
         }
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(memory.scan_pressure_pages(), 3);
         memory.unmap(base + PAGE_SIZE, PAGE_SIZE).unwrap();
         assert_eq!(memory.scan_pressure_pages(), 2);

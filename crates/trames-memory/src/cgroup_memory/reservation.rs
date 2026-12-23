@@ -38,21 +38,32 @@ impl Reservation {
 }
 impl CgroupReservation {
     pub fn new(pages: usize, kind: CgroupMemoryKind) -> Result<Self, MemoryError> {
+        Ok(Self::for_extent(pages, kind)?.unwrap_or_else(|| Self::from_group(pages, kind, None)))
+    }
+
+    /// Range owners that already track their bounds need no reservation
+    /// directory for an uncharged extent. Resolve the actual allocation
+    /// binding once, including a group that currently has no hard limit.
+    pub fn for_extent(pages: usize, kind: CgroupMemoryKind) -> Result<Option<Self>, MemoryError> {
         let bytes = pages
             .checked_mul(PAGE_SIZE as usize)
             .ok_or(MemoryError::Limit)?;
-        let group = CgroupMemoryTarget::charge_bytes(bytes, None)?;
-        if let Some(group) = &group {
-            group.account_kind(kind, bytes, true);
-        }
-        Ok(Self(Arc::new(Reservation {
+        let Some(group) = CgroupMemoryTarget::charge_bytes(bytes, None)? else {
+            return Ok(None);
+        };
+        group.account_kind(kind, bytes, true);
+        Ok(Some(Self::from_group(pages, kind, Some(group))))
+    }
+
+    fn from_group(pages: usize, kind: CgroupMemoryKind, group: Option<Arc<MemoryCgroup>>) -> Self {
+        Self(Arc::new(Reservation {
             group,
             kind,
             state: Catalog::new(State {
                 pages,
                 slices: Index::default(),
             }),
-        })))
+        }))
     }
     pub fn pages(&self) -> usize {
         self.0.state.inspect(|s| s.pages)

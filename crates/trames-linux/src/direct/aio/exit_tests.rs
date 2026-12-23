@@ -94,13 +94,13 @@ fn fatal_submit_waits_for_actual_write_and_publishes_original_event_before_destr
     let (mut vfs, source, mut memory, disk, wait, context, id, fd, event, wake) =
         fixture(true, 0x3000);
     let duplicate = vfs.dup(event, 0, false).unwrap();
-    let call = wait.aio.clone().unwrap();
+    let call = wait.call.held.aio().cloned().unwrap();
     let IoAttempt::Blocked(exiting) =
         source.drain_aio_exit(call, &mut memory, 1, &Arc::downgrade(&wake))
     else {
         panic!("exit waits for native write");
     };
-    assert!(exiting.aio.as_ref().unwrap().exit_waiting());
+    assert!(exiting.held.aio().unwrap().exit_waiting());
     assert!(!exiting.signal.ready());
     assert_eq!(context.state.lock().unwrap().tail, 0);
     assert_eq!(vfs.read(duplicate, 8), Err(Errno(11)));
@@ -118,7 +118,12 @@ fn fatal_submit_waits_for_actual_write_and_publishes_original_event_before_destr
     };
     disk.complete();
     assert_eq!(
-        value(source.drain_aio_exit(exiting.aio.unwrap(), &mut memory, 1, &Arc::downgrade(&wake))),
+        value(source.drain_aio_exit(
+            exiting.detach().held.take_aio().unwrap(),
+            &mut memory,
+            1,
+            &Arc::downgrade(&wake)
+        )),
         Ok(1)
     );
     assert_eq!(event_result(&context), 8);
@@ -126,7 +131,12 @@ fn fatal_submit_waits_for_actual_write_and_publishes_original_event_before_destr
     assert_eq!(vfs.read(duplicate, 8).unwrap(), 1u64.to_le_bytes());
     assert_eq!(vfs.read(event, 8), Err(Errno(11)));
     assert_eq!(
-        value(source.drain_aio_exit(destroy.aio.unwrap(), &mut memory, 2, &Arc::downgrade(&wake))),
+        value(source.drain_aio_exit(
+            destroy.detach().held.take_aio().unwrap(),
+            &mut memory,
+            2,
+            &Arc::downgrade(&wake)
+        )),
         Ok(0)
     );
     assert_eq!(context.state.lock().unwrap().destroyers, 0);
@@ -147,7 +157,12 @@ fn fatal_read_copy_publishes_actual_prefix_or_fault_without_replaying_earlier_st
             memory.write(address, b"zz").unwrap();
         }
         assert_eq!(
-            value(source.drain_aio_exit(wait.aio.unwrap(), &mut memory, 1, &Arc::downgrade(&wake))),
+            value(source.drain_aio_exit(
+                wait.detach().held.take_aio().unwrap(),
+                &mut memory,
+                1,
+                &Arc::downgrade(&wake)
+            )),
             Ok(1)
         );
         assert_eq!(event_result(&context), if prefix == 0 { -14 } else { 2 });
@@ -182,21 +197,28 @@ fn last_mm_close_waits_for_destroy_mapping_writeback_and_releases_its_original_c
     destroy.retain_aio_mapping_close(mapping_close.clone());
     disk.complete();
     assert_eq!(
-        value(source.drain_aio_exit(wait.aio.unwrap(), &mut memory, 1, &Arc::downgrade(&wake))),
+        value(source.drain_aio_exit(
+            wait.detach().held.take_aio().unwrap(),
+            &mut memory,
+            1,
+            &Arc::downgrade(&wake)
+        )),
         Ok(1)
     );
     let completed = Arc::new(Mutex::new(0));
     assert!(memory.close_resources()[0]
         .sync_async(Box::new(Completion(completed.clone())))
         .is_ok());
-    let IoAttempt::Blocked(destroy) =
-        source.drain_aio_exit(destroy.aio.unwrap(), &mut memory, 2, &Arc::downgrade(&wake))
-    else {
+    let IoAttempt::Blocked(destroy) = source.drain_aio_exit(
+        destroy.detach().held.take_aio().unwrap(),
+        &mut memory,
+        2,
+        &Arc::downgrade(&wake),
+    ) else {
         panic!("destroy retains original writeback");
     };
     let original = Arc::downgrade(&context);
     destroy.cancel_copies();
-    drop(destroy);
     drop(context);
     assert_eq!(*completed.lock().unwrap(), 0);
     assert!(original.upgrade().is_some());

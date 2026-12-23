@@ -186,41 +186,25 @@ pub(super) fn list(mask: u8) -> String {
     text
 }
 
-pub(super) fn possible_cpus(cpus: usize) -> u64 {
-    u64::MAX >> (64 - cpus.clamp(1, 64))
-}
-
-pub(super) fn parse_mask(text: &str, possible: u64) -> Result<u64> {
-    let mut mask = 0;
+pub(super) fn parse_mask(text: &str, possible: usize) -> Result<CpuSet> {
+    let mut mask = CpuSet::default();
     for part in text.split(',') {
         let (first, last) = part.split_once('-').unwrap_or((part, part));
-        let first = first.parse::<u32>().map_err(|_| Errno(22))?;
-        let last = last.parse::<u32>().map_err(|_| Errno(22))?;
-        if first > last || last >= u64::BITS {
+        let first = first.parse::<usize>().map_err(|_| Errno(22))?;
+        let last = last.parse::<usize>().map_err(|_| Errno(22))?;
+        if first > last || last >= possible {
             return Err(Errno(34));
         }
-        mask |= (u64::MAX << first) & (u64::MAX >> (63 - last));
-    }
-    if mask & !possible != 0 {
-        return Err(Errno(34));
+        for cpu in first..=last {
+            mask.insert(cpu);
+        }
     }
     Ok(mask)
 }
-pub(super) fn format_mask(mask: u64) -> String {
-    let mut remaining = mask;
-    let mut ranges = Vec::new();
-    while remaining != 0 {
-        let start = remaining.trailing_zeros();
-        let count = (remaining >> start).trailing_ones();
-        let last = start + count - 1;
-        ranges.push(if start == last {
-            start.to_string()
-        } else {
-            format!("{start}-{last}")
-        });
-        remaining &= !(u64::MAX >> (64 - count) << start);
-    }
-    format!("{}\n", ranges.join(","))
+pub(super) fn format_mask(mask: Option<&CpuSet>) -> String {
+    let mut list = mask.map_or_else(String::new, CpuSet::list);
+    list.push('\n');
+    list
 }
 pub(super) fn memory_limit(text: &str) -> Result<usize> {
     if text == "max" {
@@ -280,21 +264,20 @@ impl Cgroups {
             .find_map(|id| self.groups[id].io.clone())
             .expect("original root IO account")
     }
-    pub(super) fn effective_cpus(&self, id: u64, possible: u64) -> u64 {
+    pub(super) fn effective_cpus(&self, id: u64) -> Option<CpuSet> {
         self.groups[&id]
             .location
             .ancestors
             .iter()
             .rev()
-            .fold(possible, |mask, id| {
-                self.groups[id].cpus.map_or(mask, |cpus| {
-                    let allowed = mask & cpus;
-                    if allowed == 0 {
-                        mask
-                    } else {
-                        allowed
-                    }
-                })
+            .filter_map(|id| self.groups[id].cpus.clone())
+            .reduce(|parent, child| {
+                let eligible = parent.intersection(&child);
+                if eligible.is_empty() {
+                    parent
+                } else {
+                    eligible
+                }
             })
     }
     pub(super) fn publish_bandwidth(&self, task: &Member) -> bool {
@@ -336,8 +319,8 @@ impl Cgroups {
         self.tasks
             .values()
             .filter_map(|task| {
-                let cpus = self.effective_cpus(task.group(), u64::MAX);
-                (task.cpus.swap(cpus, Ordering::Relaxed) != cpus).then(|| task.clone())
+                let cpus = self.effective_cpus(task.group());
+                task.cpus.replace(cpus).then(|| task.clone())
             })
             .collect()
     }
@@ -528,4 +511,12 @@ mod tests {
         assert_eq!(quota.charge(start + half * 2, half), Some(start + period));
         assert_eq!(quota.charge(start + period, Duration::ZERO), None);
     }
+}
+
+#[test]
+fn cpu_ranges_span_words_and_reject_only_out_of_topology_numbers() {
+    let mask = parse_mask("0-2,62-67,256", 257).unwrap();
+    assert_eq!(format_mask(Some(&mask)), "0-2,62-67,256\n");
+    assert_eq!(parse_mask("63-257", 257), Err(Errno(34)));
+    assert_eq!(format_mask(None), "\n");
 }

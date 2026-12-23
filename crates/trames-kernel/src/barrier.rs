@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest memory barriers over original execution leases, never guest bytes.
 use crate::{completion::Events, sync::try_or_wait};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use trames_shared::queue::{Record, Records};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Private,
@@ -153,6 +154,14 @@ impl<E: Events> Dispatch<E> {
             events: E::default(),
         }))
     }
+    /// Prepare outside the execution slot. The borrow keeps registration
+    /// open until the caller has either linked the participant or skipped it.
+    pub fn participant(&self, slot: usize, caller: usize) -> Participant<'_, E> {
+        Participant {
+            dispatch: self,
+            node: (slot != caller).then(|| Record::new(self.0.clone())),
+        }
+    }
     pub fn publish(self) -> Arc<Request<E>> {
         self.0.acknowledge();
         self.0
@@ -186,12 +195,17 @@ impl<E: Events> Request<E> {
     }
 }
 
+pub struct Participant<'a, E: Events> {
+    dispatch: &'a Dispatch<E>,
+    node: Option<Arc<Record<Arc<Request<E>>>>>,
+}
+
 /// One list per original execution lease. A caller adding participants
 /// serializes with CPU binding and retirement in the owning domain.
-pub struct Participants<E: Events>(Vec<Arc<Request<E>>>);
+pub struct Participants<E: Events>(Records<Arc<Request<E>>>);
 impl<E: Events> Default for Participants<E> {
     fn default() -> Self {
-        Self(Vec::new())
+        Self(Records::default())
     }
 }
 impl<E: Events> Participants<E> {
@@ -200,30 +214,28 @@ impl<E: Events> Participants<E> {
     }
     /// Return whether the caller should retain the bound interrupt target.
     #[must_use]
-    pub fn enlist(
-        &mut self,
-        request: &Dispatch<E>,
-        slot: usize,
-        caller: usize,
-        pending: &AtomicBool,
-    ) -> bool {
-        if slot == caller {
+    pub fn enlist(&mut self, participant: &mut Participant<'_, E>, pending: &AtomicBool) -> bool {
+        let Some(node) = participant.node.take() else {
             return false;
-        }
-        self.0.push(request.0.clone());
-        request.0.remaining.fetch_add(1, Ordering::Relaxed);
+        };
+        participant
+            .dispatch
+            .0
+            .remaining
+            .fetch_add(1, Ordering::Relaxed);
+        self.0.push(node);
         pending.store(true, Ordering::Relaxed);
         true
     }
     /// Execute on the returning actor, after unlocking. Only actual Linux
     /// barrier requests order guest CPU and synchronous native accesses.
-    pub fn retire(self) {
+    pub fn retire(mut self) {
         if self.0.is_empty() {
             return;
         }
         fence(Ordering::SeqCst);
-        for request in self.0 {
-            request.acknowledge();
+        while let Some(node) = self.0.pop() {
+            node.target.acknowledge();
         }
     }
 }

@@ -13,6 +13,20 @@ enum Source {
     Direct(DirectFd),
     Owner(OfdIdentity, trames_vfs::SharedFd),
 }
+fn subscribe_entries<'a>(
+    entries: impl Iterator<Item = &'a Entry>,
+    signal: &Arc<IoSignal>,
+) -> Vec<IoSubscription> {
+    let mut subscriptions = Vec::new();
+    for entry in entries {
+        match &entry.source {
+            Source::Direct(fd) => fd.subscribe_into(signal, &mut subscriptions),
+            Source::Owner(_, file) => subscriptions.extend(file.subscribe_poll(signal)),
+            _ => {}
+        }
+    }
+    subscriptions
+}
 impl Source {
     fn binding(binding: trames_vfs::PollBinding) -> Self {
         match binding {
@@ -36,6 +50,24 @@ struct Entry {
     source: Source,
 }
 impl Entry {
+    fn row(address: u64, bytes: &[u8]) -> Self {
+        Self {
+            address: address + 6,
+            fd: u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            events: u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
+            source: Source::Ignored,
+        }
+    }
+    fn bind(&mut self, fds: &DirectFds, owner: Option<&Vfs>) -> Option<()> {
+        if (self.fd as i32) >= 0 {
+            self.source = match fds.capture_poll(self.fd) {
+                Some(Ok(binding)) => Source::binding(binding),
+                Some(Err(_)) => Source::Invalid,
+                None => Source::owner(owner?, self.fd),
+            };
+        }
+        Some(())
+    }
     #[cfg(not(target_os = "none"))]
     fn native_wait_fds(&self, _vfs: &Vfs) -> Vec<trames_vfs::HostFd> {
         match &self.source {
@@ -91,7 +123,45 @@ pub struct RetainedSelect {
     sets: Arc<[SelectSet]>,
     size: usize,
 }
+type ReadyRows = smallvec::SmallVec<[(u64, u16); SHORT_FDS]>;
 pub type PollOutput = Vec<(u64, Vec<u8>)>;
+pub(crate) const SHORT_FDS: usize = 16;
+pub(crate) struct ShortPoll(smallvec::SmallVec<[Entry; SHORT_FDS]>);
+impl ShortPoll {
+    pub(crate) fn capture(fds: &DirectFds, address: u64, bytes: &[u8]) -> Self {
+        debug_assert!(fds.shared_files().is_some());
+        let mut entries = smallvec::SmallVec::new();
+        for (i, row) in bytes.chunks_exact(8).enumerate() {
+            let mut entry = Entry::row(address + 8 * i as u64, row);
+            entry
+                .bind(fds, None)
+                .expect("live table resolves invalid descriptors");
+            entries.push(entry);
+        }
+        Self(entries)
+    }
+    pub(crate) fn scan(&self, results: &mut [u16; SHORT_FDS]) -> Option<u64> {
+        if self.0.iter().any(|e| match &e.source {
+            Source::Owner(..) => true,
+            Source::Direct(fd) => !fd.simple_poll(),
+            _ => false,
+        }) {
+            return None;
+        }
+        let mut count = 0;
+        for (entry, out) in self.0.iter().zip(results) {
+            *out = entry.ready(false, &mut |_, _, _, _| unreachable!()).ok()?;
+            count += u64::from(*out != 0);
+        }
+        Some(count)
+    }
+    pub(crate) fn retain(self) -> RetainedPoll {
+        Poll {
+            entries: self.0.into_vec(),
+        }
+        .retain()
+    }
+}
 impl Poll {
     pub fn prepare(
         fds: &DirectFds,
@@ -129,29 +199,14 @@ impl Poll {
                 Ok(b) => b,
                 Err(_) => return Some(Err(Errno(14))),
             };
-            let fd = i32::from_le_bytes(bytes[..4].try_into().unwrap());
-            let events = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
             if entries.len() == entries.capacity() && entries.try_reserve(1).is_err() {
                 return Some(Err(Errno(12)));
             }
-            entries.push(Entry {
-                address: address + 6,
-                fd: fd as u32,
-                events,
-                source: Source::Ignored,
-            });
+            entries.push(Entry::row(address, &bytes));
         }
-        // Native do_sys_poll copies every input row before any fdget/poll.
-        // A missing later input page therefore accepts no earlier OFD yet.
+        // Copy every row before accepting the first open description.
         for entry in &mut entries {
-            if (entry.fd as i32) < 0 {
-                continue;
-            }
-            entry.source = match fds.capture_poll(entry.fd) {
-                Some(Ok(binding)) => Source::binding(binding),
-                Some(Err(_)) => Source::Invalid,
-                None => Source::owner(owner?, entry.fd),
-            };
+            entry.bind(fds, owner)?;
         }
         Some(Ok(Self { entries }))
     }
@@ -162,14 +217,14 @@ impl Poll {
         &self,
         joined: bool,
         mut owner: impl FnMut(u32, &OfdIdentity, u16) -> Result<u16, Errno>,
-    ) -> Result<Vec<(u64, u16)>, Errno> {
+    ) -> Result<ReadyRows, Errno> {
         self.ready_with(joined, |fd, id, _, events| owner(fd, id, events))
     }
     fn ready_with(
         &self,
         joined: bool,
         mut owner: impl FnMut(u32, &OfdIdentity, &trames_vfs::SharedFd, u16) -> Result<u16, Errno>,
-    ) -> Result<Vec<(u64, u16)>, Errno> {
+    ) -> Result<ReadyRows, Errno> {
         self.entries
             .iter()
             .map(|entry| Ok((entry.address, entry.ready(joined, &mut owner)?)))
@@ -199,14 +254,7 @@ impl Poll {
         })
     }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
-        self.entries
-            .iter()
-            .flat_map(|entry| match &entry.source {
-                Source::Direct(fd) => fd.subscribe(signal),
-                Source::Owner(_, file) => file.subscribe_poll(signal),
-                _ => Vec::new(),
-            })
-            .collect()
+        subscribe_entries(self.entries.iter(), signal)
     }
     pub fn poll_resources(&self) -> Vec<Arc<dyn trames_vfs::DirectPoll>> {
         self.direct().flat_map(|fd| fd.poll_resources()).collect()
@@ -297,7 +345,7 @@ impl RetainedPoll {
         &self,
         joined: bool,
         owner: impl FnMut(u32, &OfdIdentity, &trames_vfs::SharedFd, u16) -> Result<u16, Errno>,
-    ) -> Result<Vec<(u64, u16)>, Errno> {
+    ) -> Result<ReadyRows, Errno> {
         self.0.ready_with(joined, owner)
     }
     pub(crate) fn observe_epolls(&self, observations: &mut trames_vfs::EpollObservations) {
@@ -313,7 +361,7 @@ impl RetainedPoll {
         &self,
         owner: impl FnMut(u32, &OfdIdentity, u16) -> Result<u16, Errno>,
     ) -> Result<Vec<(u64, u16)>, Errno> {
-        self.0.ready(true, owner)
+        self.0.ready(true, owner).map(ReadyRows::into_vec)
     }
     pub fn supports_worker(&self, vfs: &Vfs) -> bool {
         self.0.entries.iter().all(|entry| match &entry.source {
@@ -512,13 +560,7 @@ impl RetainedSelect {
         })
     }
     pub(crate) fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
-        self.entries()
-            .flat_map(|entry| match &entry.source {
-                Source::Direct(fd) => fd.subscribe(signal),
-                Source::Owner(_, file) => file.subscribe_poll(signal),
-                _ => Vec::new(),
-            })
-            .collect()
+        subscribe_entries(self.entries(), signal)
     }
     pub(crate) fn poll_resources(&self) -> Vec<Arc<dyn trames_vfs::DirectPoll>> {
         self.direct().flat_map(|fd| fd.poll_resources()).collect()

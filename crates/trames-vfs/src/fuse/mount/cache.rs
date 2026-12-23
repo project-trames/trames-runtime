@@ -18,6 +18,7 @@ pub(super) struct Cache {
     pub(super) metadata_identity: u64,
     pub(super) revision: AtomicU64,
     pub(super) metadata_revision: AtomicU64,
+    pub(super) mapping_events: trames_shared::ChangeSource,
     pub(super) writeback: Mutex<super::writeback::Queue>,
     pub(super) writers: Mutex<Vec<Weak<super::writeback::OpenWriter>>>,
     buffered_writers: Mutex<Vec<Weak<SharedOpenDescription>>>,
@@ -38,6 +39,7 @@ impl Default for Cache {
             metadata_identity: trames_memory::new_backing_identity(),
             revision: AtomicU64::new(1),
             metadata_revision: AtomicU64::new(1),
+            mapping_events: Default::default(),
             writeback: Mutex::default(),
             writers: Mutex::default(),
             buffered_writers: Mutex::default(),
@@ -50,6 +52,7 @@ impl Default for Cache {
     }
 }
 pub(super) struct Page {
+    index: u64,
     pub(super) identity: u64,
     allocation: RwLock<Arc<Allocation>>,
     source_generation: AtomicU64,
@@ -138,7 +141,12 @@ impl Page {
                 state.generation = state.generation.wrapping_add(1);
                 self.discard_bytes();
                 if let Some(owner) = self.owner.get().and_then(Weak::upgrade) {
-                    owner.cache.changed(true);
+                    owner.cache.content_changed();
+                    let start = self.index * PAGE_SIZE;
+                    owner
+                        .cache
+                        .mapping_events
+                        .notify_range(start..start.saturating_add(PAGE_SIZE));
                 }
             }
         }
@@ -547,7 +555,7 @@ impl Cache {
             }
             done += n;
         }
-        self.changed(true);
+        self.content_changed();
     }
     pub(super) fn written(&self, offset: u64, bytes: &[u8]) {
         let pages = self.pages.lock().unwrap();
@@ -570,7 +578,7 @@ impl Cache {
             }
             done += n;
         }
-        self.changed(true);
+        self.content_changed();
     }
     /// Admit the original cache page before a buffered write. Only an overwrite
     /// of all existing bytes may initialize a cold page without a daemon READ.
@@ -620,7 +628,7 @@ impl Cache {
             page.mark_dirty();
             done += count;
         }
-        self.changed(true);
+        self.content_changed();
     }
     pub(super) fn zero(&self, offset: u64, length: u64) {
         let end = offset + length;
@@ -642,7 +650,7 @@ impl Cache {
             }
         }
         drop(pages);
-        self.changed(true);
+        self.content_changed();
     }
     /// Truncation discards dirty bytes past EOF, retaining dirty prefix bytes.
     /// The partial EOF page keeps its physical bytes. Complete removed pages
@@ -681,13 +689,15 @@ impl Cache {
         if size < old {
             trames_memory::backing_invalidated();
         }
-        self.changed(true);
+        self.content_changed();
+        self.mapping_events.resized(old, size);
     }
     fn page_locked(pages: &mut BTreeMap<u64, Arc<Page>>, index: u64) -> Arc<Page> {
         pages
             .entry(index)
             .or_insert_with(|| {
                 Arc::new(Page {
+                    index,
                     identity: trames_memory::new_backing_identity(),
                     allocation: Default::default(),
                     source_generation: Default::default(),
@@ -725,10 +735,17 @@ impl Cache {
             .map(|(&index, page)| (index, page.clone()))
             .collect()
     }
+    // A successful fill or in-place byte update can affect software
+    // projections but cannot displace another valid hardware translation.
+    pub(super) fn content_changed(&self) {
+        self.metadata_revision.fetch_add(1, Ordering::Relaxed);
+        self.changed(false);
+    }
     pub(super) fn changed(&self, metadata: bool) {
         self.revision.fetch_add(1, Ordering::Relaxed);
         if metadata {
             self.metadata_revision.fetch_add(1, Ordering::Relaxed);
+            self.mapping_events.notify();
         }
         trames_memory::backing_changed();
     }
@@ -852,7 +869,9 @@ impl Cache {
         };
         // Release physical charges and retained pages outside the cache lock.
         drop(retired);
-        self.changed(true);
+        self.content_changed();
+        self.mapping_events
+            .notify_range(offset..offset.saturating_add(length));
     }
     pub(super) fn invalidate_all(&self) {
         self.invalidate(0, u64::MAX);
@@ -992,7 +1011,7 @@ impl ReadWave {
                         self.attr_version,
                     );
                 }
-                self.file.attr.cache.changed(true);
+                self.file.attr.cache.content_changed();
                 Ok(self.page.clone())
             });
             if state.uncached.is_none() {
@@ -1007,7 +1026,7 @@ impl ReadWave {
                     page.generation = page.generation.wrapping_add(1);
                     page.reading = Weak::new();
                     self.page.discard_bytes();
-                    self.file.attr.cache.changed(true);
+                    self.file.attr.cache.content_changed();
                 }
             }
             let compatible = compatible && result.is_ok();
@@ -1033,7 +1052,7 @@ impl Drop for ReadWave {
                     page.generation = page.generation.wrapping_add(1);
                     page.reading = Weak::new();
                     self.page.discard_bytes();
-                    self.file.attr.cache.changed(true);
+                    self.file.attr.cache.content_changed();
                 }
             }
         }

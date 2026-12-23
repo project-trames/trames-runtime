@@ -29,6 +29,8 @@ pub mod local_net {
 mod windows;
 #[cfg(windows)]
 pub use windows::*;
+#[cfg(windows)]
+pub mod fiber;
 
 #[cfg(unix)]
 pub fn page_size() -> usize {

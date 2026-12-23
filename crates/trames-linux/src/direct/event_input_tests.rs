@@ -87,7 +87,7 @@ fn poll_array_fragments_survive_input_fault_and_fd_lookup_occurs_after_the_compl
     let IoAttempt::Blocked(wait) = source.resume(wait, &mut memory) else {
         panic!("cached original row reaches the replacement only after all input is copied");
     };
-    assert!(wait.retained_poll.is_some());
+    assert!(wait.call.held.poll().is_some());
     assert_eq!(
         wait.interruptible_file_wait(),
         None,
@@ -230,10 +230,7 @@ fn mask_and_timeout_origin_survive_input_wait_and_restore_before_faultable_timeo
     input.finish();
     memory.write_array(0x11000, u32::MAX.to_le_bytes()).unwrap();
     let wait = page_wait(source.resume(wait, &mut memory));
-    assert_eq!(
-        wait.retained_poll.as_ref().unwrap().deadline,
-        Some(deadline)
-    );
+    assert_eq!(wait.call.held.poll().unwrap().deadline, Some(deadline));
     assert_eq!(
         source_mask.current.load(Ordering::Relaxed),
         4,
@@ -299,4 +296,45 @@ fn select_keeps_the_original_fdtable_extent_while_a_later_input_set_faults() {
         (1u64 << 36).to_le_bytes(),
         "fdtable growth cannot import or overwrite a set tail outside the original extent"
     );
+}
+
+#[test]
+fn short_poll_uses_original_rows_and_has_no_descriptor_cutoff() {
+    let mut v = trames_vfs::Vfs::default();
+    let fd = v.eventfd(1, 0).unwrap();
+    let source = DirectSyscalls::new(v.direct_descriptors());
+    let target = target();
+    let mut memory = Memory::default();
+    memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
+    for n in [1, 8, 16, 17] {
+        for i in 0..n {
+            let descriptor = match i {
+                0 => u32::MAX,
+                1 => 0x7fff_ffff,
+                _ => fd,
+            };
+            memory
+                .write_array(
+                    0x10000 + i * 8,
+                    (u64::from(descriptor) | 1u64 << 32 | 0xffffu64 << 48).to_le_bytes(),
+                )
+                .unwrap();
+        }
+        let args = [0x10000, n, 0x10600, 0, 0, 0];
+        let result = source
+            .start(73, args, &mut memory, 1, &Arc::downgrade(&target), None)
+            .unwrap();
+        assert!(matches!(result,IoAttempt::Complete(Ok(k)) if k==n-1));
+        for i in 0..n {
+            let expected: u16 = match i {
+                0 => 0,
+                1 => 32,
+                _ => 1,
+            };
+            assert_eq!(
+                memory.read_array::<2>(0x10006 + i * 8).unwrap(),
+                expected.to_le_bytes()
+            );
+        }
+    }
 }

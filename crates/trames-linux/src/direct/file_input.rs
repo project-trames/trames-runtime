@@ -188,12 +188,12 @@ pub(super) struct Input {
     pub(super) bytes: Bytes,
 }
 pub(super) enum Accepted {
+    Message(Box<super::message::Input>),
+    Record(Box<crate::record_locks::Call>),
+    Transfer(Box<super::file::PendingCopy>),
     MmControl(Box<super::mm_control::Control>),
     File(Input),
     Path(PathInput),
-    Byte(RetainedByte),
-    Socket(RetainedSocket),
-    EventWait(Arc<crate::RetainedWait>),
     WaitInput(Box<super::event_input::WaitInput>),
     EpollControl(Bytes),
     EpollControlWait(Box<trames_vfs::EpollControl>),
@@ -206,30 +206,6 @@ pub(super) enum Accepted {
     Uts(Box<super::metadata::UtsInput>),
     TimerFd(Box<super::timer_control::TimerControl>),
     Ioctl(Box<super::ioctl_control::IoctlControl>),
-}
-impl Accepted {
-    pub(super) fn file(&self) -> Option<trames_vfs::FileTarget> {
-        match self {
-            Self::File(input) => Some(input.file.clone()),
-            Self::Path(_) => None,
-            Self::Byte(file) => file.fd.shared_file().map(|file| file.filesystem_target()),
-            Self::Socket(_)
-            | Self::EventWait(_)
-            | Self::WaitInput(_)
-            | Self::EpollControl(_)
-            | Self::EpollControlWait(_)
-            | Self::Pair(_)
-            | Self::Registration(_)
-            | Self::UringSetup(_)
-            | Self::UringEnter(_)
-            | Self::AioLookup(_)
-            | Self::AioSetup(_)
-            | Self::Uts(_)
-            | Self::TimerFd(_)
-            | Self::MmControl(_)
-            | Self::Ioctl(_) => None,
-        }
-    }
 }
 pub(super) struct ByteInput {
     pub(super) original: RetainedByte,

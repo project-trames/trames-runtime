@@ -60,6 +60,36 @@ impl Memory {
         // continuous statistics requests cannot starve the owner.
         !report.needs_quiescent_memory()
     }
+    // A sparse range may carry shmem or a file page. Temporary byte and
+    // hardware references do not represent Linux mappings of that backing.
+    fn account_mapping(&self, area: &mut Totals, base: u64, p: &Page, locked: bool) {
+        if p.check_backing(base).is_err() {
+            return;
+        }
+        let (owners, dirty, anon) = match &p.backing {
+            Some(b) if !b.private_copy => {
+                let pending = self.worker_dirty_backing(base);
+                if pending == Some(true) && !b.shared {
+                    (1, true, true)
+                } else {
+                    (
+                        b.object
+                            .mapped_residents()
+                            .map_or(1, |m| m.resident_count().max(1)),
+                        b.object.proc_dirty() || pending == Some(false),
+                        false,
+                    )
+                }
+            }
+            _ => (Arc::strong_count(&p.bytes), true, true),
+        };
+        area.page(
+            owners,
+            dirty,
+            anon,
+            locked && self.owner.mm.locks.overlaps(base, base + PAGE_SIZE),
+        );
+    }
     pub fn smaps(&self, rollup: bool) -> Result<Arc<[u8]>, MemoryError> {
         self.smaps_at_root(rollup, None)
     }
@@ -68,44 +98,40 @@ impl Memory {
         rollup: bool,
         root: Option<&MappingRoot>,
     ) -> Result<Arc<[u8]>, MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().smaps_at_root(rollup, root);
         }
         let mut total = Totals::default();
         let mut result = Ok(());
-        let stack = self.image_ranges.map(|r| r.start_stack);
-        let layout = self.region_layout.read();
+        let layout = self.owner.mm.region_layout.read();
+        let stack = layout.image.map(|r| r.start_stack);
         let text = layout.describe_maps(stack, !rollup, root, |out, start, end, perm, mapping| {
             if result.is_err() {
                 return;
             }
             let mut area = Totals::default();
-            let locked = self.locks.overlaps(start, end);
-            for (a, r) in self.anonymous.overlapping(start, end) {
+            let locked = self.owner.mm.locks.overlaps(start, end);
+            for (a, r) in self.owner.anonymous.overlapping(start, end) {
                 let lo = a.max(start);
                 let hi = r.end.min(end);
-                result = r.store.visit_resident(lo, hi, |base| {
-                    let owners = self
-                        .sparse_pages
-                        .borrow()
-                        .get(&base)
-                        .map_or(1, |p| Arc::strong_count(&p.bytes));
+                result = r.template.store.visit_resident(lo, hi, |base, resident| {
+                    if let Some(page) = resident.and_then(|p| p.descriptor()) {
+                        return self.account_mapping(&mut area, base, &page, locked);
+                    }
+                    let owners = resident.map_or(1, |page| page.owner_count());
                     area.page(
                         owners,
                         true,
                         true,
-                        locked && self.locks.overlaps(base, base + PAGE_SIZE),
+                        locked && self.owner.mm.locks.overlaps(base, base + PAGE_SIZE),
                     );
                 });
                 if result.is_err() {
                     return;
                 }
             }
-            for (&base, &index) in self.pages.range(start..end) {
-                let p = self.frames[index].as_ref().expect("mapped frame");
-                if p.check_backing(base).is_err() {
-                    continue;
-                }
+            for (&base, &index) in self.owner.pages.range(start..end) {
+                let p = self.owner.frames[index].as_ref().expect("mapped frame");
                 match p.charge.page_resident(p.bytes.shared().map(Arc::as_ref)) {
                     Ok(0) => continue,
                     Err(e) => {
@@ -114,29 +140,7 @@ impl Memory {
                     }
                     _ => {}
                 }
-                let (owners, dirty, anon) = match &p.backing {
-                    Some(b) if !b.private_copy => {
-                        let pending = self.worker_dirty_backing(base);
-                        if pending == Some(true) && !b.shared {
-                            (1, true, true)
-                        } else {
-                            (
-                                b.object
-                                    .mapped_residents()
-                                    .map_or(1, |m| m.resident_count().max(1)),
-                                b.object.proc_dirty() || pending == Some(false),
-                                false,
-                            )
-                        }
-                    }
-                    _ => (Arc::strong_count(&p.bytes), true, true),
-                };
-                area.page(
-                    owners,
-                    dirty,
-                    anon,
-                    locked && self.locks.overlaps(base, base + PAGE_SIZE),
-                );
+                self.account_mapping(&mut area, base, p, locked);
             }
             if rollup {
                 total.add(&area);
@@ -163,14 +167,16 @@ impl Memory {
                     ("me", mapping.is_none_or(|m| m.may_execute)),
                     ("ms", shared),
                     ("lo", locked),
-                    ("dd", !self.mapping_dumpable(start)),
+                    (
+                        "dd",
+                        layout.policy.nodump.contains(start) || !self.backing_dumpable(start),
+                    ),
                     (
                         "dc",
-                        self.vma_policy.nofork.contains(start)
+                        layout.policy.nofork.contains(start)
                             || self
-                                .page_for_access_unchecked(start)
-                                .and_then(|p| p.backing.as_ref())
-                                .is_some_and(|b| !b.object.inherit_on_fork()),
+                                .mapping_attributes(start)
+                                .is_some_and(|p| !p.inherit_on_fork()),
                     ),
                     ("de", !self.mapping_expandable(start)),
                 ] {
@@ -338,7 +344,17 @@ mod tests {
         parent.map(PAGE_SIZE, 1 << 38, Permissions::RW).unwrap();
         assert_eq!(fields(&parent, false)["Rss"], 0);
         assert_eq!(parent.resident_bytes(), 0);
-        assert!(parent.sparse_pages.borrow().is_empty());
+        assert!(parent
+            .owner
+            .anonymous
+            .containing(PAGE_SIZE)
+            .unwrap()
+            .1
+            .template
+            .store
+            .lookup(PAGE_SIZE)
+            .is_none());
+        assert!(parent.owner.pages.is_empty());
         parent.write(PAGE_SIZE, &[1]).unwrap();
         parent.write(1 << 36, &[1]).unwrap();
         let mut child = parent.try_fork().unwrap();
@@ -361,6 +377,89 @@ mod tests {
         }
         drop(child);
         assert_eq!(fields(&parent, true)["Private_Dirty"], 8);
+    }
+
+    #[test]
+    fn sparse_census_uses_original_cow_identity_across_protection_and_exit() {
+        let base = 1 << 32;
+        let mut parent = Memory::unprojected(1 << 26);
+        parent.map(base, 1 << 30, Permissions::RW).unwrap();
+
+        let mut view = parent.task_memory().unwrap();
+        view.write_array(base, [11]).unwrap();
+        drop(view);
+        parent.publish_joined().unwrap();
+        let child = parent.try_fork().unwrap();
+        parent.protect(base, PAGE_SIZE, Permissions::R).unwrap();
+        for mm in [&parent, &child] {
+            let stats = fields(mm, true);
+            assert_eq!(
+                (stats["Rss"], stats["Pss"], stats["Shared_Dirty"]),
+                (4, 2, 4)
+            );
+        }
+        assert_eq!(parent.read_array::<1>(base).unwrap(), [11]);
+        assert_eq!(fields(&parent, true)["Pss"], 2);
+        drop(child);
+        let stats = fields(&parent, true);
+        assert_eq!((stats["Pss"], stats["Private_Dirty"]), (4, 4));
+    }
+
+    #[test]
+    fn sparse_shmem_counts_mappings_not_descriptors_or_translation_pins() {
+        for mut mm in [Memory::default(), Memory::unprojected(64 << 20)] {
+            mm.map_shared_anonymous(PAGE_SIZE, 2 * PAGE_SIZE, Permissions::RW, false)
+                .unwrap();
+            let mut task = mm.task_memory().unwrap();
+            for base in [PAGE_SIZE, 2 * PAGE_SIZE] {
+                task.write_array(base, [1]).unwrap();
+            }
+            let pins = [PAGE_SIZE, 2 * PAGE_SIZE].map(|base| {
+                if let Some(&slot) = mm.owner.pages.get(&base) {
+                    return mm.owner.frames[slot].as_ref().unwrap().bytes.clone();
+                }
+                mm.owner
+                    .anonymous
+                    .containing(base)
+                    .unwrap()
+                    .1
+                    .template
+                    .store
+                    .lookup(base)
+                    .unwrap()
+                    .descriptor()
+                    .unwrap()
+                    .bytes
+                    .clone()
+            });
+            drop(task);
+            mm.publish_joined().unwrap();
+            for rollup in [true, false] {
+                let stats = fields(&mm, rollup);
+                assert_eq!(
+                    (
+                        stats["Rss"],
+                        stats["Pss"],
+                        stats["Private_Dirty"],
+                        stats["Anonymous"]
+                    ),
+                    (8, 8, 8, 0)
+                );
+            }
+            let mut child = mm.try_fork().unwrap();
+            for m in [&mm, &child] {
+                let stats = fields(m, true);
+                assert_eq!(
+                    (stats["Pss"], stats["Shared_Dirty"], stats["Anonymous"]),
+                    (4, 8, 0)
+                );
+            }
+            child.unmap(PAGE_SIZE, PAGE_SIZE).unwrap();
+            assert_eq!(fields(&mm, true)["Pss"], 6);
+            drop(child);
+            assert_eq!(fields(&mm, true)["Pss"], 8);
+            drop(pins);
+        }
     }
 
     #[test]

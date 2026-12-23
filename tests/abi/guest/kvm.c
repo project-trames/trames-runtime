@@ -297,7 +297,7 @@ static void *execute(void *arg) {
 #ifdef SESSION_DISK
         disk = session && port == 0xf8;
 #endif
-        if (!gpu && !disk && !screen && port != (session ? 0xf7u : 0xf6u)) break;
+        if (!(session && port == 0xfb) && !gpu && !disk && !screen && port != (session ? 0xf7u : 0xf6u)) break;
         if (exit_info->io.direction != KVM_EXIT_IO_OUT || exit_info->io.count != 1 ||
             exit_info->io.size != 4) exit(2);
         uint32_t value;
@@ -318,7 +318,9 @@ static void *execute(void *arg) {
             if (value != 1 || !disk_submit(p->index)) exit(2);
         } else
 #endif
-        if (session ? value != 1 || !replenish(p->provider->ram, p->index)
+        if (session && port == 0xfb) {
+            if (value != 1 || !ram_transfer(p->provider->ram, p->index)) exit(2);
+        } else if (session ? value != 1 || !replenish(p->provider->ram, p->index)
                     : !handle_extent(p->provider, value)) exit(2);
         call(p->cpu, KVM_RUN, 0);
         ++p->entries;
@@ -395,7 +397,7 @@ int main(int argc, char **argv) {
     FILE *image = fopen(argv[1], "rb");
     size_t size = session ? session_size(image, DIRECT_LIMIT) : RAM;
     if (!size) return 2;
-    void *ram = session ? alloc_session_ram(size)
+    void *ram = session ? alloc_session_ram(ram_capacity)
                         : mmap(NULL, size, PROT_READ | PROT_WRITE,
                                MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
     if (!image || ram == MAP_FAILED || (session ? !load_session(ram, image, size) :
@@ -459,7 +461,7 @@ int main(int argc, char **argv) {
     if (screen_port) screen_start(vm);
 #endif
     set_epoch(ram);
-    if (session) session_epoch(ram);
+    if (session) { ram_enable(ram, size, (uintptr_t)vm); session_epoch(ram); }
 #ifdef SESSION_WATCHDOG_MS
     timer_t watchdog;
     if (session) {
@@ -517,7 +519,7 @@ int main(int argc, char **argv) {
         report(ram, start, end);
         report_extent(&provider);
     }
-    if (session) return capture_session(ram, size, result, end.wall-start.wall);
+    if (session) return capture_session(ram, ram_bound(), result, end.wall-start.wall);
     if ((result >> 8) == 0x4d3500) return (int)(result & 255);
     return result != 0x4d340001;
 }

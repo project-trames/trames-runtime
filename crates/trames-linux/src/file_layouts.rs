@@ -2,20 +2,22 @@
 //! Original mapped-file mutations, driven by existing execution slots. This
 //! resource owns accepted work across executor changes; it runs no thread.
 use crate::{FileExecutor, FileResult, HostFileTask};
-use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::{sync::Arc, sync::Weak};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use trames_kernel::completion::queue::{Receipt, ResourceQueue};
 use trames_memory::layout::{Layout, LayoutWrite};
 use trames_shared::prelude::*;
-use trames_shared::sync::ControlMutex;
+use trames_shared::queue::{Registration, Requests};
 use trames_shared::time::Instant;
 use trames_shared::{IoSignal, IoSubscription, IoWake};
 use trames_vfs::FileWork;
 
 pub struct FileLayouts {
     this: Weak<Self>,
-    // Execution slots share ready, pending and deadline metadata. File
-    // work, provider completion and wake callbacks run after unlocking.
-    state: ControlMutex<State>,
+    layouts: ResourceQueue<PendingLayout>,
+    waiting: ResourceQueue<WaitingHost>,
+    syncs: Requests<dyn trames_memory::SyncResource>,
+    live: AtomicUsize,
     executor: Arc<dyn FileExecutor>,
     driver: trames_shared::DriverSlot,
     owner: trames_shared::Published<Arc<IoSignal>>,
@@ -30,17 +32,7 @@ struct BackgroundSync {
 }
 // An async provider may own the completion that retains the provider itself.
 // Keep only a weak resource here so executor retirement can break that cycle.
-pub(crate) struct SyncRegistration {
-    layouts: Weak<FileLayouts>,
-    id: u64,
-}
-impl Drop for SyncRegistration {
-    fn drop(&mut self) {
-        if let Some(layouts) = self.layouts.upgrade() {
-            layouts.state.lock().unwrap().syncs.remove(&self.id);
-        }
-    }
-}
+pub(crate) type SyncRegistration = Registration<dyn trames_memory::SyncResource>;
 impl trames_memory::SyncExecutor for WritebackExecutor {
     fn submit(
         &self,
@@ -120,75 +112,65 @@ impl trames_memory::SyncCompletion for BackgroundSync {
         }
     }
 }
-#[derive(Default)]
-struct State {
-    next: u64,
-    live: BTreeSet<u64>,
-    ready: BTreeSet<u64>,
-    pending: BTreeMap<u64, FileLayoutRequest>,
-    syncs: BTreeMap<u64, Weak<dyn trames_memory::SyncResource>>,
-    waiting: BTreeMap<u64, WaitingHost>,
-}
 struct WaitingHost {
-    id: u64,
     work: Box<dyn HostFileTask>,
     wait: Arc<trames_memory::PageWait>,
-    signal: Arc<IoSignal>,
-    _wake: Arc<Wake>,
-    _subscriptions: Vec<IoSubscription>,
 }
 impl Drop for FileLayouts {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
-        let pending = core::mem::take(&mut state.pending);
-        let syncs = core::mem::take(&mut state.syncs);
-        let waiting = core::mem::take(&mut state.waiting);
-        drop(state);
-        // Queued jobs still own their completion directly. Parked providers
-        // retain it themselves and must be failed through the weak index.
-        for request in pending.into_values() {
-            request.work.fail(5);
+        // Queued jobs still own their completion. A detached provider owns
+        // its callback and can only be failed through the weak registration.
+        for (pending, registration) in self.layouts.records.detach() {
+            drop(registration);
+            drop(pending);
         }
-        for request in waiting.into_values() {
+        for (request, registration) in self.waiting.records.detach() {
+            drop(registration);
             request.work.fail();
         }
-        for resource in syncs
-            .into_values()
-            .filter_map(|resource| resource.upgrade())
-        {
+        for resource in self.syncs.drain() {
             resource.failed(trames_memory::MemoryError::BackingIo(5));
         }
     }
 }
-
 #[cfg(test)]
 #[path = "file_layouts_tests.rs"]
 mod tests;
-struct Wake {
-    owner: Weak<FileLayouts>,
-    id: u64,
-}
-impl IoWake for Wake {
+impl IoWake for FileLayouts {
     fn wake_io(&self, _: &Arc<IoSignal>) {
+        self.notify();
+    }
+}
+
+// The same accepted operation moves through the FIFO and reader. Dropping
+// a selected request (even before restore) cannot orphan a file result.
+struct Accepted {
+    owner: Weak<FileLayouts>,
+    work: Option<LayoutWork>,
+}
+impl Accepted {
+    fn take(mut self) -> LayoutWork {
+        self.work.take().expect("one accepted mutation")
+    }
+}
+impl Drop for Accepted {
+    fn drop(&mut self) {
         if let Some(owner) = self.owner.upgrade() {
-            let mut state = owner.state.lock().unwrap();
-            if !state.live.contains(&self.id) {
-                return;
-            }
-            state.ready.insert(self.id);
-            drop(state);
-            owner.notify();
+            owner.live.fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(work) = self.work.take() {
+            work.fail(5);
         }
     }
 }
+struct PendingLayout {
+    ticket: LayoutWrite,
+    accepted: Accepted,
+}
 pub struct FileLayoutRequest {
-    id: u64,
-    work: LayoutWork,
-    ticket: Option<LayoutWrite>,
+    pending: PendingLayout,
+    receipt: Receipt<PendingLayout>,
     pub signal: Arc<IoSignal>,
-    _wake: Arc<Wake>,
-    _layout: IoSubscription,
-    _completion: Option<IoSubscription>,
     waits: Vec<IoSubscription>,
 }
 #[allow(clippy::large_enum_variant)] // Preserve inline ordinary file jobs; only cold host work allocates.
@@ -209,10 +191,13 @@ impl LayoutWork {
 }
 impl FileLayoutRequest {
     pub fn cancelled(&self) -> bool {
-        matches!(&self.work, LayoutWork::File(_, result) if result.cancelled())
+        matches!(&self.pending.accepted.work, Some(LayoutWork::File(_, result)) if result.cancelled())
+    }
+    pub fn readers(&self) -> Vec<trames_memory::MemoryReport> {
+        self.pending.ticket.readers()
     }
     pub fn layout(&self) -> &Arc<Layout> {
-        self.ticket.as_ref().expect("accepted layout").layout()
+        self.pending.ticket.layout()
     }
     /// Resource subscriptions survive epoch cancellation. Subscribe before
     /// retrying original task/mm admission, then retain here if still busy.
@@ -226,18 +211,38 @@ pub struct FileLayoutDriver {
     pub signal: Arc<IoSignal>,
 }
 impl FileLayoutDriver {
+    fn current(&self) -> bool {
+        self.layouts.driver.current(&self.key, &self.signal)
+    }
+    pub fn timed(&self) -> bool {
+        self.layouts.timed() && self.current()
+    }
+    pub fn sample(&self) {
+        if self.timed() {
+            self.layouts.sample();
+        }
+    }
+    // Only published hints may be read under scheduler gates.
+    pub fn ready_hint(&self) -> bool {
+        self.current()
+            && (self.signal.ready()
+                || self
+                    .layouts
+                    .deadline_hint()
+                    .is_some_and(|at| at <= Instant::now()))
+    }
+    pub fn deadline_hint(&self) -> Option<Instant> {
+        self.current()
+            .then(|| self.layouts.deadline_hint())
+            .flatten()
+    }
     pub fn ready(&self) -> bool {
-        (self.signal.ready()
-            || self
-                .layouts
-                .deadline()
-                .is_some_and(|deadline| deadline <= Instant::now()))
-            && self.layouts.driver.current(&self.key, &self.signal)
+        self.sample();
+        self.ready_hint()
     }
     pub fn deadline(&self) -> Option<Instant> {
-        self.layouts
-            .deadline()
-            .filter(|_| self.layouts.driver.current(&self.key, &self.signal))
+        self.sample();
+        self.deadline_hint()
     }
     pub fn take_ready(&self) -> Vec<FileLayoutRequest> {
         self.layouts.take_selected(Some((&self.key, &self.signal)))
@@ -245,7 +250,7 @@ impl FileLayoutDriver {
 }
 impl Drop for FileLayoutDriver {
     fn drop(&mut self) {
-        if self.layouts.driver.release(&self.key) && self.layouts.has_ready() {
+        if self.layouts.driver.release(&self.key) && self.layouts.interest() {
             self.layouts.notify();
         }
     }
@@ -255,17 +260,7 @@ impl FileLayouts {
         self: &Arc<Self>,
         resource: &Arc<dyn trames_memory::SyncResource>,
     ) -> SyncRegistration {
-        let id = {
-            let mut state = self.state.lock().unwrap();
-            let id = state.next;
-            state.next = state.next.wrapping_add(1);
-            assert!(state.syncs.insert(id, Arc::downgrade(resource)).is_none());
-            id
-        };
-        SyncRegistration {
-            layouts: Arc::downgrade(self),
-            id,
-        }
+        self.syncs.register(resource)
     }
     pub fn file_executor(&self) -> Arc<dyn FileExecutor> {
         self.executor.clone()
@@ -273,7 +268,10 @@ impl FileLayouts {
     pub fn new(executor: Arc<dyn FileExecutor>) -> Arc<Self> {
         Arc::new_cyclic(|this| Self {
             this: this.clone(),
-            state: ControlMutex::default(),
+            layouts: Default::default(),
+            waiting: Default::default(),
+            live: Default::default(),
+            syncs: Default::default(),
             executor,
             driver: Default::default(),
             owner: Default::default(),
@@ -290,7 +288,7 @@ impl FileLayouts {
     }
     pub fn bind_reader(self: &Arc<Self>, signal: Arc<IoSignal>) -> FileLayoutDriver {
         let key = self.driver.bind(&signal);
-        if self.has_ready() {
+        if self.interest() {
             signal.notify();
         }
         FileLayoutDriver {
@@ -305,24 +303,29 @@ impl FileLayouts {
             signal.notify();
         }
     }
-    fn has_ready(&self) -> bool {
-        let ready = !self.state.lock().unwrap().ready.is_empty();
-        ready
-            || self
-                .deadline()
-                .is_some_and(|deadline| deadline <= Instant::now())
+    fn interest(&self) -> bool {
+        self.layouts.records.runnable() || self.waiting.records.runnable() || self.timed()
     }
-    pub fn deadline(&self) -> Option<Instant> {
-        self.state
-            .lock()
-            .unwrap()
-            .waiting
-            .values()
-            .filter_map(|request| request.wait.deadline())
+    fn timed(&self) -> bool {
+        self.layouts.timed() || self.waiting.timed()
+    }
+    fn sample(&self) {
+        self.layouts.sample();
+        self.waiting.sample();
+    }
+    fn deadline_hint(&self) -> Option<Instant> {
+        self.layouts
+            .deadline()
+            .into_iter()
+            .chain(self.waiting.deadline())
             .min()
     }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.sample();
+        self.deadline_hint()
+    }
     pub fn pending(&self) -> bool {
-        !self.state.lock().unwrap().live.is_empty()
+        self.live.load(Ordering::Relaxed) != 0
     }
     /// Enqueue only an already-accepted layout boundary. Neither FD lookup nor
     /// guest input import is repeated. A non-file fallback retains its work.
@@ -363,113 +366,54 @@ impl FileLayouts {
         work: Box<dyn HostFileTask>,
         wait: Arc<trames_memory::PageWait>,
     ) {
-        let id = {
-            let mut state = self.state.lock().unwrap();
-            let id = state.next;
-            state.next = state.next.wrapping_add(1);
-            assert!(state.live.insert(id));
-            id
-        };
-        let wake = Arc::new(Wake {
-            owner: self.this.clone(),
-            id,
-        });
-        let target: Arc<dyn IoWake> = wake.clone();
-        let signal = IoSignal::new(0, Arc::downgrade(&target));
-        let subscriptions = wait.subscribe(&signal);
-        let request = WaitingHost {
-            id,
-            work,
-            wait,
-            signal,
-            _wake: wake,
-            _subscriptions: subscriptions,
-        };
-        let mut state = self.state.lock().unwrap();
-        assert!(state.waiting.insert(id, request).is_none());
-        // One initial wake publishes a newly accepted deadline to the existing
-        // driver. Subsequent retries require actual readiness or expiry.
-        state.ready.insert(id);
-        drop(state);
-        self.notify();
+        self.live.fetch_add(1, Ordering::Relaxed);
+        self.park_host(WaitingHost { work, wait });
     }
-    fn take_waiting(state: &mut State) -> Vec<WaitingHost> {
-        let now = Instant::now();
-        let ids: Vec<_> = state
+    fn park_host(&self, request: WaitingHost) {
+        let receipt = self
             .waiting
-            .iter()
-            .filter_map(|(&id, request)| {
-                (state.ready.contains(&id)
-                    || request
-                        .wait
-                        .deadline()
-                        .is_some_and(|deadline| deadline <= now))
-                .then_some(id)
-            })
-            .collect();
-        ids.into_iter()
-            .map(|id| {
-                state.ready.remove(&id);
-                let request = state.waiting.remove(&id).unwrap();
-                request.signal.reset();
-                request
-            })
-            .collect()
-    }
-    fn resume_waiting(&self, waiting: Vec<WaitingHost>) {
-        for request in waiting {
-            if request.wait.ready() {
-                self.finish(request.id);
-                if let Some(layouts) = self.this.upgrade() {
-                    layouts.submit_host(request.work);
-                } else {
-                    request.work.fail();
-                }
-            } else {
-                let mut state = self.state.lock().unwrap();
-                let ready = request.signal.ready() || state.ready.contains(&request.id);
-                assert!(state.waiting.insert(request.id, request).is_none());
-                drop(state);
-                if ready {
-                    self.notify();
-                }
-            }
+            .records
+            .prepare(self.this.clone() as Weak<dyn IoWake>);
+        let signal = IoSignal::new(0, receipt.target());
+        let subscriptions = request.wait.subscribe(&signal);
+        if request.wait.ready() {
+            signal.notify();
+        }
+        if self
+            .waiting
+            .park(receipt, request, signal, subscriptions)
+            .is_some()
+        {
+            self.notify();
         }
     }
-    fn enqueue(self: &Arc<Self>, ticket: LayoutWrite, work: LayoutWork) {
-        let id = {
-            let mut state = self.state.lock().unwrap();
-            let id = state.next;
-            state.next = state.next.wrapping_add(1);
-            assert!(state.live.insert(id));
-            id
-        };
-        let wake = Arc::new(Wake {
-            owner: Arc::downgrade(self),
-            id,
+    fn enqueue(&self, ticket: LayoutWrite, work: LayoutWork) {
+        self.live.fetch_add(1, Ordering::Relaxed);
+        self.layouts.push(PendingLayout {
+            ticket,
+            accepted: Accepted {
+                owner: self.this.clone(),
+                work: Some(work),
+            },
         });
-        let target: Arc<dyn IoWake> = wake.clone();
-        let signal = IoSignal::new(0, Arc::downgrade(&target));
-        let subscription = ticket.layout().subscribe(&signal);
-        let completion = match &work {
-            LayoutWork::File(_, result) => Some(result.subscribe(&signal)),
-            LayoutWork::Host(_) => None,
-        };
-        let request = FileLayoutRequest {
-            id,
-            work,
-            ticket: Some(ticket),
-            signal,
-            _wake: wake,
-            _layout: subscription,
-            _completion: completion,
-            waits: Vec::new(),
-        };
-        let mut state = self.state.lock().unwrap();
-        assert!(state.pending.insert(id, request).is_none());
-        state.ready.insert(id);
-        drop(state);
         self.notify();
+    }
+    fn claim(&self, pending: PendingLayout) -> FileLayoutRequest {
+        let receipt = self
+            .layouts
+            .records
+            .prepare(self.this.clone() as Weak<dyn IoWake>);
+        let signal = IoSignal::new(0, receipt.target());
+        let mut waits = vec![pending.ticket.layout().subscribe(&signal)];
+        if let Some(LayoutWork::File(_, result)) = &pending.accepted.work {
+            waits.push(result.subscribe(&signal));
+        }
+        FileLayoutRequest {
+            pending,
+            receipt,
+            signal,
+            waits,
+        }
     }
     pub fn take_owner(&self) -> Vec<FileLayoutRequest> {
         self.take_selected(None)
@@ -478,65 +422,70 @@ impl FileLayouts {
         &self,
         reader: Option<(&trames_shared::DriverKey, &IoSignal)>,
     ) -> Vec<FileLayoutRequest> {
-        // Claim both queues in a single membership transaction. A replacement
-        // rechecks readiness under this same lock. No driver guard spans the
-        // scans, cancellation of subscriptions or resumption of providers.
-        let mut state = self.state.lock().unwrap();
-        if !self
-            .driver
-            .select(reader, self.owner.get().map(Arc::as_ref))
-        {
+        self.sample();
+        // Atomically select this driver and detach the two FIFO heads.
+        // Subscriptions, providers and new submissions run after selection.
+        let Some((layouts, waiting)) =
+            self.driver
+                .select_with(reader, self.owner.get().map(Arc::as_ref), || {
+                    (self.layouts.records.take(), self.waiting.records.take())
+                })
+        else {
             return Vec::new();
-        }
-        let mut requests = Vec::new();
-        for id in core::mem::take(&mut state.ready) {
-            if let Some(request) = state.pending.remove(&id) {
-                request.signal.reset();
-                requests.push(request);
-            } else if state.waiting.contains_key(&id) {
-                state.ready.insert(id);
+        };
+        let requests = layouts
+            .map(|(pending, registration)| {
+                drop(registration);
+                self.claim(pending)
+            })
+            .collect();
+        for (request, registration) in waiting {
+            drop(registration);
+            if request.wait.ready() {
+                if let Some(layouts) = self.this.upgrade() {
+                    layouts.submit_host(request.work);
+                } else {
+                    request.work.fail();
+                }
+                self.live.fetch_sub(1, Ordering::Relaxed);
+            } else {
+                self.park_host(request);
             }
         }
-        let waiting = Self::take_waiting(&mut state);
-        drop(state);
-        for request in &mut requests {
-            request.waits.clear();
-        }
-        self.resume_waiting(waiting);
         requests
     }
     pub fn restore(&self, request: FileLayoutRequest) {
-        let id = request.id;
-        let mut state = self.state.lock().unwrap();
-        assert!(state.live.contains(&id));
-        let ready = request.signal.ready() || state.ready.contains(&id);
-        assert!(state.pending.insert(id, request).is_none());
-        if ready {
-            state.ready.insert(id);
-        }
-        drop(state);
-        if ready {
+        if self
+            .layouts
+            .park(
+                request.receipt,
+                request.pending,
+                request.signal,
+                request.waits,
+            )
+            .is_some()
+        {
             self.notify();
         }
     }
     /// Success transfers the original ticket through native completion. While
     /// waiting, the caller parks the request and gives its CPU slot back.
-    #[allow(clippy::result_large_err)] // The pending map owns this request by value on every retry.
+    #[allow(clippy::result_large_err)] // The original FIFO owns the request by value.
     pub fn try_submit(&self, mut request: FileLayoutRequest) -> Result<(), FileLayoutRequest> {
         if request.cancelled() {
             self.fail(request, 125);
             return Ok(());
         }
-        let ticket = request.ticket.take().expect("one accepted mutation");
-        let exclusive = match ticket.try_enter() {
+        let exclusive = match request.pending.ticket.try_enter() {
             Ok(exclusive) => exclusive,
             Err(ticket) => {
-                request.ticket = Some(ticket);
+                request.pending.ticket = ticket;
                 return Err(request);
             }
         };
-        self.finish(request.id);
-        match request.work {
+        drop(request.receipt);
+        drop(request.waits);
+        match request.pending.accepted.take() {
             LayoutWork::File(work, result) => {
                 result.begin();
                 self.executor
@@ -547,12 +496,9 @@ impl FileLayouts {
         Ok(())
     }
     pub fn fail(&self, request: FileLayoutRequest, errno: u32) {
-        self.finish(request.id);
-        request.work.fail(errno);
-    }
-    fn finish(&self, id: u64) {
-        let mut state = self.state.lock().unwrap();
-        assert!(state.live.remove(&id));
-        state.ready.remove(&id);
+        drop(request.receipt);
+        drop(request.waits);
+        drop(request.pending.ticket);
+        request.pending.accepted.take().fail(errno);
     }
 }

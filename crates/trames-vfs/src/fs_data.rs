@@ -206,6 +206,13 @@ impl FsHandle {
             overlay: Some(overlay),
         }))
     }
+    pub(super) fn borrow_for_io(&self) -> Result<FsBorrow<'_, RwLockReadGuard<'_, Filesystem>>> {
+        Ok(FsBorrow {
+            guard: self.shared.read_for_io()?,
+            overlay: &self.overlay,
+            quota: &self.quota,
+        })
+    }
     pub fn borrow(&self) -> FsBorrow<'_, RwLockReadGuard<'_, Filesystem>> {
         FsBorrow {
             guard: self.shared.borrow(),
@@ -297,6 +304,19 @@ impl<G: DerefMut<Target = Filesystem>> FsBorrow<'_, G> {
     }
 }
 impl<G: Deref<Target = Filesystem>> FsBorrow<'_, G> {
+    pub fn sync_metadata_cursor(
+        &self,
+        data_only: bool,
+        node: &NodeRef,
+        checkpointed: &mut bool,
+    ) -> Result<()> {
+        self.guard.sync_metadata_cursor(
+            data_only,
+            Some(node),
+            self.overlay.as_deref(),
+            checkpointed,
+        )
+    }
     pub fn sync_file_metadata(&self, data_only: bool, node: Option<&NodeRef>) -> Result<()> {
         self.guard
             .sync_file_metadata(data_only, node, self.overlay.as_deref())

@@ -53,7 +53,7 @@ fn sleeping(epoch: &TestEpoch, slots: usize) {
     let mask = (1u64 << slots) - 1;
     let until = Instant::now() + Duration::from_secs(2);
     let mut q = epoch.queues.lock();
-    while q.sleeping_slots & mask != mask {
+    while epoch.sleeping_slots.local_word(0) & mask != mask {
         let left = until.saturating_duration_since(Instant::now());
         assert!(!left.is_zero(), "workers did not register their waits");
         epoch.changed.wait_for(&mut q, left);
@@ -178,7 +178,7 @@ fn new_ready_admission_wakes_already_active_idle_slots() {
         sleeping(&epoch, slots);
         for slot in 0..slots {
             let mut j = job(slot as u32 + 1, &epoch);
-            j.affinity = 1 << slot;
+            j.affinity = (1 << slot).into();
             epoch.add(j);
         }
         let until = Instant::now() + Duration::from_secs(1);
@@ -294,7 +294,7 @@ fn unlocked_timer_delivery_observes_completion_before_sleep() {
         epoch.bind_timers(timers.clone());
         let directory = trames_kernel::signal::IoDirectory::default();
         let task = Arc::new(trames_kernel::signal::IoTask::default());
-        directory.publish(&task, 42, 42, 42, 0, 0);
+        directory.publish_task(&task, 42, 42, 42);
         let (entered, entrance) = mpsc::sync_channel(1);
         let (release, resume) = mpsc::channel();
         let gate: Arc<dyn trames_vfs::IoWake> = Arc::new(ProtocolGate {
@@ -372,7 +372,7 @@ fn new_deadline_interrupts_native_host_wait_without_socket_traffic() {
     let drained = epoch.drain();
     assert_eq!(drained.len(), 2);
     assert!(
-        drained.iter().any(|j| j.pid == 1 && j.io.is_some()),
+        drained.iter().any(|j| j.pid == 1 && j.io.active()),
         "TCP wait lost its original pending call"
     );
 }

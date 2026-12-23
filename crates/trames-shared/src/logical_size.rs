@@ -17,6 +17,7 @@ struct Value {
     parent: Slot<Option<Parent>>,
     followers: Catalog<Vec<Weak<Value>>>,
     changed: Published<fn()>,
+    listeners: Published<crate::ChangeSource>,
 }
 struct Parent {
     source: LogicalSize,
@@ -38,10 +39,14 @@ impl LogicalSize {
             parent: Slot::default(),
             followers: Catalog::default(),
             changed: Published::new(),
+            listeners: Published::new(),
         }))
     }
     pub fn load(&self, order: Ordering) -> u64 {
         self.0.value.load(order)
+    }
+    pub fn changes(&self) -> &crate::ChangeSource {
+        self.0.listeners.get_or_publish(Default::default)
     }
     pub fn revision(&self) -> u64 {
         self.0.revision.load(Ordering::Relaxed)
@@ -54,19 +59,19 @@ impl LogicalSize {
     /// Publish under the resource's existing mutation ownership. Scalar values
     /// are not a second byte-publication or ordinary-load memory barrier.
     pub fn store(&self, value: u64, order: Ordering) {
-        let (old, changed) = self.0.parent.with(|parent| {
+        let (old, previous) = self.0.parent.with(|parent| {
             let old = parent.take();
-            let changed = old.is_some() || self.load(Ordering::Relaxed) != value;
-            if changed {
+            let previous = self.load(Ordering::Relaxed);
+            if old.is_some() || previous != value {
                 self.0.value.store(value, order);
             }
-            (old, changed)
+            (old, previous)
         });
         if let Some(old) = old {
             old.source.remove(Arc::as_ptr(&self.0));
-        }
-        if changed {
-            self.notify();
+            self.notify(None);
+        } else if previous != value {
+            self.notify(Some((previous, value)));
         }
     }
     /// Retain a live source, including after an overlay changes its storage
@@ -114,7 +119,7 @@ impl LogicalSize {
         if let Some(old) = old.filter(|p| !Arc::ptr_eq(&p.source.0, &source.0)) {
             old.source.remove(Arc::as_ptr(&self.0));
         }
-        self.notify();
+        self.notify(None);
         Ok(())
     }
     fn remove(&self, target: *const Value) {
@@ -122,39 +127,45 @@ impl LogicalSize {
             .followers
             .edit(|followers| followers.retain(|w| w.as_ptr() != target && w.strong_count() != 0));
     }
-    fn refresh(&self, source: &Self) {
+    fn refresh(&self, source: &Self, resize: bool) {
         let changed = self.0.parent.with(|parent| {
             let Some(bound) = parent
                 .as_mut()
                 .filter(|p| Arc::ptr_eq(&p.source.0, &source.0))
             else {
-                return false;
+                return None;
             };
             let revision = source.0.revision.load(Ordering::Acquire);
             if revision == bound.revision {
-                return false;
+                return None;
             }
             bound.revision = revision;
-            self.0
-                .value
-                .store(source.load(Ordering::Relaxed), Ordering::Relaxed);
-            true
+            let value = source.load(Ordering::Relaxed);
+            let previous = self.0.value.swap(value, Ordering::Relaxed);
+            Some((previous, value))
         });
-        if changed {
-            self.notify();
+        if let Some(pair) = changed {
+            self.notify(resize.then_some(pair));
         }
     }
-    fn notify(&self) {
+    fn notify(&self, resize: Option<(u64, u64)>) {
         // A new follower sampling this revision must also see its length.
         // Ordinary size reads and the external revision query stay relaxed.
         self.0.revision.fetch_add(1, Ordering::Release);
+        if let Some(listeners) = self.0.listeners.get() {
+            if let Some((old, new)) = resize {
+                listeners.resized(old, new);
+            } else {
+                listeners.notify();
+            }
+        }
         if let Some(changed) = self.0.changed.get() {
             changed();
         }
         // A refreshing child may publish its own change or remove itself.
         self.0.followers.with_snapshot(|followers| {
             for follower in followers.iter().filter_map(Weak::upgrade) {
-                Self(follower).refresh(self);
+                Self(follower).refresh(self, resize.is_some());
             }
         });
     }
@@ -187,7 +198,7 @@ mod tests {
         let replacement = LogicalSize::new(9);
         inode.follow(&replacement).unwrap();
         source.store(100, Ordering::Relaxed);
-        inode.refresh(&source); // An already captured old-source notification.
+        inode.refresh(&source, false); // An already captured old-source notification.
         assert_eq!(projection.load(Ordering::Relaxed), 9);
         replacement.store(21, Ordering::Relaxed);
         assert_eq!(projection.load(Ordering::Relaxed), 21);

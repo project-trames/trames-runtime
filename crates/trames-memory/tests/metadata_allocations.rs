@@ -83,21 +83,19 @@ fn large_sparse_vm_fork_and_worker_publication_use_small_allocations() {
 }
 
 #[test]
-fn untouched_gib_mapping_and_worker_snapshots_have_bounded_total_metadata() {
+fn untouched_gib_mapping_and_hardware_tasks_have_bounded_total_metadata() {
     let mut memory = Memory::default();
     let base = 1 << 32;
     let len = 1 << 30;
-    let mut registry = Registry::default();
-    registry.use_hardware();
     memory.prepare_hardware().unwrap();
     TOTAL.set(0);
     small_allocations(|| {
         memory.map(base, len, Permissions::RW).unwrap();
-        drop(memory.parallel_view(&mut registry).unwrap());
+        drop(memory.task_memory().unwrap());
         memory
             .protect(base + PAGE_SIZE, len - 2 * PAGE_SIZE, Permissions::R)
             .unwrap();
-        drop(memory.parallel_view(&mut registry).unwrap());
+        drop(memory.task_memory().unwrap());
     });
     assert!(
         TOTAL.get() < 128 * 1024,
@@ -105,4 +103,62 @@ fn untouched_gib_mapping_and_worker_snapshots_have_bounded_total_metadata() {
         TOTAL.get()
     );
     assert_eq!(memory.resident_bytes(), 0);
+}
+
+#[test]
+fn additional_clone_vm_handles_reuse_the_original_mm_without_allocating() {
+    for mut memory in [Memory::default(), Memory::unprojected(1 << 24)] {
+        memory.map(0, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write_array(0, [1u8]).unwrap();
+        const COUNT: usize = 513;
+        let mut peers = Vec::with_capacity(COUNT);
+        // First share promotes the original to a single reference-counted root.
+        TOTAL.set(0);
+        let mut peer = small_allocations(|| memory.share());
+        let promotion = TOTAL.get();
+        TOTAL.set(0);
+        small_allocations(|| {
+            for _ in 0..COUNT {
+                peers.push(peer.share());
+            }
+        });
+        let bytes = TOTAL.get();
+        eprintln!(
+            "Memory {} B, promotion {promotion} B, {} additional shares {bytes} B",
+            std::mem::size_of::<Memory>(),
+            peers.len()
+        );
+        assert_eq!(bytes, 0, "a shared handle must not construct another mm");
+        assert!(std::mem::size_of::<Memory>() <= 2 * std::mem::size_of::<usize>());
+        let owners = memory.coordinator_ownership();
+        assert_eq!(owners.1, peers.len() + 2);
+        drop((memory, peer));
+        peers[0].write_array(0, [2u8]).unwrap();
+        assert_eq!(peers.last().unwrap().read_array::<1>(0).unwrap(), [2]);
+    }
+}
+
+#[test]
+fn retiring_a_task_moves_its_mm_without_allocating_a_replacement() {
+    for shared in [false, true] {
+        let mut memory = Memory::unprojected(1 << 24);
+        memory.map(0, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write_array(0, [7u8]).unwrap();
+        let sibling = shared.then(|| memory.share());
+        let before = memory.coordinator_ownership();
+        TOTAL.set(0);
+        let retired = small_allocations(|| memory.take_address_space());
+        assert_eq!(TOTAL.get(), 0);
+        assert_eq!(retired.coordinator_ownership(), before);
+        assert_eq!(retired.read_array::<1>(0).unwrap(), [7]);
+        // A reused task starts with an independent, empty unprojected mm.
+        assert_ne!(memory.coordinator_ownership().0, before.0);
+        assert_eq!(memory.virtual_bytes(), 0);
+        memory.map(0, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write_array(0, [9u8]).unwrap();
+        if let Some(sibling) = sibling {
+            assert_eq!(sibling.read_array::<1>(0).unwrap(), [7]);
+        }
+        assert_eq!(retired.read_array::<1>(0).unwrap(), [7]);
+    }
 }

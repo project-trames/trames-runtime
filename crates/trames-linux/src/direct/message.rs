@@ -2,7 +2,9 @@
 //! Message IPC imports arguments once, parks on the original queue, and copies
 //! results on its source executor. No CPU slot or namespace directory is held.
 use super::*;
+use file::FileCopyout;
 use trames_vfs::sysv_message::{Reply, Request, MSGMAX};
+use trames_vfs::{posix_mq::QueueFd, DescriptorFactory};
 #[cfg(test)]
 #[path = "message_tests.rs"]
 mod tests;
@@ -20,23 +22,23 @@ pub struct RetainedMessage {
     args: [u64; 6],
 }
 impl RetainedMessage {
-    fn attempt(&self, memory: &mut impl CpuMemory) -> Result<u64, Errno> {
+    // The queue operation ends here. A blocked output owns the reply, never
+    // a request to dequeue again, even if another process removes the queue.
+    fn attempt(&self) -> Result<FileCopyout, Errno> {
         let reply = match &self.request {
-            Accepted::Posix(request) => return request.attempt(memory, self.args),
+            Accepted::Posix(request) => return request.attempt(self.args),
             Accepted::Message(request) => request.attempt()?,
-            Accepted::Semaphore(request, _) => return request.attempt().map(|()| 0),
+            Accepted::Semaphore(request, _) => {
+                return request.attempt().map(|()| FileCopyout::count(0))
+            }
         };
         match reply {
-            Reply::Sent => Ok(0),
+            Reply::Sent => Ok(FileCopyout::count(0)),
             Reply::Received { kind, data } => {
-                // Linux consumes an accepted receive even when copyout faults.
-                memory
-                    .write_array(self.args[1], kind.to_le_bytes())
-                    .map_err(|_| Errno(14))?;
-                memory
-                    .write(self.args[1].checked_add(8).ok_or(Errno(14))?, &data)
-                    .map_err(|_| Errno(14))?;
-                Ok(data.len() as u64)
+                let mut out = FileCopyout::count(data.len() as u64);
+                out.append_scalar(self.args[1], kind.to_le_bytes().to_vec());
+                out.append(self.args[1].checked_add(8).ok_or(Errno(14))?, data);
+                Ok(out)
             }
         }
     }
@@ -56,14 +58,16 @@ impl RetainedMessage {
         }
     }
 }
-pub(crate) fn control(
+fn control(
     factory: &trames_vfs::DescriptorFactory,
     number: u32,
     a: [u64; 6],
-    memory: &mut impl CpuMemory,
-) -> Result<u64, Errno> {
+    memory: &impl CpuMemory,
+) -> Result<FileCopyout, Errno> {
     if number == 186 {
-        return factory.message_get(a[0] as i32, a[1] as u32).map(u64::from);
+        return factory
+            .message_get(a[0] as i32, a[1] as u32)
+            .map(|id| FileCopyout::count(id.into()));
     }
     let input = if a[1] as u32 & !0x100 == 1 {
         Some(memory.read_array::<120>(a[2]).map_err(|_| Errno(14))?)
@@ -71,13 +75,13 @@ pub(crate) fn control(
         None
     };
     let (value, bytes) = factory.message_control(a[0] as u32, a[1] as u32, input.as_ref())?;
-    if !bytes.is_empty() {
-        memory.write(a[2], &bytes).map_err(|_| Errno(14))?;
-    }
-    Ok(value)
+    let mut out = FileCopyout::count(value);
+    out.append(a[2], bytes);
+    Ok(out)
 }
 fn import(
-    factory: &trames_vfs::DescriptorFactory,
+    factory: &DescriptorFactory,
+    queue: &mut Option<QueueFd>,
     number: u32,
     args: [u64; 6],
     memory: &impl CpuMemory,
@@ -86,7 +90,7 @@ fn import(
     if matches!(number, 182 | 183) {
         return Ok(RetainedMessage {
             request: Accepted::Posix(Arc::new(super::posix_queue::Request::import(
-                factory, number, args, memory,
+                queue, number, args, memory,
             )?)),
             number,
             args,
@@ -127,30 +131,62 @@ fn import(
         args,
     })
 }
+pub(super) struct Input {
+    factory: DescriptorFactory,
+    queue: Option<QueueFd>,
+    bytes: file_input::Bytes,
+}
+fn queue(
+    factory: &DescriptorFactory,
+    number: u32,
+    args: [u64; 6],
+) -> Result<Option<QueueFd>, Errno> {
+    matches!(number, 182 | 183 | 185)
+        .then(|| factory.mq_descriptor(args[0] as u32))
+        .transpose()
+}
+fn prepare(
+    factory: &DescriptorFactory,
+    queue: &mut Option<QueueFd>,
+    number: u32,
+    args: [u64; 6],
+    memory: &impl CpuMemory,
+    pid: u32,
+) -> Result<Operation, Errno> {
+    let out = match number {
+        190 | 191 => {
+            let group = factory.local_sender_credentials()[0];
+            super::semaphore::control(
+                factory,
+                number,
+                args,
+                memory,
+                if group == 0 { pid } else { group },
+            )?
+        }
+        185 => super::posix_queue::attributes(queue.as_ref().unwrap(), args, memory)?,
+        186 | 187 => control(factory, number, args, memory)?,
+        _ => return import(factory, queue, number, args, memory, pid).map(Operation::Request),
+    };
+    Ok(Operation::Reply(out))
+}
+enum Operation {
+    Reply(FileCopyout),
+    Request(RetainedMessage),
+}
 pub(crate) fn call(
-    factory: &trames_vfs::DescriptorFactory,
+    factory: &DescriptorFactory,
     number: u32,
     args: [u64; 6],
     memory: &mut impl CpuMemory,
     pid: u32,
 ) -> Result<u64, Errno> {
-    if matches!(number, 190 | 191) {
-        let group = factory.local_sender_credentials()[0];
-        return super::semaphore::control(
-            factory,
-            number,
-            args,
-            memory,
-            if group == 0 { pid } else { group },
-        );
-    }
-    if number == 185 {
-        return super::posix_queue::attributes(factory, args, memory);
-    }
-    if matches!(number, 186 | 187) {
-        return control(factory, number, args, memory);
-    }
-    import(factory, number, args, memory, pid)?.attempt(memory)
+    let mut queue = queue(factory, number, args)?;
+    let mut out = match prepare(factory, &mut queue, number, args, memory, pid)? {
+        Operation::Request(request) => request.attempt()?,
+        Operation::Reply(out) => out,
+    };
+    out.progress(memory).map_err(|_| Errno(14))?
 }
 impl DirectSyscalls {
     pub(super) fn start_message(
@@ -162,13 +198,64 @@ impl DirectSyscalls {
         target: &Weak<dyn IoWake>,
     ) -> Option<IoAttempt> {
         let factory = self.resources.as_ref()?;
-        if matches!(number, 185 | 186 | 187 | 190 | 191) {
-            return Some(self.complete(number, args, call(factory, number, args, memory, pid)));
-        }
-        Some(match import(factory, number, args, memory, pid) {
-            Ok(message) => self.start_retained_message(message, memory, pid, target),
+        let queue = match queue(factory, number, args) {
+            Ok(q) => q,
+            Err(error) => return Some(self.complete(number, args, Err(error))),
+        };
+        let input = Input {
+            factory: factory.clone(),
+            queue,
+            bytes: Default::default(),
+        };
+        Some(self.import_message(input, number, args, memory, pid, target))
+    }
+    pub(super) fn import_message(
+        &self,
+        mut input: Input,
+        number: u32,
+        args: [u64; 6],
+        memory: &mut impl CpuMemory,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> IoAttempt {
+        let operation = if memory.async_faults_possible() {
+            let reader = file_input::Reader::new(memory, &input.bytes);
+            let result = prepare(&input.factory, &mut input.queue, number, args, &reader, pid);
+            if let Some(fault) = reader.fault() {
+                return self.park_input(
+                    file_input::Accepted::Message(Box::new(input)),
+                    fault,
+                    number,
+                    args,
+                    pid,
+                    target,
+                );
+            }
+            result
+        } else {
+            prepare(&input.factory, &mut input.queue, number, args, memory, pid)
+        };
+        match operation {
+            Ok(Operation::Request(message)) => {
+                self.start_retained_message(message, memory, pid, target)
+            }
+            Ok(Operation::Reply(out)) => {
+                self.finish_message(out, number, args, memory, pid, target)
+            }
             Err(error) => self.complete(number, args, Err(error)),
-        })
+        }
+    }
+    fn finish_message(
+        &self,
+        out: FileCopyout,
+        number: u32,
+        args: [u64; 6],
+        memory: &mut impl CpuMemory,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> IoAttempt {
+        self.completed.set(self.completed.get() + 1);
+        self.deliver_copyout(out, number, args, memory, pid, target)
     }
     pub fn start_retained_message(
         &self,
@@ -177,9 +264,12 @@ impl DirectSyscalls {
         pid: u32,
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
-        match message.attempt(memory) {
+        match message.attempt() {
             Err(error) if message.waits(error) => {}
-            result => return self.complete(message.number, message.args, result),
+            Err(error) => return self.complete(message.number, message.args, Err(error)),
+            Ok(out) => {
+                return self.finish_message(out, message.number, message.args, memory, pid, target)
+            }
         }
         let signal = IoSignal::new(pid, target.clone());
         let (subscription, deadline) = match &message.request {
@@ -190,37 +280,22 @@ impl DirectSyscalls {
         let subscriptions = vec![subscription];
         // Subscribe before the deciding retry. Queue removal, data arrival and
         // capacity release cannot be lost between EAGAIN and parking.
-        match message.attempt(memory) {
+        match message.attempt() {
             Err(error) if message.waits(error) => {}
-            result => return self.complete(message.number, message.args, result),
+            Err(error) => return self.complete(message.number, message.args, Err(error)),
+            Ok(out) => {
+                return self.finish_message(out, message.number, message.args, memory, pid, target)
+            }
         }
-        IoAttempt::Blocked(PendingIo {
-            number: message.number,
-            args: message.args,
-            message: Some(message),
+        self.park(Parked::new(
+            IoCall::new(
+                message.number,
+                message.args,
+                deadline,
+                IoRequest::Message(message),
+            ),
             signal,
-            _subscriptions: subscriptions,
-            target: target.clone(),
-            process_vm: None,
-            binder: None,
-            aio: None,
-            deadline,
-            flock: None,
-            record: None,
-            retained_byte: None,
-            retained_socket: None,
-            native_tcp: None,
-            resource_deadline: None,
-            retained_poll: None,
-            epoll_revision: None,
-            terminal_job: false,
-            tcp_interest: None,
-            #[cfg(not(target_os = "none"))]
-            socket_subscriptions: Vec::new(),
-            uring: None,
-            poll_uring: None,
-            file: None,
-            fifo_open: None,
-        })
+            subscriptions,
+        ))
     }
 }

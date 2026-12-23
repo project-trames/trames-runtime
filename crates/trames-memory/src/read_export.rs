@@ -261,17 +261,13 @@ impl Memory {
     /// execution Views and committed their effects. False means an external
     /// borrower remains: subscribe_parallel_idle, then retry; do not force it.
     pub fn activate_proc_reads(&mut self) -> bool {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().activate_proc_reads();
         }
-        if !self.parallel_views_quiescent() {
+        if !self.tasks_idle() {
             return false;
         }
-        let report = self
-            .report_cache
-            .borrow()
-            .as_ref()
-            .map(|(_, r, _)| r.clone());
+        let report = self.owner.mm.observed().cloned();
         let Some(report) = report else { return true };
         report.finish_demands(Some(self));
         report.finish_controls(Some(self));
@@ -311,11 +307,7 @@ impl Memory {
         true
     }
     pub(super) fn invalidate_proc_reads(&self, start: u64, end: u64) {
-        let report = self
-            .report_cache
-            .borrow()
-            .as_ref()
-            .map(|(_, r, _)| r.clone());
+        let report = self.owner.mm.observed().cloned();
         if let Some(report) = report {
             for read in report.read_ranges(start, end) {
                 // Keep requests racing this edit. Retirement is terminal.
@@ -405,7 +397,7 @@ mod tests {
         memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         let (report, read, first) = reader(&memory, 0x1000);
         let identity = memory.proc_address_space();
-        memory.code_revision = u64::MAX;
+        memory.owner.code_revision = u64::MAX;
         memory.advance_code_revision();
         assert_eq!(memory.proc_address_space(), identity);
         assert_eq!(identity, Some(report.identity()));
@@ -426,9 +418,9 @@ mod tests {
         assert_eq!(view.proc_address_space(), identity);
         assert!(read.ready());
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.retire_memory_report();
-        memory.renew_memory_report();
+        memory.renew_memory_report().unwrap();
         assert!(!memory.has_memory_report(&report));
         assert!(!memory.memory_report().same_resource(&report));
     }
@@ -529,7 +521,7 @@ mod tests {
         assert_eq!(read.read_chunk(0x1000, &mut out), Some(Ok(4)));
         assert_eq!(&out, b"next");
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.map(0x9000, PAGE_SIZE, Permissions::RW).unwrap();
         assert!(
             read.ready(),

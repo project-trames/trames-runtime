@@ -417,7 +417,7 @@ impl RingOps for Ring {
                 } else {
                     None
                 };
-            deferred |= result.is_none();
+            let checkpoint = result.is_none();
             let (posted, retired) = state.execution().resume(
                 &mut pass,
                 (self.layout, self),
@@ -426,6 +426,7 @@ impl RingOps for Ring {
                 result,
                 flags,
             );
+            deferred |= checkpoint && !posted;
             notify |= posted;
             drop(state);
             drop(completed_selection);
@@ -442,6 +443,7 @@ impl RingOps for Ring {
 /// Send capability owned by one task's frozen syscall snapshot.
 #[derive(Default)]
 pub struct UringSnapshot {
+    suspension: WaitSlot,
     #[cfg(test)]
     rings: BTreeMap<u32, Arc<Ring>>,
     // Only excluded owner controls are frozen. Shared slots resolve live at
@@ -1006,33 +1008,8 @@ impl UringSnapshot {
             return Some(IoAttempt::Checkpoint);
         }
         let signal = IoSignal::new(pid, target.clone());
-        self.resume(
-            PendingIo {
-                process_vm: None,
-                binder: None,
-                aio: None,
-                message: None,
-                number: 426,
-                args,
-                deadline,
-                signal,
-                resource_deadline: None,
-                flock: None,
-                record: None,
-                retained_byte: None,
-                retained_socket: None,
-                native_tcp: None,
-                epoll_revision: None,
-                retained_poll: None,
-                terminal_job: false,
-                _subscriptions: Vec::new(),
-                #[cfg(not(target_os = "none"))]
-                socket_subscriptions: Vec::new(),
-                tcp_interest: None,
-                poll_uring: None,
-                file: None,
-                fifo_open: None,
-                target: target.clone(),
+        self.try_armed(
+            Parked {
                 uring: Some(Box::new(Wait {
                     ring,
                     actor: self.actor().clone(),
@@ -1041,12 +1018,20 @@ impl UringSnapshot {
                     sources: wait::WaitSources::default(),
                     control: control.map_or_else(Default::default, trames_shared::Published::from),
                 })),
+                ..Parked::new(
+                    IoCall::new(426, args, deadline, IoRequest::None),
+                    signal,
+                    Vec::new(),
+                )
             },
             memory,
         )
         .into()
     }
     pub(super) fn resume(&self, pending: PendingIo, memory: &mut impl CpuMemory) -> IoAttempt {
+        self.try_armed(self.suspension.resume(pending), memory)
+    }
+    pub(super) fn try_armed(&self, pending: Parked, memory: &mut impl CpuMemory) -> IoAttempt {
         let control = pending
             .uring
             .as_ref()
@@ -1057,7 +1042,7 @@ impl UringSnapshot {
         let attempt = self.resume_inner(pending, memory);
         enter::finish_attempt(&control, attempt)
     }
-    fn resume_inner(&self, mut pending: PendingIo, memory: &mut impl CpuMemory) -> IoAttempt {
+    fn resume_inner(&self, mut pending: Parked, memory: &mut impl CpuMemory) -> IoAttempt {
         pending.signal.reset();
         let wait = pending.uring.as_mut().unwrap();
         let before = wait.ring.request_deadline(wait.owner, wait.task);
@@ -1089,8 +1074,8 @@ impl UringSnapshot {
             .waits
             .get(&wait.task)
             .copied()
-            .unwrap_or((0, pending.deadline));
-        let minimum = (pending.args[2] as u32).min(wait.ring.cq_entries);
+            .unwrap_or((0, pending.call.deadline));
+        let minimum = (pending.call.args[2] as u32).min(wait.ring.cq_entries);
         let count = state.queue.tail.wrapping_sub(wait.ring.load_queue(64));
         let completed = if let Some(control) = wait.control.get() {
             match control.poll(count, minimum, state.queue.timeout_completions) {
@@ -1101,7 +1086,7 @@ impl UringSnapshot {
                     None
                 }
             }
-        } else if pending.args[3] & 1 == 0 || count >= minimum {
+        } else if pending.call.args[3] & 1 == 0 || count >= minimum {
             Some(Ok(submitted as u64))
         } else if deadline.is_some_and(|d| Instant::now() >= d) {
             Some(if submitted != 0 || count != 0 {
@@ -1112,7 +1097,7 @@ impl UringSnapshot {
         } else {
             None
         };
-        pending.deadline = deadline;
+        pending.call.deadline = deadline;
         if completed.is_some() {
             state.waits.remove(&wait.task);
         }
@@ -1136,7 +1121,7 @@ impl UringSnapshot {
         if checkpoint {
             return IoAttempt::Checkpoint;
         }
-        IoAttempt::Blocked(pending)
+        self.suspension.park(pending)
     }
 }
 /// One original enter receipt. Logical completion releases its ring/task
@@ -1180,7 +1165,7 @@ impl UringEnter {
         self.original.finish(Err(Errno(4)), false).ok();
     }
 }
-impl PendingIo {
+impl Parked {
     pub fn uring_enter(&self) -> Option<UringEnter> {
         let wait = self.uring.as_ref()?;
         let original = if let Some(control) = wait.control.get() {

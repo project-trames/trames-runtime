@@ -41,21 +41,61 @@ pub enum Exception {
 /// Baseline long-mode user exceptions. None denotes an unsupported or internal
 /// condition, never permission to invent a guest SIGSEGV for a transport fault.
 pub fn classify_exception(state: &X86_64UserState, debug_status: u64) -> Option<Exception> {
+    classify_trap(
+        state,
+        [
+            state.trap,
+            state.error_code,
+            state.fault_address,
+            debug_status,
+        ],
+    )
+}
+
+/// Model a failed user return before the CPU attempts to restore the frame.
+/// Publish the same observable registers and Linux signal as a hardware trap.
+pub fn return_exception(
+    state: &mut X86_64UserState,
+    vector: u64,
+) -> trames_execution::X86_64Exception {
+    state.trap = vector;
+    state.error_code = 0;
+    state.fault_address = 0;
+    state.orig_rax = u64::MAX;
+    let Some(Exception::Signal(fault)) = classify_exception(state, 0) else {
+        unreachable!("user return must produce #SS or #GP")
+    };
+    trames_execution::X86_64Exception {
+        pc: state.regs.rip,
+        vector: vector as u32,
+        error_code: 0,
+        address: Some(fault.address),
+        signal: fault.signal,
+        code: fault.code,
+    }
+}
+
+/// A local MMU repair must not overwrite the task's last observable
+/// exception or the syscall to restart. Inspect the trap before committing it.
+pub fn classify_trap(
+    state: &X86_64UserState,
+    [vector, error, address, debug_status]: [u64; 4],
+) -> Option<Exception> {
     let pc = state.regs.rip;
-    let (signal, code, address) = match state.trap {
+    let (signal, code, address) = match vector {
         0 => (8, 1, pc),                                    // #DE: FPE_INTDIV
         1 if debug_status & 0x400f == 0x4000 => (5, 2, pc), // #DB: DR6.BS, TRAP_TRACE
         3 => (5, 128, 0),                                   // INT3: Linux force_sig, SI_KERNEL
         6 => (4, 2, pc),                                    // #UD: ILL_ILLOPN
         12 => (7, 2, 0),    // #SS: SIGBUS/BUS_ADRERR on an invalid user stack
         13 => (11, 128, 0), // #GP: Linux force_sig, SI_KERNEL
-        14 if state.error_code & !0x17 == 0 && state.error_code & 4 != 0 => {
+        14 if error & !0x17 == 0 && error & 4 != 0 => {
             use trames_execution::memory::Access;
             return Some(Exception::PageFault {
-                address: state.fault_address,
-                access: if state.error_code & 16 != 0 {
+                address,
+                access: if error & 16 != 0 {
                     Access::Execute
-                } else if state.error_code & 2 != 0 {
+                } else if error & 2 != 0 {
                     Access::Write
                 } else {
                     Access::Read
@@ -64,7 +104,7 @@ pub fn classify_exception(state: &X86_64UserState, debug_status: u64) -> Option<
         }
         16 | 19 => {
             let fp = &state.fp.0;
-            let pending = if state.trap == 16 {
+            let pending = if vector == 16 {
                 u16::from_le_bytes(fp[2..4].try_into().unwrap())
                     & !u16::from_le_bytes(fp[..2].try_into().unwrap())
             } else {

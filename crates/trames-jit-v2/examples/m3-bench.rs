@@ -121,12 +121,12 @@ mod native {
                 )
                 .unwrap();
         }
-        let mut registry = trames_memory::parallel::Registry::default();
-        Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+        let mut registry = Cpu::memory_context();
+        Cpu::initialize_mm(&mut memory).unwrap();
         let views: Vec<_> = (0..4)
             .map(|_| {
                 let mut v = memory.parallel_view(&mut registry).unwrap();
-                Cpu::prepare_hardware_view(&mut v);
+                Cpu::bind_access(&mut v);
                 v
             })
             .collect();

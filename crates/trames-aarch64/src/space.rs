@@ -10,10 +10,8 @@ use std::sync::{
     Arc,
 };
 
-use trames_execution::{Aarch64Abi, GuestAbi};
 use trames_memory::{
-    parallel::{Registry, View},
-    ExecutionState, HardwareStorage, HardwareWriteFrame, HardwareWrites, Memory, MemoryError,
+    ExecutionState, HardwareStorage, HardwareWriteFrame, HardwareWrites, Memory, MemoryError, Mm,
     TlbDomain, TlbInterrupt,
 };
 
@@ -63,8 +61,7 @@ impl<V: Transport> SharedSpace<V> {
     pub fn version(&self) -> u64 {
         self.version.load(Relaxed)
     }
-    pub fn prepare(memory: &mut Memory, registry: &mut Registry) -> Result<(), MemoryError> {
-        registry.use_hardware();
+    pub fn prepare(memory: &mut Memory) -> Result<(), MemoryError> {
         memory.prepare_hardware()?;
         let space = memory.get_or_init_execution_state(|| {
             let vm = V::shared_vm().map_err(|_| MemoryError::BackingIo(5))?;
@@ -84,11 +81,9 @@ impl<V: Transport> SharedSpace<V> {
                 metrics: Default::default(),
             }))
         })?;
-        if let Some(mut view) = memory.parallel_view(registry) {
-            view.enable_hardware();
-            view.with_mapping_read(|view| space.ensure_prepared(view))
-                .map_err(|_| MemoryError::BackingIo(5))?;
-        }
+        memory
+            .with_mm(|mm| space.ensure_prepared(mm))
+            .map_err(|_| MemoryError::BackingIo(5))?;
         Ok(())
     }
     pub fn check(&self) -> Result<(), V::Error> {
@@ -102,41 +97,45 @@ impl<V: Transport> SharedSpace<V> {
         self.poisoned.store(true, Release);
         let _ = self.tlb.request_peers(None, u64::MAX);
     }
-    fn current(&self, memory: &View) -> bool {
-        let publication = memory.hardware_publication().identity();
-        self.version.load(Acquire) == memory.hardware_view_version().0
+    fn current(&self, mm: &Mm) -> bool {
+        let publication = mm.hardware_publication().identity();
+        self.version.load(Acquire) == mm.hardware_generation()
             && self.publication[0].load(Relaxed) == publication.0
             && self.publication[1].load(Relaxed) == publication.1
-            && self.ranges_enabled.load(Relaxed) == memory.hardware_ranges_enabled()
+            && self.ranges_enabled.load(Relaxed) == mm.hardware_ranges_enabled()
     }
-    pub fn ensure_prepared(&self, memory: &View) -> Result<(), V::Error> {
+    pub fn ensure_prepared(&self, mm: &Mm) -> Result<(), V::Error> {
         self.check()?;
-        if self.current(memory) {
+        if self.current(mm) {
             return Ok(());
         }
+        let memory = &mm.hosted_root();
         let _prepare = self.prepared.lock();
-        if self.current(memory) {
+        if self.current(mm) {
             return Ok(());
         }
         let finish_sample = V::begin_sync();
         let since = self.version();
-        let mut changes = memory.hardware_sync_ranges(since, self.publication[0].load(Relaxed));
-        if self.ranges_enabled.load(Relaxed) != memory.hardware_ranges_enabled() {
-            changes = Some(std::iter::once(0..Aarch64Abi::ADDRESS_LIMIT).collect());
-        }
+        let refresh = mm.hardware_table_refresh(
+            self,
+            since,
+            self.publication[0].load(Relaxed),
+            self.ranges_enabled.load(Relaxed),
+        );
+        let changes = refresh.ranges();
         let stats = self
             .tables
-            .synchronize(memory, changes.as_deref(), || self.vm.allocate_table())
+            .synchronize(memory, &refresh, || self.vm.allocate_table())
             .map_err(|_| V::failure("ARM shared table preparation"))?;
         for owner in &stats.code {
             self.vm.publish_executable(owner.as_ref())?;
         }
         // Drop any extra storage owners before TLB retirement. No write
         // lock may span a table shard lookup (faults take the reverse order).
-        let addresses = self.writes.read().refresh_addresses(changes.as_deref());
+        let addresses = self.writes.read().refresh_addresses(changes);
         V::observe(
             &self.metrics,
-            changes.as_ref().map(Vec::len),
+            changes.map(<[_]>::len),
             &stats,
             addresses.len(),
         );
@@ -161,13 +160,12 @@ impl<V: Transport> SharedSpace<V> {
         // preentry barriers for dormant roots as well; only hardware walker
         // acknowledgement authorizes BBM make and physical/control retirement.
         self.complete(self.tables.generation())?;
-        let publication = memory.hardware_publication().identity();
+        let publication = mm.hardware_publication().identity();
         self.publication[0].store(publication.0, Relaxed);
         self.publication[1].store(publication.1, Relaxed);
         self.ranges_enabled
-            .store(memory.hardware_ranges_enabled(), Relaxed);
-        self.version
-            .store(memory.hardware_view_version().0, Release);
+            .store(mm.hardware_ranges_enabled(), Relaxed);
+        self.version.store(mm.hardware_generation(), Release);
         finish_sample();
         Ok(())
     }
@@ -190,9 +188,9 @@ impl<V: Transport> SharedSpace<V> {
         writes.replace(address, token);
         self.has_writes.store(!writes.is_empty(), Relaxed);
     }
-    pub fn publish(&self, memory: &View) -> Result<(), V::Error> {
+    pub fn publish(&self, memory: &Mm) -> Result<(), V::Error> {
         if !self.has_writes.load(Relaxed) {
-            memory.mark_hardware_private_writes();
+            memory.mark_private_writes();
             return Ok(());
         }
         self.writes
@@ -205,6 +203,9 @@ impl<V: Transport> SharedSpace<V> {
     }
 }
 impl<V: Transport> ExecutionState for SharedSpace<V> {
+    fn note_joined_mappings(&self, generation: u64, ranges: &[core::ops::Range<u64>]) {
+        self.tables.note_joined_mappings(generation, ranges);
+    }
     fn invalidate_instructions(&self) {
         // Actual host code producers publish their bounded range through
         // HardwareStorage::publish_host_write. Guest stores use native IC/DC.
@@ -213,21 +214,33 @@ impl<V: Transport> ExecutionState for SharedSpace<V> {
     fn concurrent_mappings(&self) -> bool {
         true
     }
-    fn invalidate_mappings(&self, range: std::ops::Range<u64>) -> Result<u64, MemoryError> {
+    fn invalidate_mappings(
+        &self,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<trames_memory::MappingWithdrawal, MemoryError> {
         self.check().map_err(|_| MemoryError::BackingIo(5))?;
-        let generation = self
-            .tables
-            .invalidate(range.clone(), || self.vm.allocate_table())
-            .map_err(|_| {
-                self.poison();
-                MemoryError::BackingIo(5)
-            })?;
+        // The highest generation covers every earlier withdrawal on this root.
+        let mut generation = 0;
+        for range in ranges {
+            let changed = self
+                .tables
+                .invalidate(range.clone(), || self.vm.allocate_table())
+                .map_err(|_| {
+                    self.poison();
+                    MemoryError::BackingIo(5)
+                })?;
+            generation = generation.max(changed);
+        }
         if self.has_writes.load(Relaxed) {
             let mut writes = self.writes.write();
-            writes.remove_range(range);
+            for range in ranges {
+                writes
+                    .withdraw_conservative(range.clone())
+                    .inspect_err(|_| self.poison())?;
+            }
             self.has_writes.store(!writes.is_empty(), Relaxed);
         }
-        Ok(generation)
+        Ok(generation.into())
     }
     fn complete_mapping_edit(&self, generation: u64) -> Result<(), MemoryError> {
         self.complete(generation).map_err(|_| {

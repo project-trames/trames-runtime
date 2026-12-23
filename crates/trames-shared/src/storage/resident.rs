@@ -2,7 +2,7 @@
 //! Sparse resident storage. The memory provider supplies the original CPU
 //! byte domain for each physical page. No second cache of file contents.
 use super::*;
-use crate::{collections::CatalogMap, state::Catalog, sync};
+use crate::{collections::PageSlots, state::Catalog, sync};
 use alloc::alloc::{alloc_zeroed, dealloc, Layout};
 use core::{any::Any, ptr::NonNull};
 
@@ -70,6 +70,15 @@ impl ResidentStorage {
     pub fn pointer(&self) -> *mut u8 {
         self.pointer.as_ptr()
     }
+    #[cfg(target_os = "none")]
+    pub fn physical_address(&self) -> u64 {
+        unsafe extern "Rust" {
+            fn trames_guest_frame_address(frame: *mut u8) -> u64;
+        }
+        // SAFETY: new() uses the board's single-frame allocation layout.
+        // This loan prevents deallocation until address resolution finishes.
+        unsafe { trames_guest_frame_address(self.pointer()) }
+    }
 }
 impl Drop for ResidentStorage {
     fn drop(&mut self) {
@@ -78,12 +87,16 @@ impl Drop for ResidentStorage {
     }
 }
 
+// The descriptor lives in the catalog. A scatter list or single-page
+// mapping clones the same two owners, so truncation observes every alias
+// through the canonical byte domain.
+#[derive(Clone)]
 struct Page {
     storage: Arc<ResidentStorage>,
     bytes: Arc<dyn ResidentPage>,
 }
 pub(super) struct Physical {
-    pages: Catalog<CatalogMap<usize, Arc<Page>>>,
+    pages: Catalog<PageSlots<Page>>,
     create: Factory,
     pub(super) allocation: Arc<Allocation>,
 }
@@ -91,10 +104,10 @@ impl Physical {
     pub(super) fn grow(&self, _: usize, _: usize) -> io::Result<()> {
         Ok(())
     }
-    fn allocate(&self) -> io::Result<Arc<Page>> {
+    fn allocate(&self) -> io::Result<Page> {
         let storage = ResidentStorage::new(self.allocation.clone())?;
         let bytes = (self.create)(storage.clone());
-        Ok(Arc::new(Page { storage, bytes }))
+        Ok(Page { storage, bytes })
     }
     fn pages_for(&self, first: usize, last: usize) -> io::Result<Pages> {
         if last == first + 1 {
@@ -109,7 +122,7 @@ impl Physical {
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
         self.pages.with_snapshot(|pages| -> io::Result<()> {
             for index in first..last {
-                staged.push(match pages.get(&index) {
+                staged.push(match pages.get(index as u64) {
                     Some(page) => page.clone(),
                     None => self.allocate()?,
                 });
@@ -122,26 +135,33 @@ impl Physical {
                 .enumerate()
                 .map(|(i, page)| {
                     let index = first + i;
-                    if let Some(winner) = pages.get(&index) {
+                    if let Some(winner) = pages.get(index as u64) {
                         return winner.clone();
                     }
-                    pages.insert(index, page.clone());
+                    pages.insert(index as u64, page.clone());
                     page.clone()
                 })
                 .collect()
         });
         Ok(Pages::Many(pages))
     }
-    fn get(&self, index: usize) -> io::Result<Arc<Page>> {
-        if let Some(page) = self.pages.inspect(|pages| pages.get(&index).cloned()) {
+    fn get(&self, index: usize) -> io::Result<Page> {
+        if let Some(page) = self.pages.inspect(|pages| pages.get(index as u64).cloned()) {
             return Ok(page);
         }
         let candidate = self.allocate()?;
+        if self
+            .pages
+            .try_edit_unique(|pages| pages.insert_spare(index as u64, || candidate.clone()))
+            .is_some()
+        {
+            return Ok(candidate);
+        }
         Ok(self.pages.edit(|pages| {
-            if let Some(page) = pages.get(&index) {
+            if let Some(page) = pages.get(index as u64) {
                 return page.clone();
             }
-            pages.insert(index, candidate.clone());
+            pages.insert(index as u64, candidate.clone());
             candidate.clone()
         }))
     }
@@ -159,23 +179,17 @@ impl Physical {
             // whole page can be retired without reading or zeroing it.
             // Never call a byte provider inside a replayable catalog edit.
             let mut loans = Vec::new();
-            for (&i, page) in snapshot.range(index..) {
+            for (i, page) in snapshot.range(index as u64..u64::MAX) {
+                let i = i as usize;
                 let at = if i == index { length % WINDOW } else { 0 };
-                if at != 0 || Arc::strong_count(page) > 1 || Arc::strong_count(&page.bytes) > 1 {
+                if at != 0 || Arc::strong_count(&page.bytes) > 1 {
                     loans
                         .try_reserve(1)
                         .map_err(|_| io::ErrorKind::OutOfMemory)?;
                     loans.push(page.bytes.prepare_clear(at)?);
                 }
             }
-            self.pages.edit(|pages| {
-                while let Some((&i, _)) = pages.last_key_value() {
-                    if i < first {
-                        break;
-                    }
-                    pages.remove(&i);
-                }
-            });
+            self.pages.edit(|pages| pages.truncate(first as u64));
             for clear in loans {
                 clear();
             }
@@ -199,8 +213,9 @@ impl SharedFile {
         // read_buffer has already zeroed the holes. Pin a single persistent
         // root and never replay a byte callback under metadata contention.
         self.0.physical.pages.with_snapshot(|pages| {
-            for (&index, page) in pages.range(offset / WINDOW..end.div_ceil(WINDOW)) {
-                let base = index * WINDOW;
+            for (index, page) in pages.range((offset / WINDOW) as u64..end.div_ceil(WINDOW) as u64)
+            {
+                let base = index as usize * WINDOW;
                 let start = base.max(offset);
                 let limit = end.min(base + WINDOW);
                 page.bytes
@@ -235,11 +250,11 @@ impl SharedFile {
 
 #[derive(Clone)]
 enum Pages {
-    One(Arc<Page>),
-    Many(Arc<[Arc<Page>]>),
+    One(Page),
+    Many(Arc<[Page]>),
 }
 impl Pages {
-    fn slice(&self) -> &[Arc<Page>] {
+    fn slice(&self) -> &[Page] {
         match self {
             Self::One(page) => core::slice::from_ref(page),
             Self::Many(pages) => pages,
@@ -285,7 +300,7 @@ impl Mapping {
         if let Some(pin) = self._pin {
             let _ = page.storage.pin.set(pin);
         }
-        Some(page.bytes.clone())
+        Some(page.bytes)
     }
     pub fn allocation_pointer(&self) -> *mut u8 {
         assert_eq!(

@@ -2,7 +2,7 @@
 //! Allocation-free link edits for a resident readiness object. Use the
 //! same FIFO as mutex admission and operation completion. No callback,
 //! allocator action or scheduler entry may occur inside a link guard.
-use super::{Arc, AtomicU64, IoSignal, Lock, Ordering::Relaxed, Registry, Vec, Weak};
+use super::{Arc, AtomicU64, IoSignal, Lock, Ordering::Relaxed, Registry, Signals, Weak};
 use crate::queue::{Gate, List, Resident as Links, Ticket};
 #[cfg(test)]
 use crate::spin::current;
@@ -54,8 +54,8 @@ impl Registry for Interests {
         // The subscription still owns the ticket, even on last removal.
     }
 
-    fn snapshot(&self) -> Vec<Arc<IoSignal>> {
-        let mut signals = Vec::new();
+    fn snapshot(&self) -> Signals {
+        let mut signals = Signals::new();
         self.collect(|signal| signals.push(signal));
         signals
     }
@@ -102,6 +102,7 @@ impl Interests {
 mod tests {
     use super::*;
     use crate::IoWake;
+    use alloc::vec::Vec;
 
     struct Target;
     impl IoWake for Target {

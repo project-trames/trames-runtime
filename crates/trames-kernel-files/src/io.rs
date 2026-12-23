@@ -101,9 +101,9 @@ pub struct CopyArgs {
 impl CopyArgs {
     pub fn decode(number: u32, args: [u64; 6]) -> Self {
         let [input, from, output, to, count, flags] = match number {
-            285 => args,
+            76 | 285 => args,
             71 => [args[1], args[2], args[0], 0, args[3], 0],
-            _ => unreachable!("only copy_file_range and sendfile"),
+            _ => unreachable!("only splice, copy_file_range and sendfile"),
         };
         Self {
             input: input as u32,

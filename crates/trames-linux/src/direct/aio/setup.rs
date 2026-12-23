@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Setup retains its original context and handle copy until commit or cleanup.
 use super::*;
+use trames_memory::{MappingCompletion, MappingProgress, Memory, PageFault, SyncResource};
 #[cfg(test)]
 #[path = "setup_tests.rs"]
 mod tests;
@@ -12,6 +13,7 @@ pub struct SetupInput {
     imported: bool,
     allocation: Option<Allocation>,
     result: Option<Result<u64, Errno>>,
+    withdrawal: MappingCompletion,
     resources: trames_vfs::CgroupResourceContext,
 }
 pub(super) struct Allocation {
@@ -47,27 +49,7 @@ impl Allocation {
         if let Some(required) = self.cleanup_required {
             return required;
         }
-        let required = {
-            let mut state = self.context.state.lock().unwrap();
-            let required = !state.dead;
-            state.dead = true;
-            required
-        };
-        let mut contexts = self.aio.0.contexts.lock().unwrap();
-        if contexts
-            .get(&self.context.slot)
-            .is_some_and(|current| Arc::ptr_eq(current, &self.context))
-        {
-            self.aio
-                .0
-                .retiring
-                .lock()
-                .unwrap()
-                .push(Arc::downgrade(&self.context));
-            contexts.remove(&self.context.slot);
-        }
-        drop(contexts);
-        self.context.notify();
+        let required = self.aio.kill(&self.context);
         self.cleanup_required = Some(required);
         required
     }
@@ -123,6 +105,7 @@ impl SetupInput {
             imported: false,
             allocation: None,
             result: None,
+            withdrawal: None,
             resources,
         }
     }
@@ -134,6 +117,13 @@ impl SetupInput {
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
         let _resources = self.resources.enter();
+        if let Some(wait) = self.withdrawal.take() {
+            if !wait.ready() {
+                self.withdrawal = Some(wait.clone());
+                return self.park(source, wait, pid, target);
+            }
+            return IoAttempt::Complete(self.result.unwrap());
+        }
         if !self.imported {
             let reader = file_input::Reader::new(memory, &self.bytes);
             let imported = reader.read_u64(self.args[1]).map_err(|_| Errno(14));
@@ -153,7 +143,7 @@ impl SetupInput {
                 Ok(_) => return IoAttempt::Complete(Err(Errno(22))),
                 Err(error) => return IoAttempt::Complete(Err(error)),
             }
-            if let Err(error) = Aio::setup_count(self.args[0] as u32) {
+            if let Err(error) = self.aio.setup_count(self.args[0] as u32) {
                 return IoAttempt::Complete(Err(error));
             }
             self.imported = true;
@@ -166,7 +156,12 @@ impl SetupInput {
             };
             self.allocation = Some(
                 match self.aio.allocate(self.args[0] as u32, self.args[1], owner) {
-                    Ok(allocation) => allocation,
+                    Ok(Some(allocation)) => allocation,
+                    Ok(None) => {
+                        return IoAttempt::FileCheckpoint(file::FileCheckpoint::new(
+                            file::FileBoundary::AioSetup(self),
+                        ))
+                    }
                     Err(error) => return IoAttempt::Complete(Err(error)),
                 },
             );
@@ -202,6 +197,172 @@ impl SetupInput {
                 file::FileBoundary::AioSetup(self),
             )),
             Err(error) => IoAttempt::Complete(Err(error)),
+        }
+    }
+}
+
+// A task lends the original mm only for the VMA transaction. Its user copy,
+// storage completion and waits run after dropping task and mm custody.
+pub struct AioMapping {
+    call: file::FileBoundary,
+    progress: Result<MappingProgress<()>, Errno>,
+    closed: Vec<Arc<dyn SyncResource>>,
+}
+
+impl SetupInput {
+    fn park(
+        self: Box<Self>,
+        source: &DirectSyscalls,
+        wait: Arc<trames_memory::PageWait>,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> IoAttempt {
+        let args = self.args;
+        source.park_input(
+            file_input::Accepted::AioSetup(self),
+            PageFault {
+                address: args[1],
+                wait,
+            },
+            0,
+            args,
+            pid,
+            target,
+        )
+    }
+
+    fn edit(&mut self, mm: &mut Memory) -> Option<Result<MappingProgress<()>, Errno>> {
+        let _resources = self.resources.enter();
+        debug_assert!(self.imported);
+        let Some(allocation) = &mut self.allocation else {
+            return match self.aio.allocate(self.args[0] as u32, self.args[1], mm) {
+                Ok(Some(allocation)) => {
+                    self.allocation = Some(allocation);
+                    Some(Ok(MappingProgress::ready(())))
+                }
+                Ok(None) => None,
+                Err(e) => Some(Err(e)),
+            };
+        };
+        // The accepted copy already failed. Retire exactly the recorded
+        // allocation, even if the output fault had to sleep first.
+        debug_assert!(self.result.is_some());
+        let mapping = allocation.context.mapping.clone();
+        let address = mapping.address();
+        let result = mm.replace_sparse_live(address, mapping.length, |mm| {
+            if allocation.kill() {
+                let _ = mm.unmap(address, mapping.length);
+            }
+            // No subsequent lease cancellation may remove a reused address.
+            allocation.mapping.take().unwrap().commit();
+        })?;
+        Some(result.map_err(Linux::memory_errno))
+    }
+}
+impl DirectSyscalls {
+    /// An unsupported mapping returns the same accepted request, before any
+    /// changes. A retry retains its imported input or original context user.
+    pub fn edit_aio_mapping(
+        &self,
+        file: file::FileCheckpoint,
+        mm: &mut Memory,
+    ) -> Result<AioMapping, file::FileCheckpoint> {
+        use file::FileBoundary;
+        let mut call = file.take();
+        let progress = match &mut call {
+            FileBoundary::AioSetup(input) => input.edit(mm),
+            FileBoundary::Aio(request) if request.number == 1 && !request.destroyed => {
+                let (aio, _) = self.aio.as_ref().expect("accepted AIO domain");
+                let _resources = request.user.as_ref().and_then(|user| user.resource_scope());
+                let context = &request.context;
+                let address = context.mapping.address();
+                mm.replace_sparse_live(address, context.mapping.length, |mm| {
+                    if !aio.kill(context) {
+                        return;
+                    }
+                    request.destroyed = true;
+                    let _ = mm.unmap(address, context.mapping.length);
+                })
+                .map(|result| match result {
+                    Ok(MappingProgress::Committed { .. }) if !request.destroyed => Err(Errno(22)),
+                    other => other.map_err(Linux::memory_errno),
+                })
+            }
+            _ => None,
+        };
+        let Some(progress) = progress else {
+            return Err(file::FileCheckpoint::new(call));
+        };
+        let closed = if matches!(progress, Ok(MappingProgress::Committed { .. })) {
+            mm.memory_report();
+            mm.take_closed_resources()
+        } else {
+            Vec::new()
+        };
+        Ok(AioMapping {
+            call,
+            progress,
+            closed,
+        })
+    }
+}
+
+impl AioMapping {
+    pub fn resume(
+        self,
+        source: &DirectSyscalls,
+        memory: &mut impl CpuMemory,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> IoAttempt {
+        use file::FileBoundary;
+        let completion = match self.progress {
+            Err(e) => {
+                if let FileBoundary::Aio(call) = self.call {
+                    call.cancel();
+                }
+                return IoAttempt::Complete(Err(e));
+            }
+            Ok(MappingProgress::Retry(wait)) => match self.call {
+                FileBoundary::AioSetup(input) => return input.park(source, wait, pid, target),
+                FileBoundary::Aio(call) => {
+                    let signal = IoSignal::new(pid, target.clone());
+                    let subscriptions = wait.subscribe(&signal);
+                    if wait.ready() {
+                        signal.notify();
+                    }
+                    return source.park_aio(call, signal, subscriptions);
+                }
+                _ => unreachable!(),
+            },
+            Ok(MappingProgress::Committed { completion, .. }) => completion,
+        };
+        let completion = source.finish_mapping_close(
+            self.closed,
+            completion.or_else(|| memory.request_mapping_completion()),
+        );
+        match self.call {
+            FileBoundary::AioSetup(mut input) => {
+                if let Some(result) = input.result {
+                    if let Some(wait) = completion {
+                        input.withdrawal = Some(wait.clone());
+                        return input.park(source, wait, pid, target);
+                    }
+                    return IoAttempt::Complete(result);
+                }
+                // The newly inserted hole has no superseded translation.
+                input.resume(source, memory, pid, target)
+            }
+            FileBoundary::Aio(call) => {
+                if let Some(wait) = completion {
+                    assert!(
+                        call.context.withdrawal.set(wait).is_ok(),
+                        "AIO destroy issued twice"
+                    );
+                }
+                source.start_retained_aio(call, memory, pid, target)
+            }
+            _ => unreachable!(),
         }
     }
 }

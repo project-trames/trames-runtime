@@ -184,6 +184,7 @@ impl RetainedAio {
             } else {
                 state.users += 1;
             }
+            drop(state);
             Some(Arc::new(User {
                 context: context.clone(),
                 active: true.into(),

@@ -3,9 +3,9 @@
 //! accepted images and cancellation survive execution-cohort replacement.
 use super::*;
 use alloc::sync::Weak;
-use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering};
-use trames_shared::sync::ControlMutex;
-use trames_shared::{IoSignal, IoSubscription, IoWake};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use trames_kernel::completion::queue::{Entry, Receipt, ResourceQueue};
+use trames_shared::{queue::Completed, DriverKey, DriverSlot, IoSignal, IoWake};
 
 pub(super) enum Phase<C: Cpu> {
     Request(Box<trames_linux::HostSpawn>),
@@ -16,23 +16,10 @@ pub(super) enum Phase<C: Cpu> {
 pub(super) struct Launch<C: Cpu> {
     pub process: Arc<trames_linux::HostProcess>,
     pub phase: Phase<C>,
-    pub wait: Option<tasks::AdmissionWait>,
-    _cancel: IoSubscription,
-    pub signal: Arc<IoSignal>,
-}
-impl<C: Cpu> Launch<C> {
-    fn ready(&self) -> bool {
-        self.process.cancelled() || self.wait.as_ref().is_none_or(tasks::AdmissionWait::ready)
-    }
-}
-struct State<C: Cpu> {
-    pending: Vec<Launch<C>>,
-    reader: Option<Weak<IoSignal>>,
 }
 pub(super) struct Launches<C: Cpu> {
-    // Queue ownership only. Driver notification and process completion
-    // may reenter this queue and run outside the guard.
-    state: ControlMutex<State<C>>,
+    queue: ResourceQueue<Launch<C>>,
+    driver: DriverSlot,
     count: AtomicUsize,
     #[cfg(all(test, trames_interpreter_conformance))]
     owner: std::thread::Thread,
@@ -40,10 +27,8 @@ pub(super) struct Launches<C: Cpu> {
 impl<C: Cpu> Default for Launches<C> {
     fn default() -> Self {
         Self {
-            state: ControlMutex::new(State {
-                pending: Vec::new(),
-                reader: None,
-            }),
+            queue: Default::default(),
+            driver: Default::default(),
             count: Default::default(),
             #[cfg(all(test, trames_interpreter_conformance))]
             owner: std::thread::current(),
@@ -52,121 +37,109 @@ impl<C: Cpu> Default for Launches<C> {
 }
 pub(super) struct Driver<C: Cpu> {
     source: Arc<Launches<C>>,
+    key: DriverKey,
     pub signal: Arc<IoSignal>,
+}
+impl<C: Cpu> Driver<C> {
+    fn current(&self) -> bool {
+        self.source.driver.current(&self.key, &self.signal)
+    }
+    pub fn ready(&self) -> bool {
+        self.current()
+            && (self.signal.ready()
+                || self
+                    .source
+                    .queue
+                    .deadline()
+                    .is_some_and(|at| at <= Instant::now()))
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.current()
+            .then(|| self.source.queue.deadline())
+            .flatten()
+    }
+    pub fn timed(&self) -> bool {
+        self.source.queue.timed() && self.current()
+    }
+    pub fn sample(&self) {
+        if self.timed() {
+            self.source.queue.sample();
+        }
+    }
 }
 impl<C: Cpu> Drop for Driver<C> {
     fn drop(&mut self) {
-        let mut state = self.source.state.lock().unwrap();
-        if state
-            .reader
-            .as_ref()
-            .is_some_and(|old| old.ptr_eq(&Arc::downgrade(&self.signal)))
-        {
-            state.reader = None;
-            let ready = state.pending.iter().any(Launch::ready);
-            drop(state);
-            if ready {
-                #[cfg(all(test, trames_interpreter_conformance))]
-                self.source.owner.unpark();
-            }
+        if self.source.driver.release(&self.key) && self.source.interest() {
+            self.source.notify();
         }
     }
 }
 impl<C: Cpu> Launches<C> {
     pub fn submit(self: &Arc<Self>, request: trames_linux::HostSpawn) {
-        let target: Arc<dyn IoWake> = self.clone();
-        let signal = IoSignal::new(0, Arc::downgrade(&target));
-        let cancel = request.process.subscribe(&signal);
-        let launch = Launch {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.requeue(Launch {
             process: request.process.clone(),
             phase: Phase::Request(Box::new(request)),
-            wait: None,
-            _cancel: cancel,
-            signal,
-        };
-        let mut state = self.state.lock().unwrap();
-        self.count.fetch_add(1, Ordering::Relaxed);
-        state.pending.push(launch);
-        drop(state);
-        self.notify();
+        });
     }
     pub fn pending(&self) -> bool {
         self.count.load(Ordering::Relaxed) != 0
     }
-    pub fn deadline(&self) -> Option<Instant> {
-        self.state
-            .lock()
-            .unwrap()
-            .pending
-            .iter()
-            .filter_map(|launch| {
-                launch
-                    .wait
-                    .as_ref()
-                    .and_then(tasks::AdmissionWait::deadline)
-            })
-            .min()
+    fn interest(&self) -> bool {
+        self.queue.records.runnable() || self.queue.timed()
     }
     pub fn bind(self: &Arc<Self>, signal: Arc<IoSignal>) -> Driver<C> {
-        let mut state = self.state.lock().unwrap();
-        state.reader = Some(Arc::downgrade(&signal));
-        let ready = state.pending.iter().any(Launch::ready);
-        drop(state);
-        if ready {
+        let key = self.driver.bind(&signal);
+        if self.interest() {
             signal.notify();
         }
         Driver {
             source: self.clone(),
+            key,
             signal,
         }
     }
-    fn selected(state: &State<C>, signal: Option<&Arc<IoSignal>>) -> bool {
-        let reader = state.reader.as_ref().and_then(Weak::upgrade);
-        match (reader, signal) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(&a, b),
-            _ => false,
-        }
+    pub fn take(&self, reader: Option<&Driver<C>>) -> Option<Completed<Entry<Launch<C>>>> {
+        self.driver
+            .select_with(reader.map(|d| (&d.key, d.signal.as_ref())), None, || {
+                self.queue.records.take()
+            })
     }
-    pub fn take(&self, signal: Option<&Arc<IoSignal>>) -> Vec<Launch<C>> {
-        let mut state = self.state.lock().unwrap();
-        if !Self::selected(&state, signal) {
-            return Vec::new();
-        }
-        if let Some(signal) = signal {
-            signal.reset();
-        }
-        let mut ready = Vec::new();
-        let mut waiting = Vec::new();
-        for launch in core::mem::take(&mut state.pending) {
-            if launch.ready() {
-                ready.push(launch)
-            } else {
-                waiting.push(launch)
-            }
-        }
-        state.pending = waiting;
-        ready
+    pub fn prepare(self: &Arc<Self>) -> Receipt<Launch<C>> {
+        self.queue
+            .records
+            .prepare(Arc::downgrade(self) as Weak<dyn IoWake>)
     }
-    pub fn retain(&self, work: Vec<Launch<C>>) {
-        let ready = work.iter().any(Launch::ready);
-        self.state.lock().unwrap().pending.extend(work);
-        if ready {
+    pub fn defer(
+        &self,
+        work: Launch<C>,
+        mut wait: tasks::AdmissionWait,
+        receipt: Receipt<Launch<C>>,
+    ) {
+        // Cancellation and the original dependency compete for the same
+        // receipt, including the interval before the last failed recheck.
+        wait.subscriptions
+            .push(work.process.subscribe(&wait.signal));
+        if work.process.cancelled() {
+            wait.signal.notify();
+        }
+        if self
+            .queue
+            .park(receipt, work, wait.signal, wait.subscriptions)
+            .is_some()
+        {
             self.notify();
         }
+    }
+    pub fn requeue(&self, work: Launch<C>) {
+        self.queue.push(work);
+        self.notify();
     }
     pub fn completed(&self) {
         self.count.fetch_sub(1, Ordering::Relaxed);
     }
     fn notify(&self) {
-        let reader = self
-            .state
-            .lock()
-            .unwrap()
-            .reader
-            .as_ref()
-            .and_then(Weak::upgrade);
-        if let Some(reader) = reader {
+        if let Some(reader) = self.driver.target() {
             reader.notify();
         } else {
             #[cfg(all(test, trames_interpreter_conformance))]
@@ -181,8 +154,8 @@ impl<C: Cpu> IoWake for Launches<C> {
 }
 impl<C: Cpu> Drop for Launches<C> {
     fn drop(&mut self) {
-        let pending = core::mem::take(&mut self.state.lock().unwrap().pending);
-        for work in pending {
+        for (work, registration) in self.queue.records.detach() {
+            drop(registration);
             if work.process.status() == trames_linux::HOST_RUNNING {
                 work.process.fail(125);
             }

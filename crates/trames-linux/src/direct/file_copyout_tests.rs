@@ -122,7 +122,81 @@ pub(crate) fn install(memory: &mut Memory, address: u64) -> Arc<Deferred> {
     page
 }
 #[test]
-fn cancellation_releases_original_read_position_while_old_copy_snapshots_remain() {
+fn zero_reads_keep_the_imported_vector_and_copy_prefix_through_faults_and_fd_reuse() {
+    struct Wake;
+    impl IoWake for Wake {
+        fn wake_io(&self, _: &Arc<IoSignal>) {}
+    }
+    let wake: Arc<dyn IoWake> = Arc::new(Wake);
+    let target = Arc::downgrade(&wake);
+    for path in [b"/dev/zero", b"/dev/full"] {
+        for (number, offset) in [
+            (63, 0),
+            (65, 0),
+            (67, 12),
+            (69, 12),
+            (286, 12),
+            (286, u64::MAX),
+        ] {
+            let mut vfs = trames_vfs::Vfs::default();
+            vfs.set_runtime_info(1, trames_vfs::RuntimeInfo::default());
+            let fd = vfs.open_at(-100, path, 0, 0).unwrap();
+            let (mut memory, page, address) = destination();
+            memory.write(address, b"!!").unwrap();
+            let direct =
+                DirectSyscalls::new(vfs.direct_descriptors()).with_paths(vfs.path_queries());
+            let vector = matches!(number, 65 | 69 | 286);
+            let wait = if vector {
+                // The first half of the iovec is on another page. Change
+                // both halves after import to detect a repeated read.
+                memory.map(0x20000, PAGE_SIZE, Permissions::RW).unwrap();
+                let second = install(&mut memory, 0x21000);
+                memory.write_array(0x20ff8, address.to_le_bytes()).unwrap();
+                let args = [fd as u64, 0x20ff8, 1, offset, 0, 0];
+                let attempt = if offset == 12 && number == 286 {
+                    direct.start_file_call(number, args, &mut memory, 1, &target)
+                } else {
+                    direct.start(number, args, &mut memory, 1, &target, None)
+                };
+                let Some(IoAttempt::Blocked(pending)) = attempt else {
+                    panic!("iovec metadata {number}")
+                };
+                memory
+                    .write_array(0x20ff8, 0x10000_u64.to_le_bytes())
+                    .unwrap();
+                second.finish();
+                memory.write_array(0x21000, 4u64.to_le_bytes()).unwrap();
+                let IoAttempt::Blocked(wait) = direct.resume(pending, &mut memory) else {
+                    panic!("iovec destination {number}")
+                };
+                memory.write_array(0x21000, 1u64.to_le_bytes()).unwrap();
+                wait
+            } else {
+                let args = [fd as u64, address, 4, offset, 0, 0];
+                let Some(IoAttempt::Blocked(wait)) =
+                    direct.start(number, args, &mut memory, 1, &target, None)
+                else {
+                    panic!("scalar destination {number}")
+                };
+                wait
+            };
+            assert_eq!(memory.read_array::<2>(address).unwrap(), [0; 2]);
+            vfs.close(fd).unwrap();
+            assert_eq!(vfs.open_at(-100, b"/dev/null", 0, 0).unwrap(), fd);
+            memory.write(address, b"OK").unwrap();
+            page.finish();
+            memory.write(address + 2, b"!!").unwrap();
+            assert!(matches!(
+                direct.resume(wait, &mut memory),
+                IoAttempt::Complete(Ok(4))
+            ));
+            assert_eq!(memory.read_array::<4>(address).unwrap(), *b"OK\0\0");
+        }
+    }
+}
+
+#[test]
+fn cancellation_releases_original_read_position_before_late_wakeup() {
     struct Target;
     impl IoWake for Target {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
@@ -154,25 +228,21 @@ fn cancellation_releases_original_read_position_while_old_copy_snapshots_remain(
     let mut copy =
         FileCopyout::new(&FileOutput::Scalar(address), reply.result).retain(reply.resources);
     assert_eq!(copy.progress(&mut memory).unwrap_err().address, address + 2);
-    let accepted = FilePending::copyout(copy);
-    let retired = accepted.clone();
+    let direct = DirectSyscalls::default();
+    let args = [fd as u64, address, 8, 0, 0, 0];
+    let IoAttempt::Blocked(wait) =
+        direct.deliver_copyout(copy, 63, args, &mut memory, 1, &Arc::downgrade(&target))
+    else {
+        panic!("original output must wait");
+    };
+    assert!(wait.held.task_operand() && wait.file_pending_ref().is_none());
+    let retired = Arc::downgrade(&wait.signal);
     assert_eq!(vfs.seek(duplicate, 0, 1), Err(Errno(11)));
-    accepted.cancel_import();
+    wait.cancel_copies();
     assert_eq!(vfs.seek(duplicate, 0, 1), Ok(2));
     memory.write(address, b"zz").unwrap();
     page.finish();
-    let direct = DirectSyscalls::default();
-    assert!(matches!(
-        direct.start_retained_file(
-            retired,
-            63,
-            [fd as u64, address, 8, 0, 0, 0],
-            &mut memory,
-            1,
-            &Arc::downgrade(&target)
-        ),
-        IoAttempt::Complete(Err(Errno(4)))
-    ));
+    assert!(retired.upgrade().is_none());
     assert_eq!(memory.read_array::<2>(address).unwrap(), *b"zz");
     assert_eq!(memory.read_array::<6>(address + 2).unwrap(), [0; 6]);
     assert_eq!(vfs.seek(duplicate, 0, 1), Ok(2));
@@ -252,7 +322,8 @@ fn pipe_copy_cancellation_commits_only_the_prefix_and_releases_the_original_rese
     else {
         panic!("the original pipe copy must wait for its output page")
     };
-    let stale = wait.file_pending().unwrap();
+    assert!(wait.held.byte().is_some() && wait.file_pending_ref().is_none());
+    let stale = Arc::downgrade(&wait.signal);
     assert_eq!(memory.read_array::<2>(address).unwrap(), *b"ab");
     assert_eq!(vfs.read(alias, 8), Err(Errno(11)));
     vfs.close(reader).unwrap();
@@ -261,10 +332,7 @@ fn pipe_copy_cancellation_commits_only_the_prefix_and_releases_the_original_rese
     assert_eq!(vfs.read(alias, 8).unwrap(), b"cdefgh");
     memory.write(address, b"ZZ").unwrap();
     page.finish();
-    assert!(matches!(
-        direct.start_retained_file(stale, 63, args, &mut memory, 1, &Arc::downgrade(&target)),
-        IoAttempt::Complete(Err(Errno(4)))
-    ));
+    assert!(stale.upgrade().is_none());
     assert_eq!(memory.read_array::<2>(address).unwrap(), *b"ZZ");
     assert_eq!(memory.read_array::<6>(address + 2).unwrap(), [0; 6]);
     assert_eq!(vfs.read(reader, 8).unwrap(), 99u64.to_le_bytes());
@@ -448,16 +516,14 @@ fn accepted_file_result_survives_page_wait_fd_reuse_and_source_rebinding_once() 
         assert_eq!(direct.completed.get(), 1);
         assert_eq!(wait.interruptible_file_wait(), Some(false));
         assert!(!wait.signal.ready());
-        let accepted = wait.file_pending().unwrap();
-        drop(wait);
-        let IoAttempt::Blocked(wait) = direct.start_retained_file(
-            accepted,
-            63,
-            args,
-            &mut memory,
-            2,
-            &Arc::downgrade(&target),
-        ) else {
+        let registration = Arc::downgrade(&wait.signal);
+        let accepted = IoCall::from(wait);
+        assert!(accepted.held.task_operand());
+        assert!(registration.upgrade().is_none());
+        let IoAttempt::Blocked(wait) = direct
+            .rearm(accepted, &mut memory, 2, &Arc::downgrade(&target))
+            .unwrap()
+        else {
             panic!("still waiting")
         };
         assert_eq!(v.seek(duplicate, 0, 1), Err(Errno(11)));

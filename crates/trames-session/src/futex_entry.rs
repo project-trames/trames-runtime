@@ -1,33 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hosted futex memory, clock and delivery adapters.
 use crate::{futex, run_queue::WaitState};
-use alloc::sync::Weak;
+use alloc::sync::{Arc, Weak};
 use trames_kernel::{
     futex::entry::{self, legacy},
     user_access::Failure,
 };
-use trames_memory::{CpuMemory, MemoryError, PageFault};
+use trames_memory::{CpuMemory, MemoryError, PageWait};
 use trames_shared::{time::Instant, time::SystemTime, time::UNIX_EPOCH};
 use trames_vfs::Errno;
 
 pub(super) enum Error {
-    Page(PageFault),
+    Pending(Arc<PageWait>),
     Errno(Errno),
 }
 
-impl From<Failure<PageFault>> for Error {
-    fn from(error: Failure<PageFault>) -> Self {
+impl From<Failure<Arc<PageWait>>> for Error {
+    fn from(error: Failure<Arc<PageWait>>) -> Self {
         match error {
-            Failure::Page(fault) => Self::Page(fault),
+            Failure::Page(fault) => Self::Pending(fault),
             Failure::Error(errno) => Self::Errno(Errno(errno)),
         }
     }
 }
+#[cfg(test)]
 impl Error {
     pub fn errno(self) -> Errno {
         match self {
             Self::Errno(error) => error,
-            Self::Page(_) => Errno(14),
+            Self::Pending(_) => Errno(14),
         }
     }
 }
@@ -36,39 +37,31 @@ pub(super) enum Ready {
     Queue(futex::Effect),
 }
 
-fn fault(error: MemoryError) -> Failure<PageFault> {
+fn fault(error: MemoryError) -> Failure<Arc<PageWait>> {
     match error {
-        MemoryError::Pending(fault) => Failure::Page(fault),
+        MemoryError::Pending(fault) => Failure::Page(fault.wait),
         _ => Failure::Error(14),
     }
 }
 pub(super) struct View<T>(pub(super) T);
 impl<T: core::ops::Deref<Target: CpuMemory>> entry::Access for View<T> {
-    type Fault = PageFault;
-    fn read(&self, address: u64, out: &mut [u8]) -> Result<(), Failure<PageFault>> {
+    type Fault = Arc<PageWait>;
+    fn read(&self, address: u64, out: &mut [u8]) -> Result<(), Failure<Arc<PageWait>>> {
         self.0.read(address, out).map_err(fault)
     }
-    fn word(&self, address: u64) -> Result<u32, Failure<PageFault>> {
+    fn word(&self, address: u64) -> Result<u32, Failure<Arc<PageWait>>> {
         self.0
             .read_array(address)
             .map(u32::from_le_bytes)
             .map_err(fault)
     }
-    fn shared_key(&self, address: u64) -> Result<Option<futex::Key>, Failure<PageFault>> {
+    fn shared_key(&self, address: u64) -> Result<Option<futex::Key>, Failure<Arc<PageWait>>> {
         self.0.shared_futex_key(address).map_err(fault)
     }
 }
 
-impl<T: core::ops::Deref<Target: CpuMemory>> legacy::Checked for View<T> {
-    fn check(&self, address: u64, write: bool) -> Result<(), Failure<PageFault>> {
-        use trames_memory::Access;
-        self.0
-            .check(address, 4, if write { Access::Write } else { Access::Read })
-            .map_err(fault)
-    }
-}
 impl<M: CpuMemory> legacy::Modify for View<&mut M> {
-    fn update(&mut self, address: u64, op: legacy::Update) -> Result<u32, Failure<PageFault>> {
+    fn update(&mut self, address: u64, op: legacy::Update) -> Result<u32, Failure<Arc<PageWait>>> {
         use legacy::Update;
         use trames_memory::AtomicOp;
         let operation = match op {
@@ -85,7 +78,7 @@ impl<M: CpuMemory> legacy::Modify for View<&mut M> {
     }
 }
 impl<M: trames_memory::CpuMemory> trames_kernel::futex::queue::Words for View<&mut M> {
-    type Error = Failure<PageFault>;
+    type Error = Failure<Arc<PageWait>>;
     fn error(errno: u32) -> Self::Error {
         Failure::Error(errno)
     }
@@ -113,8 +106,17 @@ impl<M: trames_memory::CpuMemory> trames_kernel::futex::queue::Words for View<&m
     fn fence(&mut self, order: core::sync::atomic::Ordering) {
         self.0.fence(order);
     }
-    fn key(&self, vm: u64, address: u64) -> Result<futex::Key, u32> {
-        crate::worker_syscalls::futex_key(self.0, vm, address, false).map_err(|error| error.0)
+    fn key(&self, vm: u64, address: u64) -> Result<futex::Key, Self::Error> {
+        trames_kernel::futex::resolve_key(
+            vm,
+            address,
+            false,
+            |word| self.0.shared_futex_key(word).map_err(fault),
+            || Failure::Error(14),
+        )
+    }
+    fn retry(error: &Self::Error) -> bool {
+        matches!(error, Failure::Page(_))
     }
 }
 
@@ -218,8 +220,8 @@ mod tests {
         fn write(&mut self, a: u64, bytes: &[u8]) -> Result<(), MemoryError> {
             self.memory.write(a, bytes)
         }
-        fn check(&self, a: u64, n: usize, access: Access) -> Result<(), MemoryError> {
-            self.memory.check(a, n, access)
+        fn check(&self, _: u64, _: usize, _: Access) -> Result<(), MemoryError> {
+            panic!("futex must fault at its real read or atomic operation")
         }
         fn check_translation(&self, a: u64) -> Result<(), MemoryError> {
             self.memory.check_translation(a)
@@ -368,7 +370,7 @@ mod tests {
         let mut call = Call::new(449, [0x1ff8, 1, 0, 0, 1, 0]);
         assert!(matches!(
             call.progress(&table, &mut memory, (7, 1), Instant::now(), None),
-            Err(Error::Page(_))
+            Err(Error::Pending(_))
         ));
         assert_eq!(table.wake((0, 7, 0x3000), 1, 1), 0);
         memory
@@ -408,7 +410,7 @@ mod tests {
             let mut call = Call::new(number, args);
             assert!(matches!(
                 call.progress(&table, &mut memory, (7, 1), started, None),
-                Err(Error::Page(_))
+                Err(Error::Pending(_))
             ));
             clock.set_paused(true);
             memory
@@ -449,7 +451,7 @@ mod tests {
         let mut call = Call::new(449, [0x1000, 1, 0, 0x1100, 1, 0]);
         assert!(matches!(
             call.progress(&table, &mut memory, (7, 1), started, None),
-            Err(Error::Page(_))
+            Err(Error::Pending(_))
         ));
         word(&mut memory.memory, 0x1000, 0x3004, true);
         memory
@@ -484,7 +486,7 @@ mod tests {
             let mut call = Call::new(456, [0x1000, 0, 0, 1, 0, 0]);
             assert!(matches!(
                 call.progress(&table, &mut memory, (7, 2), Instant::now(), None),
-                Err(Error::Page(_))
+                Err(Error::Pending(_))
             ));
             assert!(!woken(&original));
             word(&mut memory.memory, 0x1000, 0x3010, true);
@@ -533,7 +535,7 @@ mod tests {
         let mut lock = Call::new(98, [0x3000, 134, 0, 0x1000, 0, 0]);
         assert!(matches!(
             lock.progress(&table, &mut memory, (7, 2), Instant::now(), None),
-            Err(Error::Page(_))
+            Err(Error::Pending(_))
         ));
         assert!(table.kernel().is_empty());
         memory

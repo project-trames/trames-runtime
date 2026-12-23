@@ -6,10 +6,12 @@ use super::*;
 use crate::workers::Done;
 #[cfg(all(test, trames_interpreter_conformance))]
 use crate::workers::Event;
+#[cfg(all(test, trames_interpreter_conformance))]
 use trames_kernel::task_control::Group;
 
 #[derive(Default)]
 pub(super) struct Retirements {
+    #[cfg(all(test, trames_interpreter_conformance))]
     groups: BTreeMap<usize, Arc<Group>>,
     #[cfg(all(test, trames_interpreter_conformance))]
     waits: BTreeMap<u32, Wait>,
@@ -79,7 +81,6 @@ impl<C: Cpu> Kernel<C> {
             Arc::new(Wake {
                 events: self.workers.events(),
                 #[cfg(all(test, trames_interpreter_conformance))]
-                #[cfg(all(test, trames_interpreter_conformance))]
                 owner: std::thread::current(),
             })
         });
@@ -92,6 +93,7 @@ impl<C: Cpu> Kernel<C> {
     ) -> Result<(), trames_memory::MemoryError> {
         self.memory_retirements().retire(memory)
     }
+    #[cfg(all(test, trames_interpreter_conformance))]
     pub(super) fn queue_exit_group(&mut self, group: Arc<Group>) {
         self.exits
             .groups
@@ -109,15 +111,16 @@ impl<C: Cpu> Kernel<C> {
         // Keep identity validation and original cleanup in the same object
         // custody interval. Source exec admission must not interleave a rekey.
         let _custody = original.as_ref().map(|task| task.collect_admission());
-        self.restore_worker_return(done);
-        // Exec may have retired/rekeyed this exact task while its asynchronous
-        // statistics were in transit. Never apply old cleanup to a replacement.
+        // Even the previous body's registers are no longer ours to write
+        // after exec. Account its final work without publishing stale state.
         if original
             .as_ref()
             .is_some_and(|task| !self.processes.directory().contains_original(pid, task))
         {
+            self.account_worker_stats(core::mem::take(&mut done.stats));
             return Ok(());
         }
+        self.restore_worker_return(done);
         self.begin_source_projection(pid, status)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -132,7 +135,7 @@ impl<C: Cpu> Kernel<C> {
             owner: std::thread::current(),
         });
         let signal = trames_vfs::IoSignal::new(pid, Arc::downgrade(&target));
-        let subscriptions = lifecycle::layouts::wait_view(&p.memory, &signal);
+        let subscriptions = lifecycle::layouts::wait_access(&p.memory, &signal);
         self.exits.waits.insert(
             pid,
             Wait {
@@ -169,26 +172,26 @@ impl<C: Cpu> Kernel<C> {
             if p.memory.coordinator_ownership().1 == 1 {
                 p.memory.retire_memory_report();
             }
-            p.memory.coordinator_ownership().1 == 1 && !p.memory.parallel_views_quiescent()
+            p.memory.coordinator_ownership().1 == 1 && !p.memory.tasks_idle()
         };
         self.exits.waits.remove(&pid);
         let mut custody = self.processes.get_mut(&pid).unwrap();
         let p = &mut *custody;
         if borrowed {
-            // All actual task Views have returned. Publish their writes without
+            // All task accesses have returned. Publish their writes without
             // losing later guarded-borrower marks, then detach physical mm
             // custody from PID/group completion (like an external mm reference).
             if pid != 1 {
-                let memory = core::mem::take(&mut p.memory);
+                let memory = p.memory.take_address_space();
                 self.memory_retirements().retire(memory)?;
             } else {
-                p.memory.commit_retired_parallel()?;
+                p.memory.publish_retiring()?;
             }
-        } else if p.memory.parallel_views_quiescent() {
-            p.memory.commit_parallel()?;
+        } else if p.memory.tasks_idle() {
+            p.memory.publish_joined()?;
         }
-        if pid != 1 {
-            p.memory = Memory::default();
+        if pid != 1 && !borrowed {
+            drop(p.memory.take_address_space());
         }
         p.state = State::Zombie(status);
         let completed = p.signals.io.finish_exit(pid);
@@ -227,31 +230,32 @@ impl<C: Cpu> Kernel<C> {
         }
         // Private execution actors of this mm are quiescent. Guarded external
         // borrows may remain; use their ordinary permissions/backing model.
-        let mut view = p.memory.current_parallel_view().or_else(|| {
-            p.memory
-                .parallel_views_quiescent()
-                .then(|| p.memory.parallel_view(&mut self.parallel_memory))
-                .flatten()
-        });
+        let mut view = match C::Access::acquire(&mut p.memory, &mut self.parallel_memory) {
+            Ok(access) => access,
+            Err(error) => {
+                self.processes.insert(pid, p);
+                return Err(error.into());
+            }
+        };
         if view.is_none() {
             self.processes.insert(pid, p);
             self.wait_exit_memory(pid, status);
             return Ok(());
         }
-        C::prepare_hardware_view(view.as_mut().unwrap());
-        if let Some(call) = p
-            .retained_aio
-            .as_ref()
-            .or_else(|| p.byte_wait.as_ref()?.aio.as_ref())
-            .filter(|call| call.must_finish_on_exit())
-            .cloned()
+        C::bind_access(view.as_mut().unwrap());
+        if let Some(call) =
+            p.io.held()
+                .aio()
+                .or_else(|| p.io.waiting()?.held.aio())
+                .filter(|call| call.must_finish_on_exit())
+                .cloned()
         {
             let target: Arc<dyn trames_vfs::IoWake> = Arc::new(Wake {
                 events: self.workers.events(),
                 owner: std::thread::current(),
             });
             let source = trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors())
-                .with_aio(p.linux.aio.clone(), p.linux.vfs.native_events())
+                .with_task_aio(&p.linux)
                 .with_paths(p.linux.vfs.path_queries())
                 .with_file_executor(self.workers.file_executor())
                 .with_file_layouts(self.file_layout_work())
@@ -268,13 +272,11 @@ impl<C: Cpu> Kernel<C> {
                     p.signals.io.io.complete(number, args[3], result);
                     p.cpu
                         .set_syscall_result(result.unwrap_or_else(super::error));
-                    p.retained_aio = None;
-                    p.byte_wait = None;
+                    p.io = Io::Idle;
                 }
                 trames_linux::IoAttempt::Blocked(wait) => {
                     let signal = wait.signal.clone();
-                    p.retained_aio = wait.aio.clone();
-                    p.byte_wait = Some(wait);
+                    p.io = Io::Armed(wait);
                     self.exits.waits.insert(
                         pid,
                         Wait {
@@ -298,7 +300,7 @@ impl<C: Cpu> Kernel<C> {
                 _ => unreachable!("accepted AIO exit owns no structural import"),
             }
         }
-        if let State::Futex { wait, .. } = &p.state {
+        if let State::Waiting(crate::run_queue::WaitState::Futex { wait, .. }) = &p.state {
             wait.cancel();
         }
         let Some(last) = task.try_exit(pid, status) else {
@@ -315,7 +317,7 @@ impl<C: Cpu> Kernel<C> {
             p.linux.vfs.release_process_locks();
             self.timers.clear_process(p.tgid, false);
         }
-        Self::cancel_native_task(&p);
+        Self::cancel_native_task(&mut p);
         {
             let task = &mut *p;
             task.linux.cancel_uring(&mut task.memory, pid)
@@ -401,18 +403,16 @@ impl<C: Cpu> Kernel<C> {
                     continue;
                 };
                 let id = p.memory.coordinator_ownership().0;
-                if !p.memory.parallel_views_quiescent()
-                    && epoch.is_some_and(|epoch| !epoch.memory_owned(id))
-                {
+                if !p.memory.tasks_idle() && epoch.is_some_and(|epoch| !epoch.memory_owned(id)) {
                     // A terminating cold peer is not runnable while its actual
                     // mm completes. Its IoTask stays live until resources retire.
                     if !p.aio_must_finish_on_exit() {
-                        Self::cancel_native_task(&p);
+                        Self::cancel_native_task(&mut p);
                     }
                     p.state = State::Zombie(status);
                     drop(p);
                     self.wait_exit_memory(pid, status);
-                    if self.processes.read(&pid).memory.parallel_views_quiescent() {
+                    if self.processes.read(&pid).memory.tasks_idle() {
                         self.exits.waits.remove(&pid);
                         self.retire_cold_task(pid, &task, status)?;
                     } else if let Some(epoch) = epoch {
@@ -457,7 +457,7 @@ mod tests {
             kernel.publish_io_tasks(Some((1, &root)));
             let mut child = kernel.processes.checkout(&2).unwrap();
             let source = trames_linux::DirectSyscalls::new(child.linux.vfs.direct_descriptors())
-                .with_aio(child.linux.aio.clone(), child.linux.vfs.native_events())
+                .with_task_aio(&child.linux)
                 .with_paths(child.linux.vfs.path_queries());
             let target = Arc::downgrade(&kernel.byte_target);
             child
@@ -493,8 +493,7 @@ mod tests {
             else {
                 panic!("original pipe request");
             };
-            child.retained_aio = wait.aio.clone();
-            child.byte_wait = Some(wait);
+            child.io = Io::Armed(wait);
             child.state = State::Blocked(2, args);
             let family = child.family.clone();
             if group {
@@ -643,11 +642,14 @@ mod tests {
                     assert_eq!(peer.linux.clear_tid_address(), 0x1300);
                     peer.memory.write_array(0x1300, 4u32.to_le_bytes()).unwrap();
                     if mode == 3 {
-                        peer.state = State::Sleep(Instant::now() + Duration::from_secs(3600), 0);
+                        peer.state = State::Waiting(crate::run_queue::WaitState::Sleep {
+                            deadline: Instant::now() + Duration::from_secs(3600),
+                            remaining: 0,
+                        });
                     }
                     if matches!(mode, 4 | 7) {
                         peer.linux.trace = true;
-                        peer.state = State::Suspend(0);
+                        peer.suspend_for_test();
                     }
                     if mode == 6 {
                         peer.linux.trace = true;
@@ -667,7 +669,12 @@ mod tests {
                 // original task's completion, never a reason to join peers.
                 child.linux.vfs.epoll_create(0).unwrap();
                 k.processes.insert(2, child);
-                root.state = State::Blocked(260, [2, 0x1200, 0, 0, 0, 0]);
+                root.state = State::Waiting(crate::run_queue::WaitState::Child(
+                    crate::run_queue::ChildWait::new(
+                        trames_kernel::children::Wait::prepare(1, 260, [2, 0x1200, 0, 0, 0, 0])
+                            .unwrap(),
+                    ),
+                ));
                 root.cpu.set_pc(0x4000);
                 let task = root.signals.io.clone();
                 k.processes.insert(1, root);

@@ -133,11 +133,11 @@ mod apple {
                 Err(io::Error::from_raw_os_error(5))
             }
         }
-        fn cpu_pages(
+        fn cpu_source(
             &self,
             offset: u64,
             length: u64,
-        ) -> io::Result<Vec<Arc<dyn trames_memory::PageBacking>>> {
+        ) -> io::Result<Arc<dyn trames_memory::PageBacking>> {
             if self.cpu.get().is_none() {
                 let mut values = [0; 3];
                 if unsafe { trames_graphics_cpu(self.native.0, values.as_mut_ptr()) } != 0 {
@@ -162,7 +162,7 @@ mod apple {
                 };
                 let _ = self.cpu.set(Arc::new(mapping));
             }
-            self.cpu.get().unwrap().pages(offset, length)
+            self.cpu.get().unwrap().source(offset, length)
         }
         unsafe fn native_texture(&self, device: NativeDevice) -> io::Result<Arc<Texture>> {
             let NativeDevice::Metal(device) = device else {

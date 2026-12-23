@@ -858,6 +858,13 @@ impl Backend {
         })
     }
     fn acquire_image(&mut self, m: &mut impl CpuMemory, a: &Acquire) -> Result<bool> {
+        self.claim_image(a, |index| m.write(a.output, &index.to_le_bytes()))
+    }
+    fn claim_image(
+        &mut self,
+        a: &Acquire,
+        output: impl FnOnce(u32) -> std::result::Result<(), MemoryError>,
+    ) -> Result<bool> {
         let chain = self
             .wayland
             .chains
@@ -890,6 +897,19 @@ impl Backend {
         }) else {
             return Ok(false);
         };
+        // There is no native acquisition on this path. Keep the slot
+        // provisional until the output store commits, before signalling a
+        // semaphore or fence. A transient page wait can then retry without
+        // consuming an image, retiring a chain or signalling twice.
+        if let Err(error) = output(index as u32) {
+            a.pool.images[index].state.store(0, Ordering::Release);
+            if matches!(error, MemoryError::Pending(_)) {
+                a.pool.available.notify_atomic();
+            } else {
+                self.wayland.retire(a.chain);
+            }
+            return Err(error.into());
+        }
         // State 0 is published only after native producer completion and final
         // UI reads. Availability is therefore already proved on the host. Do
         // not enqueue empty GPU work merely to signal an acquisition primitive.
@@ -904,10 +924,6 @@ impl Backend {
             }
         }
         self.wayland.chains.get_mut(&a.chain).unwrap().acquired[index] = true;
-        if let Err(e) = write(m, a.output, &(index as u32).to_le_bytes()) {
-            self.wayland.retire(a.chain);
-            return Err(e);
-        }
         Ok(true)
     }
     pub(super) fn start_acquire(
@@ -940,8 +956,15 @@ impl Backend {
         // otherwise waiting only for final image release could deadlock.
         self.collect();
         let acquire = self.acquires.remove(&id).unwrap();
-        if self.acquire_image(m, &acquire)? {
-            return Ok(Some(0));
+        match self.acquire_image(m, &acquire) {
+            Ok(true) => return Ok(Some(0)),
+            Ok(false) => {}
+            Err(error @ Failure::Memory(MemoryError::Pending(_))) => {
+                // Preserve the original pool, sync objects and deadline.
+                self.acquires.insert(id, acquire);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
         }
         if acquire
             .deadline

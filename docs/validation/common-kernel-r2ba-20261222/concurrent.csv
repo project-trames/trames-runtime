@@ -1,0 +1,10 @@
+version,peers,rounds,edits,copy_file_range_efault,sendfile_efault
+linux,0,2048,0,0,0
+linux,1,2048,114543,0,0
+linux,2,2048,38752,0,0
+r2az,0,2048,0,0,0
+r2az,1,2048,323565,900,486
+r2az,2,2048,204697,666,424
+r2ba,0,2048,0,0,0
+r2ba,1,2048,342037,0,0
+r2ba,2,2048,210852,0,0

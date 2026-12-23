@@ -292,6 +292,18 @@ impl Lease<'_> {
         let result = backend.poll(memory, job);
         (result, backend.transfers.since(before))
     }
+    /// A suspended result is owned by the job even after the device has
+    /// finished. Other, pre-submit faults follow normal access recovery.
+    pub fn retains_page_wait(&self, job: u64) -> bool {
+        #[cfg(target_os = "none")]
+        {
+            // The Guest reply cursor lives in the transport job.
+            let _ = job;
+            true
+        }
+        #[cfg(not(target_os = "none"))]
+        self.backend.as_ref().unwrap().0.retains_page_wait(job)
+    }
     pub fn subscribe_compile(
         &self,
         job: u64,
@@ -717,7 +729,7 @@ mod tests {
             job.join().unwrap();
         }
         for root in &mut roots {
-            root.commit_parallel().unwrap();
+            root.publish_joined().unwrap();
             assert_eq!(root.read_array::<24>(0x2000).unwrap(), [0; 24]);
         }
     }
@@ -748,7 +760,7 @@ mod tests {
             Ok(Invocation::Complete(0))
         );
         worker.join().unwrap();
-        root.commit_parallel().unwrap();
+        root.publish_joined().unwrap();
     }
     #[test]
     fn device_calls_keep_original_wire_faults_on_worker_views() {

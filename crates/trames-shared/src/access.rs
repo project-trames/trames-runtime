@@ -8,52 +8,31 @@ use alloc::{sync::Arc, vec, vec::Vec};
 use core::marker::PhantomData;
 
 #[cfg(not(feature = "hosted"))]
-use crate::state::Slot;
+use core::sync::atomic::{AtomicUsize, Ordering::*};
 
+// An even reader count in units of two. The low bit requests a single
+// quiescence notification. A writer excludes both readers and upgrades.
 #[cfg(not(feature = "hosted"))]
-#[derive(Default)]
-enum Phase {
-    #[default]
-    Idle,
-    Reading(usize),
-    Writing,
-}
+const WRITER: usize = usize::MAX;
+#[cfg(not(feature = "hosted"))]
+const DRAIN: usize = 1;
 
-/// Mapping writers already have an owner fallback and never park. Elide
-/// reader-side notifications there. Socket writers wait on the object itself.
+/// Socket writers can always subscribe. Mapping writers ask for one
+/// quiescent edge only when a short page-table installation conflicts.
 #[derive(Default)]
 pub struct Gate<const WAIT_WRITERS: bool = true> {
     #[cfg(feature = "hosted")]
     scopes: parking_lot::RwLock<()>,
     #[cfg(not(feature = "hosted"))]
-    scopes: Slot<Phase>,
+    scopes: AtomicUsize,
     changed: Arc<Readiness>,
-}
-
-// Most readers borrow the gate. A resident execution engine may need
-// to keep a mapping admission while its View is lent to the dispatcher.
-// Only the gate is owned, never the View or the current task's stack.
-enum Source<'a, const W: bool> {
-    Borrowed(&'a Gate<W>),
-    #[cfg(not(feature = "hosted"))]
-    Owned(Arc<Gate<W>>),
-}
-impl<const W: bool> core::ops::Deref for Source<'_, W> {
-    type Target = Gate<W>;
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Borrowed(gate) => gate,
-            #[cfg(not(feature = "hosted"))]
-            Self::Owned(gate) => gate,
-        }
-    }
 }
 
 #[must_use]
 pub struct Reader<'a, const W: bool> {
-    gate: Source<'a, W>,
+    gate: &'a Gate<W>,
     #[cfg(feature = "hosted")]
-    guard: Option<parking_lot::RwLockReadGuard<'a, ()>>,
+    guard: core::cell::Cell<Option<parking_lot::RwLockReadGuard<'a, ()>>>,
     local: PhantomData<*mut ()>,
 }
 impl<const W: bool> Drop for Reader<'_, W> {
@@ -64,18 +43,20 @@ impl<const W: bool> Drop for Reader<'_, W> {
             W && !self.gate.scopes.is_locked()
         };
         #[cfg(not(feature = "hosted"))]
-        let last = self.gate.scopes.with(|phase| match phase {
-            Phase::Reading(1) => {
-                *phase = Phase::Idle;
-                true
-            }
-            Phase::Reading(count) => {
-                *count -= 1;
-                false
-            }
-            _ => unreachable!("unmatched read release"),
-        });
-        if W && last {
+        let last = {
+            let old = self.gate.scopes.fetch_sub(2, Release);
+            debug_assert!(old >= 2 && old != WRITER);
+            // Never clear a pending drain behind a reader that just entered.
+            // That reader now owns the last-release notification.
+            W && old == 2
+                || old == 2 + DRAIN
+                    && self
+                        .gate
+                        .scopes
+                        .compare_exchange(DRAIN, 0, AcqRel, Relaxed)
+                        .is_ok()
+        };
+        if last {
             self.gate.changed.notify_mutex_unlock();
         }
     }
@@ -87,31 +68,49 @@ impl Reader<'_, false> {
     pub fn try_exclusive<R>(&self, run: impl FnOnce() -> R) -> Option<R> {
         #[cfg(feature = "hosted")]
         {
-            // Hosted recursive readers have no atomic upgrade. Keep the
-            // existing joined fallback rather than releasing a live permit.
-            let _ = run;
-            None
+            // Obtain the upgradable permit *before* returning our shared
+            // permit. A queued writer or another installer simply wins. No
+            // gap opens, and recursive readers never wait behind a writer.
+            use parking_lot::{RwLockUpgradableReadGuard as Upgradable, RwLockWriteGuard};
+            let promotion = self.gate.scopes.try_upgradable_read()?;
+            drop(self.guard.take());
+            let writer = match Upgradable::try_upgrade(promotion) {
+                Ok(guard) => guard,
+                Err(read) => {
+                    self.guard.set(Some(Upgradable::downgrade(read)));
+                    return None;
+                }
+            };
+            struct Restore<'r, 'a>(&'r Reader<'a, false>, Option<RwLockWriteGuard<'a, ()>>);
+            impl Drop for Restore<'_, '_> {
+                fn drop(&mut self) {
+                    let read = RwLockWriteGuard::downgrade(self.1.take().unwrap());
+                    self.0.guard.set(Some(read));
+                    self.0.gate.changed.notify_mutex_unlock();
+                }
+            }
+            let _restore = Restore(self, Some(writer));
+            Some(run())
         }
         #[cfg(not(feature = "hosted"))]
         {
             struct Restore<'a>(&'a Gate<false>);
             impl Drop for Restore<'_> {
                 fn drop(&mut self) {
-                    self.0.scopes.with(|phase| {
-                        debug_assert!(matches!(phase, Phase::Writing));
-                        *phase = Phase::Reading(1);
-                    });
+                    debug_assert_eq!(self.0.scopes.load(Relaxed), WRITER);
+                    self.0.scopes.store(2, Release);
                     self.0.changed.notify_mutex_unlock();
                 }
             }
-            self.gate.scopes.with(|phase| {
-                if !matches!(phase, Phase::Reading(1)) {
-                    return None;
-                }
-                *phase = Phase::Writing;
-                Some(())
-            })?;
-            let _restore = Restore(&self.gate);
+            // A successful promotion establishes quiescence for any
+            // pending drain. Restore publishes that event to its waiters.
+            self.gate
+                .scopes
+                .try_update(Acquire, Relaxed, |current| {
+                    (current >> 1 == 1).then_some(WRITER)
+                })
+                .ok()?;
+            let _restore = Restore(self.gate);
             Some(run())
         }
     }
@@ -129,7 +128,7 @@ impl<const W: bool> Drop for Writer<'_, W> {
         #[cfg(feature = "hosted")]
         drop(self.guard.take());
         #[cfg(not(feature = "hosted"))]
-        self.gate.scopes.with(|phase| *phase = Phase::Idle);
+        self.gate.scopes.store(0, Release);
         self.gate.changed.notify_mutex_unlock();
     }
 }
@@ -138,41 +137,40 @@ impl<const W: bool> Gate<W> {
     #[cfg(feature = "hosted")]
     pub fn read(&self) -> Reader<'_, W> {
         Reader {
-            gate: Source::Borrowed(self),
-            guard: Some(self.scopes.read_recursive()),
+            gate: self,
+            guard: core::cell::Cell::new(Some(self.scopes.read_recursive())),
             local: PhantomData,
         }
     }
     #[cfg(not(feature = "hosted"))]
-    fn admit_reader(&self) -> Option<()> {
-        self.scopes.with(|phase| {
-            *phase = Phase::Reading(match phase {
-                Phase::Idle => 1,
-                Phase::Reading(count) => count.checked_add(1)?,
-                Phase::Writing => return None,
-            });
-            Some(())
-        })
+    fn admit_reader(&self, recursive: bool) -> Option<()> {
+        // Retry only if another admission/release committed. Never poll a
+        // writer. Keep the top pair reserved even with forgotten readers.
+        self.scopes
+            .try_update(Acquire, Relaxed, |current| {
+                if !recursive && current & DRAIN != 0 {
+                    return None;
+                }
+                current.checked_add(2).filter(|&next| next < WRITER - 1)
+            })
+            .ok()
+            .map(|_| ())
     }
     pub fn try_read(&self) -> Option<Reader<'_, W>> {
         #[cfg(not(feature = "hosted"))]
-        self.admit_reader()?;
+        self.admit_reader(true)?;
         Some(Reader {
-            gate: Source::Borrowed(self),
+            gate: self,
             #[cfg(feature = "hosted")]
-            guard: Some(self.scopes.try_read_recursive()?),
+            guard: core::cell::Cell::new(Some(self.scopes.try_read_recursive()?)),
             local: PhantomData,
         })
     }
     pub fn try_write(&self) -> Option<Writer<'_, W>> {
         #[cfg(not(feature = "hosted"))]
-        self.scopes.with(|phase| {
-            if !matches!(phase, Phase::Idle) {
-                return None;
-            }
-            *phase = Phase::Writing;
-            Some(())
-        })?;
+        self.scopes
+            .compare_exchange(0, WRITER, Acquire, Relaxed)
+            .ok()?;
         Some(Writer {
             gate: self,
             #[cfg(feature = "hosted")]
@@ -210,15 +208,71 @@ impl<const W: bool> Gate<W> {
     }
 }
 #[cfg(not(feature = "hosted"))]
+struct Drain(Arc<Gate<false>>);
+
+#[cfg(not(feature = "hosted"))]
+impl ResourceWait for Drain {
+    fn event_only(&self) -> bool {
+        true
+    }
+    fn ready(&self) -> bool {
+        // Quiescence is an edge. A fresh admission need not keep the
+        // previous cohort waiting. The caller retries the full transaction.
+        self.0.scopes.load(Acquire) & DRAIN == 0
+    }
+    fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
+        vec![self.0.changed.subscribe_mutex(signal)]
+    }
+}
+
+#[cfg(not(feature = "hosted"))]
 impl Gate<false> {
-    /// Non-transferable and nonblocking. Drop on the admitting worker
-    /// before any park, task handoff or mutation of the original mappings.
-    pub fn try_read_owned(self: &Arc<Self>) -> Option<Reader<'static, false>> {
-        self.admit_reader()?;
-        Some(Reader {
-            gate: Source::Owned(self.clone()),
-            local: PhantomData,
-        })
+    /// A diagnostic check under an independent join or the writer. Does
+    /// not acquire permission to mutate anything by itself.
+    pub fn has_readers(&self) -> bool {
+        let state = self.scopes.load(Acquire);
+        state != WRITER && state >= 2
+    }
+
+    /// Request a retry after the existing readers leave or one of them
+    /// becomes the sole writer. Mark the same word the last reader releases.
+    pub fn drain(self: &Arc<Self>) -> Arc<dyn ResourceWait> {
+        let _ = self.scopes.try_update(AcqRel, Relaxed, |current| {
+            (current != 0).then_some(current | DRAIN)
+        });
+        Arc::new(Drain(self.clone()))
+    }
+}
+impl Gate<false> {
+    /// First-level installers must not prolong a drain. Reads already under
+    /// an installer still use try_read/enter so they can finish and release it.
+    pub fn install(self: &Arc<Self>) -> Result<Reader<'_, false>, Arc<dyn ResourceWait>> {
+        #[cfg(feature = "hosted")]
+        {
+            self.try_read()
+                .ok_or_else(|| self.clone() as Arc<dyn ResourceWait>)
+        }
+        #[cfg(not(feature = "hosted"))]
+        {
+            self.admit_reader(false).ok_or_else(|| self.drain())?;
+            Ok(Reader {
+                gate: self,
+                local: PhantomData,
+            })
+        }
+    }
+
+    /// No edit has started on failure. The caller can drop mm custody,
+    /// subscribe, recheck and retry the entire operation after the drain.
+    pub fn edit(self: &Arc<Self>) -> Result<Writer<'_, false>, Arc<dyn ResourceWait>> {
+        #[cfg(feature = "hosted")]
+        {
+            Ok(self.write().expect("blocking mapping writer"))
+        }
+        #[cfg(not(feature = "hosted"))]
+        {
+            self.try_write().ok_or_else(|| self.drain())
+        }
     }
 }
 impl Gate<true> {
@@ -227,6 +281,9 @@ impl Gate<true> {
     }
 }
 impl<const W: bool> ResourceWait for Gate<W> {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         #[cfg(feature = "hosted")]
         {
@@ -234,7 +291,7 @@ impl<const W: bool> ResourceWait for Gate<W> {
         }
         #[cfg(not(feature = "hosted"))]
         {
-            self.scopes.with(|phase| !matches!(phase, Phase::Writing))
+            self.scopes.load(Acquire) != WRITER
         }
     }
     fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
@@ -358,6 +415,124 @@ mod tests {
 
     #[cfg(not(feature = "hosted"))]
     #[test]
+    fn mapping_drain_wakes_once_for_the_whole_cohort_and_survives_reentry() {
+        let gate = Arc::new(Gate::<false>::default());
+        assert!(gate.drain().ready());
+        let a = gate.try_read().unwrap();
+        let b = gate.try_read().unwrap();
+        let (_owner, signal) = waiter();
+        let (_other, cancelled) = waiter();
+        let wait = gate.drain();
+        let _subscriptions = wait.subscribe(&signal);
+        drop(gate.drain().subscribe(&cancelled));
+        assert!(a.try_exclusive(|| unreachable!()).is_none());
+        assert!(!wait.ready());
+        drop(b);
+        assert!(!signal.ready());
+        let late = gate.try_read().unwrap();
+        drop(a);
+        assert!(!wait.ready());
+        drop(late);
+        let next = gate.try_read().unwrap();
+        assert!(wait.ready() && signal.ready() && !cancelled.ready());
+        assert!(gate.try_write().is_none());
+        signal.reset();
+        let drain = gate.drain();
+        assert!(!drain.ready());
+        assert_eq!(
+            next.try_exclusive(|| {
+                assert!(!drain.ready());
+                assert!(gate.try_read().is_none());
+                assert!(gate.try_write().is_none());
+                9
+            }),
+            Some(9)
+        );
+        assert!(drain.ready() && signal.ready());
+        drop(next);
+        let writer = gate.try_write().unwrap();
+        let wait = gate.drain();
+        assert!(!wait.ready());
+        drop(writer);
+        assert!(wait.ready());
+    }
+
+    #[cfg(not(feature = "hosted"))]
+    #[test]
+    fn pending_edit_excludes_new_installers_but_allows_nested_walks_and_cancellation() {
+        let gate = Arc::new(Gate::<false>::default());
+        let a = gate.install().ok().unwrap();
+        let b = gate.install().ok().unwrap();
+        let edit = gate.edit().err().unwrap();
+        let (_owner, signal) = waiter();
+        let _subscriptions = edit.subscribe(&signal);
+        let delayed = gate.install().err().unwrap();
+        assert!(!delayed.ready());
+        let nested = gate.enter().unwrap();
+        drop((a, b));
+        assert!(!edit.ready() && !signal.ready());
+        assert!(gate.install().is_err());
+        drop(nested);
+        assert!(edit.ready() && signal.ready() && delayed.ready());
+        let writer = gate.edit().ok().unwrap();
+        let blocked = gate.install().err().unwrap();
+        assert!(!blocked.ready());
+        drop(writer);
+        assert!(blocked.ready());
+        let next = gate.install().ok().unwrap();
+        drop(gate.edit().err().unwrap());
+        drop(next);
+        assert!(gate.install().is_ok());
+    }
+
+    #[cfg(not(feature = "hosted"))]
+    #[test]
+    fn racing_last_release_and_mapping_drain_never_strands_the_subscriber() {
+        use std::{sync::Barrier, thread};
+        let gate = Arc::new(Gate::<false>::default());
+        let start = Barrier::new(2);
+        let finish = Barrier::new(2);
+        let retry = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..2048 {
+                    let a = gate.try_read().unwrap();
+                    start.wait();
+                    drop(a);
+                    finish.wait();
+                    retry.wait();
+                }
+            });
+            for _ in 0..2048 {
+                let (_owner, signal) = waiter();
+                start.wait();
+                let wait = gate.drain();
+                let _subscriptions = wait.subscribe(&signal);
+                let ready = wait.ready();
+                let b = gate.try_read().unwrap();
+                drop(b);
+                finish.wait();
+                assert!(ready || signal.ready());
+                assert!(wait.ready());
+                assert!(gate.try_write().is_some());
+                retry.wait();
+            }
+        });
+    }
+
+    #[cfg(not(feature = "hosted"))]
+    #[test]
+    fn admission_cannot_wrap_a_read_count_into_writer_or_idle() {
+        let gate = Gate::<false>::default();
+        for state in [WRITER - 3, WRITER - 2, WRITER] {
+            gate.scopes.store(state, Relaxed);
+            assert!(gate.try_read().is_none());
+            assert!(gate.try_write().is_none());
+            assert_eq!(gate.scopes.load(Relaxed), state);
+        }
+    }
+
+    #[test]
     fn promotion_never_releases_the_current_read_or_waits_for_another() {
         let gate = Gate::<false>::default();
         let first = gate.try_read().unwrap();
@@ -388,21 +563,19 @@ mod tests {
 
     #[cfg(not(feature = "hosted"))]
     #[test]
-    fn owned_mapping_read_shares_admission_and_releases_before_handoff() {
-        let gate = Arc::new(Gate::<false>::default());
-        let weak = Arc::downgrade(&gate);
+    fn installer_excludes_writers_and_upgrades_only_after_the_last_peer() {
+        let gate = Gate::<false>::default();
         let writer = gate.try_write().unwrap();
-        assert!(gate.try_read_owned().is_none());
+        assert!(gate.try_read().is_none());
         drop(writer);
-        let resident = gate.try_read_owned().unwrap();
+        let installer = gate.try_read().unwrap();
         let peer = gate.try_read().unwrap();
-        assert!(resident.try_exclusive(|| unreachable!()).is_none());
+        assert!(installer.try_exclusive(|| unreachable!()).is_none());
         drop(peer);
         assert!(gate.try_write().is_none());
-        drop(gate);
-        assert_eq!(resident.try_exclusive(|| 7), Some(7));
-        drop(resident);
-        assert!(weak.upgrade().is_none());
+        assert_eq!(installer.try_exclusive(|| 7), Some(7));
+        drop(installer);
+        assert!(gate.try_write().is_some());
     }
 
     use super::*;

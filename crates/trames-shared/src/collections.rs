@@ -30,3 +30,6 @@ pub type PageQueue<T> = alloc::collections::VecDeque<T>;
 mod page_queue;
 #[cfg(not(feature = "hosted"))]
 pub use page_queue::PageQueue;
+
+mod page_slots;
+pub use page_slots::PageSlots;

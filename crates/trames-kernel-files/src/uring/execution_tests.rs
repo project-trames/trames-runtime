@@ -309,3 +309,49 @@ fn wait_deadline_switches_once_and_respects_timeout_completions_and_signals() {
     );
     assert_eq!(wait.poll(1, 2, u32::MAX, 21, true), Decision::Ready(Ok(())));
 }
+
+#[test]
+fn exiting_issuer_cannot_rearm_or_lose_an_already_completed_shot() {
+    for (outcome, expected) in [
+        (None, -125),
+        (Some(Err(Errno(11))), -125),
+        (Some(Err(Errno(5))), -5),
+        (Some(Ok((8, true))), 8),
+    ] {
+        let mut ring = Ring::default();
+        let clock = Time(Cell::new(1));
+        let mut req = job(6, 1);
+        req.sqe.0[24] = 1; // multishot poll
+        ring.driver().insert(req);
+        let mut pass = Pass::new(&ring.queue, 5, 1);
+        let Step::Issue(r) = ring.next(&mut pass, &clock) else {
+            panic!()
+        };
+        let mut retired = Vec::new();
+        for (owner, task) in [(5, 2), (4, 1)] {
+            assert_eq!(ring.driver().cancel_task(owner, task, &mut retired), 0);
+            assert!(!ring.running[&1].exiting);
+        }
+        for _ in 0..2 {
+            assert_eq!(ring.driver().cancel_task(5, 1, &mut retired), 0);
+            assert!(ring.queue.overflow.is_empty());
+        }
+        let (posted, old) = ring.driver().resume(
+            &mut pass,
+            (Layout::new(2, 4).unwrap(), &Empty),
+            &clock,
+            r,
+            outcome,
+            0,
+        );
+        assert!(posted && old.is_some());
+        assert!(ring.running.is_empty() && ring.pending.is_empty());
+        assert_eq!(ring.queue.overflow, [(1, expected, 0)]);
+        // The same submitter identity may be reused after retirement.
+        ring.driver().insert(job(22, 2));
+        let Step::Issue(next) = ring.next(&mut pass, &clock) else {
+            panic!()
+        };
+        assert!(!ring.running[&next.sequence].exiting);
+    }
+}

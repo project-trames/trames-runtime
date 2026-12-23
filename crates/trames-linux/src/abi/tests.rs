@@ -1201,3 +1201,33 @@ fn amd64_alarm_routes_scalar_arguments_without_changing_raw_identity() {
     );
     assert_eq!(accepted.number, 37);
 }
+
+#[test]
+fn wire_status_converts_only_successful_status_flags_and_preserves_the_entry() {
+    let flags = 0x4000 | 0x20000 | 0x800;
+    let native = 0x10000 | 0x8000 | 0x800;
+    for command in [3, 4] {
+        let raw = entry(72, [7, (1 << 32) | command, flags, 0, 0, 0]);
+        let before = raw.args;
+        assert_eq!(
+            X86_64Abi::wire_status(raw, |args| {
+                assert_eq!(args[1], command);
+                assert_eq!(args[2], if command == 4 { native } else { flags });
+                Some(Ok(if command == 3 { native } else { 0 }))
+            }),
+            Some(Ok(if command == 3 { flags } else { 0 }))
+        );
+        assert_eq!(raw.args, before);
+        assert_eq!(
+            X86_64Abi::wire_status(raw, |_| Some(Err(Errno(9)))),
+            Some(Err(Errno(9)))
+        );
+        assert_eq!(X86_64Abi::wire_status(raw, |_| None), None);
+    }
+    for (nr, cmd) in [(72, 1), (72, 2), (72, 5), (3, 4)] {
+        assert_eq!(
+            X86_64Abi::wire_status(entry(nr, [0, cmd, 0, 0, 0, 0]), |_| unreachable!()),
+            None
+        );
+    }
+}

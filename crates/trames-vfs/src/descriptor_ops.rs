@@ -260,7 +260,7 @@ impl Vfs {
             return socket.readable_bytes().map_err(|e| Errno(e.0));
         }
         if let Some(end) = &open.pipe {
-            return Ok(Some(end.data.lock().unwrap().available()));
+            return Ok(Some(end.data.lock().available()));
         }
         Ok(match &open.anonymous {
             Some(events::Anonymous::Inotify(i)) => Some(i.queue.available()),
@@ -351,12 +351,10 @@ impl Vfs {
             return socket.poll(events).unwrap_or(8);
         }
         if let Some(end) = &o.pipe {
-            return end.data.lock().unwrap().poll(
-                end.read,
-                end.write,
-                end.initial_write_epoch,
-                events,
-            );
+            return end
+                .data
+                .lock()
+                .poll(end.read, end.write, end.initial_write_epoch, events);
         }
         events & (poll_mask::READ_NORMAL | poll_mask::WRITE_NORMAL)
     }

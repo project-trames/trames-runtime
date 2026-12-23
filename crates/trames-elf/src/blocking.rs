@@ -102,17 +102,23 @@ pub fn load_inputs<'a, A: GuestAbi>(
     va_limit: u64,
     map_count: trames_memory::MapCount,
 ) -> Result<LoadedElfFor<A>, ElfError> {
-    let mut load =
-        ImageLoader::<A>::from_inputs(bytes, memory_limit, main_file, interpreter, va_limit)?
-            .with_map_count(map_count);
-    wait_for(|| match load.run()? {
-        Some(loaded) => Ok(loaded),
-        None => Err(load
-            .wait()
-            .expect("retained ELF mapping wait")
-            .fault(0)
-            .into()),
-    })
+    ImageLoader::<A>::from_inputs(bytes, memory_limit, main_file, interpreter, va_limit)?
+        .with_map_count(map_count)
+        .load_blocking()
+}
+
+impl<A: GuestAbi> ImageLoader<'_, A> {
+    /// Initial launch only. A scheduled exec resumes through run instead.
+    pub fn load_blocking(mut self) -> Result<LoadedElfFor<A>, ElfError> {
+        wait_for(|| match self.run()? {
+            Some(loaded) => Ok(loaded),
+            None => Err(self
+                .wait()
+                .expect("retained ELF mapping wait")
+                .fault(0)
+                .into()),
+        })
+    }
 }
 
 /// Blocking adapter only for initial launch. Worker exec retains its page wait.

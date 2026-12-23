@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Supervisor-only per-CPU staging windows. No user or driver mapping is
-//! exposed to the other endpoint. Completion interrupts can be coalesced.
+//! Per-CPU windows are synchronous. Dedicated coherent buffers use
+//! independently retained whole RAM pages until the driver's last release.
 use super::{time, trames_guest_cpu, word, CPUS, DIRECT, LOW};
 use alloc::{sync::Arc, vec::Vec};
 use trames_shared::{display_wire as wire, Published};
@@ -8,9 +8,23 @@ use trames_vulkan::transport::{Channel, Connector, Packet, HEADER, VERSION};
 
 static DEVICE: Published<Arc<Connector>> = Published::new();
 static RING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static RING_DRAINING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CONSUMER: wire::WakeConsumer = wire::WakeConsumer::new();
 
+use core::alloc::Layout;
+use core::sync::atomic::{AtomicU64, Ordering};
+use trames_memory::SharedMapping;
+use trames_shared::{collections::CatalogMap, state::Catalog};
+
+struct Pages(usize, Layout);
+impl Drop for Pages {
+    fn drop(&mut self) {
+        // SAFETY: last mapping, CPU and device references have all retired.
+        unsafe { alloc::alloc::dealloc(self.0 as *mut u8, self.1) }
+    }
+}
 struct Board {
+    next: AtomicU64,
+    retained: Catalog<CatalogMap<u64, SharedMapping>>,
     start: usize,
     stride: usize,
 }
@@ -21,7 +35,7 @@ impl Board {
         }
         let offset = (ptr as u64).checked_sub(DIRECT)?;
         let floor = word(5);
-        let limit = word(2);
+        let limit = super::arena::growth::granted() as u64;
         if offset < floor || offset.checked_add(len as u64).is_none_or(|end| end > limit) {
             return None;
         }
@@ -29,8 +43,36 @@ impl Board {
     }
 }
 impl Channel for Board {
+    fn offer(&self, len: usize) -> Option<(u64, u64, SharedMapping)> {
+        if len == 0 || !len.is_multiple_of(4096) || len > self.capacity() {
+            return None;
+        }
+        let layout = Layout::from_size_align(len, 4096).ok()?;
+        // SAFETY: only initialized pages are offered. A scattered virtual
+        // allocation cannot be pinned as a contiguous monitor interval.
+        let base = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        if base.is_null() {
+            return None;
+        }
+        let owner = Pages(base as usize, layout);
+        let offset = Self::dma_offset(base, len)?;
+        let token = self
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok()?;
+        // SAFETY: stable page-aligned storage with independent device and
+        // mm references. A release message removes only the device reference.
+        let memory = unsafe { SharedMapping::from_allocation(base, len, owner) };
+        self.retained.edit(|all| {
+            all.insert(token, memory.clone());
+        });
+        Some((token, offset, memory))
+    }
+    fn retire(&self, token: u64) {
+        drop(self.retained.edit(|all| all.remove(&token)));
+    }
     fn capacity(&self) -> usize {
-        word(2) as usize
+        super::arena::growth::granted()
     }
     fn exchange(&self, p: &mut Packet, input: &[u8]) -> Result<Vec<u8>, i32> {
         let header = (self.start + self.stride * trames_guest_cpu()) as *mut Packet;
@@ -76,7 +118,9 @@ impl Channel for Board {
     }
 }
 fn deliver_wake_item(device: &Connector, item: wire::WakeItem) {
-    if item.flags & wire::WAKE_FLAG_DONE != 0 {
+    if item.flags == wire::WAKE_FLAG_RETIRE_RAM {
+        device.retire_ram(item.token);
+    } else if item.flags & wire::WAKE_FLAG_DONE != 0 {
         let _ = device
             .events()
             .complete(item.token, item.value, item.clean_device);
@@ -107,30 +151,20 @@ pub(super) fn interrupt() {
         if ring_addr != 0 {
             // SAFETY: attach validated the exclusive 2-page WakeRing after gpu_windows.
             let ring = unsafe { &*(ring_addr as *const wire::WakeRing) };
-            let mut batch = [wire::WakeItem::default(); 16];
-            loop {
-                while RING_DRAINING.swap(true, Ordering::Acquire) {
-                    core::hint::spin_loop();
-                }
-                let (n, more) = ring.drain_batch(&mut batch);
-                RING_DRAINING.store(false, Ordering::Release);
-                for &item in &batch[..n] {
+            CONSUMER.service(ring, |items, spill| {
+                for &item in items {
                     deliver_wake_item(device, item);
                 }
-                match more {
-                    None => break,
-                    Some(false) => continue,
-                    Some(true) => {
-                        if let Ok((_, raw)) = device.display(wire::OVERFLOW, 0, &mut [0; 16], &[]) {
-                            for chunk in raw.chunks_exact(wire::WAKE_RECORD_BYTES) {
-                                if let Some(item) = wire::WakeItem::from_le_bytes(chunk) {
-                                    deliver_wake_item(device, item);
-                                }
+                if spill {
+                    if let Ok((_, raw)) = device.display(wire::OVERFLOW, 0, &mut [0; 16], &[]) {
+                        for chunk in raw.chunks_exact(wire::WAKE_RECORD_BYTES) {
+                            if let Some(item) = wire::WakeItem::from_le_bytes(chunk) {
+                                deliver_wake_item(device, item);
                             }
                         }
                     }
                 }
-            }
+            });
         }
         let offset = word(37).max(word(39));
         if offset != 0 {
@@ -210,6 +244,8 @@ pub(super) fn attach() -> Option<Arc<Connector>> {
     }
     let connector = Arc::new(Connector::new(
         Arc::new(Board {
+            next: AtomicU64::new(1),
+            retained: Catalog::new(Default::default()),
             start: (DIRECT + start) as usize,
             stride: stride as usize,
         }),

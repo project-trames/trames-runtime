@@ -713,7 +713,7 @@ fn mapped_file_layout_keeps_the_original_call_through_driver_replacement_and_fd_
         let replacement = replace.then(|| layouts.bind_reader(replacement_signal.clone()));
         drop(first);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let request = if let Some(replacement) = &replacement {
             assert!(replacement_signal.ready());
             assert!(
@@ -970,45 +970,276 @@ fn copy_range_publishes_both_offsets_after_data_even_on_readonly_fault() {
 }
 
 #[test]
-fn source_file_copy_preserves_explicit_offsets_and_implicit_cursors() {
+fn range_import_wait_keeps_both_files_and_does_not_recopy_prefixes() {
+    use crate::direct::test_memory::{page_block, Gate};
+    for owned in [false, true] {
+        let mut v = trames_vfs::Vfs::default();
+        let src = v.memfd_create(b"source", 0).unwrap();
+        let dst = v.memfd_create(b"dest", 0).unwrap();
+        let saved = v.dup(dst, 0, false).unwrap();
+        v.write(src, b"abc").unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let d = DirectSyscalls::new(v.direct_descriptors())
+            .with_paths(v.path_queries())
+            .with_resources(v.descriptor_factory())
+            .with_file_executor(Arc::new(Queue(send)));
+        let target = t();
+        let mut m = Gate::new(true, true);
+        m.memory.write_array(0x1000, 1u64.to_le_bytes()).unwrap();
+        let args = [src as u64, 0x1000, dst as u64, 0x2ffc, 2, 0];
+        let first = if owned {
+            d.start_owned_file(&mut v, 285, args, &mut m, 1, &Arc::downgrade(&target))
+        } else {
+            d.start_file_call(285, args, &mut m, 1, &Arc::downgrade(&target))
+        };
+        let pending = page_block(first.unwrap());
+        assert!(receive.try_recv().is_err());
+        v.close(src).unwrap();
+        v.close(dst).unwrap();
+        assert_eq!(v.memfd_create(b"replacement", 0), Ok(src));
+        assert_eq!(v.memfd_create(b"other", 0), Ok(dst));
+        m.memory.write_array(0x1000, 2u64.to_le_bytes()).unwrap();
+        m.memory.write_array(0x2ffc, 8u32.to_le_bytes()).unwrap();
+        m.read_wait.finish();
+        let mut next = d.resume(pending, &mut m);
+        if let Ok((work, reply)) = receive.try_recv() {
+            reply.complete(work.run());
+            next = d.resume(page_block(next), &mut m);
+        }
+        let writing = page_block(next);
+        assert_eq!(v.pread(saved, 16, 0).unwrap(), b"bc");
+        assert_eq!(v.pread(dst, 16, 0).unwrap(), b"");
+        assert_eq!(m.memory.read_u64(0x1000), Ok(3));
+        assert_eq!(m.memory.read_u64(0x2ffc), Ok(2));
+        m.memory.write_array(0x1000, 6u64.to_le_bytes()).unwrap();
+        m.memory.write_array(0x2ffc, 9u32.to_le_bytes()).unwrap();
+        m.write_wait.finish();
+        assert!(matches!(
+            d.resume(writing, &mut m),
+            IoAttempt::Complete(Ok(2))
+        ));
+        assert_eq!(m.memory.read_u64(0x1000), Ok(6));
+        assert_eq!(m.memory.read_u64(0x2ffc), Ok(9));
+        assert!(receive.try_recv().is_err());
+    }
+}
+
+#[test]
+fn sendfile_and_splice_order_offset_import_fdget_and_committed_writeback() {
+    use crate::direct::test_memory::{page_block, Gate};
+    for number in [71, 76] {
+        for cancel in [false, true] {
+            let mut v = trames_vfs::Vfs::default();
+            let src = v.memfd_create(b"source", 0).unwrap();
+            v.write(src, b"old").unwrap();
+            let [r, w] = v.pipe(0x800).unwrap();
+            let d = DirectSyscalls::new(v.direct_descriptors())
+                .with_paths(v.path_queries())
+                .with_resources(v.descriptor_factory());
+            let target = t();
+            let mut m = Gate::new(true, true);
+            let args = if number == 71 {
+                [w as u64, src as u64, 0x3000, 3, 0, 0]
+            } else {
+                [src as u64, 0x3000, w as u64, 0, 3, 0]
+            };
+            let pending = page_block(
+                d.start_file_call(number, args, &mut m, 1, &Arc::downgrade(&target))
+                    .unwrap(),
+            );
+            v.close(src).unwrap();
+            assert_eq!(v.memfd_create(b"other", 0), Ok(src));
+            v.write(src, b"new").unwrap();
+            if cancel {
+                let registration = Arc::downgrade(&pending.signal);
+                pending.cancel_copies();
+                m.read_wait.finish();
+                assert!(registration.upgrade().is_none());
+                assert_eq!(v.read(r, 8), Err(Errno(11)));
+                continue;
+            }
+            m.read_wait.finish();
+            let next = d.resume(pending, &mut m);
+            let writing = page_block(next);
+            assert_eq!(
+                v.read(r, 8).unwrap(),
+                if number == 71 { b"new" } else { b"old" }
+            );
+            m.write_wait.finish();
+            assert!(matches!(
+                d.resume(writing, &mut m),
+                IoAttempt::Complete(Ok(3))
+            ));
+            assert_eq!(v.read(r, 8), Err(Errno(11)));
+            assert_eq!(m.memory.read_u64(0x3000), Ok(3));
+        }
+    }
+}
+
+#[test]
+fn sendfile_device_fallback_keeps_both_endpoints_through_writeback() {
+    use crate::direct::test_memory::{page_block, Gate};
+    for (path, expected) in [(b"/dev/null", Ok(3)), (b"/dev/full", Err(Errno(28)))] {
+        let mut v = trames_vfs::Vfs::default();
+        v.set_runtime_info(1, trames_vfs::RuntimeInfo::default());
+        let src = v.memfd_create(b"src", 0).unwrap();
+        v.write(src, b"old").unwrap();
+        let dst = v.open_at(-100, path, 1, 0).unwrap();
+        let d = DirectSyscalls::new(v.direct_descriptors())
+            .with_paths(v.path_queries())
+            .with_resources(v.descriptor_factory());
+        let target = t();
+        let args = [dst as u64, src as u64, 0x3000, 3, 0, 0];
+        let mut m = Gate::new(false, true);
+        let Some(IoAttempt::FileCheckpoint(file)) =
+            d.start_file_call(71, args, &mut m, 1, &Arc::downgrade(&target))
+        else {
+            panic!("original device adapter")
+        };
+        let FileBoundary::Transfer(call) = file.take() else {
+            panic!("transfer")
+        };
+        v.close(src).unwrap();
+        v.close(dst).unwrap();
+        assert_eq!(v.memfd_create(b"new source", 0).unwrap(), src);
+        assert_eq!(v.memfd_create(b"new sink", 0).unwrap(), dst);
+        let pending = call.finish(&mut v, 71);
+        let wait = page_block(d.start_retained_file(
+            pending,
+            71,
+            args,
+            &mut m,
+            1,
+            &Arc::downgrade(&target),
+        ));
+        m.write_wait.finish();
+        assert!(matches!(d.resume(wait, &mut m), IoAttempt::Complete(value) if value == expected));
+        assert_eq!(m.memory.read_u64(0x3000), Ok(expected.unwrap_or(0)));
+        assert!(v.pread(dst, 4, 0).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn interrupted_sendfile_finishes_only_the_pending_offset_store() {
+    use crate::direct::test_memory::Gate;
     let mut v = trames_vfs::Vfs::default();
-    v.import_file(b"/source", b"abcdef".to_vec()).unwrap();
-    v.import_file(b"/target", Vec::new()).unwrap();
-    let a = v.open_at(-100, b"/source", 2, 0).unwrap();
-    let b = v.open_at(-100, b"/target", 2, 0).unwrap();
-    let mut epoch = trames_vfs::FileEpoch::default();
-    let caps = epoch.capture(&v, true);
-    let (send, receive) = std::sync::mpsc::channel();
+    v.import_file(b"/input", b"payload".to_vec()).unwrap();
+    let source = v.open_at(-100, b"/input", 0, 0).unwrap();
+    let [read, write] = v.pipe(0).unwrap();
+    v.write(write, &vec![1; 65536]).unwrap();
+    let mut m = Gate::new(false, true);
     let direct = DirectSyscalls::default()
-        .with_files(caps)
         .with_membership(v.shared_files())
-        .with_paths(v.path_queries())
-        .with_file_executor(Arc::new(Queue(send)));
-    let mut memory = Memory::default();
-    memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
-    memory.write_array(0x10000, 1u64.to_le_bytes()).unwrap();
-    memory.write_array(0x10008, 2u64.to_le_bytes()).unwrap();
-    let args = [a as u64, 0x10000, b as u64, 0x10008, 3, 0];
+        .with_paths(v.path_queries());
     let target = t();
+    let args = [write as u64, source as u64, 0x3000, 3, 0, 0];
     let Some(IoAttempt::Blocked(wait)) =
-        direct.start_file_call(285, args, &mut memory, 1, &Arc::downgrade(&target))
+        direct.start_file_call(71, args, &mut m, 1, &Arc::downgrade(&target))
     else {
-        panic!("accepted file copy");
+        panic!("full destination")
     };
-    let (work, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
-    result.complete(work.run());
-    let pending = wait.file_pending().unwrap();
-    drop(wait);
+    assert!(wait.held.file().unwrap().interruptible());
+    let mut pending = IoCall::from(wait).held;
+    assert!(matches!(pending.interrupt_file(&mut m), Some(Err(_))));
+    assert!(pending.file().is_none() && pending.task_operand());
+    v.read(read, 65536).unwrap();
+    m.memory.write_array(0x3000, 9u64.to_le_bytes()).unwrap();
+    m.write_wait.finish();
     assert!(matches!(
-        direct.start_retained_file(pending, 285, args, &mut memory, 1, &Arc::downgrade(&target)),
-        IoAttempt::Complete(Ok(3))
+        pending.interrupt_file(&mut m),
+        Some(Ok(Err(Errno(4))))
     ));
-    assert_eq!(memory.read_u64(0x10000).unwrap(), 4);
-    assert_eq!(memory.read_u64(0x10008).unwrap(), 5);
-    assert_eq!(v.pread(b, 32, 0).unwrap(), b"\0\0bcd");
-    assert_eq!(v.seek(a, 0, 1).unwrap(), 0);
-    assert_eq!(v.seek(b, 0, 1).unwrap(), 0);
-    epoch.finish();
+    assert_eq!(m.memory.read_u64(0x3000), Ok(0));
+    assert!(pending.interrupt_file(&mut m).is_none());
+    v.close(write).unwrap();
+    assert!(v.read(read, 3).unwrap().is_empty());
+}
+
+#[test]
+fn sendfile_error_still_waits_for_position_store() {
+    use crate::direct::test_memory::{page_block, Gate};
+    let v = trames_vfs::Vfs::default();
+    let d = DirectSyscalls::new(v.direct_descriptors())
+        .with_paths(v.path_queries())
+        .with_resources(v.descriptor_factory());
+    let target = t();
+    let args = [u64::MAX, u64::MAX, 0x3000, 1, 0, 0];
+    let mut m = Gate::new(false, true);
+    let wait = page_block(
+        d.start_file_call(71, args, &mut m, 1, &Arc::downgrade(&target))
+            .unwrap(),
+    );
+    m.memory.write_array(0x3000, 9u64.to_le_bytes()).unwrap();
+    m.write_wait.finish();
+    assert!(matches!(
+        d.resume(wait, &mut m),
+        IoAttempt::Complete(Err(Errno(9)))
+    ));
+    assert_eq!(m.memory.read_u64(0x3000), Ok(0));
+}
+
+#[test]
+fn source_file_copy_preserves_explicit_offsets_and_implicit_cursors() {
+    for persistent in [false, true] {
+        let (store, mut v) = if persistent {
+            let (path, v) = disk();
+            (Some(path), v)
+        } else {
+            (None, trames_vfs::Vfs::default())
+        };
+        v.import_file(b"/source", b"abcdef".to_vec()).unwrap();
+        v.import_file(b"/target", Vec::new()).unwrap();
+        let a = v.open_at(-100, b"/source", 2, 0).unwrap();
+        let b = v.open_at(-100, b"/target", 2, 0).unwrap();
+        let mut epoch = trames_vfs::FileEpoch::default();
+        let caps = epoch.capture(&v, true);
+        let (send, receive) = std::sync::mpsc::channel();
+        let direct = DirectSyscalls::default()
+            .with_files(caps)
+            .with_membership(v.shared_files())
+            .with_paths(v.path_queries())
+            .with_file_executor(Arc::new(Queue(send)));
+        let mut memory = Memory::default();
+        memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write_array(0x10000, 1u64.to_le_bytes()).unwrap();
+        memory.write_array(0x10008, 2u64.to_le_bytes()).unwrap();
+        let args = [a as u64, 0x10000, b as u64, 0x10008, 3, 0];
+        let target = t();
+        let started = direct.start_file_call(285, args, &mut memory, 1, &Arc::downgrade(&target));
+        if persistent {
+            let Some(IoAttempt::Blocked(wait)) = started else {
+                panic!("persistent copy must leave the execution slot");
+            };
+            let (work, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+            result.complete(work.run());
+            let pending = wait.file_pending().unwrap();
+            drop(wait);
+            assert!(matches!(
+                direct.start_retained_file(
+                    pending,
+                    285,
+                    args,
+                    &mut memory,
+                    1,
+                    &Arc::downgrade(&target)
+                ),
+                IoAttempt::Complete(Ok(3))
+            ));
+        } else {
+            assert!(matches!(started, Some(IoAttempt::Complete(Ok(3)))));
+        }
+        assert!(receive.try_recv().is_err());
+        assert_eq!(memory.read_u64(0x10000).unwrap(), 4);
+        assert_eq!(memory.read_u64(0x10008).unwrap(), 5);
+        assert_eq!(v.pread(b, 32, 0).unwrap(), b"\0\0bcd");
+        assert_eq!(v.seek(a, 0, 1).unwrap(), 0);
+        assert_eq!(v.seek(b, 0, 1).unwrap(), 0);
+        epoch.finish();
+        drop((direct, v));
+        if let Some(path) = store {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
 }
 
 #[test]

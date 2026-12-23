@@ -129,6 +129,14 @@ impl Request {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnonymousEdit {
+    /// Private anonymous mmap, after address selection and NOREPLACE checks.
+    Map {
+        permissions: Permissions,
+        replace: bool,
+    },
+    Reserve {
+        replace: bool,
+    },
     Unmap,
     Protect(Permissions),
     Discard,

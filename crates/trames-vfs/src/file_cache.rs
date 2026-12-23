@@ -85,29 +85,54 @@ pub(super) struct Contents {
     pub bytes: Arc<SharedPage>,
     pub valid: usize,
 }
+// The original cache page is the unit of retention. A mapping keeps that
+// page alive, including both its physical account and its dirty bit.
+#[derive(Default)]
+pub(super) struct PageState {
+    pub owners: MappedResidents,
+    pub dirty: AtomicBool,
+}
+impl PageState {
+    pub fn new(kind: CgroupMemoryKind) -> Self {
+        Self {
+            owners: MappedResidents::with_kind(kind),
+            dirty: AtomicBool::new(false),
+        }
+    }
+}
 pub(super) struct Page {
-    pub owners: Arc<MappedResidents>,
-    pub dirty: Arc<AtomicBool>,
+    state: PageState,
     contents: Slot<Option<Contents>>,
+    #[cfg(any(target_os = "none", test))]
+    reading: Slot<Option<Arc<crate::disk_provider::device::Submission>>>,
     fill: Exclusive,
+}
+impl core::ops::Deref for Page {
+    type Target = PageState;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
 }
 impl Page {
     fn recycled(mut page: Arc<Self>) -> Option<Arc<Self>> {
-        let state = Arc::get_mut(&mut page)?;
-        if !Arc::get_mut(&mut state.owners)?.reset_cache() {
+        let original = Arc::get_mut(&mut page)?;
+        if !original.state.owners.reset_cache() {
             return None;
         }
         // These bytes retire, rather than become a new allocation's identity.
         // A weak byte observer must see them die even when metadata is reused.
-        drop(state.contents.replace(None));
-        state.dirty.store(false, Relaxed);
+        #[cfg(any(target_os = "none", test))]
+        drop(original.reading.replace(None));
+        drop(original.contents.replace(None));
+        original.dirty.store(false, Relaxed);
         Some(page)
     }
     pub fn new(kind: CgroupMemoryKind) -> Arc<Self> {
         Arc::new(Self {
-            owners: Arc::new(MappedResidents::with_kind(kind)),
-            dirty: Arc::default(),
+            state: PageState::new(kind),
             contents: Slot::default(),
+            #[cfg(any(target_os = "none", test))]
+            reading: Slot::default(),
             fill: Exclusive::default(),
         })
     }
@@ -165,12 +190,16 @@ impl Page {
         self.owners
             .publish_cache(&loaded.bytes)
             .map_err(crate::resource_io::memory_error)?;
+        #[cfg(any(target_os = "none", test))]
+        drop(self.reading.replace(None));
         drop(self.contents.replace(Some(loaded.clone())));
         Ok(loaded)
     }
     /// Only the enclosing inode byte writer changes valid lengths. Pin
     /// bytes across the copy, without holding the publication slot during IO.
     fn update(&self, write: impl FnOnce(&SharedPage, usize) -> usize) {
+        #[cfg(any(target_os = "none", test))]
+        drop(self.reading.replace(None));
         let Some(snapshot) = self.contents() else {
             return;
         };
@@ -191,13 +220,12 @@ impl Page {
         });
     }
     pub fn invalidate(&self) {
+        #[cfg(any(target_os = "none", test))]
+        drop(self.reading.replace(None));
         let retired = self.contents.replace(None);
         self.owners.invalidate_cache();
         self.dirty.store(false, Relaxed);
         drop(retired);
-    }
-    pub fn retained(&self) -> bool {
-        Arc::strong_count(&self.owners) != 1
     }
 }
 // Persistent directory snapshots can still name an evicted entry. Serialize
@@ -209,7 +237,12 @@ impl Entry {
         self.0.load()
     }
     fn detachable(page: &Page, clean_only: bool) -> bool {
-        if page.retained() {
+        #[cfg(any(target_os = "none", test))]
+        if clean_only
+            && page
+                .reading
+                .with(|r| r.as_ref().is_some_and(|io| Arc::strong_count(io) > 1))
+        {
             return false;
         }
         !clean_only
@@ -233,8 +266,7 @@ impl Entry {
         // A truncate and subsequent refill can keep the entry while
         // transferring ownership of its new physical page to another group.
         self.detach_if(|page| {
-            !page.retained()
-                && !page.dirty.load(Relaxed)
+            !page.dirty.load(Relaxed)
                 && page.contents.with(|current| {
                     current.as_ref().is_some_and(|data| {
                         physical.as_ptr() == Arc::as_ptr(&data.bytes)
@@ -267,14 +299,14 @@ impl Cache {
     pub fn discard_mapped(
         &self,
         offset: u64,
-        owners: &Arc<MappedResidents>,
+        owners: &MappedResidents,
         bytes: &Arc<SharedPage>,
         publish_owner: impl FnOnce(),
     ) -> bool {
         let Some(page) = self.lookup(offset) else {
             return false;
         };
-        if !Arc::ptr_eq(&page.owners, owners) || page.dirty.load(Relaxed) {
+        if !core::ptr::eq(&page.owners, owners) || page.dirty.load(Relaxed) {
             return false;
         }
         let Some(_fill) = page.fill.try_enter() else {
@@ -403,18 +435,52 @@ impl Cache {
         let resource: Arc<dyn CgroupReclaim> = self.clone();
         page.load(Some(resource), read)
     }
+    // Restartable reads and page faults share a fill. The inode read guard
+    // and the page fill claim both end before the scheduler sees a wait.
+    // A byte writer detaches the original request before changing the page.
+    #[cfg(any(target_os = "none", test))]
+    pub(super) fn fault(
+        self: &Arc<Self>,
+        offset: u64,
+        read: impl FnOnce() -> Result<Arc<crate::disk_provider::device::Submission>>,
+    ) -> Result<Contents> {
+        let page = self.page(offset);
+        page.load(Some(self.clone()), || {
+            let request = match page.reading.with(|r| r.clone()) {
+                Some(r) => r,
+                None => {
+                    let request = read()?;
+                    drop(page.reading.replace(Some(request.clone())));
+                    request
+                }
+            };
+            let Some(result) = request.take() else {
+                return Err(request.pending());
+            };
+            drop(page.reading.replace(None));
+            result
+        })
+    }
     /// Called under the original PlainFile byte-write transaction. IO is
     /// write-through, so all retained cache pages remain reconstructible.
+    #[cfg(test)]
     pub fn written(&self, offset: u64, input: &[u8]) {
+        self.written_from(offset, input, None)
+    }
+    pub fn written_from(&self, offset: u64, input: &[u8], source: Option<&SharedPage>) {
         let end = offset + input.len() as u64;
         self.visit(offset & !(PAGE_SIZE - 1), end, |base, page| {
             page.update(|bytes, valid| {
                 let from = offset.max(base);
                 let to = end.min(base + PAGE_SIZE);
-                bytes.copy_write(
-                    (from - base) as usize,
-                    &input[(from - offset) as usize..(to - offset) as usize],
-                );
+                // MAP_SHARED stores can race this older device snapshot.
+                // It must never be copied back over its own live source.
+                if !source.is_some_and(|page| core::ptr::eq(page, bytes)) {
+                    bytes.copy_write(
+                        (from - base) as usize,
+                        &input[(from - offset) as usize..(to - offset) as usize],
+                    );
+                }
                 valid.max((to - base) as usize)
             });
         });
@@ -461,6 +527,8 @@ impl Cache {
     }
     pub fn extended(&self, before: u64, length: u64) {
         self.visit(before & !(PAGE_SIZE - 1), length, |base, page| {
+            #[cfg(any(target_os = "none", test))]
+            drop(page.reading.replace(None));
             page.contents.with(|contents| {
                 if let Some(contents) = contents {
                     contents.valid = length.saturating_sub(base).min(PAGE_SIZE) as usize;
@@ -487,8 +555,7 @@ impl CgroupReclaim for Cache {
             let candidate = self.pages.inspect(|pages| {
                 pages.range(start..).find_map(|(&base, entry)| {
                     let page = entry.pin()?;
-                    if Arc::strong_count(&page) != 2 || page.retained() || page.dirty.load(Relaxed)
-                    {
+                    if Arc::strong_count(&page) != 2 || page.dirty.load(Relaxed) {
                         return None;
                     }
                     let physical = page.contents.with(|data| {
@@ -631,7 +698,7 @@ mod tests {
         let original = Arc::as_ptr(&first);
         let retired = cache.pages.inspect(|pages| pages.get(&0).unwrap().clone());
         assert!(retired.detach(true).is_none());
-        let owner = first.owners.clone();
+        let owner = first.clone();
         drop(first);
         assert!(retired.detach(true).is_none());
         drop(owner);
@@ -879,7 +946,7 @@ mod tests {
         let (_, _scope) = enter(&group);
         let cache = Arc::new(Cache::default());
         let mut pins: Vec<_> = (0..MAPPED)
-            .map(|i| Some(cache.page(i as u64 * PAGE_SIZE).owners.clone()))
+            .map(|i| Some(cache.page(i as u64 * PAGE_SIZE)))
             .collect();
         assert_eq!(cache.pages.inspect(|pages| pages.len()), MAPPED);
         assert!(cache.miss_probes.load(Relaxed) <= MAPPED * MISS_SCAN);
@@ -920,7 +987,7 @@ mod tests {
     fn miss_cursor_wraps_and_eventually_recycles_unpinned_metadata() {
         let cache = Cache::default();
         let pins: Vec<_> = (0..MAX_PAGES)
-            .map(|i| cache.page(i as u64 * PAGE_SIZE).owners.clone())
+            .map(|i| cache.page(i as u64 * PAGE_SIZE))
             .collect();
         let last = !(PAGE_SIZE - 1);
         drop(cache.page(last));

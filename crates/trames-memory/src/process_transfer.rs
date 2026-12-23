@@ -65,6 +65,9 @@ struct TargetPage {
     page: Arc<PageWait>,
 }
 impl trames_shared::ResourceWait for TargetPage {
+    fn event_only(&self) -> bool {
+        self.page.event_only()
+    }
     fn ready(&self) -> bool {
         !self.report.alive() || self.page.ready()
     }
@@ -120,7 +123,7 @@ impl Memory {
         address: u64,
         write: Option<[u8; 8]>,
     ) -> Result<[u8; 8], MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().ptrace_word(address, write);
         }
         Self::end(address, 8)?;
@@ -138,7 +141,9 @@ impl Memory {
     }
     fn forced_page(&self, address: u64, write: bool) -> Result<Translation, MemoryError> {
         Self::end(address, 1)?;
-        self.check_userfault(address, if write { Access::Write } else { Access::Read })?;
+        self.owner
+            .mm
+            .check_userfault(address, if write { Access::Write } else { Access::Read })?;
         let entry = self
             .translation(address & !(PAGE_SIZE - 1))
             .ok_or(MemoryError::Unmapped(address))?;
@@ -164,7 +169,7 @@ impl Memory {
         data: &mut [u8],
         write: bool,
     ) -> Result<usize, MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().forced_bytes(address, data, write);
         }
         let mut done = 0;
@@ -177,11 +182,11 @@ impl Memory {
                 let len = (data.len() - done).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
                 let offset = (at % PAGE_SIZE) as usize;
                 if write {
-                    self.prepare_mmu_write(at, len)?;
+                    self.prepare_kernel_write(at, len)?;
                     let entry = self
                         .translation(at & !(PAGE_SIZE - 1))
                         .expect("retained mapping");
-                    let revision = self.code_revision.wrapping_add(1);
+                    let revision = self.owner.code_revision.wrapping_add(1);
                     let page = self.translated_page_mut(entry);
                     page.write_bytes(offset, &data[done..done + len])
                         .map_err(|e| e.at_access(at))?;
@@ -189,8 +194,9 @@ impl Memory {
                     if executable {
                         page.instruction_revision = revision;
                     }
+                    #[cfg(any(feature = "software-execution", test))]
                     self.note_parallel_write(entry.frame);
-                    self.revision = self.revision.wrapping_add(1);
+                    self.owner.revision = self.owner.revision.wrapping_add(1);
                     if executable {
                         self.advance_code_revision();
                     }
@@ -775,7 +781,7 @@ mod tests {
         mm.retire_memory_report();
         assert!(done.ready());
         assert_eq!(pending.take(), Some(Err(TransferError::Retired)));
-        mm.renew_memory_report();
+        mm.renew_memory_report().unwrap();
         assert!(!old.matches(&mm.memory_report()));
         assert!(matches!(
             old.submit(0x1000, true, vec![3], signal()),

@@ -61,7 +61,7 @@ fn sample(workers: usize, exclusive: bool, kind: &str, count: usize) -> (f64, u6
         .fold(0u64, u64::wrapping_add);
     let seconds = began.elapsed().as_secs_f64();
     for source in &mut sources {
-        source.commit_parallel().unwrap();
+        source.publish_joined().unwrap();
     }
     (seconds, checksum)
 }

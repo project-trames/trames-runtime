@@ -79,7 +79,9 @@ def main():
     parser.add_argument('--threads', type=Path, help='prebuilt native thread ELF')
     parser.add_argument('--rootfs', type=Path, help='also test Alpine device reads and pipelines')
     parser.add_argument('--rights', type=Path, help='prebuilt native Unix descriptor transfer ELF')
-    parser.add_argument('--case', action='append', choices=list(CASES) + ['rights', 'entropy', 'pipeline'])
+    parser.add_argument('--locks', type=Path, help='prebuilt native record lock ELF')
+    parser.add_argument('--transfer', type=Path, help='prebuilt native file transfer ELF')
+    parser.add_argument('--case', action='append', choices=list(CASES) + ['rights', 'locks', 'transfer', 'entropy', 'pipeline'])
     args = parser.parse_args()
     if not args.native and not (args.kernel and args.monitor):
         parser.error('provide --native or both --kernel and --monitor')
@@ -90,11 +92,11 @@ def main():
         ram = temp / 'session.ram'
         failures = []
         user = None
-        for name in [*CASES, 'rights']:
+        for name in [*CASES, 'rights', 'locks', 'transfer']:
             if args.case and name not in args.case:
                 continue
-            if name == 'rights':
-                probe = args.rights or build_probes(temp, args.amd64, ('session_rights',))[0]
+            if name in ('rights', 'locks', 'transfer'):
+                probe = getattr(args, name) or build_probes(temp, args.amd64, ('session_' + name,))[0]
                 program, code = probe.read_bytes(), 0
             else:
                 if user is None:

@@ -157,6 +157,7 @@ fn shutdown_cancels_outside_the_gate_and_rejects_reentry() {
         fn drop(&mut self) {
             assert!(!crate::spin::current().disabled());
             assert!(self.0.submit(Box::new(|| panic!())).is_err());
+            assert!(self.0.dispatch(72, Box::new(|| panic!())).is_err());
             self.1.fetch_add(1, Relaxed);
         }
     }
@@ -484,4 +485,126 @@ fn outer_executor_honors_protocol_timer_edge_and_error_after_turn() {
             assert_eq!(events.sleeps.load(Relaxed), 1);
         }
     }
+}
+
+#[test]
+fn idle_signal_reuses_delivered_generations_and_isolates_late_timer_races() {
+    INDEX.with(|i| i.set(0));
+    board(Arc::new(Events::default()))
+        .boot(|| {
+            let mut slot = None;
+            let arm = |slot: &mut Option<EmbeddingWait>, at| {
+                EmbeddingWait::arm_idle(slot, at).unwrap();
+                let signal = slot.as_ref().unwrap().signal();
+                assert!(!signal.ready());
+                signal.clone()
+            };
+            let first = arm(&mut slot, None);
+            first.notify();
+            let second = arm(&mut slot, Some(Instant::now()));
+            assert!(
+                Arc::ptr_eq(&first, &second),
+                "no new allocation for completed delivery"
+            );
+            drop(first);
+            slot.as_ref().unwrap().wait().unwrap();
+            let third = arm(&mut slot, None);
+            assert!(!Arc::ptr_eq(&second, &third));
+            second.notify();
+            assert!(
+                !third.ready(),
+                "late signal completed a different idle generation"
+            );
+            let ptr = Arc::as_ptr(&third);
+            drop(third);
+            assert_eq!(
+                ptr,
+                Arc::as_ptr(&arm(&mut slot, None)),
+                "withdrawal without selection"
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn task_mutex_returns_the_lane_before_unlock_and_resumes_after_release() {
+    let (armed, sleeping) = mpsc::channel();
+    let board = board(Arc::new(Events {
+        armed: Some(armed),
+        ..Default::default()
+    }));
+    let state = Arc::new(crate::sync::Mutex::new(0usize));
+    let (park, parked) = mpsc::channel();
+    let (later, ran) = mpsc::channel();
+    let (completed, done) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            INDEX.with(|c| c.set(72));
+            board.serve().unwrap();
+        });
+        let limit = Duration::from_secs(5);
+        sleeping.recv_timeout(limit).unwrap();
+        board
+            .boot(|| {
+                let mut owner = state.lock().unwrap();
+                let sender = executors().unwrap();
+                let remote = state.clone();
+                sender
+                    .dispatch(
+                        72,
+                        Box::new(move || {
+                            let release = remote.lock_or_wait().err().unwrap();
+                            let mut waiting = EmbeddingWait::new().unwrap();
+                            waiting.retain(release.subscribe(waiting.signal()));
+                            park.send((waiting, release)).unwrap();
+                        }),
+                    )
+                    .unwrap();
+                let (waiting, release) = parked.recv_timeout(limit).unwrap();
+                sender
+                    .dispatch(
+                        72,
+                        Box::new(move || later.send(INDEX.with(Cell::get)).unwrap()),
+                    )
+                    .unwrap();
+                assert_eq!(ran.recv_timeout(limit).unwrap(), 72);
+                assert!(!release.ready() && !waiting.signal().ready());
+                *owner = 41;
+                drop(owner);
+                let remote = state.clone();
+                sender
+                    .dispatch(
+                        72,
+                        Box::new(move || {
+                            assert!(release.ready() && waiting.signal().ready());
+                            let mut value = remote.lock_or_wait().unwrap();
+                            *value += 1;
+                            completed.send(*value).unwrap();
+                        }),
+                    )
+                    .unwrap();
+                assert_eq!(done.recv_timeout(limit).unwrap(), 42);
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn shutdown_consumed_by_nested_control_wait_cannot_park_the_outer_executor() {
+    // Events::sleep rejects any attempt to sleep on CPU 0.
+    let board = board(Arc::default());
+    board
+        .enter(|driver| {
+            let owner = board.clone();
+            driver
+                .submit(Box::new(move || {
+                    let wait = EmbeddingWait::new().unwrap();
+                    owner.shutdown();
+                    executors().unwrap().wait_control(wait.signal());
+                    assert!(!owner.lanes[0].idle.has_pending());
+                }))
+                .unwrap();
+            driver.serve().unwrap();
+        })
+        .unwrap();
 }

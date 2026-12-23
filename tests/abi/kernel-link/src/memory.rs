@@ -145,7 +145,7 @@ pub fn fork() {
 }
 
 pub fn alias() {
-    use trames_memory::{parallel::Registry, CpuMemory, SharedAnonymousPages};
+    use trames_memory::{CpuMemory, SharedAnonymousPages};
     let mut mm = Memory::default();
     let a = 0x80000;
     let b = 0xa0000;
@@ -156,8 +156,7 @@ pub fn alias() {
         .unwrap();
     mm.write(a + 3, &[17]).unwrap();
     let page = pages.page(0).unwrap().shared_page().unwrap();
-    let mut registry = Registry::default();
-    let mut view = mm.parallel_view(&mut registry).unwrap();
+    let mut view = mm.task_memory().unwrap();
     assert_eq!(view.read_array::<1>(b + 3).unwrap(), [17]);
     let wait = page
         .try_with_read(3, 1, |bytes| {
@@ -174,7 +173,7 @@ pub fn alias() {
     view.write_array(b + 3, [42]).unwrap();
     assert_eq!(view.read_array::<1>(a + 3).unwrap(), [42]);
     drop(view);
-    mm.commit_parallel().unwrap();
+    mm.publish_joined().unwrap();
     assert_eq!(mm.read_array::<1>(a + 3).unwrap(), [42]);
 }
 
@@ -230,7 +229,7 @@ pub fn query_resume() {
         query::{Call, Snapshot},
         time::Instant,
     };
-    use trames_memory::{parallel::Registry, CpuMemory, SharedAnonymousPages};
+    use trames_memory::{CpuMemory, SharedAnonymousPages};
     let mut mm = Memory::default();
     let base = 0x40000;
     let pages = SharedAnonymousPages::default();
@@ -238,8 +237,7 @@ pub fn query_resume() {
         .unwrap();
     mm.write(base, &[1]).unwrap();
     let page = pages.page(0).unwrap().shared_page().unwrap();
-    let mut registry = Registry::default();
-    let mut view = mm.parallel_view(&mut registry).unwrap();
+    let mut view = mm.task_memory().unwrap();
     let snapshot = Snapshot::new(
         100,
         [0, base, base + 128, 0, 0, 0],
@@ -268,5 +266,5 @@ pub fn query_resume() {
         99u64.to_le_bytes()
     );
     drop(view);
-    mm.commit_parallel().unwrap();
+    mm.publish_joined().unwrap();
 }

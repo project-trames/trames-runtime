@@ -922,7 +922,7 @@ pub struct ProcessInfo {
     pub processor: u32,
     pub nice: i32,
     pub scheduler: u32,
-    pub affinity: u64,
+    pub affinity: trames_shared::cpu_set::CpuSet,
     pub tgid: u32,
     pub parent: u32,
     pub tracer: u32,
@@ -1113,6 +1113,7 @@ pub(super) struct PseudoFs {
     pub(super) keys: Arc<KeyRegistry>,
     pub(super) mount_policy: Arc<mounts::MountPolicy>,
     pub(super) nr_open: DescriptorCeiling,
+    pub(super) aio: AioLimits,
     pub(super) map_count: trames_memory::MapCount,
     pub(super) boot_id: Arc<trames_shared::Published<Result<Vec<u8>>>>,
     pub(super) video_device: Arc<core::sync::atomic::AtomicBool>,
@@ -1147,14 +1148,17 @@ impl CachedNode {
         self.node
     }
 }
-impl PseudoFs {
+impl PseudoNodes {
     pub(super) fn path_of(&self, node: &NodeRef) -> Option<Vec<u8>> {
-        self.nodes
-            .borrow()
-            .entries
+        self.entries
             .iter()
             .find(|(_, n)| Arc::ptr_eq(n, node))
             .map(|((_, p), _)| p.clone())
+    }
+}
+impl PseudoFs {
+    pub(super) fn path_of(&self, node: &NodeRef) -> Option<Vec<u8>> {
+        self.nodes.borrow().path_of(node)
     }
     #[cfg(test)]
     pub(super) fn cache(
@@ -1575,7 +1579,7 @@ impl Vfs {
             .iter()
             .filter(|(_, descriptor)| descriptor.ready().is_ok())
             .map(|(&fd, d)| {
-                self.fd_info(
+                self.display().fd_info(
                     fd,
                     &d.open.borrow(),
                     d.cloexec.get(),
@@ -2136,12 +2140,12 @@ impl Vfs {
         &self,
         at: &P,
     ) -> Result<Option<(Content, u32)>> {
-        self.pseudo_content_for_reader(at, self)
+        self.pseudo_content_for_reader(at, None)
     }
     pub(super) fn pseudo_content_for_reader<P: PathArg + ?Sized>(
         &self,
         at: &P,
-        reader: &Vfs,
+        opened: Option<(&proc_file::Renderer, &RuntimeInfo)>,
     ) -> Result<Option<(Content, u32)>> {
         let path = at.key();
         if let Some(content) = simple_device::builtin(path) {
@@ -2200,10 +2204,23 @@ impl Vfs {
             }
         }
         let pseudo = self.pseudo.borrow();
-        let r = self.proc_runtime(at, &pseudo.runtime);
-        let task_limit = self.task_limit.get();
-        let current = self.proc_namespace(at).local(self.pid);
+        let reader = self;
+        let opener = opened.map(|(opener, _)| opener);
+        let namespace = opener.map_or_else(|| self.proc_namespace(at), |r| &r.namespace);
+        let r = namespace.runtime(opened.map_or(&pseudo.runtime, |(_, runtime)| runtime));
+        let current = namespace.local(opener.map_or(self.pid, |r| r.pid));
         let own = r.processes.iter().find(|p| p.pid == current);
+        let task_limit = self.task_limit.get();
+        let credentials = opener.map_or(&self.credentials, |r| &r.credentials);
+        let uts = opener.map_or(&self.uts, |r| &r.uts);
+        let network = opener.map_or(&self.network, |r| &r.network);
+        let cg_namespace = opener.map_or(&self.cgroup_namespace, |r| &r.cgroup_namespace);
+        let groups = opener.map_or(&self.cgroups, |r| &r.cgroups);
+        let fs = opener.map_or(&self.fs, |r| &r.fs);
+        let boot_id = opener.map_or(&pseudo.boot_id, |r| &r.boot_id);
+        let pressure = opener.map_or(&pseudo.memory_pressure, |r| &r.memory_pressure);
+        let video = opener.map_or(&pseudo.video_device, |r| &r.video_device);
+        let live_source = opener.map_or(pseudo.source.is_some(), |r| r.live);
         let directory = || Some((Content::Directory, 0o40555));
         let regular = |value: Vec<u8>| Some((file(value), 0o100444));
         let link = |value: Vec<u8>| Some((Content::Symlink(value), 0o120777));
@@ -2274,16 +2291,16 @@ impl Vfs {
             b"/dev/dri" | b"/sys/dev/char" | b"/sys/class/drm" |
             b"/sys/devices/platform" | b"/sys/devices/platform/trames" |
             b"/sys/devices/platform/trames/drm" | b"/sys/devices/platform/trames/drm/renderD128" |
-            b"/sys/bus" | b"/sys/bus/platform" if self.pseudo.borrow().video_device.load(Ordering::Relaxed) => return Ok(directory()),
+            b"/sys/bus" | b"/sys/bus/platform" if video.load(Ordering::Relaxed) => return Ok(directory()),
             b"/dev/dxg" if self.pseudo.borrow().dxg.get().is_some() => return Ok(Some((Content::Device(Device::Dxg), 0o20666))),
-            b"/dev/dri/renderD128" if self.pseudo.borrow().video_device.load(Ordering::Relaxed) => return Ok(Some((Content::Device(Device::Render), 0o20666))),
-            b"/sys/dev/char/226:128" | b"/sys/class/drm/renderD128" if self.pseudo.borrow().video_device.load(Ordering::Relaxed) => return Ok(link(b"../../devices/platform/trames/drm/renderD128".to_vec())),
-            b"/sys/devices/platform/trames/drm/renderD128/device" if self.pseudo.borrow().video_device.load(Ordering::Relaxed) => return Ok(link(b"../..".to_vec())),
-            b"/sys/devices/platform/trames/drm/renderD128/subsystem" if self.pseudo.borrow().video_device.load(Ordering::Relaxed) => return Ok(link(b"../../../../../class/drm".to_vec())),
-            b"/sys/devices/platform/trames/subsystem" if self.pseudo.borrow().video_device.load(Ordering::Relaxed) => return Ok(link(b"../../../bus/platform".to_vec())),
-            b"/sys/devices/platform/trames/drm/renderD128/dev" if self.pseudo.borrow().video_device.load(Ordering::Relaxed) => return Ok(regular(b"226:128\n".to_vec())),
-            b"/sys/devices/platform/trames/drm/renderD128/uevent" if self.pseudo.borrow().video_device.load(Ordering::Relaxed) => return Ok(regular(b"MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n".to_vec())),
-            b"/sys/devices/platform/trames/uevent" if self.pseudo.borrow().video_device.load(Ordering::Relaxed) => return Ok(regular(b"DRIVER=trames\nMODALIAS=platform:trames\n".to_vec())),
+            b"/dev/dri/renderD128" if video.load(Ordering::Relaxed) => return Ok(Some((Content::Device(Device::Render), 0o20666))),
+            b"/sys/dev/char/226:128" | b"/sys/class/drm/renderD128" if video.load(Ordering::Relaxed) => return Ok(link(b"../../devices/platform/trames/drm/renderD128".to_vec())),
+            b"/sys/devices/platform/trames/drm/renderD128/device" if video.load(Ordering::Relaxed) => return Ok(link(b"../..".to_vec())),
+            b"/sys/devices/platform/trames/drm/renderD128/subsystem" if video.load(Ordering::Relaxed) => return Ok(link(b"../../../../../class/drm".to_vec())),
+            b"/sys/devices/platform/trames/subsystem" if video.load(Ordering::Relaxed) => return Ok(link(b"../../../bus/platform".to_vec())),
+            b"/sys/devices/platform/trames/drm/renderD128/dev" if video.load(Ordering::Relaxed) => return Ok(regular(b"226:128\n".to_vec())),
+            b"/sys/devices/platform/trames/drm/renderD128/uevent" if video.load(Ordering::Relaxed) => return Ok(regular(b"MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n".to_vec())),
+            b"/sys/devices/platform/trames/uevent" if video.load(Ordering::Relaxed) => return Ok(regular(b"DRIVER=trames\nMODALIAS=platform:trames\n".to_vec())),
             b"/proc" | b"/sys" | b"/sys/kernel" | b"/sys/kernel/debug" | b"/sys/kernel/debug/sync" | b"/sys/fs" | b"/sys/fs/cgroup" | b"/sys/class" | b"/sys/class/net" | b"/sys/devices" |
             b"/sys/devices/system" | b"/sys/devices/system/cpu" | b"/sys/devices/virtual" | b"/sys/devices/virtual/net" | b"/sys/block" |
             b"/sys/class/block" | b"/sys/devices/virtual/block" | b"/sys/devices/virtual/block/vda" |
@@ -2323,9 +2340,9 @@ impl Vfs {
             b"/sys/dev/block/253:1" => return Ok(link(b"../../devices/virtual/block/vda/vda1".to_vec())),
             b"/dev/ptmx" => return Ok(Some((Content::Device(Device::Ptmx),0o20666))),
             b"/proc/uptime" => return Ok(regular(trames_shared::load::uptime(r.uptime, r.idle).into_bytes())),
-            b"/proc/pressure" if pseudo.memory_pressure.with(|domain| domain.is_some()) => return Ok(Some((Content::Directory,0o40555))),
-            b"/proc/pressure/memory" if pseudo.memory_pressure.with(|domain| domain.is_some()) => return Ok(Some((file(Vec::new()),0o100666))),
-            b"/proc/zoneinfo" | b"/proc/vmstat" if pseudo.memory_pressure.with(|domain| domain.is_some()) => return Ok(regular(Vec::new())),
+            b"/proc/pressure" if pressure.with(|domain| domain.is_some()) => return Ok(Some((Content::Directory,0o40555))),
+            b"/proc/pressure/memory" if pressure.with(|domain| domain.is_some()) => return Ok(Some((file(Vec::new()),0o100666))),
+            b"/proc/zoneinfo" | b"/proc/vmstat" if pressure.with(|domain| domain.is_some()) => return Ok(regular(Vec::new())),
             b"/proc/meminfo" => {
                 let total = r.memory_limit as u64 / 1024;
                 let used: u64 = r.used_memory as u64 / 1024;
@@ -2335,7 +2352,7 @@ impl Vfs {
             }
             b"/proc/cpuinfo" => return Ok(regular(r.cpuinfo())),
             b"/proc/swaps" => return Ok(regular(b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n".to_vec())),
-            b"/proc/partitions" => return Ok(regular(format!("major minor  #blocks  name\n\n 253 0 {} vda\n 253 1 {} vda1\n",self.capacity().budget_bytes/1024,self.capacity().budget_bytes/1024).into_bytes())),
+            b"/proc/partitions" => return Ok(regular(format!("major minor  #blocks  name\n\n 253 0 {} vda\n 253 1 {} vda1\n",Self::capacity_for(fs).budget_bytes/1024,Self::capacity_for(fs).budget_bytes/1024).into_bytes())),
             b"/proc/devices" => return Ok(regular(b"Character devices:\n  1 mem\n  5 /dev/tty\n136 pts\n\nBlock devices:\n253 virtblk\n".to_vec())),
             b"/proc/diskstats" => return Ok(regular(b"253 0 vda 0 0 0 0 0 0 0 0 0 0 0\n253 1 vda1 0 0 0 0 0 0 0 0 0 0 0\n".to_vec())),
             b"/proc/version" => return Ok(regular(b"Linux version 6.0.0-trames (Trames userspace compatibility runtime)\n".to_vec())),
@@ -2343,7 +2360,7 @@ impl Vfs {
             // boot flag means disabled; never synthesize enforce=0 (permissive).
             b"/proc/cmdline" => return Ok(regular(b"selinux=0\n".to_vec())),
             b"/proc/bootconfig" => return Ok(regular(Vec::new())),
-            b"/proc/cgroups" => return Ok(regular(self.cgroup_subsystems())),
+            b"/proc/cgroups" => return Ok(regular(Self::cgroup_subsystems(groups))),
             b"/proc/filesystems" => return Ok(regular(b"nodev\tproc\nnodev\tsysfs\nnodev\tdevpts\nnodev\trootfs\nnodev\ttmpfs\nnodev\tramfs\nnodev\tdebugfs\nnodev\tcgroup2\nnodev\tmqueue\nnodev\toverlay\nnodev\tfuse\n".to_vec())),
             b"/proc/stat" => {
                 let user = r.cpu_user_ticks;
@@ -2359,13 +2376,13 @@ impl Vfs {
                 return Ok(regular(trames_shared::load::loadavg(r.load, running, r.processes.len(), r.processes_created).into_bytes()));
             }
             b"/proc/sys/kernel/random/uuid" => return Ok(regular(proc_uuid()?)),
-            b"/proc/sys/kernel/random/boot_id" => return Ok(regular(pseudo.boot_id.get_or_publish(proc_uuid).clone()?)),
+            b"/proc/sys/kernel/random/boot_id" => return Ok(regular(boot_id.get_or_publish(proc_uuid).clone()?)),
             b"/proc/sys/kernel/ostype" => return Ok(regular(b"Linux\n".to_vec())),
             b"/proc/sys/kernel/osrelease" => return Ok(regular(b"6.0.0-trames\n".to_vec())),
             b"/proc/sys/kernel/version" => return Ok(regular(b"Trames userspace runtime\n".to_vec())),
-            b"/proc/sys/kernel/hostname" => { let mut n = self.uts_name(false); n.push(b'\n'); return Ok(Some((file(n), 0o100644))); },
-            b"/proc/sys/kernel/domainname" => { let mut n = self.uts_name(true); n.push(b'\n'); return Ok(Some((file(n), 0o100644))); },
-            b"/proc/sys/kernel/overflowuid" | b"/proc/sys/kernel/overflowgid" => return Ok(Some((file(format!("{}\n", self.credentials.user_namespace.overflow().get(path.ends_with(b"gid"))).into_bytes()), 0o100644))),
+            b"/proc/sys/kernel/hostname" => { let mut n = uts.name(false); n.push(b'\n'); return Ok(Some((file(n), 0o100644))); },
+            b"/proc/sys/kernel/domainname" => { let mut n = uts.name(true); n.push(b'\n'); return Ok(Some((file(n), 0o100644))); },
+            b"/proc/sys/kernel/overflowuid" | b"/proc/sys/kernel/overflowgid" => return Ok(Some((file(format!("{}\n", credentials.user_namespace.overflow().get(path.ends_with(b"gid"))).into_bytes()), 0o100644))),
             b"/proc/sys/kernel/cap_last_cap" => return Ok(regular(format!("{}\n", capabilities::LAST).into_bytes())),
             // The guest ELF loader, initial stack and mmap search use fixed bases.
             b"/proc/sys/kernel/randomize_va_space" => return Ok(regular(b"0\n".to_vec())),
@@ -2388,7 +2405,7 @@ impl Vfs {
                 let setting = perf::Setting::at(name).unwrap();
                 return Ok(Some((file(format!("{}\n", self.perf_settings().get(setting)).into_bytes()), 0o100644)));
             }
-            sysctl::PTRACE_SCOPE => return Ok(Some((file(format!("{}\n", self.pid_namespace().ptrace_scope()).into_bytes()), 0o100644))),
+            sysctl::PTRACE_SCOPE => return Ok(Some((file(format!("{}\n", namespace.ptrace_scope()).into_bytes()), 0o100644))),
             name if name.starts_with(b"/proc/sys/user/") => {
                 if let Some(kind) = user_namespace::NamespaceKind::at(name) {
                     return Ok(Some((file(format!("{}\n", self.user_namespace_limits().max_for(kind)).into_bytes()), 0o100644)));
@@ -2404,6 +2421,8 @@ impl Vfs {
                 return Ok(Some((file(format!("{value}\n").into_bytes()), 0o100644)));
             }
             epoll::quota::PATH => return Ok(Some((file(format!("{}\n", self.next_open.epoll_limits.get()).into_bytes()), 0o100644))),
+            b"/proc/sys/fs/aio-nr" => return Ok(regular(format!("{}\n", self.aio_limits().used()).into_bytes())),
+            b"/proc/sys/fs/aio-max-nr" => return Ok(Some((file(format!("{}\n", self.aio_limits().maximum()).into_bytes()), 0o100644))),
             b"/proc/sys/fs/nr_open" => return Ok(Some((file(format!("{}\n", self.descriptor_ceiling().get()).into_bytes()), 0o100644))),
             b"/proc/sys/fs/suid_dumpable" => return Ok(regular(b"0\n".to_vec())),
             b"/proc/sys/fs/file-max" => return Ok(regular(format!("{}\n", task_limit * MAX_FDS as usize).into_bytes())),
@@ -2413,23 +2432,23 @@ impl Vfs {
             b"/proc/sys/vm/overcommit_memory" => return Ok(regular(b"1\n".to_vec())),
             b"/proc/sys/net/bridge/bridge-nf-call-iptables"|b"/proc/sys/net/bridge/bridge-nf-call-ip6tables"|b"/proc/sys/net/ipv4/ip_forward"|b"/proc/sys/net/ipv4/conf/all/forwarding"|b"/proc/sys/net/ipv6/conf/all/forwarding"=>return Ok(Some((file(Vec::new()),0o100644))),
             b"/proc/sys/net/bridge"|b"/proc/sys/net/ipv4/conf"|b"/proc/sys/net/ipv4/conf/all"|b"/proc/sys/net/ipv6"|b"/proc/sys/net/ipv6/conf"|b"/proc/sys/net/ipv6/conf/all"=>return Ok(directory()),
-            b"/proc/sys/net/ipv4/ip_local_port_range" | b"/proc/sys/net/ipv4/tcp_sack" if self.network.has_guest_transport() => return Ok(Some((file(Vec::new()),0o100644))),
+            b"/proc/sys/net/ipv4/ip_local_port_range" | b"/proc/sys/net/ipv4/tcp_sack" if network.has_guest_transport() => return Ok(Some((file(Vec::new()),0o100644))),
             b"/proc/sys/net/core/somaxconn" | b"/proc/sys/net/ipv4/tcp_recovery" | b"/proc/sys/net/ipv6/auto_flowlabels"
             | b"/proc/sys/net/ipv6/bindv6only" | b"/proc/sys/net/ipv6/ip6frag_time"
             | b"/proc/sys/net/ipv6/ip_nonlocal_bind" => return Ok(Some((file(Vec::new()),0o100644))),
             b"/proc/sys/net/ipv4/ip_local_port_range" => {
-                let [low, high] = self.network.local_port_range();
+                let [low, high] = network.local_port_range();
                 return Ok(regular(format!("{low}\t{high}\n").into_bytes()));
             }
             b"/proc/sys/net/ipv4/ip_default_ttl" => return Ok(regular(b"64\n".to_vec())),
             b"/proc/sys/net/ipv4/ping_group_range" | b"/proc/sys/net/ipv4/ip_unprivileged_port_start" => return Ok(Some((file(Vec::new()),0o100644))),
             p if p.starts_with(b"/proc/sys/net/ipv4/conf/") => {
-                if super::network::Sysctl::ipv4_path(p, &self.network).is_some() {return Ok(Some((file(Vec::new()),0o100644)));}
-                if super::network::Sysctl::interface_scope(&p[b"/proc/sys/net/ipv4/conf/".len()..], &self.network).is_some() {return Ok(directory());}
+                if super::network::Sysctl::ipv4_path(p, network).is_some() {return Ok(Some((file(Vec::new()),0o100644)));}
+                if super::network::Sysctl::interface_scope(&p[b"/proc/sys/net/ipv4/conf/".len()..], network).is_some() {return Ok(directory());}
             },
             p if p.starts_with(b"/proc/sys/net/ipv6/conf/") => {
-                if super::network::Sysctl::ipv6_path(p, &self.network).is_some() {return Ok(Some((file(Vec::new()),0o100644)));}
-                if super::network::Sysctl::interface_scope(&p[b"/proc/sys/net/ipv6/conf/".len()..], &self.network).is_some() {return Ok(directory());}
+                if super::network::Sysctl::ipv6_path(p, network).is_some() {return Ok(Some((file(Vec::new()),0o100644)));}
+                if super::network::Sysctl::interface_scope(&p[b"/proc/sys/net/ipv6/conf/".len()..], network).is_some() {return Ok(directory());}
             },
             _ => {},
         }
@@ -2482,7 +2501,7 @@ impl Vfs {
                     let value = match key {
                         b"fd" | b"fdinfo" | b"net" | b"ns" => return Ok(directory()),
                         b"cwd" => {
-                            if pseudo.source.is_some() {
+                            if live_source {
                                 return Ok(link(Vec::new()));
                             }
                             return Ok(link(p.cwd_directory.as_ref().map_or_else(
@@ -2491,7 +2510,7 @@ impl Vfs {
                             )?));
                         }
                         b"root" => {
-                            if pseudo.source.is_some() {
+                            if live_source {
                                 return Ok(link(Vec::new()));
                             }
                             return Ok(link(p.root_directory.as_ref().map_or_else(
@@ -2503,9 +2522,7 @@ impl Vfs {
                         b"exe" => return Ok(None),
                         b"io" => return Ok(Some((file(Vec::new()), 0o100400))),
                         b"oom_score" => {
-                            let points = if p.state == 'Z'
-                                || self.proc_namespace(at).global(p.tgid) == Some(1)
-                            {
+                            let points = if p.state == 'Z' || namespace.global(p.tgid) == Some(1) {
                                 0
                             } else {
                                 p.oom
@@ -2526,7 +2543,7 @@ impl Vfs {
                             };
                             let control = user_namespace::MapFile::new(
                                 p.credentials.user_namespace.clone(),
-                                self.credentials.clone(),
+                                credentials.clone(),
                                 kind,
                             );
                             return Ok(Some((file(control.read(0, 4096)?), 0o100644)));
@@ -2535,7 +2552,7 @@ impl Vfs {
                         b"comm" => return Ok(Some((file(comm(p)), 0o100644))),
                         b"cgroup" => [
                             b"0::".as_slice(),
-                            &self.cgroup_view_path(&p.cgroup),
+                            &linux_namespace::relative_cgroup_path(&cg_namespace.path, &p.cgroup),
                             if p.cgroup_deleted {
                                 b" (deleted)\n"
                             } else {
@@ -2552,19 +2569,11 @@ impl Vfs {
                             .clone()
                             .unwrap_or_else(|| nul_list(&p.environment)),
                         b"auxv" => p.auxiliary.clone(),
-                        b"mem" if pseudo.source.is_some() => {
-                            return Ok(Some((file(Vec::new()), 0o100600)))
-                        }
+                        b"mem" if live_source => return Ok(Some((file(Vec::new()), 0o100600))),
                         b"maps" => p.maps.clone(),
-                        b"smaps" | b"smaps_rollup" if self.pseudo.borrow().source.is_some() => {
-                            Vec::new()
-                        }
-                        b"mounts" => {
-                            mounts::table_text(&p.namespaces, false, &self.cgroup_namespace.path)
-                        }
-                        b"mountinfo" => {
-                            mounts::table_text(&p.namespaces, true, &self.cgroup_namespace.path)
-                        }
+                        b"smaps" | b"smaps_rollup" if live_source => Vec::new(),
+                        b"mounts" => mounts::table_text(&p.namespaces, false, &cg_namespace.path),
+                        b"mountinfo" => mounts::table_text(&p.namespaces, true, &cg_namespace.path),
                         b"statm" => format!(
                             "{} {} 0 {} 0 {} 0\n",
                             p.virtual_bytes / 4096,
@@ -2606,11 +2615,7 @@ impl Vfs {
                             fields[21] = (p.mapped_bytes / 4096).to_string();
                             fields[22] = u64::MAX.to_string();
                             if let Some(image) = p.image_ranges.filter(|_| p.state != 'Z') {
-                                if reader.may_inspect_pid(
-                                    self.proc_namespace(at).local(reader.pid),
-                                    &r,
-                                    p,
-                                ) {
+                                if reader.may_inspect_pid(namespace.local(reader.pid), &r, p) {
                                     let exe = image.executable;
                                     fields[23] = exe.code.0.to_string();
                                     fields[24] = exe.code.1.to_string();
@@ -2640,13 +2645,9 @@ impl Vfs {
                                 .trim_end()
                                 .replace('\n', "_");
                             let name = format!(
-                                "{name}\nCpus_allowed:\t{:08x}\nCpus_allowed_list:\t{}",
-                                p.affinity,
-                                (0..32)
-                                    .filter(|i| p.affinity & (1u64 << i) != 0)
-                                    .map(|i| i.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(",")
+                                "{name}\nCpus_allowed:\t{}\nCpus_allowed_list:\t{}",
+                                p.affinity.hex(r.cpu_count),
+                                p.affinity.list()
                             );
                             let threads = r.processes.iter().filter(|t| t.tgid == p.tgid).count();
                             let mut name = name;
@@ -2696,7 +2697,7 @@ impl Vfs {
                                 .max(64)
                                 .next_power_of_two();
                             format!("Name:\t{name}\nState:\t{} ({})\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t{fd_size}\nGroups:\t{}\nVmSize:\t{} kB\nVmData:\t{} kB\nVmStk:\t{} kB\nVmExe:\t{text} kB\nVmLib:\t{library} kB\nVmHWM:\t{} kB\nVmRSS:\t{} kB\nVmSwap:\t0 kB\nThreads:\t{threads}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n", p.state, state_description(p.state), p.tgid, p.pid, p.parent, p.tracer,
-                                self.credentials.local_id(false,c.uid),self.credentials.local_id(false,c.euid),self.credentials.local_id(false,c.suid),self.credentials.local_id(false,c.fsuid),self.credentials.local_id(true,c.gid),self.credentials.local_id(true,c.egid),self.credentials.local_id(true,c.sgid),self.credentials.local_id(true,c.fsgid),c.groups.iter().map(|id|self.credentials.local_id(true,*id).to_string()).collect::<Vec<_>>().join(" "),p.virtual_bytes/1024,p.vm_sizes.data/1024,p.vm_sizes.stack/1024,p.peak_resident_bytes.max(p.mapped_bytes)/1024,p.mapped_bytes/1024,p.pending,p.shared_pending,p.blocked,p.ignored,p.caught).into_bytes()
+                                credentials.local_id(false,c.uid),credentials.local_id(false,c.euid),credentials.local_id(false,c.suid),credentials.local_id(false,c.fsuid),credentials.local_id(true,c.gid),credentials.local_id(true,c.egid),credentials.local_id(true,c.sgid),credentials.local_id(true,c.fsgid),c.groups.iter().map(|id|credentials.local_id(true,*id).to_string()).collect::<Vec<_>>().join(" "),p.virtual_bytes/1024,p.vm_sizes.data/1024,p.vm_sizes.stack/1024,p.peak_resident_bytes.max(p.mapped_bytes)/1024,p.mapped_bytes/1024,p.pending,p.shared_pending,p.blocked,p.ignored,p.caught).into_bytes()
                         }
                         b"limits" => p.limit_text(task_limit as u64),
                         _ => return Ok(None),
@@ -2716,7 +2717,7 @@ impl Vfs {
                         .map(|mask| format!("sigmask:\t{mask:016x}\n"))
                         .unwrap_or_default();
                     if let Some(pidfd) = &fd.pidfd {
-                        let ids = pidfd.proc_ids(self.proc_namespace(at));
+                        let ids = pidfd.proc_ids(namespace);
                         let pid = ids[0];
                         let ids = ids
                             .iter()
@@ -2757,7 +2758,7 @@ impl Vfs {
                         | b"icmp6" => regular(proc_inet::table(
                             network.as_ref(),
                             parts[i + 1],
-                            &self.credentials,
+                            credentials,
                         )),
                         b"unix" => regular(ipc::proc_unix(p.namespaces.net.upgrade().as_deref())),
                         b"dev" => {
@@ -2877,7 +2878,7 @@ impl Vfs {
             let partition = rest.starts_with(b"vda1/");
             let attribute = if partition { &rest[5..] } else { rest };
             let value = match attribute {
-                b"size" => format!("{}\n", self.capacity().budget_bytes / 512),
+                b"size" => format!("{}\n", Self::capacity_for(fs).budget_bytes / 512),
                 b"dev" => format!("253:{}\n", u8::from(partition)),
                 b"ro" | b"removable" | b"alignment_offset" | b"discard_alignment" | b"start" => {
                     "0\n".into()
@@ -2898,7 +2899,7 @@ impl Vfs {
             return Ok(regular(value.into_bytes()));
         }
         if let Some(name) = path.strip_prefix(b"/sys/class/net/") {
-            if self.network_devices().iter().any(|d| d.name == name) {
+            if Self::devices_for(network).iter().any(|d| d.name == name) {
                 let mut target = b"../../devices/virtual/net/".to_vec();
                 target.extend_from_slice(name);
                 return Ok(link(target));
@@ -2906,8 +2907,7 @@ impl Vfs {
         }
         if let Some(rest) = path.strip_prefix(b"/sys/devices/virtual/net/") {
             let parts: Vec<_> = rest.split(|b| *b == b'/').collect();
-            let Some(d) = self
-                .network_devices()
+            let Some(d) = Self::devices_for(network)
                 .into_iter()
                 .find(|d| d.name == parts[0])
             else {
@@ -2935,8 +2935,7 @@ impl Vfs {
                     return Ok(directory());
                 }
                 if parts.len() == 3
-                    && self
-                        .network_devices()
+                    && Self::devices_for(network)
                         .iter()
                         .any(|p| p.master == Some(d.index) && p.name == parts[2])
                 {
@@ -2957,9 +2956,8 @@ impl Vfs {
                 if parts.len() == 3 && parts[2] == b"state" {
                     // No STP/qdisc layer: an up, connected port forwards;
                     // detached/down links never claim a forwarding state.
-                    let forwarding = self.network_carrier(&d)
-                        && self
-                            .network_devices()
+                    let forwarding = network.device_carrier(&d)
+                        && Self::devices_for(network)
                             .iter()
                             .any(|p| p.index == master && p.up);
                     return Ok(regular(if forwarding { b"3\n" } else { b"0\n" }.to_vec()));
@@ -2985,7 +2983,7 @@ impl Vfs {
             }
             if parts.len() == 2 {
                 let lo = d.kind == trames_net::DeviceKind::Loopback;
-                let carrier = self.network_carrier(&d);
+                let carrier = network.device_carrier(&d);
                 let value = match parts[1] {
                     b"ifindex" => format!("{}\n", d.index),
                     b"iflink" => format!(
@@ -3281,6 +3279,8 @@ impl Vfs {
                 b"pipe-max-size".to_vec(),
                 b"pipe-user-pages-soft".to_vec(),
                 b"pipe-user-pages-hard".to_vec(),
+                b"aio-nr".to_vec(),
+                b"aio-max-nr".to_vec(),
                 b"nr_open".to_vec(),
                 b"file-max".to_vec(),
                 b"file-nr".to_vec(),

@@ -30,53 +30,117 @@ fn budget(soft: u64, argc: usize, envc: usize, filename: Option<&[u8]>) -> Optio
     argument_bytes(soft).checked_sub(slots)?.checked_sub(name)
 }
 
-/// Count both vectors before reading any strings. Copy envp, then argv, in
-/// reverse index order. The sink owns each value and publishes only on success.
-pub fn import<E>(
-    pointers: [u64; 2],
-    soft: u64,
-    filename: &[u8],
-    mut word: impl FnMut(u64) -> Result<u64, E>,
-    mut string: impl FnMut(u64, usize) -> Result<Vec<u8>, E>,
-    mut save: impl FnMut(bool, Vec<u8>) -> Result<(), E>,
-    error: impl Fn(u32) -> E,
-) -> Result<[usize; 2], E> {
-    let slot = |base: u64, i: usize| base.checked_add(i as u64 * 8).ok_or_else(|| error(14));
-    let mut counts = [0usize; 2];
-    for (base, count) in pointers.into_iter().zip(&mut counts) {
-        if base == 0 {
-            continue;
-        }
-        while word(slot(base, *count)?)? != 0 {
-            if *count == i32::MAX as usize {
-                return Err(error(7));
+use crate::user_access::{Cursor, Failure};
+
+/// LP64 input cursor. The accepted call owns the results, never a user
+/// borrow. A wait can split both a pointer and a string at a page boundary.
+#[derive(Default)]
+pub struct Import {
+    word: [u8; 8],
+    cursor: Cursor,
+    prefix: Vec<u8>,
+    pointer: Option<u64>,
+    counts: [usize; 2],
+    counted: usize,
+    left: [usize; 2],
+    remaining: usize,
+}
+
+impl Import {
+    fn word<F>(
+        &mut self,
+        base: u64,
+        i: usize,
+        read: &mut impl FnMut(u64, &mut [u8]) -> Result<(), Failure<F>>,
+    ) -> Result<u64, Failure<F>> {
+        let at = base.checked_add(i as u64 * 8).ok_or(Failure::Error(14))?;
+        self.cursor.load_with(at, &mut self.word, read)?;
+        Ok(u64::from_le_bytes(self.word))
+    }
+
+    pub fn string<F>(
+        &mut self,
+        address: u64,
+        limit: usize,
+        too_long: u32,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), Failure<F>>,
+    ) -> Result<Vec<u8>, Failure<F>> {
+        let mut part = [0u8; 256];
+        while self.prefix.len() < limit {
+            let at = address
+                .checked_add(self.prefix.len() as u64)
+                .ok_or(Failure::Error(14))?;
+            let n = part
+                .len()
+                .min(limit - self.prefix.len())
+                .min((PAGE_SIZE - at % PAGE_SIZE) as usize);
+            read(at, &mut part[..n])?;
+            let len = part[..n].iter().position(|&b| b == 0).unwrap_or(n);
+            self.prefix
+                .try_reserve(len)
+                .map_err(|_| Failure::Error(12))?;
+            self.prefix.extend_from_slice(&part[..len]);
+            if len < n {
+                return Ok(core::mem::take(&mut self.prefix));
             }
-            *count += 1;
         }
+        Err(Failure::Error(too_long))
     }
-    let mut remaining =
-        budget(soft, counts[0], counts[1], Some(filename)).ok_or_else(|| error(7))?;
-    for v in [1, 0] {
-        for i in (0..counts[v]).rev() {
-            let at = word(slot(pointers[v], i)?)?;
-            let value = string(at, EXEC_STRING_BYTES)?;
-            if value.len() >= EXEC_STRING_BYTES {
-                return Err(error(7));
+
+    /// Count both vectors before reading any strings. Copy envp, then argv,
+    /// backwards. Re-read each pointer at copy time as Linux does, but never
+    /// re-fetch one whose string has already started.
+    pub fn vectors<F>(
+        &mut self,
+        pointers: [u64; 2],
+        soft: u64,
+        filename: &[u8],
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), Failure<F>>,
+        mut save: impl FnMut(bool, Vec<u8>) -> Result<(), u32>,
+    ) -> Result<[usize; 2], Failure<F>> {
+        let large = || Failure::Error(7);
+        if self.counted < 2 {
+            while self.counted < 2 {
+                let v = self.counted;
+                let base = pointers[v];
+                while base != 0 && self.word(base, self.counts[v], &mut read)? != 0 {
+                    if self.counts[v] == i32::MAX as usize {
+                        return Err(large());
+                    }
+                    self.counts[v] += 1;
+                }
+                self.counted += 1;
             }
-            remaining = remaining
-                .checked_sub(value.len() + 1)
-                .ok_or_else(|| error(7))?;
-            save(v == 1, value)?;
+            self.remaining =
+                budget(soft, self.counts[0], self.counts[1], Some(filename)).ok_or_else(large)?;
+            self.left = self.counts;
         }
-    }
-    if counts[0] == 0 {
-        if remaining == 0 {
-            return Err(error(7));
+        for v in [1, 0] {
+            while self.left[v] != 0 {
+                let at = match self.pointer {
+                    Some(at) => at,
+                    None => self.word(pointers[v], self.left[v] - 1, &mut read)?,
+                };
+                self.pointer = Some(at);
+                let value = self.string(at, EXEC_STRING_BYTES, 7, &mut read)?;
+                self.remaining = self
+                    .remaining
+                    .checked_sub(value.len() + 1)
+                    .ok_or_else(large)?;
+                save(v == 1, value).map_err(Failure::Error)?;
+                self.pointer = None;
+                self.left[v] -= 1;
+            }
         }
-        save(false, Vec::new())?;
-        counts[0] = 1;
+        if self.counts[0] == 0 {
+            if self.remaining == 0 {
+                return Err(large());
+            }
+            save(false, Vec::new()).map_err(Failure::Error)?;
+            self.counts[0] = 1;
+        }
+        Ok(self.counts)
     }
-    Ok(counts)
 }
 
 pub struct Entry<'a> {
@@ -245,5 +309,99 @@ impl Entry<'_> {
             environment: (arg_end, filename),
             auxiliary: start..end,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_import_resumes_at_the_unfinished_byte_of_each_phase() {
+        let mut input = Import::default();
+        let mut saved = Vec::new();
+        let mut trace = Vec::new();
+        let mut pass = 0;
+        loop {
+            let result = input.vectors(
+                [0xffc, 0x4000],
+                DEFAULT_STACK,
+                b"/image",
+                |at, out| {
+                    trace.push(at);
+                    match (pass, at) {
+                        (0, 0x1000) | (1, 0xb000) | (2, 0x9000) => return Err(Failure::Page(at)),
+                        (0 | 2, 0xffc) => out.copy_from_slice(&0x9000u32.to_le_bytes()),
+                        (1 | 2, 0x1000) | (1, 0x1004 | 0x4008) => out.fill(0),
+                        (1, 0x4000) => out.copy_from_slice(&0xafffu64.to_le_bytes()),
+                        (1, 0xafff) => out[0] = b'X',
+                        (2, 0xb000) => out[..3].copy_from_slice(b"=Y\0"),
+                        (3, 0x9000) => out[..4].copy_from_slice(b"arg\0"),
+                        _ => panic!("replayed input at {at:#x} on pass {pass}"),
+                    }
+                    Ok(())
+                },
+                |env, value| {
+                    saved.push((env, value));
+                    Ok(())
+                },
+            );
+            if pass == 3 {
+                assert_eq!(result, Ok([1, 1]));
+                break;
+            }
+            assert_eq!(result, Err(Failure::Page([0x1000, 0xb000, 0x9000][pass])));
+            pass += 1;
+        }
+        assert_eq!(
+            trace,
+            [
+                0xffc, 0x1000, 0x1000, 0x1004, 0x4000, 0x4008, 0x4000, 0xafff, 0xb000, 0xb000,
+                0xffc, 0x1000, 0x9000, 0x9000
+            ]
+        );
+        assert_eq!(saved, [(true, b"X=Y".to_vec()), (false, b"arg".to_vec())]);
+    }
+
+    #[test]
+    fn exec_limits_do_not_hide_invalid_pointers_or_publish_an_extra_argument() {
+        let mut input = Import::default();
+        assert_eq!(
+            input.vectors::<()>(
+                [u64::MAX - 3, 0],
+                DEFAULT_STACK,
+                b"",
+                |_, out| {
+                    out.fill(1);
+                    Ok(())
+                },
+                |_, _| unreachable!()
+            ),
+            Err(Failure::Error(14))
+        );
+        for (limit, errno) in [(4096, 36), (EXEC_STRING_BYTES, 7)] {
+            let mut input = Import::default();
+            let mut n = 0;
+            assert_eq!(
+                input.string::<()>(0xffff, limit, errno, |_, out| {
+                    n += out.len();
+                    out.fill(1);
+                    Ok(())
+                }),
+                Err(Failure::Error(errno))
+            );
+            assert_eq!(n, limit);
+        }
+        let mut input = Import::default();
+        assert_eq!(
+            input.vectors::<()>(
+                [0, 0],
+                0,
+                &alloc::vec![1; argument_bytes(0) - 9],
+                |_, _| unreachable!(),
+                |_, _| unreachable!()
+            ),
+            Err(Failure::Error(7))
+        );
     }
 }

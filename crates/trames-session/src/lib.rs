@@ -30,18 +30,23 @@ mod clock_sleep;
 #[cfg(target_os = "none")]
 pub use devices::Media;
 mod devices;
+mod entry;
 mod executable_input;
 mod execution_control;
 mod exit_groups;
 mod futex;
 mod futex_entry;
 mod gpu;
+#[cfg(all(target_os = "none", feature = "handoff-probe"))]
+pub mod handoff;
 mod proc_views;
 mod process;
 mod profile;
+mod registers;
 /// A task can be suspended inside at most one accepted syscall. The
 /// ordinary resident path does not allocate a continuation.
 pub(crate) enum PendingEntry {
+    Exec(Option<crate::process::exec::Input>),
     Futex(crate::futex_entry::Call),
     Sleep(trames_kernel::clock::sleep::Sleep),
     #[cfg(feature = "guest-amd64")]
@@ -267,7 +272,7 @@ pub struct Runtime<C: Cpu> {
 #[derive(Default, Debug)]
 pub struct RuntimeMetrics {
     pub instructions: u64,
-    pub parallel_snapshots: trames_memory::parallel::Metrics,
+    pub parallel_snapshots: trames_memory::MemoryStats,
     pub gpu_compiles: u64,
     pub gpu_peak_pending: usize,
     /// Sum over pending-call windows; overlapping waits may count retirement twice.
@@ -652,14 +657,15 @@ impl<C: Cpu> Runtime<C> {
         } else {
             None
         };
-        let elf = trames_elf::load_inputs::<crate::profile::GuestAbi>(
+        let elf = trames_elf::ImageLoader::<crate::profile::GuestAbi>::in_address_space(
             bytes,
-            options.memory_limits.per_process,
+            C::image_memory(options.memory_limits.per_process),
             accepted.as_ref().map(|f| vfs.executable_mapping(f.file())),
             interpreter,
             C::VA_LIMIT,
-            vfs.map_count_limit(),
-        )?;
+        )?
+        .with_map_count(vfs.map_count_limit())
+        .load_blocking()?;
         let accepted = match (accepted, argv.first()) {
             (None, Some(path)) => vfs
                 .executable_file_at(trames_vfs::AT_FDCWD, path, 0)
@@ -890,6 +896,10 @@ impl<C: Cpu> Runtime<C> {
         Ok(runtime)
     }
 
+    fn execution_slots(&self) -> usize {
+        self.cpu_count.max(1)
+    }
+
     pub fn run(
         &mut self,
         output: &mut impl GuestOutput,
@@ -912,7 +922,7 @@ impl<C: Cpu> Runtime<C> {
             *pair.terminal.borrow_mut() = state;
             pair
         });
-        let count = self.cpu_count.clamp(1, 32);
+        let count = self.execution_slots();
         let workers = workers::Pool::<C>::with_profiling(count, self.profile_syscalls);
         let mut adapter = terminal::Adapter::new(output, pair, workers.terminal_executor());
         let result = process::run(self, &mut adapter, instruction_limit, workers);
@@ -1622,12 +1632,10 @@ mod memory_policy_tests {
             )
             .unwrap();
         memory.prepare_hardware().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let view = memory.task_memory().unwrap();
         assert!(
-            view.hardware_ranges_enabled(),
+            view.mm().hardware_ranges_enabled(),
             "the selected ABI must not disable native anonymous ranges"
         );
         drop(view);
@@ -1656,10 +1664,8 @@ mod memory_policy_tests {
             )
             .unwrap();
         memory.prepare_hardware().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        assert!(!view.hardware_ranges_enabled());
+
+        let view = memory.task_memory().unwrap();
+        assert!(!view.mm().hardware_ranges_enabled());
     }
 }

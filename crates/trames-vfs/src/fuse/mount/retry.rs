@@ -92,19 +92,10 @@ impl PathRetry {
             let query = v.query.as_ref()?;
             query
                 .retained
-                .as_ref()
-                .filter(|(fd, _)| *fd == dirfd as u32)
+                .iter()
+                .chain(&query.peer)
+                .find(|(fd, _)| *fd == dirfd as u32)
                 .map(|(_, file)| file.0.clone())
-                .or_else(|| {
-                    query
-                        .peer
-                        .as_ref()
-                        .filter(|(fd, _)| *fd == dirfd as u32)
-                        .map(|(_, file)| Descriptor {
-                            open: OpenHandle::Shared(file.open.clone()),
-                            cloexec: false.into(),
-                        })
-                })
                 .or_else(|| {
                     // fd_pair uses private role numbers outside the guest FD
                     // range. They name admitted OFDs, not live numeric slots.

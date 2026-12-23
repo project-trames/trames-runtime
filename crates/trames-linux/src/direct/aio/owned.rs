@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! IOCB fsync owns no guest buffer and completes on existing file executors.
 use super::*;
+use trames_shared::state::Slot;
 
 pub(super) struct Fsync {
     context: Arc<Context>,
-    inner: Mutex<Inner>,
+    request: Slot<Option<Request>>,
+    waiting: Slot<Option<(trames_vfs::FileWork, Vec<IoSubscription>)>>,
     executor: Weak<dyn FileExecutor>,
     layouts: Weak<crate::FileLayouts>,
     actor: Option<Arc<trames_vfs::FileActorSnapshot>>,
     signal: trames_shared::Published<Arc<IoSignal>>,
     me: Weak<Self>,
-}
-struct Inner {
-    request: Option<Request>,
-    waiting: Option<trames_vfs::FileWork>,
-    subscriptions: Vec<IoSubscription>,
 }
 struct Task {
     work: Option<trames_vfs::FileWork>,
@@ -67,11 +64,8 @@ pub(super) fn start(
     let actor = request.actor.clone();
     let pending = Arc::new_cyclic(|me| Fsync {
         context: context.clone(),
-        inner: Mutex::new(Inner {
-            request: Some(request),
-            waiting: None,
-            subscriptions: Vec::new(),
-        }),
+        request: Slot::new(Some(request)),
+        waiting: Slot::default(),
         executor: Arc::downgrade(executor),
         layouts: Arc::downgrade(layouts),
         actor,
@@ -117,14 +111,8 @@ impl Fsync {
             None
         };
         let result = self
-            .inner
-            .lock()
-            .unwrap()
             .request
-            .as_ref()
-            .expect("one original fsync")
-            .result
-            .clone();
+            .with(|slot| slot.as_ref().expect("one original fsync").result.clone());
         result.begin();
         let original = Arc::downgrade(self);
         result.on_finished(Box::new(move || {
@@ -145,12 +133,11 @@ impl Fsync {
         }
     }
     fn completed(self: &Arc<Self>) {
-        let result = {
-            let inner = self.inner.lock().unwrap();
-            let Some(request) = &inner.request else {
-                return;
-            };
-            request.result.clone()
+        let Some(result) = self
+            .request
+            .with(|slot| slot.as_ref().map(|r| r.result.clone()))
+        else {
+            return;
         };
         let Some(outcome) = result.take() else {
             return;
@@ -182,39 +169,32 @@ impl Fsync {
                 return;
             }
         };
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.waiting = Some(work);
-            inner.subscriptions = sources.subscriptions;
-        }
+        self.waiting
+            .with(|slot| *slot = Some((work, sources.subscriptions)));
         self.ready();
     }
     fn ready(self: &Arc<Self>) {
-        self.signal.get().unwrap().reset();
-        let accepted = {
-            let mut inner = self.inner.lock().unwrap();
-            if !inner.waiting.as_ref().is_some_and(|work| work.ready()) {
+        // Only the owner of the original work may consume the edge. Readiness
+        // can enter the file provider and synchronously notify this same job.
+        let signal = self.signal.get().unwrap();
+        while let Some((work, subscriptions)) = self.waiting.take() {
+            signal.reset();
+            if work.ready() {
+                drop(subscriptions);
+                self.issue(work, false);
                 return;
             }
-            (
-                inner.waiting.take().unwrap(),
-                core::mem::take(&mut inner.subscriptions),
-            )
-        };
-        drop(accepted.1);
-        self.issue(accepted.0, false);
+            self.waiting
+                .with(|slot| *slot = Some((work, subscriptions)));
+            if !signal.ready() {
+                return;
+            }
+            // A racing callback may already own this or the next wait.
+        }
     }
     fn finish(self: &Arc<Self>, result: Result<u64, Errno>, resources: trames_vfs::FileResources) {
-        let (request, waiting, subscriptions) = {
-            let mut inner = self.inner.lock().unwrap();
-            (
-                inner.request.take(),
-                inner.waiting.take(),
-                core::mem::take(&mut inner.subscriptions),
-            )
-        };
-        drop(waiting);
-        drop(subscriptions);
+        let request = self.request.take();
+        drop(self.waiting.take());
         let retired = self
             .context
             .state

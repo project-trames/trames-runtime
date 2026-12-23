@@ -8,7 +8,7 @@ use super::{
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-struct Thread(u32, AtomicBool);
+struct Thread(u32, AtomicBool, group::Execution<(), u32>);
 impl Task for Thread {
     fn tid(&self) -> u32 {
         self.0
@@ -23,7 +23,12 @@ impl Task for Thread {
         false
     }
 }
-impl group::Accounting for Thread {
+impl group::Participant for Thread {
+    type Wait = ();
+    type Interrupt = u32;
+    fn execution(&self) -> &group::Execution<(), u32> {
+        &self.2
+    }
     fn cpu_time(&self) -> core::time::Duration {
         core::time::Duration::from_secs(self.0 as u64)
     }
@@ -34,12 +39,12 @@ impl group::Accounting for Thread {
     }
 }
 fn thread(id: u32) -> Arc<Thread> {
-    Arc::new(Thread(id, AtomicBool::new(true)))
+    Arc::new(Thread(id, AtomicBool::new(true), Default::default()))
 }
 
 #[test]
 fn cleanup_rejects_reused_ids_and_publishes_the_first_group_status_once() {
-    let mut group = TaskGroup::<Thread, ()>::default();
+    let mut group = TaskGroup::<Thread>::default();
     let (a, b) = (thread(3), thread(4));
     group.register(&a, 3);
     group.register(&b, 4);
@@ -64,21 +69,20 @@ fn cleanup_rejects_reused_ids_and_publishes_the_first_group_status_once() {
 
 #[test]
 fn exec_moves_lease_and_stop_only_follows_the_original() {
-    let mut group = TaskGroup::<Thread, ()>::default();
+    let mut group = TaskGroup::<Thread>::default();
     let (a, b) = (thread(3), thread(4));
-    group.enter(&a, 3);
-    group.enter(&b, 4);
-    let (wait, _) = group.migrate(&b, Arc::default).unwrap();
+    group.register(&a, 3);
+    a.2.enter(None).unwrap();
+    group.register(&b, 4);
+    b.2.enter(None).unwrap();
+    let wait = b.2.migrate(|| true, Arc::default).unwrap().wait.unwrap();
     assert_eq!(group.begin_stop(19, || true), Some(true));
     let displaced = group.register(&b, 3).unwrap();
     assert!(Arc::ptr_eq(&a, &displaced.task.unwrap()));
-    assert!(group.finish(3, &Arc::downgrade(&a), None).is_none());
+    assert!(a.2.finish(None).is_none());
     assert_eq!(group.acknowledge(), None);
-    let requests = group
-        .finish(4, &Arc::downgrade(&b), Some(true))
-        .unwrap()
-        .migrations;
-    assert!(requests[0].ptr_eq(&Arc::downgrade(&wait)));
+    let request = b.2.finish(Some(true)).unwrap().migration.unwrap();
+    assert!(Arc::ptr_eq(&request, &wait));
     assert_eq!(group.acknowledge(), None);
     group.hold(3, &a, false);
     assert_eq!(group.acknowledge(), None);
@@ -198,12 +202,13 @@ fn trap_and_group_events_are_distinct_and_pidfd_is_resolved_once() {
 
 #[test]
 fn displacement_and_late_exit_do_not_steal_a_migration_or_charge_twice() {
-    let mut group = TaskGroup::<Thread, ()>::default();
+    let mut group = TaskGroup::<Thread>::default();
     let (a, b) = (thread(3), thread(4));
     group.register(&a, 3);
-    group.enter(&b, 4);
-    let (wait, _) = group.migrate(&b, Arc::default).unwrap();
-    let check = |group: &TaskGroup<Thread, ()>| {
+    group.register(&b, 4);
+    b.2.enter(None).unwrap();
+    let wait = b.2.migrate(|| true, Arc::default).unwrap().wait.unwrap();
+    let check = |group: &TaskGroup<Thread>| {
         let usage = group.usage(8192);
         assert_eq!(usage.peak_bytes, 8192);
         assert_eq!(usage.cpu, core::time::Duration::from_secs(7));
@@ -214,11 +219,19 @@ fn displacement_and_late_exit_do_not_steal_a_migration_or_charge_twice() {
     check(&group);
     group.register(&b, 3).unwrap();
     assert!(group.retire(3, &a).is_none());
-    assert!(!group.quiescent(&b));
+    assert!(!b.2.quiescent());
     check(&group);
     let departure = group.retire(4, &b).unwrap();
-    assert_eq!(departure.migrations.len(), 1);
-    assert!(departure.migrations[0].ptr_eq(&Arc::downgrade(&wait)));
+    assert!(Arc::ptr_eq(
+        departure
+            .release
+            .as_ref()
+            .unwrap()
+            .migration
+            .as_ref()
+            .unwrap(),
+        &wait
+    ));
     assert!(group.retire(3, &b).is_none());
     assert!(!group.has_live_members());
     drop((departure, a, b));
@@ -227,7 +240,7 @@ fn displacement_and_late_exit_do_not_steal_a_migration_or_charge_twice() {
 
 #[test]
 fn accounting_moves_only_on_matching_final_cleanup() {
-    let mut group = TaskGroup::<Thread, ()>::default();
+    let mut group = TaskGroup::<Thread>::default();
     let a = thread(8);
     group.register(&a, 8);
     assert_eq!(
@@ -248,23 +261,29 @@ fn accounting_moves_only_on_matching_final_cleanup() {
 
 #[test]
 fn slot_tokens_follow_rekeyed_leases_and_pending_work_without_backend_callbacks() {
-    let mut group = TaskGroup::<Thread, (), u32>::default();
+    let mut group = TaskGroup::<Thread>::default();
     let (a, b) = (thread(3), thread(4));
-    let (old, live) = (Arc::downgrade(&a), Arc::downgrade(&b));
-    group.enter(&a, 3);
-    group.enter(&b, 4);
-    assert_eq!(group.bind_interrupt(3, &old, 10).unwrap().pending, None);
-    let (wait, target) = group.migrate(&b, Arc::default).unwrap();
+    group.register(&a, 3);
+    a.2.enter(None).unwrap();
+    group.register(&b, 4);
+    b.2.enter(None).unwrap();
+    assert_eq!(a.2.bind_interrupt(10).unwrap().pending, None);
+    let migration = b.2.migrate(|| true, Arc::default).unwrap();
+    let wait = migration.wait.unwrap();
+    let target = migration.target;
     assert_eq!(target, None);
-    assert_eq!(group.register(&b, 3).unwrap().interrupt, Some(10));
-    assert_eq!(group.bind_interrupt(3, &old, 77).err(), Some(77));
-    let binding = group.bind_interrupt(4, &live, 11).unwrap();
+    assert_eq!(
+        group.register(&b, 3).unwrap().release.unwrap().interrupt,
+        Some(10)
+    );
+    assert_eq!(a.2.bind_interrupt(77).err(), Some(77));
+    let binding = b.2.bind_interrupt(11).unwrap();
     assert_eq!(binding.pending, Some(11));
     assert_eq!(binding.previous, None);
-    assert_eq!(group.interrupt_target(&a), None);
-    assert_eq!(group.interrupt_target(&b), Some(&11));
-    assert!(group.quiescent(&a));
-    assert!(!group.quiescent(&b));
+    assert_eq!(a.2.interrupt_target(), None);
+    assert_eq!(b.2.interrupt_target(), Some(11));
+    assert!(a.2.quiescent());
+    assert!(!b.2.quiescent());
     let calls = core::cell::RefCell::new(alloc::vec::Vec::new());
     group.targets().deliver(
         |target| calls.borrow_mut().push(target),
@@ -272,28 +291,28 @@ fn slot_tokens_follow_rekeyed_leases_and_pending_work_without_backend_callbacks(
         |task| calls.borrow_mut().push(task.tid()),
     );
     assert_eq!(calls.into_inner(), [11, 0, 4]);
-    let released = group.finish(4, &live, None).unwrap();
+    let released = b.2.finish(None).unwrap();
     assert_eq!(released.interrupt, Some(11));
-    assert!(released.migrations[0].ptr_eq(&Arc::downgrade(&wait)));
+    assert!(Arc::ptr_eq(&released.migration.unwrap(), &wait));
     group.targets().deliver(|_| panic!(), || {}, |_| {});
-    assert_eq!(group.bind_interrupt(3, &live, 12).err(), Some(12));
-    group.enter(&b, 3);
+    assert_eq!(b.2.bind_interrupt(12).err(), Some(12));
+    group.register(&b, 3);
+    b.2.enter(None).unwrap();
     group.kill();
-    assert_eq!(
-        group.bind_interrupt(3, &live, 13).unwrap().pending,
-        Some(13)
-    );
+    assert_eq!(b.2.bind_interrupt(13).unwrap().pending, Some(13));
 }
 
 #[test]
 fn original_exit_targets_survive_cleanup_and_are_delivered_once() {
-    let mut group = TaskGroup::<Thread, (), u32>::default();
+    let mut group = TaskGroup::<Thread>::default();
     let termination = group::Termination::default();
     let (a, b) = (thread(3), thread(4));
-    group.enter(&a, 3);
-    group.enter(&b, 4);
-    group.bind_interrupt(3, &Arc::downgrade(&a), 30).unwrap();
-    group.bind_interrupt(4, &Arc::downgrade(&b), 40).unwrap();
+    group.register(&a, 3);
+    a.2.enter(None).unwrap();
+    group.register(&b, 4);
+    b.2.enter(None).unwrap();
+    a.2.bind_interrupt(30).unwrap();
+    b.2.bind_interrupt(40).unwrap();
     group
         .begin_exit(3, &a, 0, false, || a.1.store(false, Relaxed))
         .unwrap();

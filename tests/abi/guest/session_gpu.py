@@ -17,6 +17,8 @@ def main():
     cli.add_argument('kernel', type=Path)
     cli.add_argument('image', type=Path)
     cli.add_argument('--monitor', type=Path)
+    cli.add_argument('--require-queue-events', action='store_true',
+                     help='require the external event owner to accept all compute submissions')
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument('--entry', action='store_true',
                       help='exercise concurrent executable reads, split stubs and SIGILL')
@@ -36,6 +38,8 @@ def main():
         probe, = build_probes(Path(tmp), machine == 62, [name])
         image = pack(args.kernel, probe.read_bytes(), args.memory_mib << 20)
         args.image.write_bytes(image)
+    if args.require_queue_events and (not args.monitor or args.entry or args.wayland):
+        cli.error('--require-queue-events needs the compute probe and a monitor')
     if not args.monitor:
         return
     env = dict(os.environ, TRAMES_SESSION_GPU='1',
@@ -62,6 +66,8 @@ def main():
     if not re.search(rf'^GPU exits=\d+ submit={count} tapes={count} polls=\d+ upload=\d+ download=\d+ lost=0$',
                      result.stdout, re.M):
         raise SystemExit('incomplete device report')
+    if args.require_queue_events and f'GPU queued={count}' not in result.stdout.splitlines():
+        raise SystemExit('missing asynchronous queue submissions')
 
 
 if __name__ == '__main__':

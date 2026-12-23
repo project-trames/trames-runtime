@@ -10,12 +10,18 @@ impl View {
         if let Err(error) = self.observe_mapped(address, len) {
             return Some(Err(error));
         }
+        let roots = self.snapshot.anonymous.index().read().clone();
         let work = match SyncRange::capture(
             self.snapshot
                 .backings
                 .syncs
                 .range(address..address + len)
-                .map(|(_, object)| object),
+                .map(|(_, object)| object)
+                .chain(crate::anonymous::shared_sources(
+                    &roots.ranges,
+                    address,
+                    address + len,
+                )),
         ) {
             Ok(work) => work,
             Err(error) => return Some(Err(error)),
@@ -26,39 +32,33 @@ impl View {
     }
     pub(super) fn observe_mapped(&self, address: u64, len: u64) -> Result<(), MemoryError> {
         let end = Memory::mapping_end(address, len)?;
-        let mut at = address;
-        while at < end {
-            if let Some(stop) = self.snapshot.anonymous.mapped_end(at) {
-                at = stop.min(end);
-            } else if let Some(stop) = self.snapshot.reservations.read().end_at(at) {
-                at = stop.min(end);
-            } else if self.snapshot.pages.contains_key(&at) {
-                at += PAGE_SIZE;
-            } else {
-                return Err(MemoryError::Unmapped(at));
-            }
-        }
-        Ok(())
+        let roots = self.snapshot.anonymous.index().read().clone();
+        crate::anonymous::validate(&roots.layout, address, end)
     }
     pub(super) fn observe_resident(&self, address: u64, len: u64) -> Result<Vec<u8>, MemoryError> {
-        self.observe_mapped(address, len)?;
-        let mut pages = vec![0; (len / PAGE_SIZE) as usize];
-        self.snapshot.anonymous.residency(address, &mut pages)?;
-        for (&base, &index) in self.snapshot.pages.range(address..address + len) {
-            let frame = &self.snapshot.frames[index];
-            pages[((base - address) / PAGE_SIZE) as usize] = if frame.error.is_none() {
-                frame.charge.pte_present(
-                    frame
-                        .bytes
-                        .bytes
-                        .as_deref()
-                        .or_else(|| frame.bytes.loaded.get().map(Arc::as_ref)),
-                )?
-            } else {
-                0
-            };
-        }
-        Ok(pages)
+        let end = Memory::mapping_end(address, len)?;
+        // Do not hold the publication guard across allocation or a provider.
+        let roots = self.snapshot.anonymous.index().read().clone();
+        crate::anonymous::resident(
+            &roots.ranges,
+            &roots.layout,
+            self.snapshot.entries(address..end),
+            address,
+            end,
+            |_, frame| {
+                if frame.error.is_none() {
+                    frame.charge.pte_present(
+                        frame
+                            .bytes
+                            .bytes
+                            .as_deref()
+                            .or_else(|| frame.bytes.loaded.get().map(Arc::as_ref)),
+                    )
+                } else {
+                    Ok(0)
+                }
+            },
+        )
     }
 }
 

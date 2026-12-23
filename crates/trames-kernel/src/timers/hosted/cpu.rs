@@ -57,6 +57,7 @@ impl CpuClock {
 
     pub(super) fn update(
         &self,
+        caller: &IoTask,
         id: i32,
         timer: &Arc<Timer>,
         mut state: MutexGuard<'_, State>,
@@ -84,7 +85,24 @@ impl CpuClock {
         if let Some((arm, now)) = new {
             let old = state.set(arm).map_err(Errno)?;
             if let Some(schedule) = &self.schedule {
+                let enabled = state.deadline.is_some();
                 schedule.arm(id, timer, state, old, now, || self.now());
+                if enabled && schedule.armed() {
+                    match &self.owner {
+                        Owner::Process(g) => {
+                            if let Some(group) = g.upgrade() {
+                                group.cpu_deadline_changed(Some(caller));
+                            }
+                        }
+                        Owner::Thread(t) => {
+                            if let Some(task) =
+                                t.upgrade().filter(|t| !core::ptr::eq(t.as_ref(), caller))
+                            {
+                                task.lifecycle().interrupt_member(&task);
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(0)
@@ -120,12 +138,15 @@ impl CpuSleep {
             state: wait,
         });
         if !wait.ready() {
-            wait.schedule.events.update(
+            let earlier = wait.schedule.events.update(
                 wait.key(),
                 None,
                 Some((deadline, CpuEvent::Sleep(Arc::downgrade(&wait)))),
             );
             wait.schedule.charge(|| group.cpu_time());
+            if earlier && !wait.ready() {
+                group.cpu_deadline_changed(Some(task));
+            }
         }
         Ok(wait)
     }
@@ -160,10 +181,13 @@ impl Drop for CpuSleep {
 #[derive(Default)]
 pub(crate) struct CpuSchedule {
     events: Queue<CpuEventId, CpuEvent>,
+    // Periodic timers remain armed while their expiry is detached for delivery.
+    delivering: core::sync::atomic::AtomicUsize,
 }
 impl CpuSchedule {
     pub(crate) fn armed(&self) -> bool {
         self.events.next().is_some()
+            || self.delivering.load(core::sync::atomic::Ordering::Acquire) != 0
     }
     fn update(&self, id: i32, old: Option<Duration>, new: Option<(Duration, Weak<Timer>)>) {
         self.events.update(
@@ -200,6 +224,8 @@ impl CpuSchedule {
         let Some(now) = self.events.due_sample(now) else {
             return;
         };
+        self.delivering
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         let due = self.events.take_due(now);
         for ((deadline, key), event) in due {
             let (id, timer) = match (key, event) {
@@ -218,6 +244,8 @@ impl CpuSchedule {
             let state = timer.state.lock().unwrap();
             self.expire_one(id, &timer, state, Some(deadline), deadline, now);
         }
+        self.delivering
+            .fetch_sub(1, core::sync::atomic::Ordering::Release);
     }
 
     fn expire_one(

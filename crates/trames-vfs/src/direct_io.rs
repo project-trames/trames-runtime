@@ -3,7 +3,7 @@
 //! behind these handles. Admitted mutations use actual shared Files/OFD ownership.
 use super::*;
 use crate::readiness::Readiness;
-use trames_shared::sync::{ControlMutex, LockResult, MutexGuard};
+use trames_shared::{Custody, CustodyWrite};
 
 /// A retained event object for native asynchronous completions. It carries no
 /// guest descriptor-table borrow or guest pointer, and does not resolve a reused FD.
@@ -132,18 +132,18 @@ pub(super) struct PipeResource {
     pub(super) notification: bool,
     // Close, poll and nonblocking queue updates can race on different
     // CPUs. Stream transfers keep reservations, never this guard, over I/O.
-    data: ControlMutex<PipeData>,
+    data: Custody<PipeData>,
     pub(super) readiness: Arc<Readiness>,
 }
 pub(super) struct PipeGuard<'a> {
-    guard: Option<MutexGuard<'a, PipeData>>,
+    guard: Option<CustodyWrite<'a, PipeData>>,
     source: &'a PipeResource,
     before: [u64; 2],
 }
 impl PipeResource {
     #[cfg(test)]
     pub(super) fn unlocked(&self) -> bool {
-        self.data.try_lock().is_ok()
+        self.data.available()
     }
     pub fn new() -> Self {
         Self::with_data(PipeData::new())
@@ -151,12 +151,12 @@ impl PipeResource {
     pub(super) fn with_data(data: PipeData) -> Self {
         Self {
             notification: data.notification(),
-            data: ControlMutex::new(data),
+            data: Custody::new(data),
             readiness: Arc::default(),
         }
     }
     pub(super) fn key_event<T>(&self, call: impl FnOnce(&mut PipeData) -> T) -> Option<T> {
-        let mut data = self.data.lock().unwrap();
+        let mut data = self.data.borrow_mut_control();
         if !data.notification() {
             return None;
         }
@@ -169,22 +169,19 @@ impl PipeResource {
         }
         Some(result)
     }
-    pub fn lock<'a>(&'a self) -> LockResult<PipeGuard<'a>> {
-        let wrap = |guard: MutexGuard<'a, PipeData>| {
-            let before = guard.io_epoch;
-            PipeGuard {
-                guard: Some(guard),
-                source: self,
-                before,
-            }
-        };
-        match self.data.lock() {
-            Ok(guard) => Ok(wrap(guard)),
-            #[cfg(not(target_os = "none"))]
-            Err(error) => Err(std::sync::PoisonError::new(wrap(error.into_inner()))),
-            #[cfg(target_os = "none")]
-            Err(busy) => Err(busy),
+    fn guard<'a>(&'a self, guard: CustodyWrite<'a, PipeData>) -> PipeGuard<'a> {
+        let before = guard.io_epoch;
+        PipeGuard {
+            guard: Some(guard),
+            source: self,
+            before,
         }
+    }
+    pub fn lock(&self) -> PipeGuard<'_> {
+        self.guard(self.data.borrow_mut_control())
+    }
+    pub fn for_io(&self) -> Result<PipeGuard<'_>> {
+        crate::resource_io::data(&self.data).map(|data| self.guard(data))
     }
 }
 impl core::ops::Deref for PipeGuard<'_> {
@@ -783,43 +780,41 @@ impl DirectFd {
         }
     }
     pub fn subscribe(&self, signal: &Arc<crate::IoSignal>) -> Vec<crate::IoSubscription> {
+        let mut subscriptions = Vec::new();
+        self.subscribe_into(signal, &mut subscriptions);
+        subscriptions
+    }
+    /// All leaves of one poll or epoll wait share the same owned list.
+    pub fn subscribe_into(&self, signal: &Arc<IoSignal>, subscriptions: &mut Vec<IoSubscription>) {
         match &self.resource {
             ByteResource::Console(console) => {
-                let subscriptions = console.io.subscribe(signal);
+                subscriptions.extend(console.io.subscribe(signal));
                 #[cfg(not(target_os = "none"))]
-                let subscriptions = {
-                    let mut subscriptions = subscriptions;
-                    subscriptions.extend(
-                        console
-                            .io
-                            .native_wait_fds(console.stream)
-                            .into_iter()
-                            .map(|fd| {
-                                IoSubscription::native_direction(
-                                    Ok(fd),
-                                    console.stream != ConsoleStream::Input,
-                                    signal,
-                                )
-                            }),
-                    );
-                    subscriptions
-                };
-                subscriptions
+                subscriptions.extend(console.io.native_wait_fds(console.stream).into_iter().map(
+                    |fd| {
+                        IoSubscription::native_direction(
+                            Ok(fd),
+                            console.stream != ConsoleStream::Input,
+                            signal,
+                        )
+                    },
+                ));
             }
             ByteResource::SocketPoll(socket) => {
                 let Some(socket) = socket.upgrade() else {
-                    return Vec::new();
+                    return;
                 };
                 if let Some(subscription) = socket.subscribe(signal) {
-                    return vec![subscription];
+                    subscriptions.push(subscription);
+                    return;
                 }
                 // The ordinary connected TCP path above keeps its stable
                 // native observer. Unconnected/UDP/packet-stack sockets use
                 // their original live native set and existing fabric timer.
-                let mut subscriptions = vec![socket.subscribe_changes(signal)];
+                subscriptions.push(socket.subscribe_changes(signal));
                 subscriptions.extend(socket.subscribe_io_ready(signal, true));
                 #[cfg(not(target_os = "none"))]
-                match socket.subscribe_sources(signal, &mut subscriptions) {
+                match socket.subscribe_sources(signal, subscriptions) {
                     Ok((fds, _)) => subscriptions.extend(
                         fds.into_iter()
                             .map(|fd| IoSubscription::native(Ok(fd.into()), signal)),
@@ -827,91 +822,84 @@ impl DirectFd {
                     Err(error) => subscriptions.push(IoSubscription::native(Err(error), signal)),
                 }
                 #[cfg(target_os = "none")]
-                socket.subscribe_sources(signal, &mut subscriptions);
-                subscriptions
+                socket.subscribe_sources(signal, subscriptions);
             }
-            ByteResource::TcpPoll(tcp) => tcp.subscribe(signal).into_iter().collect(),
-            ByteResource::Fuse(file) => vec![file.subscribe(signal)],
-            ByteResource::Tun(file) => file.subscribe(signal).into_iter().collect(),
-            ByteResource::ProcWatch(watch) => vec![watch.subscribe(signal)],
-            ByteResource::MessageQueue(q) => vec![q.subscribe(signal)],
-            ByteResource::Pressure(file) => vec![file.subscribe(signal)],
-            ByteResource::Cgroup(file, _) => vec![file.subscribe(signal)],
+            ByteResource::TcpPoll(tcp) => subscriptions.extend(tcp.subscribe(signal)),
+            ByteResource::Fuse(file) => subscriptions.push(file.subscribe(signal)),
+            ByteResource::Tun(file) => subscriptions.extend(file.subscribe(signal)),
+            ByteResource::ProcWatch(watch) => subscriptions.push(watch.subscribe(signal)),
+            ByteResource::MessageQueue(q) => subscriptions.push(q.subscribe(signal)),
+            ByteResource::Pressure(file) => subscriptions.push(file.subscribe(signal)),
+            ByteResource::Cgroup(file, _) => subscriptions.push(file.subscribe(signal)),
             ByteResource::Bpf
             | ByteResource::Regular
             | ByteResource::SimpleDevice(_)
-            | ByteResource::Device(_) => Vec::new(),
-            ByteResource::UnixControl(local) => local
-                .upgrade()
-                .map(|local| local.subscribe(signal))
-                .into_iter()
-                .collect(),
-            ByteResource::Kmsg(log) => vec![log.subscribe(signal)],
-            ByteResource::Bridge(bridge) => bridge
-                .upgrade()
-                .map(|b| b.subscribe(signal))
-                .into_iter()
-                .collect(),
-            ByteResource::PollOnly(poll) => vec![poll.subscribe(signal)],
-            ByteResource::Perf(event) => vec![event.subscribe(signal)],
-            ByteResource::Userfault(file) => vec![file.subscribe(signal)],
-            ByteResource::Event(counter) => vec![counter.readiness.subscribe(signal)],
-            ByteResource::Timer(timer) => timer.subscribe(signal),
+            | ByteResource::Device(_) => (),
+            ByteResource::UnixControl(local) => {
+                subscriptions.extend(local.upgrade().map(|local| local.subscribe(signal)))
+            }
+            ByteResource::Kmsg(log) => subscriptions.push(log.subscribe(signal)),
+            ByteResource::Bridge(bridge) => {
+                subscriptions.extend(bridge.upgrade().map(|b| b.subscribe(signal)))
+            }
+            ByteResource::PollOnly(poll) => subscriptions.push(poll.subscribe(signal)),
+            ByteResource::Perf(event) => subscriptions.push(event.subscribe(signal)),
+            ByteResource::Userfault(file) => subscriptions.push(file.subscribe(signal)),
+            ByteResource::Event(counter) => subscriptions.push(counter.readiness.subscribe(signal)),
+            ByteResource::Timer(timer) => subscriptions.extend(timer.subscribe(signal)),
             ByteResource::Signal(mask, reader) => {
-                let mut subs = reader.subscribe(signal);
-                subs.push(mask.changed.subscribe(signal));
-                subs
+                subscriptions.extend(reader.subscribe(signal));
+                subscriptions.push(mask.changed.subscribe(signal));
             }
-            ByteResource::Inotify(queue) => vec![queue.queue.subscribe(signal)],
-            ByteResource::Pipe { data, .. } => vec![data.readiness.subscribe(signal)],
+            ByteResource::Inotify(queue) => subscriptions.push(queue.queue.subscribe(signal)),
+            ByteResource::Pipe { data, .. } => subscriptions.push(data.readiness.subscribe(signal)),
             ByteResource::Unix { data, .. } | ByteResource::UnixDatagram(data) => {
-                vec![data.readiness.subscribe(signal)]
+                subscriptions.push(data.readiness.subscribe(signal))
             }
-            ByteResource::Pty { data, .. } => vec![data.subscribe(signal)],
+            ByteResource::Pty { data, .. } => subscriptions.push(data.subscribe(signal)),
             ByteResource::Epoll(epoll) => {
                 let Some(_traversal) = epoll::Traversal::enter(&epoll.live) else {
-                    return Vec::new();
+                    return;
                 };
-                let mut subscriptions = vec![epoll.live.changed.subscribe(signal)];
-                subscriptions.extend(
-                    epoll
-                        .snapshot()
-                        .iter()
-                        .filter(|(_, state, _)| state.state.get().armed)
-                        .flat_map(|(key, state, target)| {
-                            let Some(fd) = target.resolve_with(epoll.signal_reader.as_ref()) else {
-                                return Vec::new();
-                            };
-                            if state.state.get().events & epoll::EXCLUSIVE == 0 {
-                                return fd.subscribe(signal);
-                            }
-                            let target = target.clone();
-                            let reader = epoll.signal_reader.clone();
-                            let baseline = trames_shared::state::Slot::new(
-                                fd.peek_poll(state.state.get().events as u16),
-                            );
-                            let state = Arc::downgrade(state);
-                            let exclusive = IoSignal::exclusive(signal, key.1, move || {
-                                let (Some(state), Some(fd)) =
-                                    (state.upgrade(), target.resolve_with(reader.as_ref()))
-                                else {
-                                    return false;
-                                };
-                                let state = state.state.get();
-                                let (ready, epoch) = fd.peek_poll(state.events as u16);
-                                let previous = baseline.replace((ready, epoch));
-                                let changed =
-                                    poll_mask::new_edges(ready, previous.0, epoch, previous.1) != 0
-                                        || ready & (8 | 16) != 0;
-                                state.armed && ready != 0 && changed && state.ready(ready, epoch)
-                            });
-                            fd.subscribe(&exclusive)
-                                .into_iter()
-                                .map(|s| s.retain_signal(exclusive.clone()))
-                                .collect()
-                        }),
-                );
-                subscriptions
+                subscriptions.push(epoll.live.changed.subscribe(signal));
+                for (key, state, target) in epoll
+                    .snapshot()
+                    .iter()
+                    .filter(|(_, state, _)| state.state.get().armed)
+                {
+                    let Some(fd) = target.resolve_with(epoll.signal_reader.as_ref()) else {
+                        continue;
+                    };
+                    if state.state.get().events & epoll::EXCLUSIVE == 0 {
+                        fd.subscribe_into(signal, subscriptions);
+                        continue;
+                    }
+                    let target = target.clone();
+                    let reader = epoll.signal_reader.clone();
+                    let baseline = trames_shared::state::Slot::new(
+                        fd.peek_poll(state.state.get().events as u16),
+                    );
+                    let state = Arc::downgrade(state);
+                    let exclusive = IoSignal::exclusive(signal, key.1, move || {
+                        let (Some(state), Some(fd)) =
+                            (state.upgrade(), target.resolve_with(reader.as_ref()))
+                        else {
+                            return false;
+                        };
+                        let state = state.state.get();
+                        let (ready, epoch) = fd.peek_poll(state.events as u16);
+                        let previous = baseline.replace((ready, epoch));
+                        let changed = poll_mask::new_edges(ready, previous.0, epoch, previous.1)
+                            != 0
+                            || ready & (8 | 16) != 0;
+                        state.armed && ready != 0 && changed && state.ready(ready, epoch)
+                    });
+                    subscriptions.extend(
+                        fd.subscribe(&exclusive)
+                            .into_iter()
+                            .map(|s| s.retain_signal(exclusive.clone())),
+                    );
+                }
             }
         }
     }
@@ -1023,6 +1011,14 @@ impl DirectFd {
                 | ByteResource::Bpf
                 | ByteResource::Regular
                 | ByteResource::ProcWatch(_)
+        )
+    }
+    /// Nested epoll needs graph admission and a poll provider may need to
+    /// advance its original ring. Neither is a stand-alone observation.
+    pub fn simple_poll(&self) -> bool {
+        !matches!(
+            self.resource,
+            ByteResource::PollOnly(_) | ByteResource::Epoll(_)
         )
     }
     pub fn poll_resources(&self) -> Vec<Arc<dyn DirectPoll>> {
@@ -1313,7 +1309,7 @@ impl DirectFd {
         match &self.resource {
             ByteResource::Unix { data, side } => data.readable_bytes(*side),
             ByteResource::UnixDatagram(data) => data.readable_bytes(0),
-            ByteResource::Pipe { data, .. } => data.lock().unwrap().available(),
+            ByteResource::Pipe { data, .. } => data.lock().available(),
             ByteResource::Pty { data, master } => data.readable_bytes(*master),
             ByteResource::Inotify(queue) => queue.available(),
             _ => unreachable!("readable byte resource"),
@@ -1342,12 +1338,10 @@ impl DirectFd {
         match &self.resource {
             ByteResource::Console(console) => console.io.poll(console.stream, events),
             ByteResource::TcpPoll(tcp) => tcp.poll(events).unwrap_or((32, [0; 2])),
-            ByteResource::SocketPoll(socket) => socket.upgrade().map_or((32, [0; 2]), |s| {
-                (
-                    s.poll(events).unwrap_or(32),
-                    s.poll_epoch().unwrap_or([0; 2]),
-                )
-            }),
+            ByteResource::SocketPoll(socket) => socket
+                .upgrade()
+                .and_then(|s| s.poll_state(events).ok())
+                .unwrap_or((32, [0; 2])),
             ByteResource::MessageQueue(q) => q.poll(events),
             ByteResource::Fuse(file) => file.poll(events),
             ByteResource::Tun(file) => file.poll(events),
@@ -1392,7 +1386,7 @@ impl DirectFd {
                 write,
                 initial_write_epoch,
             } => {
-                let data = data.lock().unwrap();
+                let data = data.lock();
                 (
                     data.poll(*read, *write, *initial_write_epoch, events),
                     data.io_epoch,
@@ -1480,11 +1474,14 @@ impl DirectFd {
             ByteResource::SimpleDevice(simple_device::Kind::Zero | simple_device::Kind::Full)
         )
     }
-    pub fn read_zero_device(&self, copy: impl FnOnce() -> Result<u64>) -> Option<Result<u64>> {
+    pub fn read_zero_device(
+        &self,
+        signals: Option<&Arc<dyn SignalReader>>,
+    ) -> Option<Result<ReadPosition>> {
         if !self.is_zero_device() {
             return None;
         }
-        self._file.as_ref()?.open.read_zero_device(copy)
+        self._file.as_ref()?.open.read_zero_device(signals)
     }
     pub fn is_simple_device(&self) -> bool {
         matches!(self.resource, ByteResource::SimpleDevice(_))
@@ -1744,7 +1741,7 @@ impl DirectFd {
                 if !read {
                     return Some(Err(Errno(9)));
                 }
-                data.lock().unwrap().read(count)
+                data.for_io().and_then(|mut data| data.read(count))
             }
             ByteResource::Unix { .. } | ByteResource::UnixDatagram(_) => {
                 unreachable!("handled Unix receive")
@@ -1880,8 +1877,7 @@ impl DirectFd {
                 if !write {
                     return Err(Errno(9));
                 }
-                data.lock()
-                    .unwrap()
+                data.for_io()?
                     .write_mode(bytes, self.status.get() & O_DIRECT != 0)
             }
         }
@@ -2845,6 +2841,28 @@ mod tests {
     }
 
     #[test]
+    fn pipe_admission_never_exposes_busy_as_nonblocking_eagain() {
+        let mut vfs = Vfs::default();
+        let [read, write] = vfs.pipe(O_NONBLOCK).unwrap();
+        let direct = vfs.direct_descriptors();
+        let writer = direct.get(write).unwrap();
+        let reader = direct.get(read).unwrap();
+        let ByteResource::Pipe { data, .. } = &writer.resource else {
+            unreachable!()
+        };
+        let held = data.lock();
+        let attempt = || crate::byte_attempt(|| Some(writer.write(b"hello").map(|n| n as u64)));
+        let pending = attempt().unwrap_err();
+        let recv =
+            crate::byte_attempt(|| Some(reader.read(8).map(|b| b.len() as u64))).unwrap_err();
+        assert!(!pending.ready() && !recv.ready());
+        drop(held);
+        assert!(pending.ready() && recv.ready());
+        assert!(matches!(attempt(), Ok(Some(Ok(5)))));
+        assert_eq!(reader.read(8).unwrap(), b"hello");
+        assert_eq!(reader.read(8), Err(Errno(11)));
+    }
+    #[test]
     fn resource_locks_are_independent_and_pipe_buf_rules_match() {
         let mut vfs = Vfs::default();
         let [_, first] = vfs.pipe(O_NONBLOCK).unwrap();
@@ -2853,7 +2871,7 @@ mod tests {
         let ByteResource::Pipe { data, .. } = &direct.get(first).unwrap().resource else {
             unreachable!()
         };
-        let held = data.lock().unwrap();
+        let held = data.lock();
         thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
             let end = direct.get(write).unwrap();

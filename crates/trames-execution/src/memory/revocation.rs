@@ -38,6 +38,26 @@ impl Actor {
     pub fn park(&self) {
         self.0.store(PARKED, Ordering::Release);
     }
+    /// Close an access scope without taking the publication lock. Only a
+    /// scope that could hold an older translation needs to drive retirement.
+    /// The owner is the only writer of a different value to this word.
+    pub fn park_before(&self, epoch: &AtomicU64) -> bool {
+        let previous = self.0.swap(PARKED, Ordering::AcqRel);
+        previous < epoch.load(Ordering::Relaxed)
+    }
+    /// Observe a possible dependency under the publisher's lock. Pair the
+    /// slow case with park_before on the *same word*. Either the observer
+    /// sees PARKED, or the later swap acquires the publication of the epoch
+    /// and will request reclamation. Two independent loads could miss both
+    /// sides of a concurrent park and strand a waiter.
+    pub fn observed_epoch(actor: &AtomicU64, target: u64) -> u64 {
+        let current = actor.load(Ordering::Acquire);
+        if current < target {
+            actor.fetch_or(0, Ordering::AcqRel)
+        } else {
+            current
+        }
+    }
     pub fn acknowledge(&self, epoch: u64) {
         debug_assert_ne!(epoch, PARKED);
         self.0.store(epoch, Ordering::Release);
@@ -169,12 +189,12 @@ impl<T> Revocations<T> {
     }
 }
 
-/// Why the bounded mapping journal cannot describe an older hardware view.
+/// Why the bounded mapping journal cannot describe an older hardware translation.
 #[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HardwareMappingReset {
     Cow,
     #[default]
-    Snapshot,
+    Domain,
     OversizedChange,
     HistoryExpired,
 }
@@ -242,6 +262,11 @@ impl HardwareHistory {
         current: u64,
         cow: u64,
     ) -> Result<impl Iterator<Item = Range<u64>> + Clone + '_, HardwareMappingReset> {
+        // Fork write-protects mappings independently of the interval log.
+        // Even a newer ordinary edit cannot supersede that requirement.
+        if since < cow {
+            return Err(HardwareMappingReset::Cow);
+        }
         let changes = &self.changes;
         let start = if cow > current {
             if since != cow {
@@ -325,7 +350,7 @@ mod tests {
         let spans = |n: usize| (0..n as u64).map(|i| 2 * i..2 * i + 1).collect();
         assert!(matches!(
             h.delta(1, 3, 0),
-            Err(HardwareMappingReset::Snapshot)
+            Err(HardwareMappingReset::Domain)
         ));
         h.record(3, spans(3));
         h.record(8, spans(HARDWARE_HISTORY_RANGES - 2));
@@ -340,6 +365,9 @@ mod tests {
             Err(HardwareMappingReset::Cow)
         ));
         assert_eq!(h.delta(20, 12, 20).unwrap().count(), 0);
+        // A later ordinary change must not hide a fork from an older CPU,
+        // even while its pre-fork journal entry still exists.
+        assert!(matches!(h.delta(8, 24, 20), Err(HardwareMappingReset::Cow)));
         h.record(12, spans(HARDWARE_HISTORY_RANGES + 1));
         assert_eq!(h.range_count(), 0);
         assert!(matches!(

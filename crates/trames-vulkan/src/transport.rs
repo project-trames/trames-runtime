@@ -17,13 +17,13 @@ mod events;
 mod fences;
 #[cfg(any(test, target_os = "none"))]
 pub use events::{Events, Routes};
-#[cfg(target_os = "none")]
+#[cfg(any(test, target_os = "none"))]
 mod guest;
 #[cfg(any(test, target_os = "none"))]
 mod reply;
 #[cfg(any(test, target_os = "none"))]
 mod snapshot;
-#[cfg(target_os = "none")]
+#[cfg(any(test, target_os = "none"))]
 pub use guest::{Channel, Connector};
 
 pub const VERSION: u64 = 0x54524d53564b3032;
@@ -50,6 +50,15 @@ const BATCH_POLL_PLAN: u64 = 15;
 const MAPPING_PLAN: u64 = 1;
 const CALL_BATCH: u64 = 2;
 const DIRECT_DMA: u64 = 4;
+// Dedicated, coherent buffers only. Never imply that a synchronous DMA
+// address survives its doorbell or that a generic image can be imported.
+const RETAINED_RAM: u64 = 16;
+// Queue calls consume their entire input on admission and return only VkResult.
+const QUEUE_EVENTS: u64 = 32;
+fn queue_call(op: u64) -> bool {
+    matches!(op, 52 | 56 | 120 | 271)
+}
+pub(crate) const MAP_SHARED: u64 = 0x5348_4152_4544;
 const CLIENT_IDS: u64 = 8;
 const CLIENT_ID_BIT: u64 = 1 << 63;
 const DMA_FLAG: u64 = 1 << 63;

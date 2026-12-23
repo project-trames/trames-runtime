@@ -15,12 +15,12 @@ fn memory(words: &[u32]) -> Memory {
 }
 fn concurrent_increment(words: &[u32], native: bool) {
     let mut memory = memory(words);
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
     let views: Vec<_> = (0..4)
         .map(|_| {
             let mut view = memory.parallel_view(&mut registry).unwrap();
-            Cpu::prepare_hardware_view(&mut view);
+            Cpu::bind_access(&mut view);
             view
         })
         .collect();
@@ -64,7 +64,7 @@ fn concurrent_increment(words: &[u32], native: bool) {
             engines[0].native.ibtc.0.as_ptr()
         );
     }
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(
         u64::from_le_bytes(memory.read_array(0x20000).unwrap()),
         4000
@@ -99,10 +99,10 @@ fn wrapped_hardware_wait_keeps_original_borrow_wakeup() {
 }
 fn host_borrow_waits(wrapped: bool) {
     let mut memory = memory(&[0xf9400001, 0xd4000001]);
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
     let mut view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+    Cpu::bind_access(&mut view);
     let mut cpu = Cpu::new(0x10000, 0x23ff0);
     cpu.set_x(0, 0x20000);
     let mut a = super::super::Engine::default();
@@ -171,12 +171,12 @@ fn shared_code_write_stops_a_peer_running_old_direct_links() {
     memory
         .write_array(0x11004, 0xd4000001u32.to_le_bytes())
         .unwrap();
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
     let mut peer_view = memory.parallel_view(&mut registry).unwrap();
     let mut writer_view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut peer_view);
-    Cpu::prepare_hardware_view(&mut writer_view);
+    Cpu::bind_access(&mut peer_view);
+    Cpu::bind_access(&mut writer_view);
     let shared = shared::acquire(peer_view.instruction_identity().0);
     let mut peer_engine = super::super::Engine::default();
     let cancel = Cpu::begin_execution(&mut peer_engine).unwrap().unwrap();
@@ -209,12 +209,12 @@ fn shared_code_write_stops_a_peer_running_old_direct_links() {
 #[test]
 fn checked_exclusive_revokes_existing_native_aliases() {
     let mut memory = memory(&[0xf9000001, 0xd4000001]);
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
     let mut native_view = memory.parallel_view(&mut registry).unwrap();
     let mut checked_view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut native_view);
-    Cpu::prepare_hardware_view(&mut checked_view);
+    Cpu::bind_access(&mut native_view);
+    Cpu::bind_access(&mut checked_view);
     let mut cpu = Cpu::new(0x10000, 0x23ff0);
     cpu.set_x(0, 0x20000);
     let mut engine = super::super::Engine::default();
@@ -235,12 +235,12 @@ fn checked_exclusive_revokes_existing_native_aliases() {
 #[test]
 fn completed_software_exclusives_do_not_poison_native_stack_pages() {
     let mut memory = memory(&[0xf9400001, 0xd4000001]);
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
     let mut native = memory.parallel_view(&mut registry).unwrap();
     let mut checked = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut native);
-    Cpu::prepare_hardware_view(&mut checked);
+    Cpu::bind_access(&mut native);
+    Cpu::bind_access(&mut checked);
     let mut cpu = Cpu::new(0x10000, 0x23ff0);
     cpu.set_x(0, 0x20000);
     let mut engine = super::super::Engine::default();
@@ -294,19 +294,19 @@ fn shared_publication_and_llsc_stress_1000_cohorts() {
 #[test]
 fn fork_protect_unmap_stress_1000_joined_epochs() {
     let mut memory = memory(&[0xf9000001, 0xd4000001]);
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
     let mut cpu = Cpu::new(0x10000, 0x23ff0);
     cpu.set_x(0, 0x20000);
     let mut engine = super::super::Engine::default();
     let mut run = |memory: &mut Memory, value| {
         let mut view = memory.parallel_view(&mut registry).unwrap();
-        Cpu::prepare_hardware_view(&mut view);
+        Cpu::bind_access(&mut view);
         cpu.set_pc(0x10000);
         cpu.set_x(1, value);
         let outcome = cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         outcome
     };
     for i in 0..1000 {
@@ -347,10 +347,10 @@ fn fallback_inside_exclusive_loop_does_not_make_every_sc_fail() {
     let mut memory = memory(&[
         0xc85f7c01, 0xd503233f, 0x91000421, 0xc8027c01, 0x35ffff82, 0xd4000001,
     ]);
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
     let mut view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+    Cpu::bind_access(&mut view);
     let mut cpu = Cpu::new(0x10000, 0x23ff0);
     cpu.set_x(0, 0x20000);
     let mut engine = super::super::Engine::default();
@@ -388,14 +388,14 @@ fn dormant_workers_release_exited_vms_but_live_memory_retains_code() {
     let mut dormant = Vec::new();
     for _ in 0..12 {
         let mut memory = memory(&[0xf9400001, 0xd4000001]);
-        let mut registry = trames_memory::parallel::Registry::default();
-        Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+        let mut registry = Cpu::memory_context();
+        Cpu::initialize_mm(&mut memory).unwrap();
         let owner = memory.execution_state::<shared::Vm>().unwrap();
         assert_ne!(owner.membase.load(Ordering::Relaxed), 0);
         let weak = Arc::downgrade(&owner);
         drop(owner);
         let mut view = memory.parallel_view(&mut registry).unwrap();
-        Cpu::prepare_hardware_view(&mut view);
+        Cpu::bind_access(&mut view);
         let mut cpu = Cpu::new(0x10000, 0x23ff0);
         cpu.set_x(0, 0x20000);
         let mut engine = super::super::Engine::default();
@@ -430,10 +430,10 @@ fn dormant_workers_release_exited_vms_but_live_memory_retains_code() {
 #[test]
 fn unchanged_vm_sync_and_active_lookup_do_not_take_mutation_locks() {
     let mut memory = memory(&[0xd4000001]);
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
     let mut view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+    Cpu::bind_access(&mut view);
     let vm = memory.execution_state::<shared::Vm>().unwrap();
     vm.sync(&mut view);
     let guard = vm.arena.as_ref().unwrap().lock().unwrap();
@@ -452,14 +452,57 @@ fn unchanged_vm_sync_and_active_lookup_do_not_take_mutation_locks() {
 }
 
 #[test]
+fn persistent_writable_fastmem_renews_once_per_join_without_remapping() {
+    let mut memory = memory(&[0xd4000001]);
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
+    let vm = memory.execution_state::<shared::Vm>().unwrap();
+    let arena = vm.arena.as_ref().unwrap();
+    let mut previous = None;
+    for i in 1..=4 {
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        Cpu::bind_access(&mut view);
+        let before = memory.revision();
+        vm.sync(&mut view);
+        vm.sync(&mut view);
+        let mut loan = arena.lock().unwrap();
+        assert_eq!(loan.sync_calls, i);
+        if i == 1 {
+            assert!(loan.project(&mut view, 0x20000, true));
+        }
+        let address = loan.base().unwrap() + 0x20000;
+        let now = (
+            view.mm().hardware_generation(),
+            view.fastmem_write_round(),
+            address,
+        );
+        if let Some((generation, round, base)) = previous {
+            assert_eq!(generation, now.0);
+            assert_ne!(round, now.1);
+            assert_eq!(base, now.2);
+        }
+        previous = Some(now);
+        // SAFETY: this is the only executor. The initial writable fastmem
+        // projection remains admitted across data-only joins.
+        unsafe {
+            (address as *mut u8).write_volatile(i as u8);
+        }
+        drop(loan);
+        drop(view);
+        memory.publish_joined().unwrap();
+        assert!(memory.revision() > before);
+        assert_eq!(memory.read_array::<1>(0x20000), Ok([i as u8]));
+    }
+}
+#[test]
 fn concurrent_sync_rechecks_the_published_version_after_the_mutex() {
     let mut memory = memory(&[0xd4000001]);
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
     let views: Vec<_> = (0..6)
         .map(|_| {
             let mut view = memory.parallel_view(&mut registry).unwrap();
-            Cpu::prepare_hardware_view(&mut view);
+            Cpu::bind_access(&mut view);
             view
         })
         .collect();
@@ -491,10 +534,10 @@ fn concurrent_sync_rechecks_the_published_version_after_the_mutex() {
 fn persistent_source_proof_survives_syscalls_and_assignment_returns() {
     use trames_engine::Cpu as _;
     let mut memory = memory(&[0x91000421, 0xd4000001]);
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
     let mut view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+    Cpu::bind_access(&mut view);
     let mut engine = super::super::Engine::default();
     let mut cpu = Cpu::new(0x10000, 0x23ff0);
     let cache = memory.execution_state::<shared::Vm>().unwrap().caches[1].clone();
@@ -532,10 +575,10 @@ fn persistent_source_proof_survives_syscalls_and_assignment_returns() {
 fn hardware_checked_atomics_and_ordered_access_preserve_resident_alias() {
     use trames_memory::AtomicOp;
     let mut memory = memory(&[0xf9000001, 0xd4000001]);
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
     let mut view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+    Cpu::bind_access(&mut view);
     let mut cpu = Cpu::new(0x10000, 0x23ff0);
     cpu.set_x(0, 0x20000);
     cpu.set_x(1, 7);
@@ -562,10 +605,10 @@ fn hardware_checked_atomics_and_ordered_access_preserve_resident_alias() {
 fn unaligned_cross_page_access_projects_actual_fault_page_once() {
     let mut memory = memory(&[0x3dc00000, 0xd4000001]); // LDR q0,[x0]
     memory.write(0x20ff8, &[0x71; 16]).unwrap();
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
     let mut view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+    Cpu::bind_access(&mut view);
     let mut cpu = Cpu::new(0x10000, 0x23ff0);
     cpu.set_x(0, 0x20ff8);
     let mut engine = super::super::Engine::default();
@@ -639,10 +682,10 @@ fn ic_ivau_invalidates_code_written_through_rw_alias() {
     memory
         .map_backed(0x40000, pages, true, Permissions::RX, false)
         .unwrap();
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
     let mut view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+    Cpu::bind_access(&mut view);
     let mut cpu = Cpu::new(0x40000, 0x23ff0);
     let mut engine = super::super::Engine::default();
     assert!(matches!(
@@ -702,10 +745,10 @@ fn resident_cross_page_pair_and_structure_reads_never_bail() {
         reference.set_x(0, address);
         let expected = reference.run_slice(&mut reference_memory, 100);
         assert!(matches!(expected, SliceOutcome::Syscall { .. }));
-        let mut registry = trames_memory::parallel::Registry::default();
-        Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+        let mut registry = Cpu::memory_context();
+        Cpu::initialize_mm(&mut memory).unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
-        Cpu::prepare_hardware_view(&mut view);
+        Cpu::bind_access(&mut view);
         let mut cpu = Cpu::new(0x10000, 0x23ff0);
         cpu.set_x(0, address);
         let mut engine = super::super::Engine::default();

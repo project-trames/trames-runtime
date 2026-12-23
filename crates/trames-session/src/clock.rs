@@ -21,10 +21,11 @@ fn sample<C: Cpu>(
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let continuous = boot.elapsed();
         let guest = mono.now();
+        let continuous = boot.elapsed();
         let after = Instant::now();
         let width = after.duration_since(before);
+        let continuous = continuous.saturating_sub(width / 2);
         let elapsed = guest
             .saturating_duration_since(origin)
             .saturating_sub(width / 2);

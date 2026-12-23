@@ -346,8 +346,14 @@ impl NamespaceCall {
             _ => v.mount_admin(),
         }
     }
-    fn execute_locked(&self, v: &mut Vfs) -> Result<FileValue> {
+    fn execute_locked(&self, v: &mut Vfs, creation: &mut storage::Creation) -> Result<FileValue> {
         match self {
+            Self::Mknod {
+                fd,
+                path,
+                mode,
+                device,
+            } => v.mknod_file(*fd, path, *mode, *device, creation)?,
             Self::MountFd(call) => return call.run(v).map(FileValue::Count),
             Self::MountQuery(query) => return v.mount_query(query).map(FileValue::Bytes),
             Self::Mount {
@@ -545,6 +551,7 @@ pub(super) struct NamespaceWork {
     capabilities: Option<Box<xattr::CapabilitiesWork>>,
     resource_wait: Option<Arc<trames_memory::PageWait>>,
     resource_metadata: Option<Box<MetadataTarget>>,
+    creation: storage::Creation,
 }
 pub(super) enum NamespaceRun {
     Complete(Result<FileValue>),
@@ -749,6 +756,7 @@ impl PathQueries {
                 capabilities: None,
                 resource_wait: None,
                 resource_metadata: None,
+                creation: Default::default(),
             };
             let reply = if host_work {
                 NamespaceRun::Owner
@@ -792,6 +800,7 @@ impl PathQueries {
                 capabilities: None,
                 resource_wait: None,
                 resource_metadata: None,
+                creation: Default::default(),
             },
         )
     }
@@ -815,6 +824,7 @@ impl NamespaceWork {
             self.parents = None;
             self.waiting = None;
             self.resource_metadata = None;
+            self.creation = Default::default();
             if let Some(paths) = &self.paths {
                 *paths.borrow_mut() = AcceptedPaths::default();
             }
@@ -987,7 +997,11 @@ impl NamespaceWork {
             return NamespaceRun::Owner;
         }
         if let Some(parents) = &mut self.parents {
-            return match parents.run(view) {
+            return match parents.run(view, &mut self.creation) {
+                Ok(fuse::ParentStep::Resource(wait)) => {
+                    self.resource_wait = Some(wait);
+                    NamespaceRun::Waiting
+                }
                 Ok(fuse::ParentStep::Waiting | fuse::ParentStep::Host) => NamespaceRun::Waiting,
                 Ok(fuse::ParentStep::Mutation(pending)) => {
                     self.fuse = Some(pending);
@@ -1129,7 +1143,7 @@ impl NamespaceWork {
                 paths: &mut self.paths,
                 metadata: previous_metadata,
             };
-            self.call.execute_locked(scope.view)
+            self.call.execute_locked(scope.view, &mut self.creation)
         };
         let resource_pending = resource_scope.finish();
         let query = view.query.as_ref().unwrap();

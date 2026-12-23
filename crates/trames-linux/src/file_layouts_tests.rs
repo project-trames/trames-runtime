@@ -101,6 +101,47 @@ impl Queue {
     }
 }
 
+#[test]
+fn a_detached_layout_can_be_abandoned_and_a_late_callback_cannot_take_its_successor() {
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    struct Job(Arc<Layout>, Arc<AtomicUsize>);
+    impl HostFileTask for Job {
+        fn layout(&self) -> Option<Arc<Layout>> {
+            Some(self.0.clone())
+        }
+        fn run(self: Box<Self>, _: Option<crate::HostFileAdmission>) {
+            panic!("still mapped")
+        }
+        fn fail(self: Box<Self>) {
+            self.1.fetch_add(1, Relaxed);
+        }
+    }
+    let layouts = FileLayouts::new(Arc::new(Queue::default()));
+    let layout = Arc::new(Layout::default());
+    let memory = trames_memory::Memory::default();
+    let reader = layout.try_read(memory.memory_report()).unwrap();
+    let failed = Arc::new(AtomicUsize::new(0));
+    layouts.submit_host(Box::new(Job(layout.clone(), failed.clone())));
+    let first = layouts.take_owner().pop().unwrap();
+    let stale = first.signal.clone();
+    drop(first);
+    assert_eq!(failed.load(Relaxed), 1);
+    assert!(!layouts.pending());
+    layouts.submit_host(Box::new(Job(layout.clone(), failed.clone())));
+    let next = layouts.take_owner().pop().unwrap();
+    let next = layouts.try_submit(next).err().unwrap();
+    layouts.restore(next);
+    stale.notify();
+    assert!(layouts.take_owner().is_empty());
+    assert!(layouts.pending());
+    drop(reader);
+    let request = layouts.take_owner().pop().unwrap();
+    layouts.fail(request, 5);
+    assert!(!layouts.pending());
+    assert!(layout.try_read(memory.memory_report()).is_some());
+    assert_eq!(failed.load(Relaxed), 2);
+}
+
 struct DeferredSync {
     layout: Arc<Layout>,
     wait: Arc<trames_memory::PageWait>,
@@ -210,10 +251,20 @@ fn retiring_a_resource_wait_fails_the_original_sync_once_and_removes_its_subscri
 
 #[test]
 fn resource_deadline_uses_the_existing_layout_driver_without_holding_publication() {
+    dynamic_deadline(true);
+}
+
+#[test]
+fn initially_disarmed_resource_can_gain_and_lose_a_deadline_without_a_new_registration() {
+    dynamic_deadline(false);
+}
+
+fn dynamic_deadline(armed: bool) {
     use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
     struct Resource {
         ready: AtomicBool,
-        deadline: Mutex<Instant>,
+        deadline: Mutex<Option<Instant>>,
+        layouts: Weak<FileLayouts>,
     }
     impl trames_shared::ResourceWait for Resource {
         fn ready(&self) -> bool {
@@ -223,7 +274,12 @@ fn resource_deadline_uses_the_existing_layout_driver_without_holding_publication
             Vec::new()
         }
         fn deadline(&self) -> Option<Instant> {
-            Some(*self.deadline.lock().unwrap())
+            let layouts = self.layouts.upgrade().unwrap();
+            assert!(layouts.pending());
+            // Reenter only metadata. A timer may run under neither the
+            // membership gate nor the driver selection gate.
+            assert!(layouts.driver.target().is_some());
+            *self.deadline.lock().unwrap()
         }
     }
     struct Target;
@@ -237,9 +293,11 @@ fn resource_deadline_uses_the_existing_layout_driver_without_holding_publication
     let old = layouts.bind_reader(signal.clone());
     let driver = layouts.bind_reader(signal);
     let now = Instant::now();
+    let future = now + core::time::Duration::from_secs(600);
     let wait = Arc::new(Resource {
         ready: AtomicBool::new(false),
-        deadline: Mutex::new(now + core::time::Duration::from_secs(600)),
+        layouts: Arc::downgrade(&layouts),
+        deadline: Mutex::new(armed.then_some(future)),
     });
     let resource = Arc::new(DeferredSync {
         layout: Arc::default(),
@@ -252,25 +310,31 @@ fn resource_deadline_uses_the_existing_layout_driver_without_holding_publication
         .sync_executor()
         .submit(resource.clone(), Box::new(SyncDone(done.clone())));
     queue.run(&layouts);
-    assert!(driver.ready());
+    // Only a published deadline should ask an idle driver to program its
+    // clock. A subscription without a deadline has no runnable work yet.
+    assert_eq!(driver.ready(), armed);
     assert!(!old.ready());
     assert!(old.deadline().is_none());
     assert!(old.take_ready().is_empty());
-    assert!(
+    assert_eq!(
         driver.ready(),
-        "a replaced reader must not clear a reused signal"
+        armed,
+        "a replaced reader cannot change a reused signal"
     );
     drop(old);
     assert!(layouts.take_owner().is_empty());
-    assert!(driver.ready());
+    assert_eq!(driver.ready(), armed);
     assert!(driver.take_ready().is_empty());
     assert!(!driver.ready());
-    assert_eq!(
-        driver.deadline(),
-        Some(now + core::time::Duration::from_secs(600))
-    );
+    assert!(driver.timed());
+    assert_eq!(driver.deadline(), armed.then_some(future));
+    *wait.deadline.lock().unwrap() = Some(future);
+    assert_eq!(driver.deadline(), Some(future));
+    *wait.deadline.lock().unwrap() = None;
+    assert_eq!(driver.deadline(), None);
+    assert!(!driver.ready());
     wait.ready.store(true, Relaxed);
-    *wait.deadline.lock().unwrap() = now;
+    *wait.deadline.lock().unwrap() = Some(now);
     assert!(
         driver.ready(),
         "deadline expiry needs no configuration notification"
@@ -279,6 +343,7 @@ fn resource_deadline_uses_the_existing_layout_driver_without_holding_publication
     assert_eq!(queue.0.lock().unwrap().len(), 1);
     queue.run(&layouts);
     assert_eq!(done.lock().unwrap().as_slice(), &[Ok(())]);
+    assert!(!driver.timed());
 }
 fn packet(unique: u64, code: i32, body: &[u8]) -> Vec<u8> {
     let mut bytes = ((16 + body.len()) as u32).to_le_bytes().to_vec();

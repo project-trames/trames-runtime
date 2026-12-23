@@ -17,7 +17,7 @@ fn blocked(attempt: IoAttempt) -> PendingIo {
     let IoAttempt::Blocked(wait) = attempt else {
         panic!("expected original Binder wait");
     };
-    assert!(wait.binder.is_some());
+    assert!(wait.call.held.binder().is_some());
     assert_eq!(wait.wake_deadline(), None);
     wait
 }
@@ -38,7 +38,7 @@ fn control_copy_survives_fd_reuse_and_executor_handoff_on_the_original_page_wait
     assert_eq!(wait.interruptible_file_wait(), Some(false));
     assert!(wait.notification_external());
     assert!(!wait.signal.ready());
-    let original = wait.binder.clone().unwrap();
+    let original = wait.call.held.binder().cloned().unwrap();
     vfs.close(fd).unwrap();
     assert_eq!(vfs.eventfd(99, 0).unwrap(), fd);
     memory.write(0x10ffe, b"XY").unwrap();
@@ -75,7 +75,7 @@ fn interrupt_keeps_the_accepted_header_and_copy_cursor_across_the_last_page() {
             .unwrap(),
     );
     assert_eq!(wait.interruptible_file_wait(), Some(true));
-    let original = wait.binder.clone().unwrap();
+    let original = wait.call.held.binder().cloned().unwrap();
     drop(wait);
     memory.unmap(0x11000, PAGE_SIZE).unwrap();
     let page = file::copyout_tests::install(&mut memory, 0x11000);
@@ -113,7 +113,7 @@ fn cancelling_a_shared_copy_invalidates_old_handoff_clones() {
             )
             .unwrap(),
     );
-    let original = wait.binder.clone().unwrap();
+    let original = wait.call.held.binder().cloned().unwrap();
     original.cancel();
     drop(wait);
     memory.write(0x10ffe, b"XY").unwrap();

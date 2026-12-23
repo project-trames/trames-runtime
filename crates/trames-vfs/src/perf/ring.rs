@@ -23,10 +23,9 @@ struct Mapping {
     _charge: accounting::Charge,
 }
 struct Page {
-    ring: Arc<Ring>,
     index: usize,
     // A VMA retains the exact OFD, including flock and final-release lifetime.
-    _mapping: Arc<Mapping>,
+    mapping: Arc<Mapping>,
 }
 impl Ring {
     pub(super) fn mapped(&self) -> bool {
@@ -173,7 +172,7 @@ impl Ring {
     }
 }
 impl Event {
-    pub(crate) fn pages(
+    pub(crate) fn source(
         self: &Arc<Self>,
         open: Arc<SharedOpenDescription>,
         range: (u64, u64),
@@ -181,7 +180,7 @@ impl Event {
         writable: bool,
         policy: &Policy,
         mm: u64,
-    ) -> Result<Vec<Arc<dyn PageBacking>>> {
+    ) -> Result<Arc<dyn PageBacking>> {
         let (offset, len) = range;
         if self.attr.inherit && self.clock.0.filter.is_none()
             || !shared
@@ -246,15 +245,7 @@ impl Event {
                 state.members[&self.id].time,
             );
         }
-        Ok((0..count)
-            .map(|index| {
-                Arc::new(Page {
-                    ring: ring.clone(),
-                    index,
-                    _mapping: mapping.clone(),
-                }) as Arc<dyn PageBacking>
-            })
-            .collect())
+        Ok(Arc::new(Page { mapping, index: 0 }))
     }
 }
 impl Drop for Mapping {
@@ -275,8 +266,11 @@ impl Drop for Mapping {
     }
 }
 impl PageBacking for Page {
+    fn write_tracking(&self) -> trames_memory::WriteTracking {
+        trames_memory::WriteTracking::Ram
+    }
     fn mapped_residents(&self) -> Option<&trames_memory::MappedResidents> {
-        Some(&self.ring.owners[self.index])
+        Some(&self.mapping.ring.owners[self.index])
     }
     fn inherit_on_fork(&self) -> bool {
         false
@@ -290,7 +284,7 @@ impl PageBacking for Page {
     fn indivisible_mapping(&self) -> Option<(u64, u64)> {
         Some((
             self.index as u64 * PAGE_SIZE,
-            self.ring.pages.len() as u64 * PAGE_SIZE,
+            self.mapping.ring.pages.len() as u64 * PAGE_SIZE,
         ))
     }
     fn retain_in_view(&self) -> bool {
@@ -300,16 +294,16 @@ impl PageBacking for Page {
         true
     }
     fn parallel_key(&self) -> Option<(u64, u64)> {
-        Some((self.ring.identity, self.index as u64))
+        Some((self.mapping.ring.identity, self.index as u64))
     }
     fn shared_page(&self) -> Option<Arc<SharedPage>> {
-        Some(self.ring.pages[self.index].clone())
+        Some(self.mapping.ring.pages[self.index].clone())
     }
     fn parallel_versioned(&self) -> bool {
         true
     }
     fn parallel_metadata_domain(&self) -> Option<(u64, u64)> {
-        Some((self.ring.identity, 0))
+        Some((self.mapping.ring.identity, 0))
     }
     fn check(&self, _: u64) -> core::result::Result<(), MemoryError> {
         Ok(())
@@ -318,14 +312,14 @@ impl PageBacking for Page {
         (self.index != 0).then_some(MemoryError::Bus(address))
     }
     fn read(&self, offset: usize, out: &mut [u8]) -> core::result::Result<(), MemoryError> {
-        self.ring.pages[self.index].copy_read(offset, out);
+        self.mapping.ring.pages[self.index].copy_read(offset, out);
         Ok(())
     }
     fn write(&self, offset: usize, bytes: &[u8]) -> core::result::Result<(), MemoryError> {
         if self.index != 0 {
             return Err(MemoryError::Bus(0));
         }
-        self.ring.pages[0].copy_write(offset, bytes);
+        self.mapping.ring.pages[0].copy_write(offset, bytes);
         Ok(())
     }
     fn with_read(
@@ -334,7 +328,7 @@ impl PageBacking for Page {
         len: usize,
         f: &mut dyn FnMut(&[u8]),
     ) -> core::result::Result<bool, MemoryError> {
-        self.ring.pages[self.index].with_read(offset, len, f);
+        self.mapping.ring.pages[self.index].with_read(offset, len, f);
         Ok(true)
     }
     fn with_write(
@@ -346,7 +340,7 @@ impl PageBacking for Page {
         if self.index != 0 {
             return Err(MemoryError::Bus(0));
         }
-        self.ring.pages[0].with_write(offset, len, f);
+        self.mapping.ring.pages[0].with_write(offset, len, f);
         Ok(true)
     }
     fn publish_write(&self, _: usize, _: usize) -> core::result::Result<(), MemoryError> {
@@ -368,9 +362,23 @@ impl PageBacking for Page {
         true
     }
     fn version(&self) -> u64 {
-        self.ring.pages[self.index].revision()
+        self.mapping.ring.pages[self.index].revision()
     }
-    fn next_page(&self, _: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
-        Err(MemoryError::BackingIo(14))
+    fn fixed_storage(&self) -> bool {
+        true
+    }
+    fn linear_mapping(&self) -> bool {
+        true
+    }
+    fn next_page(&self, pages: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
+        let index = self
+            .index
+            .checked_add(pages as usize)
+            .filter(|i| *i < self.mapping.ring.pages.len())
+            .ok_or(MemoryError::BackingIo(14))?;
+        Ok(Arc::new(Self {
+            mapping: self.mapping.clone(),
+            index,
+        }))
     }
 }

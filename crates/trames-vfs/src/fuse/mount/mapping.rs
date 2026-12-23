@@ -113,6 +113,10 @@ impl PageBacking for Mapping {
     fn parallel_commit_isolated(&self) -> bool {
         true
     }
+    fn mapping_events(&self) -> Option<(u64, &trames_shared::ChangeSource)> {
+        let cache = &self.file.attr.cache;
+        Some((cache.metadata_identity, &cache.mapping_events))
+    }
     fn parallel_change_domain(&self) -> Option<(u64, u64)> {
         let cache = &self.file.attr.cache;
         Some((cache.identity, cache.revision.load(Ordering::Relaxed)))
@@ -271,14 +275,14 @@ impl PageBacking for Mapping {
     }
 }
 impl File {
-    pub(crate) fn mapping_pages(
+    pub(crate) fn mapping_source(
         self: &Arc<Self>,
         original: SharedFd,
         offset: u64,
         len: u64,
         shared: bool,
         writable: bool,
-    ) -> Result<Vec<Arc<dyn PageBacking>>> {
+    ) -> Result<Arc<dyn PageBacking>> {
         self.attr.check()?;
         if self.directory || !self.attr.kind_is_regular() {
             return Err(Errno(19));
@@ -320,17 +324,13 @@ impl File {
             None
         };
         let node = self.inode().ok_or(Errno(19))?;
-        Ok((offset / PAGE_SIZE..(offset + len) / PAGE_SIZE)
-            .map(|index| {
-                Mapping::new(
-                    self.clone(),
-                    original.clone(),
-                    node.clone(),
-                    index,
-                    may_write,
-                    writer.clone(),
-                ) as Arc<dyn PageBacking>
-            })
-            .collect())
+        Ok(Mapping::new(
+            self.clone(),
+            original,
+            node,
+            offset / PAGE_SIZE,
+            may_write,
+            writer,
+        ))
     }
 }

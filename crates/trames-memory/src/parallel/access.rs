@@ -95,7 +95,7 @@ impl InterpreterRead {
             return None;
         }
         if !frame.backed {
-            frame.charge.note_zero_read();
+            frame.charge.read_anonymous().ok()?;
         }
         if let Some(reader) = self.direct_read {
             // SAFETY: this exporting View owns the descriptor chain and Frame.
@@ -306,21 +306,12 @@ impl View {
         self.page_guard(&frame.bytes, frame.private_access, offset, len)
     }
     #[inline]
-    pub(super) fn fork_write_source<'a>(&self, frame: &'a Frame) -> Option<&'a Arc<SharedPage>> {
-        frame.bytes.hardware_constant.get().filter(|_| {
-            self.hardware_actors != HardwareActors::Unverified
-                && self.snapshot.userfaults.is_none()
-                && !frame.permissions.execute
-                && !frame.hardware_track_writes
-                && frame.hardware_write_epoch.is_none()
-                && frame.bytes.constant.is_none()
-        })
-    }
-
-    #[inline]
     pub(super) fn frame(&self, address: u64, access: Access) -> Result<&Frame, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
-        let cached = self.translations.entry(base).get();
+        let Some(operands) = &self.operands else {
+            return self.resolve_frame(address, access);
+        };
+        let cached = operands.entry(base).get();
         if cached.matches(base, Translation::access_bit(access)) {
             // SAFETY: explicit frame slabs are stable. Anonymous row owners and
             // live publication retirement retain their exact Frame until this
@@ -332,12 +323,62 @@ impl View {
     #[cold]
     #[inline(never)]
     pub(super) fn frame_slow(&self, address: u64, access: Access) -> Result<&Frame, MemoryError> {
+        self.resolve_frame(address, access)
+    }
+    // An actual access can race a live discard while the original borrow
+    // is still admitted. Keep the admitted object until the same boundary
+    // that acknowledges the mapping edit. No permission or alias cache.
+    fn anonymous_access(
+        &self,
+        address: u64,
+        access: Access,
+    ) -> Result<Option<&Frame>, MemoryError> {
+        if self.operands.is_some() {
+            return Ok(self
+                .snapshot
+                .anonymous_frame(self.mm(), address, access)?
+                .map(|f| self.pin_frame(f)));
+        }
+        let key = Pin::Anonymous(address & !(PAGE_SIZE - 1));
+        let admitted = self.scoped_frames.borrow().get(&key).map(Arc::as_ptr);
+        let pointer = if let Some(pointer) = admitted {
+            pointer
+        } else {
+            let Some(frame) = self.snapshot.anonymous_frame(self.mm(), address, access)? else {
+                return Ok(None);
+            };
+            // COW can change the physical owner without changing the VMA.
+            // Keep a read loan by allocation, never by the reusable address.
+            if frame.pending_fork() {
+                return Ok(Some(self.pin_frame(frame)));
+            }
+            // A provider may have reentered. Always take the pointer from
+            // the retained object, even if another loan won the insertion.
+            Arc::as_ptr(self.scoped_frames.borrow_mut().entry(key).or_insert(frame))
+        };
+        // SAFETY: the map retains its Arc until mutable scope completion.
+        // Neither resolution nor a nested access removes an existing loan.
+        let frame = unsafe { &*pointer };
+        if !frame.permissions.allows(access) {
+            return Err(MemoryError::Permission { address, access });
+        }
+        if admitted.is_some() {
+            self.mm().check_userfault(address, access)?;
+        }
+        Ok(Some(frame))
+    }
+
+    // The mapping authority is identical for a software miss and a kernel
+    // access on a physical mapping. Only the former publishes an operand.
+    fn resolve_frame(&self, address: u64, access: Access) -> Result<&Frame, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
-        let Some(&index) = self.snapshot.pages.get(&base) else {
-            if let Some(frame) = self.snapshot.anonymous.get(address, access)? {
-                let frame = self.pin_frame(frame);
-                if let Some(faults) = &self.snapshot.userfaults {
-                    faults.check(address, access)?;
+        let Some(frame) = self.snapshot.explicit(base) else {
+            if let Some(frame) = self.anonymous_access(address, access)? {
+                if frame.pending_fork() {
+                    return self.explicit_access(frame, address, access);
+                }
+                if self.operands.is_none() {
+                    return Ok(frame);
                 }
                 let mut entry = Translation::new(
                     base,
@@ -352,27 +393,31 @@ impl View {
                 if frame.bytes.mutable().is_some_and(|page| page.is_striped()) {
                     entry.tag |= Translation::STRIPED;
                 }
-                if self.snapshot.fast_reads
-                    && !self.hardware_mode
-                    && !self.snapshot.hardware
-                    && !frame.backed
-                {
+                if self.snapshot.fast_reads() && !self.fastmem && !frame.backed {
                     entry.tag |= Translation::SOFTWARE_READ;
                 }
                 self.install_translation(entry);
                 return Ok(frame);
             }
-            // A live anonymous addition may commit an old PROT_NONE snapshot
-            // reservation. Only an actual anonymous miss consults that snapshot.
-            if self.snapshot.reservations.read().contains(address) {
-                return Err(MemoryError::Permission { address, access });
-            }
-            if let Some(policy) = &self.stack_limits {
-                return Err(self.snapshot.anonymous.report.stack_fault(address, policy));
-            }
-            return Err(MemoryError::Unmapped(address));
+            return Err(self.missing_access(address));
         };
-        let frame = &self.snapshot.frames[index];
+        self.explicit_access(frame, address, access)
+    }
+
+    pub(super) fn missing_access(&self, address: u64) -> MemoryError {
+        match &self.stack_limits {
+            Some(policy) => self.mm().stack_fault(address, policy),
+            None => MemoryError::Unmapped(address),
+        }
+    }
+
+    pub(super) fn explicit_access<'a>(
+        &'a self,
+        frame: &'a Frame,
+        address: u64,
+        access: Access,
+    ) -> Result<&'a Frame, MemoryError> {
+        let base = address & !(PAGE_SIZE - 1);
         if !frame.permissions.allows(access) {
             return Err(MemoryError::Permission { address, access });
         }
@@ -380,36 +425,20 @@ impl View {
             return Err(error.clone().at_access(address));
         }
         if access == Access::Write {
-            if let Some(error) = &frame.write_error {
+            if let Some(error) = frame.target.error() {
                 return Err(error.clone().at_access(address));
             }
         }
-        if let Some(faults) = &self.snapshot.userfaults {
-            faults.check(address, access)?;
-        }
+        self.mm().check_userfault(address, access)?;
         if access == Access::Write && frame.pending_fork() {
             // The task owns its pressure/cgroup context here. On failure
             // leave the original physical sharing and translations intact.
             frame.charge.ensure_write()?;
-            // Complete admission keeps the original mm's PageBytes alive
-            // and excludes a new fork. Count original owners, not pins,
-            // execution views, translations or physical charge references.
-            // Another actor can win publication, but all actors publish
-            // the very same mutable storage. Old RO translations therefore
-            // keep reading the right bytes and upgrade on their own fault.
-            if let Some(page) = self
-                .fork_write_source(frame)
-                .filter(|_| frame.fork_source.as_ref().unwrap().strong_count() == 1)
-            {
-                frame.bytes.loaded.get_or_publish(|| page.clone());
-            } else {
-                return Err(self
-                    .snapshot
-                    .anonymous
-                    .report
-                    .request_fork_write(address, frame.bytes.identity));
-            }
+            return Err(self.mm().request_fork_write(address, &frame.charge));
         }
+        let Some(operands) = &self.operands else {
+            return Ok(frame);
+        };
         let permissions = frame.permissions.admitted(frame.admits_write());
         // Slots reserve fixed 256-element chunks; a live Snapshot never moves
         // this Frame. Existing pointer tokens already cover anonymous Frames.
@@ -418,10 +447,13 @@ impl View {
             frame,
             permissions,
             false,
-            if self.hardware_mode {
+            if self.fastmem {
                 0
             } else {
-                self.snapshot.mmu.page_alias(&self.mmu_cache, base)
+                self.snapshot
+                    .interpreter
+                    .as_ref()
+                    .map_or(0, |i| i.mmu.page_alias(&operands.loans.aliases, base))
             },
         );
         if frame.charge.write_ready() {
@@ -430,11 +462,7 @@ impl View {
         if frame.bytes.mutable().is_some_and(|page| page.is_striped()) {
             entry.tag |= Translation::STRIPED;
         }
-        if self.snapshot.fast_reads
-            && !self.hardware_mode
-            && !self.snapshot.hardware
-            && !frame.backed
-        {
+        if self.snapshot.fast_reads() && !self.fastmem && !frame.backed {
             entry.tag |= Translation::SOFTWARE_READ;
         }
         self.install_translation(entry);
@@ -457,8 +485,8 @@ impl View {
         if frame.backed {
             frame.charge.ensure()?;
         }
-        if access != Access::Write {
-            frame.charge.note_zero_read();
+        if access != Access::Write && !frame.backed {
+            frame.charge.read_anonymous()?;
         }
         Ok((frame, offset))
     }
@@ -472,7 +500,7 @@ impl View {
         if let Some(bytes) = &frame.bytes.constant {
             out.copy_from_slice(&bytes[offset..offset + out.len()]);
         } else {
-            if self.hardware_mode {
+            if self.fastmem {
                 frame
                     .bytes
                     .mutable()
@@ -498,15 +526,13 @@ impl View {
             state,
             offset,
             len,
-            frame.has_backing || self.snapshot.hardware || self.hardware_mode,
+            frame.has_backing || self.snapshot.fastmem() || self.fastmem,
         );
-        if len != 0
-            && frame.root_frame == usize::MAX
-            && !self.snapshot.anonymous_dirty.load(Ordering::Relaxed)
-        {
-            self.snapshot.anonymous_dirty.store(true, Ordering::Relaxed);
+        if len != 0 && frame.root_frame == usize::MAX {
+            self.mm().mark_private_writes();
         }
         if len != 0 && frame.root_frame != usize::MAX {
+            frame.hold_write();
             self.snapshot
                 .dirty_pages
                 .mark(frame.root_frame, state.is_exclusive());
@@ -515,19 +541,19 @@ impl View {
     #[inline]
     pub(super) fn native_write_published(&self, frame: &Frame) -> bool {
         !frame.permissions.execute
-            && frame.bytes.dirty.load(Ordering::Relaxed) == u64::MAX
+            && frame.bytes.dirty() == u64::MAX
             && frame
                 .bytes
                 .mutable()
                 .is_some_and(|page| !page.has_reservations())
             && if frame.root_frame == usize::MAX {
-                self.snapshot.anonymous_dirty.load(Ordering::Relaxed)
+                self.mm().private_writes_pending()
             } else {
-                self.snapshot.dirty_pages.contains(frame.root_frame)
+                self.snapshot.dirty_pages.has_fragments(frame.root_frame)
             }
     }
     pub(super) fn load_frame(&self, frame: &Frame, address: u64) -> Result<(), MemoryError> {
-        if frame.backed && frame.bytes.source.is_some() && frame.bytes.loaded.get().is_none() {
+        if frame.backed && frame.bytes.source().is_some() && frame.bytes.loaded.get().is_none() {
             frame.charge.check_available()?;
         }
         frame.bytes.load().map_err(|e| e.at_access(address))
@@ -535,8 +561,11 @@ impl View {
     pub(super) fn ensure_resident(&self, frame: &Frame, address: u64) -> Result<(), MemoryError> {
         // Fork can revoke write admission on a retained immutable View. Recheck
         // the same relaxed page state before reusing its paid translation.
-        let cell = &self.translations.entry(frame.base);
-        let mut entry = cell.get();
+        let Some(operands) = &self.operands else {
+            self.load_frame(frame, address)?;
+            return frame.charge.ensure_write();
+        };
+        let mut entry = operands.entry(frame.base).get();
         if entry.matches(frame.base, Translation::RESIDENT) && frame.charge.write_ready() {
             return Ok(());
         }
@@ -556,11 +585,12 @@ impl View {
             self.load_frame(frame, address)?;
             if frame.backed {
                 frame.charge.ensure()?;
+            } else {
+                frame.charge.read_anonymous()?;
             }
             let offset = (address % PAGE_SIZE) as usize;
             let len = (out.len() - done).min(PAGE_SIZE as usize - offset);
             self.read_fragment(frame, offset, &mut out[done..done + len])?;
-            frame.charge.note_zero_read();
             done += len;
             address += len as u64;
         }
@@ -624,7 +654,7 @@ impl View {
         can_defer: bool,
     ) -> Result<(), MemoryError> {
         if !input.is_empty() && self.raw_frame(frame) {
-            let mut entry = self.translations.entry(frame.base).get();
+            let mut entry = self.operands().entry(frame.base).get();
             if entry.matches(frame.base, Translation::VALID) {
                 if entry.tag & Translation::CANONICAL == 0 {
                     entry = self.qualify_software_read(entry, offset, input.len());
@@ -642,7 +672,7 @@ impl View {
                 }
             }
         }
-        if self.hardware_mode {
+        if self.fastmem {
             let page = frame.bytes.mutable().expect("hardware page");
             let mut raw = if can_defer {
                 page.request_raw(offset, input.len(), frame.base + offset as u64)?
@@ -681,20 +711,23 @@ impl View {
                 true,
             ));
         }
-        if frame
-            .bytes
-            .mutable()
-            .is_some_and(|page| page.raw_compatible() && !page.has_reservations())
-        {
-            // A legacy software monitor on a non-raw View must invalidate raw
-            // cached selection at the next complete idle admission.
-            self.snapshot.striped_tlb_epoch.store(
-                self.snapshot
+        if let Some(interpreter) = &self.snapshot.interpreter {
+            if frame
+                .bytes
+                .mutable()
+                .is_some_and(|page| page.raw_compatible() && !page.has_reservations())
+            {
+                // A legacy software monitor on a non-raw View must invalidate
+                // raw selection at the next complete idle admission.
+                let epoch = self
+                    .snapshot
+                    .translations()
                     .tlb_epoch
-                    .load(Ordering::Relaxed)
-                    .wrapping_sub(1),
-                Ordering::Relaxed,
-            );
+                    .load(Ordering::Relaxed);
+                interpreter
+                    .striped_tlb_epoch
+                    .store(epoch.wrapping_sub(1), Ordering::Relaxed);
+            }
         }
         let guard = self.request_guard(frame, offset, len, false)?;
         let value = guard.with_read(offset, len, operation);
@@ -737,8 +770,12 @@ impl CpuMemory for View {
         View::refresh_mappings(self);
     }
     fn interpreter_mapping_epoch(&self) -> Option<u64> {
-        self.software_mapping_edits()
-            .then(|| self.snapshot.tlb_epoch.load(Ordering::Acquire))
+        self.software_mapping_edits().then(|| {
+            self.snapshot
+                .translations()
+                .tlb_epoch
+                .load(Ordering::Acquire)
+        })
     }
     fn refresh_interpreter_mappings(
         &mut self,
@@ -747,8 +784,14 @@ impl CpuMemory for View {
     ) -> u64 {
         // Never acknowledge an edit that arrived during invalidation. A
         // newer publication retains its owners until the next CPU boundary.
-        let epoch = self.mapping_epoch_for_entry();
-        let changes = self.snapshot.mapping.since(previous, epoch);
+        let Some(epoch) = self.mapping_epoch_for_entry() else {
+            // A caller switching away from software execution must discard
+            // every previous capability, even if its last epoch was zero.
+            invalidate(None);
+            self.scoped_frames.get_mut().clear();
+            return 0;
+        };
+        let changes = self.snapshot.translations().mapping.since(previous, epoch);
         invalidate(changes.as_deref());
         self.refresh_to(epoch);
         epoch
@@ -764,26 +807,24 @@ impl CpuMemory for View {
         self.snapshot.va_limit
     }
     fn data_page_identity(&mut self, address: u64) -> Option<(u64, u64, u64)> {
-        if self.hardware_mode || self.userfaults_active() {
+        if self.operands.is_none() || self.fastmem || self.userfaults_active() {
             return None;
         }
         let frame = self
             .frame(address & 0x00ff_ffff_ffff_ffff, Access::Read)
             .ok()?;
-        if frame.backed || frame.error.is_some() || frame.bytes.source.is_some() {
+        if frame.backed || frame.error.is_some() || frame.bytes.source().is_some() {
             return None;
         }
         self.retire_raw_page(frame.base);
         frame.bytes.mutable()?.data_token()
     }
     fn interpreter_stable(&self) -> bool {
-        !self.hardware_mode && !self.userfaults_active()
+        self.operands.is_some() && !self.fastmem && !self.userfaults_active()
     }
 
     fn interpreter_available(&self) -> bool {
-        self.private_mode != PrivateMode::Guarded
-            && !self.hardware_mode
-            && !self.userfaults_active()
+        self.private_mode != PrivateMode::Guarded && !self.fastmem && !self.userfaults_active()
     }
 
     fn interpreter_scope(&self) -> Option<crate::InterpreterScope> {
@@ -793,12 +834,12 @@ impl CpuMemory for View {
         // metadata readers keep their live accounting/guards. Clones and new
         // cohort admissions revoke both kinds of cached access.
         self.interpreter_available()
-            .then_some(self.interpreter_scope)
+            .then(|| self.operands().loans.scope)
             .flatten()
     }
 
     unsafe fn interpreter_read(&mut self, address: u64) -> Option<crate::InterpreterRead> {
-        if self.hardware_mode || self.userfaults_active() {
+        if self.operands.is_none() || self.fastmem || self.userfaults_active() {
             return None;
         }
         let frame = self
@@ -817,10 +858,10 @@ impl CpuMemory for View {
                     .bytes
                     .mutable()
                     .is_some_and(|storage| storage.supports_raw()));
-        let direct_read = if !self.hardware_mode && !already_unlocked {
+        let direct_read = if !self.fastmem && !already_unlocked {
             frame.bytes.mutable().map(|storage| {
                 let key = Arc::as_ptr(storage) as usize;
-                let mut leases = self.read_leases.borrow_mut();
+                let mut leases = self.operands().loans.read_leases.borrow_mut();
                 let reader = leases.entry((frame.base, key)).or_default();
                 core::ptr::NonNull::from(reader.as_ref())
             })
@@ -844,7 +885,7 @@ impl CpuMemory for View {
         address: u64,
         write: bool,
     ) -> Option<crate::InterpreterPage> {
-        if self.hardware_mode || self.userfaults_active() {
+        if self.operands.is_none() || self.fastmem || self.userfaults_active() {
             return None;
         }
         let base = address & 0x00ff_ffff_ffff_f000;
@@ -859,7 +900,7 @@ impl CpuMemory for View {
                     || frame.permissions.execute
                     || !frame.admits_write()
                     || !frame.charge.write_ready()
-                    || self.snapshot.account.pressure_possible()
+                    || self.mm().account.pressure_possible()
                     || crate::CgroupMemoryTarget::active()
                     || (self.private_mode != PrivateMode::Exclusive && !(self.raw_frame(frame)))))
         {
@@ -886,7 +927,7 @@ impl CpuMemory for View {
                     guard.copy_write_from(0, &[]);
                 }
             } else {
-                frame.charge.note_zero_read();
+                frame.charge.read_anonymous().ok()?;
                 // A writable zero page currently points at static ZERO. A
                 // checked store can materialize different bytes even when its
                 // later write export is declined (for example under pressure).
@@ -975,7 +1016,7 @@ impl CpuMemory for View {
         operation: impl FnOnce(&[u8]) -> T,
     ) -> Result<(T, bool), MemoryError> {
         #[cfg(target_arch = "aarch64")]
-        if self.hardware_mode {
+        if self.fastmem {
             if !crate::ordered::valid(len) {
                 return Err(MemoryError::InvalidRange);
             }
@@ -1013,7 +1054,7 @@ impl CpuMemory for View {
         operation: impl FnOnce(&mut [u8]) -> T,
     ) -> Result<(T, bool), MemoryError> {
         #[cfg(target_arch = "aarch64")]
-        if self.hardware_mode {
+        if self.fastmem {
             if !crate::ordered::valid(len) {
                 return Err(MemoryError::InvalidRange);
             }
@@ -1053,17 +1094,17 @@ impl CpuMemory for View {
     #[cfg(feature = "native-code")]
     fn cpu_native_available(&self) -> bool {
         self.private_mode != PrivateMode::Guarded
-            && !self.hardware_mode
+            && !self.fastmem
             // Async file mappings elsewhere do not affect an exported resident
             // private page. cpu_native_page rejects backed/unpaid/error frames;
             // their misses still use the original checked Pending path.
-            && !self.snapshot.account.pressure_possible()
+            && !self.mm().account.pressure_possible()
             && !crate::CgroupMemoryTarget::active()
             && !self.userfaults_active()
     }
     #[cfg(feature = "native-code")]
     fn fastmem_view(&mut self) -> Option<&mut super::View> {
-        self.hardware_mode.then_some(self)
+        self.fastmem.then_some(self)
     }
     #[cfg(feature = "native-code")]
     fn cpu_native_stable(&self) -> bool {
@@ -1151,7 +1192,13 @@ impl CpuMemory for View {
             // Bare RAM has no CPU alias and always declines the lazy mapping.
             frame
                 .lazy_cpu
-                .get_or_publish(|| self.snapshot.anonymous.cpu_page(frame))
+                .get_or_publish(|| {
+                    self.snapshot
+                        .interpreter
+                        .as_ref()?
+                        .anonymous
+                        .cpu_page(frame)
+                })
                 .as_ref()
                 .map_or(0, mmu::LazyPage::address)
         } else {
@@ -1219,34 +1266,26 @@ impl CpuMemory for View {
     }
     #[inline]
     fn userfaults_active(&self) -> bool {
-        self.snapshot
-            .userfaults
-            .as_ref()
-            .is_some_and(|faults| faults.active())
+        self.mm().userfaults_active()
     }
     fn mapped_at_or_after(&self, address: u64) -> bool {
         let address = address & 0x00ff_ffff_ffff_ffff;
         self.snapshot
-            .pages
-            .last_key_value()
-            .is_some_and(|(&base, _)| address < base + PAGE_SIZE)
-            || self
-                .snapshot
-                .reservations
-                .read()
-                .spans()
-                .last_key_value()
-                .is_some_and(|(_, &end)| address < end)
-            || self.snapshot.anonymous.mapped_at_or_after(address)
+            .anonymous
+            .index()
+            .read()
+            .layout
+            .bounds()
+            .is_some_and(|(_, end)| address < end)
     }
     fn async_faults_possible(&self) -> bool {
-        self.snapshot.async_sources || self.snapshot.account.copy_may_wait()
+        self.mm().async_faults_possible()
     }
     fn numa_mode_at(&self, address: u64) -> u32 {
-        self.nodes.at(address)
+        self.mm().numa_mode_at(address)
     }
     fn range_locked(&self, address: u64, length: u64) -> bool {
-        self.snapshot
+        self.mm()
             .locks
             .overlaps(address, address.saturating_add(length))
     }
@@ -1260,7 +1299,7 @@ impl CpuMemory for View {
         Some(self.observe_resident(address, len))
     }
     fn proc_address_space(&self) -> Option<u64> {
-        Some(self.snapshot.original_identity)
+        Some(self.mm().identity)
     }
     fn proc_read_chunk(&self, address: u64, out: &mut [u8]) -> Option<Result<(), MemoryError>> {
         Some((|| {
@@ -1273,7 +1312,7 @@ impl CpuMemory for View {
             }
             let frame = self.frame(address, Access::Read)?;
             if frame.proc_anonymous.load(Ordering::Relaxed)
-                || frame.bytes.private_source && frame.bytes.dirty.load(Ordering::Relaxed) != 0
+                || frame.bytes.source().is_some_and(|s| s.private) && frame.bytes.dirty() != 0
             {
                 self.ensure_resident(frame, address)?;
                 self.read_fragment(frame, (address % PAGE_SIZE) as usize, out)?;
@@ -1355,20 +1394,19 @@ impl CpuMemory for View {
         Ok(())
     }
     fn invalidate_instruction_cache(&mut self) {
-        self.snapshot.ic_epoch.fetch_add(1, Ordering::Release);
-        if let Some(state) = &self.snapshot.execution_state {
-            state.invalidate_instructions();
-        }
+        self.mm().invalidate_instructions();
     }
     fn check_translation(&self, address: u64) -> Result<(), MemoryError> {
         let address = address & 0x00ffffffffffffff;
         Memory::end(address, 1)?;
         if self
             .snapshot
-            .pages
-            .contains_key(&(address & !(PAGE_SIZE - 1)))
-            || self.snapshot.anonymous.overlaps(address, address + 1)
-            || self.snapshot.reservations.read().contains(address)
+            .anonymous
+            .index()
+            .read()
+            .layout
+            .at(address)
+            .is_some()
         {
             Ok(())
         } else {
@@ -1383,42 +1421,13 @@ impl CpuMemory for View {
     fn read_array<const N: usize>(&self, address: u64) -> Result<[u8; N], MemoryError> {
         let address = address & 0x00ffffffffffffff;
         let offset = address as usize & (PAGE_SIZE as usize - 1);
-        let mut bytes = [0; N];
         if N != 0 && N <= PAGE_SIZE as usize - offset {
-            let mut entry = self.operand_translation(address, Access::Read)?;
-            // The cached software address is distinct from the protected CPU
-            // alias. Only original exclusive/read-only admission can use it.
-            // SAFETY: checked readable row, one-page operand and this View's
-            // exclusive/immutable admission; qualification pins its allocation.
-            if let Some(bytes) = unsafe { entry.private_read::<N>(self.private_mode, offset) } {
-                return Ok(bytes);
+            if let Some(operands) = &self.operands {
+                return operands.read(self, address, offset);
             }
-            let checked = (self.private_mode as u64) << Translation::CHECK_SHIFT;
-            if checked != 0 && entry.tag & checked == 0 {
-                entry = self.qualify_private_read(entry);
-                // SAFETY: identical bounds/ownership after cold qualification.
-                if let Some(bytes) = unsafe { entry.private_read::<N>(self.private_mode, offset) } {
-                    return Ok(bytes);
-                }
-            }
-            if matches!(N, 1 | 2 | 4 | 8 | 16) {
-                if let Some(bytes) = self.software_read_entry::<N>(entry, offset) {
-                    return Ok(bytes);
-                }
-                if let Some(bytes) = self.mmu_read_entry::<N>(entry, offset) {
-                    return Ok(bytes);
-                }
-            }
-            let frame = self.snapshot.frame_token(entry.frame);
-            self.load_frame(frame, address)?;
-            if frame.backed {
-                frame.charge.ensure()?;
-            }
-            frame.charge.note_zero_read();
-            self.read_fragment(frame, offset, &mut bytes)?;
-        } else {
-            self.read(address, &mut bytes)?;
         }
+        let mut bytes = [0; N];
+        self.read(address, &mut bytes)?;
         Ok(bytes)
     }
     #[inline]
@@ -1430,37 +1439,11 @@ impl CpuMemory for View {
         let address = address & 0x00ffffffffffffff;
         let offset = address as usize & (PAGE_SIZE as usize - 1);
         if N != 0 && N <= PAGE_SIZE as usize - offset {
-            let mut entry = self.operand_translation(address, Access::Write)?;
-            if entry.tag & Translation::CANONICAL == 0 && self.raw_enabled {
-                let frame = self.snapshot.frame_token(entry.frame);
-                if self.raw_frame(frame) {
-                    self.ensure_resident(frame, address)?;
-                    entry = self.qualify_software_read(
-                        self.translations.entry(frame.base).get(),
-                        offset,
-                        N,
-                    );
-                }
+            if let Some(operands) = &self.operands {
+                return operands.write(self, address, offset, bytes);
             }
-            if matches!(N, 1 | 2 | 4 | 8 | 16)
-                && (self.software_write_entry(entry, offset, bytes)
-                    || self.mmu_write_entry(entry, offset, bytes))
-            {
-                return Ok(());
-            }
-            let frame = self.snapshot.frame_token(entry.frame);
-            if frame.backed || entry.tag & Translation::RESIDENT == 0 || !frame.charge.write_ready()
-            {
-                self.load_frame(frame, address)?;
-                frame.charge.ensure_write()?;
-                let mut ready = entry;
-                ready.tag |= Translation::RESIDENT;
-                self.install_translation(ready);
-            }
-            self.write_resident_fragment(frame, offset, &bytes, true)
-        } else {
-            self.write(address, &bytes)
         }
+        self.write(address, &bytes)
     }
     fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
         let mut address = address & 0x00ffffffffffffff;
@@ -1518,7 +1501,7 @@ impl CpuMemory for View {
         // A View has normalized even file-backed sources into complete page
         // storage; region contention can still defer this fetch before copying.
         let (frame, offset) = self.reached(address, 4, Access::Execute)?;
-        let hardware_bytes = self.hardware_mode
+        let hardware_bytes = self.fastmem
             && frame
                 .bytes
                 .mutable()
@@ -1575,8 +1558,8 @@ impl CpuMemory for View {
         Some(crate::InstructionEpochs([
             self.snapshot
                 .dynamic_code
-                .then_some(&*self.snapshot.code_epoch),
-            Some(&*self.snapshot.ic_epoch), // address-space-local IC publication
+                .then_some(self.snapshot.anonymous.code_epoch().as_ref()),
+            Some(&self.mm().ic_epoch), // address-space-local IC publication
             self.snapshot.external_code.then(backing::external_epoch),
         ]))
     }
@@ -1611,19 +1594,19 @@ impl CpuMemory for View {
             frame
                 .bytes
                 .instruction_revision()
-                .wrapping_add(self.snapshot.ic_epoch.load(Ordering::Acquire)),
+                .wrapping_add(self.mm().ic_epoch.load(Ordering::Acquire)),
         ))
     }
     fn instruction_identity(&self) -> (u64, u64, u64) {
         (
-            self.snapshot.identity,
+            self.snapshot.code_identity,
             self.snapshot.code_revision,
             (if self.snapshot.dynamic_code {
-                self.snapshot.code_epoch.load(Ordering::Acquire)
+                self.snapshot.anonymous.code_epoch().load(Ordering::Acquire)
             } else {
                 0
             })
-            .wrapping_add(self.snapshot.ic_epoch.load(Ordering::Acquire))
+            .wrapping_add(self.mm().ic_epoch.load(Ordering::Acquire))
             .wrapping_add(self.snapshot.backing_revision)
             .wrapping_add(if self.snapshot.external_code {
                 backing::external_revision()
@@ -1639,7 +1622,7 @@ impl CpuMemory for View {
         Memory::end(address, 4)?;
         let frame = self.frame(address, Access::Execute)?;
         Ok((
-            self.snapshot.identity,
+            self.snapshot.code_identity,
             frame.bytes.identity,
             // W^X edits can keep the physical allocation and its byte version:
             // unmonitored ordinary RW writes need no per-store version update.
@@ -1671,7 +1654,7 @@ impl CpuMemory for View {
             return Err(MemoryError::Alignment(address));
         }
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        if self.hardware_mode && (cfg!(target_arch = "aarch64") || len <= 8) {
+        if self.fastmem && (cfg!(target_arch = "aarch64") || len <= 8) {
             let address = self.user_pointer(address);
             self.check(address, len, Access::Read)?;
             let (frame, offset) = self.reached(address, len, Access::Write)?;

@@ -1,0 +1,8 @@
+run,case,outcome,seconds
+host-hvf99-mac,UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap,timeout,25.291
+host-hvf99-peer-1,UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap,passed,2.954
+host-hvf99-peer-2,UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap,passed,2.996
+host-hvf99-peer-3,UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap,passed,2.95
+host-hvf99-orig-1,UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap,passed,4.241
+host-hvf99-orig-2,UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap,passed,4.285
+host-hvf99-orig-3,UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap,passed,4.317

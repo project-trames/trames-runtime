@@ -65,37 +65,42 @@ impl Drop for OutputScope {
 /// The common FD case is inline; cold pathname calls may retain their accepted
 /// graph, without retaining the whole VFS, Files, active work or layout lock.
 #[derive(Default)]
-pub struct FileResources {
-    file: Option<SharedFd>,
-    context: Option<Box<dyn Send>>,
+pub struct FileResources(Option<Retained>);
+enum Retained {
+    Files {
+        _file: SharedFd,
+        _other: Option<SharedFd>,
+    },
+    Context {
+        _context: Box<dyn Send>,
+    },
 }
 impl FileResources {
-    pub(crate) fn append(mut self, other: Self) -> Self {
-        self.retain_file(other.file);
-        if let Some(context) = other.context {
-            self = self.context(context);
+    pub(crate) fn append(self, other: Self) -> Self {
+        match (self.0, other.0) {
+            (None, value) | (value, None) => Self(value),
+            (Some(a), Some(b)) => Self::default().context((a, b)),
         }
-        self
     }
     pub fn file(target: &FileTarget) -> Self {
-        Self {
-            file: Some(target.0.clone()),
-            context: None,
-        }
+        Self::descriptions(target.0.clone(), None)
+    }
+    pub(crate) fn descriptions(file: SharedFd, other: Option<SharedFd>) -> Self {
+        Self(Some(Retained::Files {
+            _file: file,
+            _other: other,
+        }))
     }
     pub(crate) fn context<T: Send + 'static>(self, context: T) -> Self {
-        let context: Box<dyn Send> = match self.context {
+        let kept: Box<dyn Send> = match self.0 {
             Some(previous) => Box::new((previous, context)),
             None => Box::new(context),
         };
-        Self {
-            context: Some(context),
-            ..self
-        }
+        Self(Some(Retained::Context { _context: kept }))
     }
     pub(crate) fn retain_file(&mut self, original: Option<SharedFd>) {
-        if self.file.is_none() {
-            self.file = original;
+        if let Some(file) = original {
+            *self = core::mem::take(self).append(Self::descriptions(file, None));
         }
     }
     pub(crate) fn needed(result: &Result<FileValue>) -> bool {

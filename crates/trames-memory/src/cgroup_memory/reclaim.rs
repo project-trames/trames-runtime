@@ -107,6 +107,14 @@ impl Targets {
         });
         // Drop an unused allocation outside the short object gate.
     }
+    #[cfg(test)]
+    pub(crate) fn take_addresses(&self) -> Vec<u64> {
+        let mut addresses = Vec::new();
+        self.take()
+            .expect("targeted eviction")
+            .visit(|base| addresses.push(base));
+        addresses
+    }
     fn take(&self) -> Option<Pending> {
         let pending = self.0.replace(Pending::default());
         (!pending.scan).then_some(pending)
@@ -138,6 +146,9 @@ impl Request {
     }
 }
 impl trames_shared::ResourceWait for Request {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         self.done.load(Acquire)
     }
@@ -156,7 +167,7 @@ impl crate::CgroupReclaim for crate::report::Report {
         if bytes == 0 {
             return None;
         }
-        let report = MemoryReport(self.owner.upgrade()?.0.get()?.upgrade()?);
+        let report = MemoryReport(self.weak.upgrade()?);
         if !report.alive() || !report.supports_reads() {
             return None;
         }
@@ -168,6 +179,11 @@ impl crate::CgroupReclaim for crate::report::Report {
             .get_or_publish(Default::default)
             .0
             .edit(|requests| {
+                // Retirement either drains this request or preceded entry
+                // into the published queue. Never park after its final drain.
+                if !report.alive() {
+                    return None;
+                }
                 requests
                     .pending
                     .retain(|request| request.strong_count() != 0);
@@ -256,11 +272,11 @@ impl Memory {
     fn fold_evicted_ranges(&mut self, range: core::ops::Range<u64>) {
         let mut base = range.start;
         while base < range.end {
-            let Some(&slot) = self.pages.get(&base) else {
+            let Some(&slot) = self.owner.pages.get(&base) else {
                 base += PAGE_SIZE;
                 continue;
             };
-            let first = self.frames[slot].as_ref().unwrap();
+            let first = self.owner.frames[slot].as_ref().unwrap();
             let key = |page: &Page| {
                 let b = page.backing.as_ref()?;
                 if b.shared || b.private_copy || !page.bytes.is_zero() || page.charge.resident() {
@@ -281,10 +297,10 @@ impl Memory {
             };
             let mut end = base + PAGE_SIZE;
             while end < range.end {
-                let Some(&slot) = self.pages.get(&end) else {
+                let Some(&slot) = self.owner.pages.get(&end) else {
                     break;
                 };
-                let page = self.frames[slot].as_ref().unwrap();
+                let page = self.owner.frames[slot].as_ref().unwrap();
                 let Some(next) = offset.checked_add(end - base) else {
                     break;
                 };
@@ -297,35 +313,38 @@ impl Memory {
             // discarded worker frame metadata, before counting other indexes.
             let count = ((end - base) / PAGE_SIZE) as usize;
             if count
-                >= core::mem::size_of::<anonymous::Store>()
-                    .div_ceil(core::mem::size_of::<parallel::Frame>())
+                >= core::mem::size_of::<anonymous::Store>().div_ceil(core::mem::size_of::<Page>())
             {
                 let mut template = first.clone();
                 template.backing = Some(template.backing.take().unwrap().into_template(base));
-                let Ok(charge) = Charge::try_new(&self.account) else {
+                let Ok(charge) = Charge::try_new(&self.owner.mm.account) else {
                     return;
                 };
                 template.charge = charge;
-                template.parallel_dirty = false;
-                let Ok(template) = crate::fork::try_arc(template) else {
+                #[cfg(any(feature = "software-execution", test))]
+                {
+                    template.translation_dirty = false;
+                }
+                let Ok(store) = anonymous::Store::try_new(self.owner.mm.account.clone()) else {
                     return;
                 };
-                let Ok(store) = anonymous::Store::try_new(self.account.clone()) else {
+                let Ok(template) = crate::fork::try_arc(anonymous::Template::new(template, store))
+                else {
                     return;
                 };
                 let mut stop = base;
                 while stop < end {
-                    let index = self.pages[&stop];
-                    if self.free_frames.try_push(index).is_err() {
+                    let index = self.owner.pages[&stop];
+                    if self.owner.free_frames.try_push(index).is_err() {
                         break;
                     }
-                    self.pages.remove(&stop);
-                    let old = self.frames[index].take().unwrap();
+                    self.owner.pages.remove(&stop);
+                    let old = self.owner.frames[index].take().unwrap();
                     old.backing.as_ref().unwrap().detach(&old.charge);
                     stop += PAGE_SIZE;
                 }
                 if stop != base {
-                    self.anonymous.insert_store(base, stop, template, store);
+                    self.owner.anonymous.insert_template(base, stop, template);
                     self.note_anonymous_change(base, stop);
                 }
             }
@@ -336,15 +355,11 @@ impl Memory {
     fn reclaim_clean_mappings(&mut self, group: &MemoryCgroup) -> bool {
         // The source checkpoint already committed all returned workers. An
         // external View/byte pin keeps its real physical lease independently.
-        if self
-            .parallel_cache
-            .as_ref()
-            .is_some_and(|cache| cache.has_uncommitted())
-        {
+        if self.has_uncommitted() {
             return false;
         }
         let _stall = CgroupMemoryTarget::pressure_task().map(|task| task.stall());
-        let candidates = self.account.targets.take();
+        let candidates = self.owner.mm.account.targets.take();
         let mut inspected = 0;
         // The provider already selected how many physical pages to evict.
         // Retire every stale alias, even when several map the same allocation.
@@ -352,14 +367,15 @@ impl Memory {
         let mut run: Option<core::ops::Range<u64>> = None;
         let mut cold = Slots::new();
         let compact = self.shares_physical_heap();
-        let mut retained = self.execution_state.as_ref();
-        if !self.has_parallel_users()
-            && self.below_physical_low()
-            && retained.is_some_and(|state| state.reclaim_joined_translations())
-        {
+        let reclaim = !self.has_accessors() && self.below_physical_low();
+        let original = &mut *self.owner;
+        let track = original.projected() || original.mm.tracking_mappings();
+        let mut retained = original.mm.state.as_ref();
+        if reclaim && retained.is_some_and(|state| state.reclaim_joined_translations()) {
             retained = None;
-            if let Some(cache) = &mut self.parallel_cache {
-                cache.shrink_joined_hardware_cache();
+            #[cfg(any(feature = "software-execution", test))]
+            if let Some(cache) = &mut original.software_cache {
+                cache.shrink_fastmem_cache();
             }
         }
         let mut release = |range: core::ops::Range<u64>| {
@@ -373,7 +389,7 @@ impl Memory {
         };
         let mut retire = |base: u64, index: usize| {
             inspected += 1;
-            let page = self.frames[index].as_mut().unwrap();
+            let page = original.frames[index].as_mut().unwrap();
             let Some(backing) = &page.backing else {
                 return;
             };
@@ -392,7 +408,7 @@ impl Memory {
             if !backing.object.reclaimed(group) {
                 // Another controller may own this eviction. Its checkpoint
                 // needs the same address even if no further discard occurs.
-                self.account.targets.push(base);
+                original.mm.account.targets.push(base);
                 return;
             }
             page.charge.retire_mapping();
@@ -402,8 +418,8 @@ impl Memory {
             page.bytes = Arc::new(PageBytes::Zero);
             page.data_revision = page.data_revision.wrapping_add(1);
             page.instruction_revision = page.instruction_revision.wrapping_add(1);
-            if self.parallel_cache.is_some() {
-                self.parallel_mappings.insert(base);
+            if track {
+                original.edits.explicit.insert(base);
             }
             if let Some(previous) = run.as_mut().filter(|r| r.end == base) {
                 previous.end += PAGE_SIZE;
@@ -413,20 +429,22 @@ impl Memory {
         };
         if let Some(pages) = candidates {
             pages.visit(|base| {
-                if let Some(&index) = self.pages.get(&base) {
+                if let Some(&index) = original.pages.get(&base) {
                     retire(base, index);
                 }
             });
         } else {
-            for (&base, &index) in &self.pages {
+            for (&base, &index) in &original.pages {
                 retire(base, index);
             }
         }
+        if let Some(last) = &run {
+            release(last.clone());
+        }
         self.record_pressure_scan(inspected);
-        if let Some(last) = run {
-            release(last);
+        if run.is_some() {
             self.invalidate_translations();
-            self.revision = self.revision.wrapping_add(1);
+            self.owner.revision = self.owner.revision.wrapping_add(1);
             for range in cold.iter() {
                 self.fold_evicted_ranges(range.clone());
             }

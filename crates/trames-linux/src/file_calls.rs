@@ -7,154 +7,9 @@ use trames_memory::{Access, CpuMemory};
 use trames_shared::prelude::*;
 use trames_vfs::{Errno, OpenHow, Vfs};
 type Result<T> = core::result::Result<T, Errno>;
-/// Shared transfer prelude. It accepts the caller's actual VFS bindings and
-/// imports pointers before data effects; source rejection uses the same order.
-fn regular_file(vfs: &Vfs, fd: u32, copy: bool) -> Result<[u8; 128]> {
-    let stat = vfs.stat_fd(fd)?;
-    let kind = u32::from_le_bytes(stat[16..20].try_into().expect("mode")) & 0o170000;
-    if copy && kind == 0o040000 {
-        return Err(Errno(21));
-    }
-    if kind != 0o100000 {
-        return Err(Errno(22));
-    }
-    Ok(stat)
-}
-fn copy_offset(
-    vfs: &Vfs,
-    fd: u32,
-    pointer: u64,
-    memory: &impl CpuMemory,
-    range: bool,
-) -> Result<u64> {
-    if pointer == 0 {
-        return Err(Errno(22));
-    }
-    Linux::check(memory, pointer, 8, Access::Read)?;
-    // copy_file_range may transfer bytes before a read-only offset
-    // faults on writeback. An unreadable offset still fails admission.
-    if !range {
-        Linux::check(memory, pointer, 8, Access::Write)?;
-    }
-    vfs.fd_kind(fd)?;
-    let offset = memory.read_u64(pointer).map_err(|_| Errno(14))?;
-    Ok(offset)
-}
-fn signed_offset(offset: u64, error: u32) -> Result<u64> {
-    if offset > i64::MAX as u64 {
-        Err(Errno(error))
-    } else {
-        Ok(offset)
-    }
-}
-pub(crate) fn splice_parameters(
-    vfs: &mut Vfs,
-    a: [u64; 6],
-    memory: &impl CpuMemory,
-) -> Result<(Option<u64>, Option<u64>)> {
-    if a[5] & !15 != 0 {
-        return Err(Errno(22));
-    }
-    let input = a[0] as u32;
-    let output = a[2] as u32;
-    // Pipes and sockets reject an offset before pointer access.
-    if a[1] != 0 {
-        vfs.seek(input, 0, 1)?;
-    }
-    if a[3] != 0 {
-        vfs.seek(output, 0, 1)?;
-    }
-    let from = if a[1] == 0 {
-        None
-    } else {
-        Some(signed_offset(
-            copy_offset(vfs, input, a[1], memory, false)?,
-            22,
-        )?)
-    };
-    let to = if a[3] == 0 {
-        None
-    } else {
-        Some(signed_offset(
-            copy_offset(vfs, output, a[3], memory, false)?,
-            22,
-        )?)
-    };
-    Ok((from, to))
-}
-pub(crate) struct CopyParameters {
-    input: u32,
-    output: u32,
-    in_pointer: u64,
-    out_pointer: u64,
-    count: u64,
-    from_offset: u64,
-    to_offset: Option<u64>,
-}
-impl CopyParameters {
-    pub(crate) fn prepare(
-        vfs: &mut Vfs,
-        number: u32,
-        a: [u64; 6],
-        memory: &impl CpuMemory,
-    ) -> Result<Self> {
-        let copy = number == 285;
-        let trames_kernel::files::io::CopyArgs {
-            input,
-            output,
-            from: in_pointer,
-            to: out_pointer,
-            mut count,
-            flags,
-        } = trames_kernel::files::io::CopyArgs::decode(number, a);
-        if flags != 0 {
-            return Err(Errno(22));
-        }
-        if !copy {
-            Vfs::check_sendfile_modes(vfs.flags(input)?, vfs.flags(output)?)?;
-        }
-        let from = regular_file(vfs, input, copy)?;
-        vfs.fd_kind(output)?;
-        let from_offset = if in_pointer == 0 {
-            vfs.seek(input, 0, 1)?
-        } else {
-            let offset = copy_offset(vfs, input, in_pointer, memory, copy)?;
-            if copy {
-                offset
-            } else {
-                signed_offset(offset, 22)?
-            }
-        };
-        if !copy {
-            Vfs::check_io_range(from_offset, count)?;
-            if vfs.regular_file_fd(output)? {
-                Vfs::check_io_range(vfs.seek(output, 0, 1)?, count.min(Vfs::MAX_RW_COUNT))?;
-            }
-        }
-        let to_offset = if copy {
-            let to = regular_file(vfs, output, true)?;
-            Vfs::check_copy_modes(vfs.flags(input)?, vfs.flags(output)?)?;
-            let offset = if out_pointer == 0 {
-                vfs.seek(output, 0, 1)?
-            } else {
-                copy_offset(vfs, output, out_pointer, memory, true)?
-            };
-            count = vfs.copy_file_range_length(&from, &to, from_offset, offset, count)?;
-            Some(offset)
-        } else {
-            None
-        };
-        Ok(Self {
-            input,
-            output,
-            in_pointer,
-            out_pointer,
-            count,
-            from_offset,
-            to_offset,
-        })
-    }
-}
+use trames_kernel::files::io::CopyArgs;
+use trames_vfs::{FileValue, FileWork};
+
 pub(crate) fn vector_flags(flags: u64) -> Result<()> {
     if flags & !7 != 0 {
         Err(Errno(95))
@@ -187,6 +42,50 @@ impl Linux {
         let mut bytes = vec![0; size];
         memory.read(address, &mut bytes).map_err(|_| Errno(14))?;
         OpenHow::decode(&bytes, normalize_flags)
+    }
+
+    pub(crate) fn transfer_adapter(
+        vfs: &mut Vfs,
+        n: u32,
+        call: &crate::transfer::Transfer,
+        io: Option<&mut dyn crate::execution_io::Output>,
+    ) -> Result<FileValue> {
+        let a = call.args;
+        vfs.with_transfer_pair(&call.input, &call.output, |vfs, ids| {
+            call.check_endpoint(vfs, n, ids)?;
+            let [input, output] = ids;
+            let from = call.from.unwrap_or(0);
+            let count = if n == 76 {
+                vfs.splice(
+                    input,
+                    output,
+                    a.count.min(MAX_WRITE as u64) as usize,
+                    call.from,
+                    call.to,
+                )? as u64
+            } else if n == 285 || vfs.regular_file_fd(output)? {
+                let (file, command) = call.file_command(n);
+                let work = FileWork::from_vfs(vfs, file, command);
+                return vfs.transfer_work(work);
+            } else {
+                let offset = match call.from {
+                    Some(position) => position,
+                    None => vfs.seek(input, 0, 1)?,
+                };
+                Vfs::check_io_range(offset, a.count)?;
+                let data = vfs.pread(input, a.count.min(MAX_WRITE as u64) as usize, offset)?;
+                let count = Self::write_bytes(vfs, output, &data, io)?;
+                if call.from.is_none() {
+                    vfs.seek(input, (offset + count) as i64, 0)?;
+                }
+                count
+            };
+            Ok(FileValue::Transfer {
+                count,
+                from: from.wrapping_add(count),
+                to: call.to.map(|x| x.wrapping_add(count)),
+            })
+        })
     }
 
     pub(super) fn file_syscall(
@@ -231,68 +130,25 @@ impl Linux {
                 Ok(result)
             }
             77 => self.vfs.tee(a[0] as u32, a[1] as u32, a[2], a[3] as u32),
-            76 => {
-                let input = a[0] as u32;
-                let output = a[2] as u32;
-                let (from, to) = splice_parameters(&mut self.vfs, a, memory)?;
-                let n =
-                    self.vfs
-                        .splice(input, output, a[4].min(MAX_WRITE as u64) as usize, from, to)?
-                        as u64;
-                if let Some(offset) = from {
-                    memory
-                        .write(a[1], &(offset + n).to_le_bytes())
-                        .map_err(|_| Errno(14))?;
-                }
-                if let Some(offset) = to {
-                    memory
-                        .write(a[3], &(offset + n).to_le_bytes())
-                        .map_err(|_| Errno(14))?;
-                }
-                Ok(n)
-            }
-            71 | 285 => {
-                let CopyParameters {
-                    input,
-                    output,
-                    in_pointer,
-                    out_pointer,
-                    count,
-                    from_offset,
-                    to_offset,
-                } = CopyParameters::prepare(&mut self.vfs, number as u32, a, memory)?;
-                let written = if self.vfs.regular_file_fd(output)? {
-                    let transfer = trames_vfs::FileCopy::new(
-                        Ok((in_pointer != 0).then_some(from_offset)),
-                        Ok(to_offset.filter(|_| out_pointer != 0)),
-                        count,
-                        number == 285,
-                    );
-                    transfer.copy_prepared(&mut self.vfs, input, output, from_offset, to_offset)?
-                } else {
-                    let bytes =
-                        self.vfs
-                            .pread(input, count.min(MAX_WRITE as u64) as usize, from_offset)?;
-                    let n = self.write_bytes(output, &bytes, io)?;
-                    if in_pointer == 0 {
-                        self.vfs.seek(input, (from_offset + n) as i64, 0)?;
-                    }
-                    n
-                };
-                if written != 0 || number == 71 {
-                    let mut publish = |pointer, offset: u64| {
-                        if pointer == 0 {
-                            return Ok(());
+            71 | 76 | 285 => {
+                let n = number as u32;
+                let args = CopyArgs::decode(n, a);
+                let mut import = crate::transfer::Import::default();
+                let result = import.progress(&self.vfs.shared_files(), n, args, memory);
+                let output = import.output(n, args);
+                let result = match result {
+                    Ok(None) => return Ok(0),
+                    Ok(Some(call)) => match call.command(n) {
+                        Some((file, command)) => {
+                            let work = FileWork::from_vfs(&self.vfs, file, command);
+                            self.vfs.transfer_work(work)
                         }
-                        memory
-                            .write(pointer, &(offset + written).to_le_bytes())
-                            .map_err(|_| Errno(14))
-                    };
-                    let first = publish(in_pointer, from_offset);
-                    let second = to_offset.map_or(Ok(()), |to| publish(out_pointer, to));
-                    first.and(second)?;
-                }
-                Ok(written)
+                        None => Self::transfer_adapter(&mut self.vfs, n, &call, Some(io)),
+                    },
+                    Err(trames_kernel::user_access::Failure::Error(e)) => Err(Errno(e)),
+                    Err(trames_kernel::user_access::Failure::Page(_)) => return Err(Errno(14)),
+                };
+                output.apply(result, memory)
             }
             _ => Err(Errno(38)),
         }

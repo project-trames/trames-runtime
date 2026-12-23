@@ -11,15 +11,15 @@ unsafe impl trames_engine::NativeHandler<trames_memory::parallel::View> for Hand
         let value = if self.gpu {
             self.registry.authorize_stateful(memory, call.pc, call.module, call.function).unwrap();
             let trames_vulkan::Invocation::Complete(value) = self.backend.invoke(memory, call.args[0], call.args[1], call.args[2]).unwrap() else { panic!("metadata query parked"); };
-            trames_engine::NativeReturn { value, fallback: false }
+            trames_engine::NativeReturn { value, fallback: false, review: false }
         } else {
             let value = self.registry.invoke(memory, call.pc, call.module, call.function, call.args).unwrap();
-            trames_engine::NativeReturn { value: value.value, fallback: value.fallback }
+            trames_engine::NativeReturn { value: value.value, fallback: value.fallback, review: false }
         };
         assert!(!value.fallback); self.invoked += 1; Some(value)
     }
 }
-fn sample<C: Cpu>(kind: &str, enabled: bool, continuation: bool, calls: u64) -> u128 {
+fn sample<C: Cpu<Options = ExecutionOptions>>(kind: &str, enabled: bool, continuation: bool, calls: u64) -> u128 {
     let gpu = kind == "gpu-query";
     let read = kind == "native-strlen";
     let mut memory = Memory::default();
@@ -93,7 +93,7 @@ fn sample<C: Cpu>(kind: &str, enabled: bool, continuation: bool, calls: u64) -> 
             let mut handler = Handler { registry: &mut registry, backend: &mut backend, gpu, invoked: 0 };
             let result = cpu.run_scheduled_native(&mut engine, &mut view, budget - retired, true, &mut handler);
             invoked += handler.invoked; result
-        } else { cpu.run_scheduled(&mut engine, &mut view, budget - retired, true) };
+        } else { cpu.run_scheduled(&mut engine, &mut view, Some(budget - retired), true) };
         match outcome {
             SliceOutcome::NativeCall {
                 instructions,
@@ -156,7 +156,7 @@ fn sample<C: Cpu>(kind: &str, enabled: bool, continuation: bool, calls: u64) -> 
     black_box(cpu);
     nanos
 }
-fn bench<C: Cpu>(name: &str) {
+fn bench<C: Cpu<Options = ExecutionOptions>>(name: &str) {
     for kind in ["native-memset", "native-strlen", "gpu-query"] {
         for (enabled, continuation) in [(false, false), (true, false), (true, true)] {
             sample::<C>(kind, enabled, continuation, 1000);

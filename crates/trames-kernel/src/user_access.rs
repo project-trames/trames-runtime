@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Fixed-size user transfers. A completed page fragment is never repeated.
+//! Resumable user transfers. A completed page fragment is never repeated.
 //! Only the byte cursor and owned data survive suspension.
 #[cfg(test)]
 pub(crate) mod faults;
@@ -21,10 +21,10 @@ pub trait UserMemory {
     fn store(&mut self, address: u64, bytes: &[u8]) -> Result<(), Failure<Self::Fault>>;
 }
 
-/// For short structures of at most 255 bytes. Use the same address and
+/// Use the same address and
 /// owned buffer on retry. The cursor resets after a successful transfer.
 #[derive(Default)]
-pub(crate) struct Cursor(u8);
+pub struct Cursor(usize);
 impl Cursor {
     fn transfer<F>(
         &mut self,
@@ -32,15 +32,14 @@ impl Cursor {
         len: usize,
         mut part: impl FnMut(u64, core::ops::Range<usize>) -> Result<(), Failure<F>>,
     ) -> Result<(), Failure<F>> {
-        assert!(len <= u8::MAX as usize);
-        while (self.0 as usize) < len {
-            let start = self.0 as usize;
+        while self.0 < len {
+            let start = self.0;
             let at = address
                 .checked_add(start as u64)
                 .ok_or(Failure::Error(14))?;
             let end = len.min(start + (PAGE_SIZE - at % PAGE_SIZE) as usize);
             part(at, start..end)?;
-            self.0 = end as u8;
+            self.0 = end;
         }
         self.0 = 0;
         Ok(())
@@ -80,23 +79,24 @@ impl Cursor {
         self.transfer(address, bytes.len(), |at, range| write(at, &bytes[range]))
     }
 }
+enum ResultBytes<const N: usize> {
+    Inline([u8; N]),
+    Owned(alloc::boxed::Box<[u8]>),
+}
 /// A single frozen result. Scalar stores stay indivisible at the memory API
 /// boundary. Structure copies resume at the first unfinished page fragment.
 pub struct WriteBack<const N: usize> {
     address: u64,
-    bytes: [u8; N],
-    len: u8,
+    bytes: ResultBytes<N>,
+    len: usize,
     scalar: bool,
     cursor: Cursor,
 }
 impl<const N: usize> Default for WriteBack<N> {
     fn default() -> Self {
-        const {
-            assert!(N <= u8::MAX as usize);
-        }
         Self {
             address: 0,
-            bytes: [0; N],
+            bytes: ResultBytes::Inline([0; N]),
             len: 0,
             scalar: false,
             cursor: Cursor::default(),
@@ -105,11 +105,20 @@ impl<const N: usize> Default for WriteBack<N> {
 }
 impl<const N: usize> WriteBack<N> {
     pub fn record(&mut self, address: u64, bytes: &[u8]) {
+        self.reserve(address, bytes.len()).copy_from_slice(bytes);
+    }
+    pub(crate) fn reserve(&mut self, address: u64, len: usize) -> &mut [u8] {
         assert_eq!(self.len, 0);
         self.address = address;
-        self.bytes[..bytes.len()].copy_from_slice(bytes);
-        self.len = bytes.len() as u8;
+        self.len = len;
         self.scalar = false;
+        if len > N {
+            self.bytes = ResultBytes::Owned(alloc::vec![0; len].into());
+        }
+        match &mut self.bytes {
+            ResultBytes::Inline(buffer) => &mut buffer[..len],
+            ResultBytes::Owned(buffer) => &mut buffer[..len],
+        }
     }
     pub fn scalar(&mut self, address: u64, bytes: &[u8]) {
         self.record(address, bytes);
@@ -119,7 +128,10 @@ impl<const N: usize> WriteBack<N> {
         if self.len == 0 {
             return Ok(());
         }
-        let bytes = &self.bytes[..self.len as usize];
+        let bytes = match &self.bytes {
+            ResultBytes::Inline(buffer) => &buffer[..self.len],
+            ResultBytes::Owned(buffer) => &buffer[..self.len],
+        };
         if self.scalar {
             memory.store(self.address, bytes)?
         } else {
@@ -134,6 +146,26 @@ mod memory {
     use super::*;
     use trames_memory::{CpuMemory, MemoryError, PageFault};
     pub(crate) struct View<'a, M>(pub(crate) &'a mut M);
+    impl Cursor {
+        /// Keep the same user address and owned record across a page wait.
+        pub fn copy_from(
+            &mut self,
+            memory: &mut impl CpuMemory,
+            address: u64,
+            record: &mut [u8],
+        ) -> Result<(), Failure<PageFault>> {
+            self.load(&mut View(memory), address, record)
+        }
+        /// Resume the original result, including a prefix already copied out.
+        pub fn copy_to(
+            &mut self,
+            memory: &mut impl CpuMemory,
+            address: u64,
+            record: &[u8],
+        ) -> Result<(), Failure<PageFault>> {
+            self.store(&mut View(memory), address, record)
+        }
+    }
     fn access(error: MemoryError) -> Failure<PageFault> {
         match error {
             MemoryError::Pending(fault) => Failure::Page(fault),

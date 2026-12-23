@@ -72,7 +72,9 @@ struct Event {
 pub struct UserfaultFile {
     id: u64,
     report: MemoryReport,
-    faults: Arc<Faults>,
+    // The descriptor only needs a subscription after it owns a range. The
+    // original mm remains the authority, including foreign UNREGISTER.
+    faults: trames_shared::Published<Arc<Faults>>,
     user_only: bool,
     initialized: AtomicBool,
     changed: Arc<trames_shared::Readiness>,
@@ -124,6 +126,19 @@ impl Faults {
     pub(super) fn active(&self) -> bool {
         self.1.load(Ordering::Relaxed)
     }
+    /// Registrations are disjoint. Only the last interval starting before
+    /// the end can overlap the access. An empty registry takes no loan.
+    pub(super) fn intersects(&self, start: u64, end: u64) -> bool {
+        start < end
+            && self.active()
+            && self.0.inspect(|state| {
+                state
+                    .ranges
+                    .range(..end)
+                    .next_back()
+                    .is_some_and(|(_, r)| r.end > start)
+            })
+    }
     pub(super) fn missing(&self, page: u64) -> bool {
         self.active()
             && self.0.inspect(|state| {
@@ -174,7 +189,7 @@ impl Faults {
             }
         });
     }
-    pub(super) fn check(&self, address: u64, access: Access) -> Result<(), MemoryError> {
+    pub(super) fn check(self: &Arc<Self>, address: u64, access: Access) -> Result<(), MemoryError> {
         if !self.active() || RESOLVING.with(Cell::get) {
             return Ok(());
         }
@@ -196,7 +211,7 @@ impl Faults {
                 page,
                 write: access == Access::Write,
                 id: file.id,
-                faults: Arc::downgrade(&file.faults),
+                faults: Arc::downgrade(self),
                 sequence: Default::default(),
                 detached: AtomicBool::new(false),
                 wait: Default::default(),
@@ -268,6 +283,9 @@ impl Event {
     }
 }
 impl trames_shared::ResourceWait for Event {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         false
     }
@@ -307,7 +325,11 @@ impl UserfaultFile {
     pub fn poll(&self, events: u16, nonblocking: bool) -> (u16, [u64; 2]) {
         let ready = if !self.initialized() || !nonblocking {
             8
-        } else if self.faults.0.inspect(|state| state.pending.ready(self.id)) {
+        } else if self
+            .faults
+            .get()
+            .is_some_and(|faults| faults.0.inspect(|state| state.pending.ready(self.id)))
+        {
             events & 1
         } else {
             0
@@ -326,6 +348,8 @@ impl UserfaultFile {
         }
         let events = self
             .faults
+            .get()
+            .ok_or(11u32)?
             .0
             .edit(|state| state.pending.read(self.id, count / 32));
         let mut out = Vec::with_capacity(events.len() * 32);
@@ -360,8 +384,8 @@ impl UserfaultFile {
             // minor and WP registration are deliberately not negotiated.
             let mut at = start;
             while at < end {
-                if let Some((_, range)) = memory.anonymous.containing(at) {
-                    if range.page.backing.is_some() {
+                if let Some((_, range)) = memory.owner.anonymous.containing(at) {
+                    if range.template.page.backing.is_some() {
                         return Err(22);
                     }
                     at = range.end.min(end);
@@ -373,19 +397,22 @@ impl UserfaultFile {
                     at += PAGE_SIZE;
                 }
             }
-            if file.faults.0.inspect(|state| {
-                state
-                    .ranges
-                    .range(..end)
-                    .any(|(_, r)| r.end > start && r.id != file.id)
+            if memory.owner.mm.userfaults.as_ref().is_some_and(|faults| {
+                faults.0.inspect(|state| {
+                    state
+                        .ranges
+                        .range(..end)
+                        .any(|(_, r)| r.end > start && r.id != file.id)
+                })
             }) {
                 return Err(16);
             }
             let mut present: BTreeSet<u64> = memory
+                .owner
                 .pages
                 .range(start..end)
                 .filter_map(|(&a, &i)| {
-                    memory.frames[i]
+                    memory.owner.frames[i]
                         .as_ref()
                         .unwrap()
                         .charge
@@ -393,25 +420,22 @@ impl UserfaultFile {
                         .then_some(a)
                 })
                 .collect();
+            // The sparse store already enumerates every present charge,
+            // including native subpages. Wrappers do not own residency.
             present.extend(
                 memory
-                    .sparse_pages
-                    .borrow()
-                    .range(start..end)
-                    .filter_map(|(&a, p)| p.charge.present().then_some(a)),
-            );
-            present.extend(
-                memory
+                    .owner
                     .anonymous
                     .populated()
                     .into_iter()
                     .filter(|&a| a >= start && a < end),
             );
-            memory.set_userfault_controlled()?;
-            // Only registered ranges can introduce missing-fault imports.
-            // API-only ART probes retain ordinary syscall and native paths.
-            memory.has_async_sources = true;
-            file.faults.update_ranges(|state| {
+            // The first transition revokes native mappings and joins old
+            // readers. Publish to the file before any event can be enqueued.
+            let faults = memory.registration_target()?;
+            let attached = file.faults.get_or_publish(|| faults.clone());
+            debug_assert!(Arc::ptr_eq(attached, faults));
+            faults.update_ranges(|state| {
                 for &page in &present {
                     state.present.insert(page, ());
                 }
@@ -426,7 +450,10 @@ impl UserfaultFile {
                 );
             });
             memory.invalidate_translations();
-            memory.parallel_cache = None;
+            #[cfg(any(feature = "software-execution", test))]
+            {
+                memory.owner.software_cache = None;
+            }
             Ok(((1u64 << 2) | (1 << 3) | (1 << 4)).to_le_bytes().to_vec())
         })
     }
@@ -435,6 +462,8 @@ impl UserfaultFile {
         let file = self.clone();
         self.report.submit_control(move |memory| {
             if !memory
+                .owner
+                .mm
                 .region_layout
                 .read()
                 .index
@@ -444,19 +473,28 @@ impl UserfaultFile {
             {
                 return Err(22);
             }
-            file.faults.remove(start, end, true, None);
-            memory.invalidate_translations();
-            memory.parallel_cache = None;
+            // Keep the requesting file alive through the original mm edit.
+            // UNREGISTER also covers registrations by a different fd.
+            let _requester = file;
+            if let Some(faults) = &memory.owner.mm.userfaults {
+                faults.remove(start, end, true, None);
+                memory.invalidate_translations();
+                #[cfg(any(feature = "software-execution", test))]
+                {
+                    memory.owner.software_cache = None;
+                }
+            }
             Ok(Vec::new())
         })
     }
     pub fn wake(&self, start: u64, len: u64) -> Result<(), u32> {
         let end = Self::range(start, len)?;
-        let events = self
-            .faults
-            .0
-            .edit(|state| state.pending.resolve(start, end, Some(self.id), true));
-        Event::finish(events);
+        if let Some(faults) = self.faults.get() {
+            let events = faults
+                .0
+                .edit(|state| state.pending.resolve(start, end, Some(self.id), true));
+            Event::finish(events);
+        }
         self.changed();
         Ok(())
     }
@@ -477,7 +515,8 @@ impl UserfaultFile {
         self.report.submit_deferred_control(move |memory| {
             // Only choose the allocation context before copying. The set
             // of events to wake is determined when the PTE is published.
-            let first = file.faults.0.inspect(|state| {
+            let faults = file.faults.get().ok_or(2u32)?;
+            let first = faults.0.inspect(|state| {
                 if state.registration(address).is_none_or(|r| r.id != file.id) {
                     return Err(2u32);
                 }
@@ -504,7 +543,7 @@ impl UserfaultFile {
                 let entry = memory.translation(address).ok_or(2u32)?;
                 memory.translated_page(entry).charge.note_zero_read();
             }
-            file.faults.filled(address, file.id, wake);
+            faults.filled(address, file.id, wake);
             memory.invalidate_translations();
             file.changed();
             Ok(Vec::new())
@@ -513,25 +552,21 @@ impl UserfaultFile {
 }
 impl Drop for UserfaultFile {
     fn drop(&mut self) {
-        self.faults.remove(0, ADDRESS_LIMIT, true, Some(self.id));
+        if let Some(faults) = self.faults.get() {
+            faults.remove(0, ADDRESS_LIMIT, true, Some(self.id));
+        }
     }
 }
 impl Memory {
     pub fn userfaultfd(&mut self, user_only: bool) -> Arc<UserfaultFile> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().userfaultfd(user_only);
         }
-        let faults = self.userfaults.get_or_insert_with(Arc::default).clone();
-        self.parallel_cache = None;
         let report = self.memory_report();
-        report
-            .0
-            .userfaults
-            .get_or_publish(|| Arc::downgrade(&faults));
         Arc::new(UserfaultFile {
             id: new_backing_identity(),
             report,
-            faults,
+            faults: Default::default(),
             user_only,
             initialized: AtomicBool::new(false),
             changed: Arc::default(),
@@ -539,11 +574,22 @@ impl Memory {
             allocation: CgroupMemoryContext::capture_live(),
         })
     }
-    fn set_userfault_controlled(&mut self) -> Result<(), u32> {
-        self.set_native_control(None, Some(true)).map_err(|_| 11)
+    fn registration_target(&mut self) -> Result<&Arc<Faults>, u32> {
+        if self.owner.mm.userfaults.is_none() {
+            let target = crate::fork::try_arc(Faults::default()).map_err(|_| 12u32)?;
+            self.set_native_control(None, Some(true))
+                .map_err(|_| 11u32)?;
+            let mm = Arc::get_mut(&mut self.owner.mm).ok_or(11u32)?;
+            mm.userfaults = Some(target);
+        }
+        Ok(self.owner.mm.userfaults.as_ref().unwrap())
     }
+}
+
+impl Mm {
+    #[inline]
     pub(super) fn check_userfault(&self, address: u64, access: Access) -> Result<(), MemoryError> {
-        if let Some(faults) = &self.userfaults {
+        if let Some(faults) = self.userfaults.as_ref() {
             faults.check(address, access)?;
         }
         Ok(())

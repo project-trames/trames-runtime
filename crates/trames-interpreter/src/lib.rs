@@ -1276,6 +1276,9 @@ impl trames_engine::Cpu for Cpu {
     fn native_return(&mut self, memory: &mut trames_memory::parallel::View, credit: u64) -> bool {
         self.native_return(memory, credit)
     }
+    fn execution_options(&self) -> trames_engine::ExecutionOptions {
+        self.execution
+    }
     fn set_execution_options(&mut self, options: trames_engine::ExecutionOptions) {
         self.execution = options;
     }
@@ -1283,7 +1286,9 @@ impl trames_engine::Cpu for Cpu {
         self.execution = parent.execution;
     }
 
+    type Access = trames_memory::parallel::View;
     type Engine = Engine;
+    type Options = trames_engine::ExecutionOptions;
     const FEATURES: trames_execution::Features = trames_execution::Features {
         hwcap: HWCAP,
         hwcap2: HWCAP2,
@@ -1296,10 +1301,10 @@ impl trames_engine::Cpu for Cpu {
         counter::sample()
     }
     const EXACT_INSTRUCTIONS: bool = true;
-    fn prepare_hardware_memory(
-        memory: &mut trames_memory::Memory,
-        _: &mut trames_memory::parallel::Registry,
-    ) -> Result<(), trames_memory::MemoryError> {
+    fn image_memory(limit: usize) -> trames_memory::Memory {
+        trames_memory::Memory::new(limit)
+    }
+    fn initialize_mm(memory: &mut trames_memory::Memory) -> Result<(), trames_memory::MemoryError> {
         memory.prepare_interpreter_mappings()
     }
     fn new(pc: u64, sp: u64) -> Self {
@@ -1383,23 +1388,15 @@ impl trames_engine::Cpu for Cpu {
         &mut self,
         engine: &mut Engine,
         memory: &mut trames_memory::parallel::View,
-        budget: u64,
+        instructions: Option<u64>,
         precise: bool,
     ) -> SliceOutcome {
         self.run_slice_with_engine(
             memory,
-            budget,
+            instructions.unwrap_or(u64::MAX),
             Some(engine),
             !precise && self.execution.interpreter_cooperative,
         )
-    }
-    fn run_parallel(
-        &mut self,
-        engine: &mut Engine,
-        memory: &mut trames_memory::parallel::View,
-        budget: u64,
-    ) -> SliceOutcome {
-        self.run_with_engine(engine, memory, budget)
     }
 }
 

@@ -68,12 +68,18 @@ impl Interrupted {
         }
     }
 
-    pub fn futex(action: Action, timed: bool) -> Self {
-        let mut interrupted = Self::error(4);
-        if action.flags & SA_RESTART != 0 {
-            interrupted.restart = Restart::Futex { timed };
+    pub fn futex(action: Action, timed: bool, result: Result<u64, u32>) -> Self {
+        let restart = if result == Err(4) && action.flags & SA_RESTART != 0 {
+            Restart::Futex { timed }
+        } else {
+            Restart::Never
+        };
+        Self {
+            result: result.map_err(Errno),
+            args: [0; 6],
+            io: None,
+            restart,
         }
-        interrupted
     }
 
     /// A fresh syscall imports its user arguments again. Legacy timed waits
@@ -119,7 +125,7 @@ mod tests {
             let args = [0x1000, op, 1, 2, 3, 4];
             for restart in [false, true] {
                 for timed in [false, true] {
-                    let call = Interrupted::futex(handler(restart), timed);
+                    let call = Interrupted::futex(handler(restart), timed, Err(4));
                     let retry = restart
                         && (matches!(number, 449 | 455)
                             || (number == 98 && matches!(op, 128 | 137) && !timed));

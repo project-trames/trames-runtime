@@ -32,7 +32,7 @@ impl<C: Cpu> Kernel<C> {
             &p.signals.io,
             &trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target)),
         );
-        p.state = State::Signal(wait);
+        p.state = State::Waiting(crate::run_queue::WaitState::Signal(wait));
         Ok(None)
     }
 
@@ -117,7 +117,7 @@ mod tests {
                             trames_memory::Permissions::RX,
                         )
                         .unwrap();
-                    p.cpu = Cpu::new(0x4000, 0);
+                    *p.cpu = Cpu::new(0x4000, 0);
                     for id in 2..=4 {
                         k.processes.insert(id, p.fork());
                     }

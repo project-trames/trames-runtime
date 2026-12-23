@@ -5,11 +5,21 @@ use core::{fmt, sync::atomic::AtomicBool, sync::atomic::Ordering};
 use trames_shared::prelude::*;
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 
+#[derive(Clone, Default)]
+pub(super) enum Demand {
+    #[default]
+    Provider,
+    Stack(Arc<crate::regions::MemoryPolicy>),
+    // Only the allocation identity crosses a park. Never retain or
+    // upgrade a charge through its account, pressure and wait graph.
+    Fork(Weak<dyn Send + Sync>),
+}
+
 /// Completion belongs to the original page request. All faulting actors may
 /// subscribe independently; cancelling one actor removes only its subscription.
 #[derive(Default)]
 pub struct PageWait {
-    pub(super) stack: Option<Arc<crate::regions::MemoryPolicy>>,
+    pub(super) mapping: Demand,
     // Demand queues are weak so the last cancelled actor can abandon a
     // request. A parked actor may keep only the subscription (e.g. file
     // input), not the PageFault that originally described the request.
@@ -19,9 +29,9 @@ pub struct PageWait {
     resource: Option<Arc<dyn trames_shared::ResourceWait>>,
 }
 impl PageWait {
-    pub(super) fn demand(stack: Option<Arc<crate::regions::MemoryPolicy>>) -> Arc<Self> {
+    pub(super) fn demand(mapping: Demand) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
-            stack,
+            mapping,
             demand: weak.clone(),
             ..Default::default()
         })
@@ -87,6 +97,9 @@ impl PageWait {
         subscriptions.push(self.completion(signal));
         subscriptions
     }
+    pub fn event_only(&self) -> bool {
+        self.resource.as_ref().is_none_or(|wait| wait.event_only())
+    }
     pub fn deadline(&self) -> Option<trames_shared::time::Instant> {
         self.resource
             .as_ref()
@@ -100,6 +113,9 @@ impl PageWait {
     }
 }
 impl trames_shared::ResourceWait for PageWait {
+    fn event_only(&self) -> bool {
+        self.event_only()
+    }
     fn ready(&self) -> bool {
         self.ready()
     }

@@ -1188,7 +1188,7 @@ fn unregister_and_reuse_buffer_group_keeps_the_inflight_original_generation() {
         release.send(()).unwrap();
         job.join().unwrap();
     });
-    m.commit_parallel().unwrap();
+    m.publish_joined().unwrap();
     assert_eq!(cq(&mut m, &r), (77, 1));
     assert_eq!(m.read_array::<1>(0x2200).unwrap(), *b"o");
     let state = r.state.lock().unwrap();

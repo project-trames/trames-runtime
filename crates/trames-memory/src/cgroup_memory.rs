@@ -520,6 +520,9 @@ struct HighWait {
     high: usize,
 }
 impl trames_shared::ResourceWait for HighWait {
+    fn event_only(&self) -> bool {
+        self.wait.event_only()
+    }
     fn ready(&self) -> bool {
         self.wait.ready() || self.group.high() != self.high
     }
@@ -541,6 +544,9 @@ struct QuotaWait {
     bytes: usize,
 }
 impl trames_shared::ResourceWait for QuotaWait {
+    fn event_only(&self) -> bool {
+        self.wait.event_only()
+    }
     fn ready(&self) -> bool {
         if self.wait.ready() {
             return true;
@@ -875,6 +881,12 @@ impl Drop for PhysicalCharge {
 #[derive(Clone)]
 pub struct CgroupPageCharge(Option<Arc<PhysicalCharge>>);
 impl CgroupPageCharge {
+    /// A slice of an already admitted, root-owned extent. A later mapping
+    /// from a controlled group must inherit that original ownership.
+    pub fn root_owned() -> Self {
+        Self(None)
+    }
+
     pub(super) fn existing(charge: Option<Arc<PhysicalCharge>>) -> Self {
         Self(charge)
     }
@@ -907,7 +919,7 @@ struct CacheOwner {
 pub(super) struct SharedCharge {
     owner: Cell<CacheOwner>,
     kind: CgroupMemoryKind,
-    resources: Catalog<Vec<Weak<dyn CgroupReclaim>>>,
+    resources: trames_shared::state::WeakSet<dyn CgroupReclaim>,
 }
 impl Default for SharedCharge {
     fn default() -> Self {
@@ -1055,13 +1067,7 @@ impl SharedCharge {
         drop(self.owner.edit(core::mem::take));
     }
     pub(super) fn register_reclaimer(&self, resource: &Arc<dyn CgroupReclaim>) {
-        let weak = Arc::downgrade(resource);
-        self.resources.edit(|resources| {
-            resources.retain(|old| old.strong_count() != 0);
-            if !resources.iter().any(|old| old.ptr_eq(&weak)) {
-                resources.push(weak.clone());
-            }
-        });
+        self.resources.insert(resource);
         // Publish each side before sampling the other. Whichever arrives
         // last connects them, with no callback in either metadata gate.
         if let Some(physical) = self.existing() {

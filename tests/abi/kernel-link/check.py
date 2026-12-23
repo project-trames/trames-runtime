@@ -40,6 +40,8 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
         # Build-script executables are host tools on either target.
         if message['target']['kind'] == ['custom-build']:
             continue
+        if name == 'trames_memory' and 'software-execution' in message['features']:
+            raise RuntimeError(f"software memory projection linked into {target}: {message['features']}")
         if name in ('trames_kernel', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp',
                     'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host') and set(message['features']) & {
             'default', 'hosted', 'std-locks', 'std',
@@ -94,7 +96,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
             if name in ('trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp',
                     'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host'):
                 args.extend(['--extern', f'{name}={path}'])
-    expected = {'hashbrown', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_memory', 'trames_shared'}
+    expected = {'hashbrown', 'smallvec', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_memory', 'trames_shared'}
     if full:
         expected.update(('trames_elf', 'trames_net', 'smoltcp', 'bitflags', 'byteorder',
                          'cfg_if', 'heapless', 'hash32', 'stable_deref_trait', 'managed',
@@ -114,13 +116,35 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
     return args, image.parent
 
 
+def check_native_mm(args, folder):
+    # Reuse the exact rlibs linked below, including Cargo's resolved features.
+    # A missing dependency must fail the positive control, not pass the probe.
+    command = [*args, '--crate-name', 'native_mm', '--crate-type', 'lib',
+               '--emit', 'metadata', '-o', folder / 'native_mm.rmeta', '-']
+    current = ('#![no_std]\nuse trames_memory::{Memory, TaskMemory};\n'
+               'pub fn task(mm: &mut Memory) -> Option<TaskMemory> { mm.task_memory() }\n')
+    subprocess.run(command, input=current, text=True, check=True)
+    for name in ('View', 'Registry', 'Snapshot', 'parallel_view', 'commit_parallel'):
+        if name[0].isupper():
+            probe = f'pub type Old = trames_memory::parallel::{name};'
+            missing = ('E0425', 'E0412', 'E0433')
+        else:
+            probe = f'pub fn old() {{ let _ = Memory::{name}; }}'
+            missing = ('E0599',)
+        result = subprocess.run(command, input=current + probe, text=True, capture_output=True)
+        if not result.returncode or not any(f'error[{code}]' in result.stderr for code in missing):
+            raise RuntimeError(f'expected missing hardware memory API {name}: {result.stderr}')
+
+
 def build(target, features):
-    args, directory = kernel_inputs(target, features, full=True)
+    args, directory = kernel_inputs(
+        target, [*features, '-p', 'trames-vfs', '--features', 'trames-vfs/kernel-link'], full=True)
     image = directory / 'trames-kernel-link'
     source = Path(__file__).parent / 'src' / 'main.rs'
     # This one-shot test has no runtime provider or host syscall. Inject an
     # independent page per build, only into the standalone transaction.
     with tempfile.TemporaryDirectory() as tmp:
+        check_native_mm(args, Path(tmp))
         entropy = Path(tmp).resolve() / 'entropy'
         entropy.write_bytes(os.urandom(4096))
         subprocess.run([*args, '-Clink-arg=-Ttests/abi/kernel-link/locals.ld', source, '-o', image],
@@ -178,6 +202,9 @@ def check_session_io(symbol, asm):
     if op == 'outl' and len(operands) == 2 and operands[0] == '%eax,':
         port = operands[1]
         if port == '%dx' and 'notify_net' in (symbol or ''):
+            return
+        if port.startswith('$') and int(port[1:], 0) == 0xfb and 'release_ram' in (symbol or ''):
+            # A single dedicated physical backing discard endpoint.
             return
         if port.startswith('$') and int(port[1:], 0) in (0xf4, 0xf7, 0xf8, 0xf9, 0xfa):
             # Terminal report, physical reseed, disk, console and graphics.

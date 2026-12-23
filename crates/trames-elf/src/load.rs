@@ -56,7 +56,24 @@ impl<'a, A: GuestAbi> ImageLoader<'a, A> {
         interpreter: Option<(Input<'a>, Option<MappingFileInfo>)>,
         va_limit: u64,
     ) -> Result<Self, ElfError> {
-        let mut memory = Memory::new(memory_limit);
+        Self::in_address_space(
+            bytes,
+            Memory::new(memory_limit),
+            file,
+            interpreter,
+            va_limit,
+        )
+    }
+
+    /// Load into the fresh mm selected by the CPU. No visible segment
+    /// effects have been applied when the file headers are validated.
+    pub fn in_address_space(
+        bytes: Input<'a>,
+        mut memory: Memory,
+        file: Option<MappingFileInfo>,
+        interpreter: Option<(Input<'a>, Option<MappingFileInfo>)>,
+        va_limit: u64,
+    ) -> Result<Self, ElfError> {
         memory.set_va_limit(va_limit)?;
         let header = bytes.header::<A>(0x4000_0000)?;
         if header.interpreter.is_some() != interpreter.is_some() {

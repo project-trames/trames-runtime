@@ -1,0 +1,13 @@
+version,group,total,passed,skipped,other
+106,waits,3297,3189,108,0
+106,ipc,85,85,0,0
+106,async,40,36,4,0
+107,affinity,14,14,0,0
+107,sched,14,14,0,0
+107,sched_yield,1,1,0,0
+107,eventfd,11,8,3,0
+107,epoll,24,24,0,0
+107,poll,25,25,0,0
+107,ppoll,9,9,0,0
+107,semaphore,30,30,0,0
+107,futex,67,67,0,0

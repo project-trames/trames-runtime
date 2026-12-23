@@ -306,8 +306,8 @@ fn queued_file_work_is_external_only_to_its_original_submitter() {
             self.0.send((work, result)).unwrap();
         }
     }
-    let (mut l, mut m, fd, ring) = setup(8);
-    let file = l.vfs.open_at(-100, b"/scope-sync", 0x42, 0o600).unwrap();
+    let store = super::resource_tests::Store::new();
+    let (mut l, mut m, fd, ring, file) = super::resource_tests::fixture(&store);
     let ordinary = l.vfs.eventfd(0, 0).unwrap();
     let (send, receive) = std::sync::mpsc::channel();
     let disk = Arc::new(Queue(send));

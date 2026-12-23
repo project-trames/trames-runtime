@@ -42,7 +42,8 @@ impl<C: Cpu> Child<C> {
         self.value
     }
 }
-pub(super) struct Birth {
+pub(super) struct Birth<C: Cpu> {
+    launch_options: C::Options,
     ids: Arc<trames_kernel::task::Ids>,
     capacity: Arc<trames_kernel::task::Capacity>,
     resources: Arc<AtomicU64>,
@@ -52,7 +53,7 @@ pub(super) struct Birth {
     pub(super) started: Instant,
     pub(super) memory_limits: super::super::MemoryLimits,
 }
-impl Birth {
+impl<C: Cpu> Birth<C> {
     fn reserve_task(&self, vfs: &trames_vfs::Vfs) -> Result<trames_kernel::task::Slot, Errno> {
         self.capacity.reserve().ok_or_else(|| {
             // Log only a failed admission, on the original bounded kernel log.
@@ -67,8 +68,9 @@ impl Birth {
             Errno(11)
         })
     }
-    pub(super) fn capture<C: Cpu>(kernel: &Kernel<C>) -> Self {
+    pub(super) fn capture(kernel: &Kernel<C>) -> Self {
         Self {
+            launch_options: kernel.launch_options,
             ids: kernel.task_ids.clone(),
             capacity: kernel.task_capacity.clone(),
             resources: kernel.next_resource.clone(),
@@ -89,7 +91,7 @@ impl Birth {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("resource identity overflow")
     }
-    pub(super) fn bind_task_cgroup<C: Cpu>(&self, id: u32, p: &Process<C>) {
+    pub(super) fn bind_task_cgroup(&self, id: u32, p: &Process<C>) {
         if !matches!(p.state, State::Zombie(_)) && p.signals.io.cgroup().is_none() {
             if let Some(task) = p.linux.vfs.cgroup_task(id) {
                 task.bind_oom(&p.oom);
@@ -100,7 +102,7 @@ impl Birth {
     /// Publish only this leader's original relationship. Birth calls the core
     /// publication inside Families::birth instead: reacquiring that graph here
     /// would deadlock its admission transaction.
-    pub(super) fn publish_family<C: Cpu>(&self, id: u32, p: &Process<C>) {
+    pub(super) fn publish_family(&self, id: u32, p: &Process<C>) {
         if id != p.tgid {
             return;
         }
@@ -124,10 +126,10 @@ impl Birth {
             }
         }
     }
-    pub(super) fn publish_task_core<C: Cpu>(&self, id: u32, p: &Process<C>) {
+    pub(super) fn publish_task_core(&self, id: u32, p: &Process<C>) {
         self.publish_core_from(id, p, None);
     }
-    fn publish_core_from<C: Cpu>(
+    fn publish_core_from(
         &self,
         id: u32,
         p: &Process<C>,
@@ -151,7 +153,7 @@ impl Birth {
         if matches!(p.state, State::Zombie(_)) {
             return;
         }
-        p.bind_signals();
+        p.bind_signal_routes();
         p.signals.io.bind_family(&p.family);
         p.signals
             .io
@@ -167,14 +169,9 @@ impl Birth {
             .io
             .lifecycle()
             .bind_controlling(&p.linux.vfs.controlling_state());
-        p.signals.io_directory.publish(
-            &p.signals.io,
-            id,
-            p.tgid,
-            p.group(),
-            p.linux.vfs.credentials.uid,
-            p.linux.vfs.credentials.suid,
-        );
+        p.signals
+            .io_directory
+            .publish_task(&p.signals.io, id, p.tgid, p.group());
         p.linux.vfs.bind_terminal_task(|| {
             let task = p
                 .signals
@@ -184,7 +181,7 @@ impl Birth {
             task
         });
     }
-    pub(super) fn publish_proc<C: Cpu>(&self, pid: u32, p: &Process<C>) {
+    pub(super) fn publish_proc(&self, pid: u32, p: &Process<C>) {
         let Some(source) = &self.proc_source else {
             return;
         };
@@ -222,7 +219,7 @@ impl Birth {
     /// Host launch and guest clone use identical family/PID/cgroup admission.
     /// Resource notifications run after the family relationship guard drops.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn admit_child<C: Cpu>(
+    pub(super) fn admit_child(
         &self,
         parent: u32,
         parent_control: &trames_kernel::task_control::Group,
@@ -308,7 +305,7 @@ impl Birth {
     }
     /// Import clone3 once, then use the same original-task birth transaction as
     /// clone. No guest pointer or partially published child survives validation.
-    pub(super) fn clone_entry<C: Cpu>(
+    pub(super) fn clone_entry(
         &self,
         pid: u32,
         p: &mut Process<C>,
@@ -329,7 +326,7 @@ impl Birth {
     }
 
     #[cfg(all(test, trames_interpreter_conformance))]
-    pub(super) fn clone_task<C: Cpu>(
+    pub(super) fn clone_task(
         &self,
         pid: u32,
         p: &mut Process<C>,
@@ -346,7 +343,7 @@ impl Birth {
         self.birth(pid, p, request)
     }
 
-    fn birth<C: Cpu>(
+    fn birth(
         &self,
         pid: u32,
         p: &mut Process<C>,
@@ -392,7 +389,7 @@ impl Birth {
             plan.share_fs,
             plan.share_sighand,
             Arc::new(slot.into_presence()),
-        );
+        )?;
         if plan.share_sem_undo {
             child.linux.vfs.share_sem_undo_from(&p.linux.vfs);
         }
@@ -456,7 +453,7 @@ impl Birth {
             child.family.set_parent(p.tgid);
             child.parentage.set_parent_thread(pid);
         }
-        plan.start.apply(&mut ChildRegisters(&mut child.cpu));
+        plan.start.apply(&mut ChildRegisters(&mut *child.cpu));
         // CLONE_THREAD shares the process wait event. Its reap target must
         // remain the leader; a departing worker owns only its thread presence.
         if !inherit_parent {
@@ -553,7 +550,9 @@ impl Birth {
                 child.linux.vfs.pid_namespace(),
             ));
             child.vfork = Some(release.clone());
-            p.state = State::Completion(release);
+            p.state = State::Waiting(crate::run_queue::WaitState::Completion(
+                crate::run_queue::CompletionWait::new(release),
+            ));
             p.cpu.set_syscall_result(parent_tid as u64);
             None
         } else {
@@ -829,9 +828,11 @@ mod tests {
             assert_eq!(child.process.cpu.architectural_state().tpidr_el0, 0x7000);
             child.process.memory.write(0x1000, b"vfork").unwrap();
             assert_eq!(parent.memory.read_array::<5>(0x1000).unwrap(), *b"vfork");
-            let State::Completion(release) = &parent.state else {
+            let State::Waiting(crate::run_queue::WaitState::Completion(completion)) = &parent.state
+            else {
                 panic!("vfork parent wait");
             };
+            let release = &completion.release;
             assert!(!release.finished());
             Kernel::release_vfork(&mut child.process);
             assert!(release.finished());
@@ -856,8 +857,8 @@ pub(super) struct HostChild<C: Cpu> {
     terminal: Option<Arc<trames_vfs::Pty>>,
     pub host: Arc<trames_linux::HostProcess>,
 }
-impl Birth {
-    pub(super) fn prepare_host<C: Cpu>(
+impl<C: Cpu> Birth<C> {
+    pub(super) fn prepare_host(
         &self,
         root: &Process<C>,
         request: trames_linux::HostSpawn,
@@ -871,13 +872,21 @@ impl Birth {
         let slot = self.reserve_task(&root.linux.vfs)?;
         let id = self.ids.allocate().ok_or(Errno(11))?;
         let parent = root.signals.io.lifecycle().clone();
-        let mut child = root.fork_state(
-            Memory::default(),
-            false,
-            false,
-            false,
-            Arc::new(slot.into_presence()),
-        );
+        // A host spawn starts with fresh signal state and inherits only
+        // the admitted CPU mask, not the parent's signal dispositions.
+        let signals = Signals {
+            presence: Arc::new(slot.into_presence()),
+            io_directory: root.signals.io_directory.clone(),
+            ..Signals::default()
+        }
+        .prepare_task()?;
+        signals
+            .io
+            .scheduling
+            .set_affinity(root.signals.io.scheduling.affinity());
+        let mut child = root.child_state(Memory::default(), false, false, false, signals, |_| {
+            crate::registers::Registers::AwaitingImage(self.launch_options)
+        });
         child
             .memory
             .inherit_total_limit(&root.memory)
@@ -891,15 +900,6 @@ impl Birth {
         child.tgid = id;
         child.set_session(id);
         child.set_group(id);
-        // Reset signal dispositions for a host launch without replacing the
-        // affinity inherited at fork with Scheduling's unbounded default.
-        let affinity = child.signals.io.scheduling.affinity();
-        child.signals = Signals {
-            presence: child.signals.presence.clone(),
-            io_directory: root.signals.io_directory.clone(),
-            ..Signals::default()
-        };
-        child.signals.io.scheduling.set_affinity(affinity);
         child.linux.vfs.set_controlling_terminal(None)?;
         let terminal = child
             .linux
@@ -933,7 +933,7 @@ impl Birth {
             image,
         ))
     }
-    pub(super) fn finish_host<C: Cpu>(
+    pub(super) fn finish_host(
         &self,
         mut child: HostChild<C>,
         mut image: exec::Image<C>,

@@ -10,7 +10,7 @@ impl<C: Cpu> Lifecycle<C> {
     ) -> Result<(), RuntimeError> {
         let mut panic = false;
         epoch.drain_closed(|done| {
-            panic |= done.outcome.is_none();
+            panic |= done.entry.outcome.is_none();
             if done.thread_exit.is_some() {
                 self.retain_final_exit(done);
                 return;
@@ -22,18 +22,15 @@ impl<C: Cpu> Lifecycle<C> {
                 .clone();
             let mut custody = task.write();
             let published = super::super::returns::publish(&mut custody, done, 0);
-            custody.pending_cpu = published
-                .outcome
-                .filter(|outcome| !matches!(outcome, SliceOutcome::Yield { .. }));
+            if matches!(custody.entry.outcome, Some(SliceOutcome::Yield { .. })) {
+                custody.entry.outcome = None;
+            }
             drop(custody);
             for group in published.groups {
                 self.exit_groups.watch(&group);
             }
-            self.report.lock().unwrap().workers.merge(published.stats);
+            self.reports.record(|r| r.workers.merge(published.stats));
         });
-        for group in core::mem::take(&mut self.report.lock().unwrap().exit_groups) {
-            self.exit_groups.watch(&group);
-        }
         self.finish_retirements(epoch)?;
         let mut committed = alloc::collections::BTreeSet::new();
         for (id, task) in self.tasks.entries().iter() {
@@ -53,7 +50,7 @@ impl<C: Cpu> Lifecycle<C> {
                 // invocation authority ends here, rather than in host-side Drop.
                 p.space.retire();
                 if committed.insert(p.memory.coordinator_ownership().0) {
-                    p.memory.commit_parallel()?;
+                    p.memory.publish_joined()?;
                 }
             }
         }

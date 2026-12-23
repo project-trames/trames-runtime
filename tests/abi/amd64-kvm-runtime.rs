@@ -39,9 +39,8 @@ mod runtime {
     };
     use trames_linux::{CapturedOutput, Linux, SyscallReturn};
     use trames_memory::{
-        parallel::{Registry, View},
         Access, CpuMemory, HardwareStorage, HardwareWriteFrame, Memory, MemoryError, Permissions,
-        PAGE_SIZE,
+        TaskMemory, PAGE_SIZE,
     };
 
     const BASE: u64 = 0x200000;
@@ -205,14 +204,22 @@ mod runtime {
     fn bind_page(
         vm: &Vm,
         arena: &Arc<Arena>,
-        view: &View,
+        view: &TaskMemory,
         address: u64,
         access: Access,
     ) -> Result<Binding> {
-        // SAFETY: sole frozen hardware View; joined mutation occurs only
-        // after CPU stop, dirty publication, PTE retirement and View drop.
-        let (storage, info) =
-            unsafe { view.export_hardware_page(address, access, |bytes| arena.page(bytes))? };
+        // SAFETY: mapping installation and reconciliation run with this
+        // vCPU stopped and the actual address space under a short permit.
+        let admission = unsafe {
+            view.mm().hosted_root().resolve_hosted(
+                &view.fault(),
+                address,
+                access,
+                |bytes| arena.page(bytes),
+                |_| Err(MemoryError::InvalidRange),
+            )?
+        };
+        let (storage, info, write) = (admission.owner, admission.info, admission.write);
         // A GPA belongs to this VM's registered backing, not just to
         // an integer address range. Foreign exports require an import.
         let offset = storage
@@ -229,10 +236,6 @@ mod runtime {
         let permissions = info.permissions;
         assert!(permissions.read, "baseline x86 mappings have implicit read");
 
-        let write = info
-            .writable
-            .then(|| view.hardware_write_frame(address))
-            .transpose()?;
         let read_only = (!permissions.write).then(|| physical_snapshot(storage.as_ref()));
         vm.user_page(
             address,
@@ -263,8 +266,6 @@ mod runtime {
         linux: &mut Linux,
         marker: u64,
     ) -> Result<(u64, usize, usize, usize)> {
-        let mut registry = Registry::default();
-        registry.use_hardware();
         let mut output = CapturedOutput::default();
         let mut calls = 0;
         let mut data_gpa = 0;
@@ -299,13 +300,10 @@ mod runtime {
         vm.restore_user(&initial)?;
         loop {
             memory.prepare_hardware()?;
-            let mut view = memory
-                .parallel_view(&mut registry)
-                .ok_or("parallel hardware admission failed")?;
-            view.enable_hardware();
+            let view = memory.task_memory().ok_or("mm attachment failed")?;
             let mut bindings = Vec::<Binding>::new();
             for (address, prior) in remembered.clone() {
-                let info = match view.hardware_page_info(address) {
+                let info = match memory.hardware_page_info(address) {
                     Ok(info) => info,
                     Err(MemoryError::Unmapped(_)) => {
                         remembered.remove(&address);
@@ -352,7 +350,7 @@ mod runtime {
                     let page = (binding.storage.physical_address() - BASE) as usize / 4096;
                     if dirty[page / 64] & (1 << (page % 64)) != 0 {
                         if let Some(token) = binding.write.clone() {
-                            view.mark_hardware_frame_write(token)?;
+                            view.mm().hosted_root().publish_dirty(&token)?;
                             published_writes += 1;
                         } else {
                             read_only_dirty += 1;
@@ -402,7 +400,7 @@ mod runtime {
             }
             drop(bindings);
             drop(view);
-            memory.commit_parallel()?;
+            memory.publish_joined()?;
             assert_eq!(
                 memory.read_array::<4096>(TEXT)?,
                 original_code,

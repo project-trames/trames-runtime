@@ -93,6 +93,8 @@ static void *serve_peer(void *arg) {
         if (address == ENDPOINT + 8) break;
         if (address == ENDPOINT + 48) {
             refill(p);
+        } else if (address == ENDPOINT + 0x114) {
+            if (!ram_transfer(p->ram, p->index)) exit(2);
         }
 #ifdef SESSION_GPU
         else if (address == ENDPOINT + 0x110) {

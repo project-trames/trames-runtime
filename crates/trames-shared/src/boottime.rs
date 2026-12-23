@@ -13,10 +13,15 @@ impl Default for Boottime {
 }
 impl Boottime {
     pub fn from_start(started: Instant) -> Self {
-        let now = Instant::now();
-        Self {
-            origin: continuous().saturating_sub(now.saturating_duration_since(started)),
-        }
+        // Both guest clocks use the same counter. An independent calibration
+        // would charge its sampling latency against every BOOTTIME read.
+        #[cfg(not(feature = "hosted"))]
+        let origin = started.since_boot();
+        // Sample continuous first so the adjustment includes the elapsed
+        // interval up to that reading, even if the clocks use different epochs.
+        #[cfg(feature = "hosted")]
+        let origin = continuous().saturating_sub(started.elapsed());
+        Self { origin }
     }
     pub fn elapsed(self) -> Duration {
         continuous().saturating_sub(self.origin)

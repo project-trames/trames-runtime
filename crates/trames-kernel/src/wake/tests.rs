@@ -19,22 +19,30 @@ fn wake_decision_matches_eager_checks() {
                 let external = flags & 64 != 0;
                 let idle_probe = flags & 128 != 0;
                 let capacity = Capacity {
-                    active: 3,
-                    running,
-                    sleeping,
+                    active: 3.into(),
+                    running: running.into(),
+                    sleeping: sleeping.into(),
                     completing,
                     waiting_for_events: waiting,
                 };
                 for ready in [&[][..], &[(1, 0)], &[(3, 1), (1, 0)], &[(2, 0), (2, 1)]] {
-                    let plan = capacity.plan(stopped, ready.iter().copied(), || Demand {
-                        maintenance_due: maintenance,
-                        earlier_sleep,
-                        earlier_event,
-                        external,
-                        idle_probe,
-                    });
+                    let plan = capacity.plan(
+                        stopped,
+                        ready.iter().map(|&(mask, cpu)| (CpuSet::from(mask), cpu)),
+                        || Demand {
+                            maintenance_due: maintenance,
+                            earlier_sleep,
+                            earlier_event,
+                            external,
+                            idle_probe,
+                        },
+                    );
                     let covered = cover(ready.iter().copied(), sleeping, 0);
-                    let mut slots = if stopped { sleeping } else { covered.assigned };
+                    let mut slots = if stopped {
+                        sleeping.into()
+                    } else {
+                        covered.assigned
+                    };
                     let awake = (3 & !running & !sleeping).count_ones() as usize
                         > completing + usize::from(waiting);
                     if !stopped
@@ -43,7 +51,7 @@ fn wake_decision_matches_eager_checks() {
                         && sleeping != 0
                         && (maintenance || earlier_sleep || external && !waiting || idle_probe)
                     {
-                        slots = 1 << sleeping.trailing_zeros();
+                        slots = CpuSet::one(sleeping.trailing_zeros() as usize);
                     }
                     let interrupt_wait = waiting
                         && (stopped
@@ -65,15 +73,15 @@ fn wake_decision_matches_eager_checks() {
 #[test]
 fn skip_unneeded_probes_and_avoid_relaying_a_wake() {
     let mut pool = Capacity {
-        active: 3,
-        running: 0,
-        sleeping: 3,
+        active: 3.into(),
+        running: 0.into(),
+        sleeping: 3.into(),
         completing: 0,
         waiting_for_events: false,
     };
     let skip = || panic!("no external or deadline query expected");
-    assert_eq!(pool.plan(false, [(3, 0)].into_iter(), skip).slots, 1);
-    pool.sleeping = 2;
+    assert_eq!(pool.plan(false, [(3.into(), 0)].into_iter(), skip).slots, 1);
+    pool.sleeping = 2.into();
     assert_eq!(pool.plan(false, core::iter::empty(), skip), Plan::default());
     pool.completing = 1;
     let due = || Demand {
@@ -81,11 +89,14 @@ fn skip_unneeded_probes_and_avoid_relaying_a_wake() {
         ..Default::default()
     };
     assert_eq!(pool.plan(false, core::iter::empty(), due).slots, 2);
-    pool.sleeping = 0;
+    pool.sleeping = 0.into();
     assert_eq!(pool.plan(false, core::iter::empty(), skip), Plan::default());
     pool.waiting_for_events = true;
     assert!(pool.plan(false, core::iter::empty(), due).interrupt_wait);
-    assert!(pool.plan(false, [(3, 0)].into_iter(), skip).interrupt_wait);
+    assert!(
+        pool.plan(false, [(3.into(), 0)].into_iter(), skip)
+            .interrupt_wait
+    );
     assert!(pool.plan(true, core::iter::empty(), skip).interrupt_wait);
 }
 

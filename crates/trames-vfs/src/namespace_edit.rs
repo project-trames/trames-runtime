@@ -149,7 +149,7 @@ impl Vfs {
     }
     pub(super) fn import_data_node(
         &mut self,
-        path: &[u8],
+        path: &ResolvedPath,
         data: storage::FileData,
         executable: bool,
         sync_data: bool,
@@ -158,7 +158,7 @@ impl Vfs {
         // Staged bytes already own their original quota reservation.
         for parent in parents {
             match self.insert_node(
-                parent.clone().into(),
+                parent.clone(),
                 Content::Directory,
                 0o40755,
                 false,
@@ -172,7 +172,7 @@ impl Vfs {
             }
         }
         self.insert_node(
-            current.into(),
+            current,
             Content::File(data),
             if executable { 0o100755 } else { 0o100644 },
             false,
@@ -180,7 +180,10 @@ impl Vfs {
             true,
         )
     }
-    pub(super) fn import_plan(&self, path: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+    pub(super) fn import_plan(
+        &self,
+        path: &ResolvedPath,
+    ) -> Result<(ResolvedPath, Vec<ResolvedPath>)> {
         if !path.starts_with(b"/")
             || path.contains(&0)
             || path.len() >= MAX_PATH
@@ -198,11 +201,12 @@ impl Vfs {
         {
             return Err(Errno(22));
         }
-        let mut current = Vec::new();
+        let mut current = ResolvedPath::from(Vec::new());
+        current.mount = path.mount.clone();
         let mut parents = Vec::new();
         for (i, part) in parts.iter().enumerate() {
-            current.push(b'/');
-            current.extend_from_slice(part);
+            current.key.push(b'/');
+            current.key.extend_from_slice(part);
             if i + 1 == parts.len() {
                 if self.node(&current).is_ok() {
                     return Err(Errno(17));
@@ -213,7 +217,8 @@ impl Vfs {
                 return Err(Errno(20));
             }
         }
-        let fs = self.fs.borrow();
+        let filesystem = path.filesystem(self);
+        let fs = filesystem.borrow();
         let required = parents.len() + 1;
         let Some(room) = fs.limits.nodes.checked_sub(required) else {
             return Err(Errno(28));
@@ -412,6 +417,16 @@ impl Vfs {
                 device,
             });
         }
+        self.mknod_file(dirfd, path, mode, device, &mut Default::default())
+    }
+    pub(super) fn mknod_file(
+        &mut self,
+        dirfd: i32,
+        path: &[u8],
+        mode: u32,
+        device: u64,
+        creation: &mut storage::Creation,
+    ) -> Result<()> {
         let type_ = mode & 0o170000;
         if type_ == 0o040000 {
             return Err(Errno(1));
@@ -438,7 +453,7 @@ impl Vfs {
                 landlock::make(mode),
             );
         }
-        self.mknod_resolved(p, mode, device, path.ends_with(b"/"))
+        self.mknod_resolved(p, mode, device, path.ends_with(b"/"), creation)
     }
     pub(super) fn mknod_resolved(
         &mut self,
@@ -446,6 +461,7 @@ impl Vfs {
         mode: u32,
         device: u64,
         trailing: bool,
+        creation: &mut storage::Creation,
     ) -> Result<()> {
         let type_ = mode & 0o170000;
         match self.node(&p) {
@@ -466,7 +482,7 @@ impl Vfs {
             }
             0o140000 => Content::Socket(ipc::PathBinding::default()),
             0o10000 => Content::Fifo(Pipe::new(self.open_id())),
-            _ => Content::File(self.empty_data_at(&p)?),
+            _ => Content::File(self.empty_data_at(&p, creation)?),
         };
         let type_ = if type_ == 0 { 0o100000 } else { type_ };
         self.insert_entry(p, content, type_ | (mode & 0o7777), true)

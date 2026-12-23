@@ -22,6 +22,7 @@ pub mod prelude {
 }
 pub mod access;
 pub mod collections;
+pub mod cpu_set;
 pub mod diagnostics;
 pub mod display_wire;
 #[cfg(feature = "hosted")]
@@ -32,6 +33,7 @@ pub mod flows;
 pub mod hash;
 pub mod intervals;
 pub mod io;
+pub mod kernel_stack;
 pub mod load;
 pub mod local;
 #[cfg(any(feature = "hosted", test))]
@@ -57,10 +59,13 @@ pub use allocation::{
 };
 mod storage;
 pub use storage::*;
+mod change_source;
 mod custody;
+pub use change_source::{ChangeListener, ChangeSource};
 mod logical_size;
 pub use custody::{
-    try_or_wait, Admission, Custody, CustodyRead, CustodyWrite, OwnedRead, OwnedWrite,
+    try_or_wait, Admission, Custody, CustodyMember, CustodyRead, CustodyWrite, OwnedRead,
+    OwnedWrite,
 };
 pub use logical_size::{LogicalSize, SizeCycle};
 mod file_transaction;
@@ -84,8 +89,8 @@ pub fn execution_slots() -> usize {
 mod embedding;
 #[cfg(not(feature = "hosted"))]
 pub use embedding::{
-    execution_slots, executors, io_pending, service_io, with_embedding, CpuEvents, EmbeddingDriver,
-    EmbeddingWait, EmbeddingWake, Executors, IdleReason, Resident,
+    current_slot, execution_slots, executors, io_pending, service_io, with_embedding, CpuEvents,
+    EmbeddingDriver, EmbeddingWait, EmbeddingWake, Executors, IdleReason, Resident,
 };
 #[cfg(unix)]
 #[cfg(feature = "hosted")]

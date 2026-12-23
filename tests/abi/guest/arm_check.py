@@ -9,7 +9,7 @@ import struct
 import subprocess
 import tempfile
 
-from arm import RAM, RODATA, TEXT
+from arm_layout import RAM, RODATA, TEXT
 
 MESSAGE = b'Trames init\n'
 TOKEN = b'M5armEL0' + struct.pack('<II', 0, 4096)

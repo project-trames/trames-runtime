@@ -35,6 +35,7 @@ mod feedback;
 mod graphics;
 mod namespaces;
 pub(crate) use namespaces::SurfaceLease;
+mod delivery;
 mod object_table;
 #[cfg(test)]
 mod overhead_tests;
@@ -46,6 +47,7 @@ mod sync;
 mod textures;
 mod wayland;
 mod wsi;
+use delivery::{Delivery, Unpublished};
 mod zink;
 use graphics::{ImageShape, PassInfo, Recording};
 
@@ -615,10 +617,12 @@ pub struct Backend {
     native_images: bool,
     native_pointer_imports: bool,
     staged_only: bool,
+    guest_ram: Option<Arc<dyn crate::transport::GuestRam>>,
     image_files: Option<Arc<dyn trames_graphics::ImageFds>>,
     completion: Arc<trames_shared::Readiness>,
     waits: BTreeMap<u64, completion::Wait>,
     acquires: BTreeMap<u64, wayland::Acquire>,
+    unpublished: BTreeMap<u64, Unpublished>,
     completion_notices: Vec<Arc<trames_shared::Readiness>>,
     budget: crate::Budget,
     domain: u64,
@@ -676,12 +680,17 @@ impl Backend {
         backend.staged_only = true;
         backend
     }
+    pub(crate) fn with_ram(mut self, ram: Option<Arc<dyn crate::transport::GuestRam>>) -> Self {
+        self.guest_ram = ram;
+        self
+    }
     pub fn with_budget(budget: crate::Budget) -> Self {
         Self {
             budget,
             native_images: false,
             native_pointer_imports: true,
             staged_only: false,
+            guest_ram: None,
             image_files: None,
             domain: DOMAIN.fetch_add(1, Ordering::Relaxed),
             graphs: BTreeMap::new(),
@@ -712,6 +721,7 @@ impl Backend {
             completion: Arc::default(),
             waits: BTreeMap::new(),
             acquires: BTreeMap::new(),
+            unpublished: BTreeMap::new(),
             completion_notices: Vec::new(),
             coherent_pending: Default::default(),
             submissions: Vec::new(),
@@ -1360,6 +1370,7 @@ impl Backend {
         }
         self.waits.clear();
         self.acquires.clear();
+        self.cancel_deliveries();
         for task in self.compiles.values_mut() {
             task.abandoned = true;
         }
@@ -1458,6 +1469,8 @@ impl Backend {
         }
         let result = if matches!(operation, 2 | 9) {
             self.start_teardown(operation, a[0])
+        } else if operation == 90 {
+            self.acquire_next(memory, a)
         } else if operation == 251 {
             self.start_acquire(memory, a)
         } else if matches!(operation, 201 | 202) {
@@ -1586,6 +1599,9 @@ impl Backend {
         }
         self.waits.remove(&job);
         self.acquires.remove(&job);
+        if let Some(result) = self.unpublished.remove(&job) {
+            self.discard_delivery(result.value);
+        }
         if let Some(teardown) = self.teardowns.get_mut(&job) {
             teardown.abandoned = true;
         }
@@ -1645,6 +1661,9 @@ impl Backend {
             }
             return result;
         }
+        if self.unpublished.contains_key(&job) {
+            return self.resume_delivery(m, job);
+        }
         if self.acquires.contains_key(&job) {
             return match self.poll_acquire(m, job) {
                 Ok(value) => Ok(value),
@@ -1680,12 +1699,9 @@ impl Backend {
             Err(()) => return Ok(Some(vk::Result::ERROR_DEVICE_LOST.as_raw() as i64 as u64)),
             Ok(None) => unreachable!(),
         };
-        // Mappings may have changed while another CLONE_VM thread ran. Check
-        // the live output before installing an ID; failure drops native output.
-        output(m, c.output, 8).map_err(|e| match e {
-            Failure::Memory(e) => e,
-            _ => unreachable!(),
-        })?;
+        // The submitted task has completed. Keep its real object across
+        // a late output wait. A terminal destination fault or cancellation
+        // removes the unpublished ID and releases the original resources.
         let id = self.put(
             Kind::Pipeline,
             pipeline.raw.as_raw(),
@@ -1713,14 +1729,7 @@ impl Backend {
         *self.objects[&id].vertex_inputs.borrow_mut() = c.vertex_inputs;
         self.objects[&id].static_states.set(c.static_states);
         pipeline.raw = vk::Pipeline::null();
-        if let Err(error) = m.write(c.output, &id.to_le_bytes()) {
-            // A live backing provider can still fail after permission preflight.
-            // Remove the unpublished object, releasing its native pipeline and
-            // dependencies; a consumed opaque ID is never reused.
-            self.objects.remove(&id);
-            return Err(error);
-        }
-        Ok(Some(0))
+        self.finish_delivery(m, job, c.output, Delivery::Pipeline(id))
     }
     fn call(&mut self, m: &mut impl CpuMemory, op: u64, a: [u64; 16]) -> Result<()> {
         if (272..=274).contains(&op) {
@@ -2348,6 +2357,7 @@ impl Backend {
         self.descriptor_scratch = Default::default();
         self.waits.clear();
         self.acquires.clear();
+        self.cancel_deliveries();
         self.coherent_pending = Default::default();
         self.address_resources.clear();
         self.objects.clear();
@@ -2495,8 +2505,9 @@ impl Backend {
             200 => write(
                 m,
                 a[1],
-                &(u64::from(!self.staged_only && dev.host_alignment != 0)
-                    | (u64::from(completion::available()) << 1)
+                &(u64::from(
+                    (!self.staged_only || self.guest_ram.is_some()) && dev.host_alignment != 0,
+                ) | (u64::from(completion::available()) << 1)
                     | (u64::from(
                         !self.staged_only && self.virtual_wsi && completion::available(),
                     ) << 2)
@@ -2545,19 +2556,32 @@ impl Backend {
                     return unsupported();
                 };
                 let usage = vk::BufferUsageFlags::from_raw(a[2] as u32);
-                let host_import =
-                    !self.staged_only && shared_memory::host_buffer_importable(dev, usage);
+                let host_import = (!self.staged_only || self.guest_ram.is_some())
+                    && shared_memory::host_buffer_importable(dev, usage);
                 let mut external = vk::ExternalMemoryBufferCreateInfo::default()
                     .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
-                let mut info = vk::BufferCreateInfo::default()
+                let info = vk::BufferCreateInfo::default()
                     .size(a[1])
                     .usage(vk::BufferUsageFlags::from_raw(a[2] as u32))
                     .sharing_mode(vk::SharingMode::from_raw(a[4] as i32))
                     .queue_family_indices(&families);
-                if host_import {
-                    info = info.push_next(&mut external);
-                }
-                let raw = unsafe { d.create_buffer(&info, None) }?;
+                // Import is an optional transport choice. Some drivers
+                // advertise HOST_ALLOCATION_EXT for this usage but reject
+                // its actual create chain. Keep the original usage and
+                // sharing contract and never import into the plain buffer.
+                let (raw, host_import) = if host_import {
+                    let imported = info.push_next(&mut external);
+                    match unsafe { d.create_buffer(&imported, None) } {
+                        Ok(buffer) => (buffer, true),
+                        Err(
+                            vk::Result::ERROR_FEATURE_NOT_PRESENT
+                            | vk::Result::ERROR_INVALID_EXTERNAL_HANDLE,
+                        ) => (unsafe { d.create_buffer(&info, None) }?, false),
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    (unsafe { d.create_buffer(&info, None) }?, false)
+                };
                 let id = self.put_at(
                     client_id,
                     Kind::Buffer,
@@ -2639,9 +2663,14 @@ impl Backend {
                         .as_ref()
                         .is_some_and(|o| o.host_import.get())
                 {
-                    if let Some(Ok((raw, owner))) =
-                        self.allocate_shared(dev, a[1], a[2] as u32, a[4] as u32, shared_dedicated)
-                    {
+                    if let Some(Ok((raw, owner))) = self.allocate_shared(
+                        dev,
+                        a[1],
+                        a[2] as u32,
+                        a[4] as u32,
+                        shared_dedicated,
+                        [a[8], a[9]],
+                    ) {
                         let id = self.put(Kind::Memory, raw.as_raw(), vec![], a[1], flags.as_raw());
                         let object = &self.objects[&id];
                         object.state.set(a[2] as u8);
@@ -2772,6 +2801,14 @@ impl Backend {
                     let Some(owner) = mem.host_allocation.borrow().clone() else {
                         return Ok(false);
                     };
+                    // The supervisor installs the very same RAM pages in the
+                    // original mm. Never pass a driver pointer through Image.
+                    if let Some(token) = owner.guest_token() {
+                        if token != a[8] {
+                            return invalid();
+                        }
+                        return Ok(true);
+                    }
                     if !owner.importable(self.native_pointer_imports) {
                         return Ok(false);
                     }
@@ -3253,7 +3290,7 @@ impl Backend {
             209..=211 | 213..=214 => self.core_command(m, op, a, dev)?,
             127..=128 => self.texel_view_call(m, op, a)?,
             92..=93 => self.sampler_call(m, op, a)?,
-            87..=91 => self.wsi_device(m, op, a)?,
+            87..=89 | 91 => self.wsi_device(m, op, a)?,
             116..=119 => self.zink_device(m, op, a, dev)?,
             138..=149 => self.feedback_call(m, op, a, dev)?,
             _ => return unsupported(),
@@ -3545,7 +3582,7 @@ mod tests {
         view.read(at, &mut current[..4096]).unwrap();
         assert_eq!(&current[..4096], &[42; 4096]);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.read(at, &mut current[..4096]).unwrap();
         assert_eq!(&current[..4096], &[42; 4096]);
         parent.read(at, &mut current).unwrap();

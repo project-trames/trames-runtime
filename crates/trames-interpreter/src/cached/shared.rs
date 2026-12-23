@@ -261,7 +261,7 @@ mod tests {
     fn execute(view: &mut trames_memory::parallel::View, engine: &mut crate::Engine, base: u64) {
         let mut cpu = Cpu::new(base, 0);
         assert!(matches!(
-            cpu.run_scheduled(engine, view, 4096, false),
+            cpu.run_scheduled(engine, view, Some(4096), false),
             SliceOutcome::Syscall { instructions: 516 }
         ));
         assert_eq!(cpu.x(0), base + 2060);
@@ -337,7 +337,7 @@ mod tests {
         let mut a = m1.parallel_view(&mut Default::default()).unwrap();
         let mut cpu = Cpu::new(0x1000, 0);
         assert!(matches!(
-            cpu.run_scheduled(&mut first, &mut a, 4096, false),
+            cpu.run_scheduled(&mut first, &mut a, Some(4096), false),
             SliceOutcome::Fault { .. }
         ));
     }
@@ -377,20 +377,20 @@ mod tests {
         let physical = a.instruction_sharing_identity(base).unwrap();
         drop(a);
         drop(b);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.protect(base, PAGE_SIZE, Permissions::RW).unwrap();
         let mut writer = memory.parallel_view(&mut registry).unwrap();
         writer
             .write_array(base + 3072, 0xd4000001u32.to_le_bytes())
             .unwrap();
         drop(writer);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.protect(base, PAGE_SIZE, Permissions::RX).unwrap();
         let mut reader = memory.parallel_view(&mut registry).unwrap();
         assert_ne!(reader.instruction_sharing_identity(base), Some(physical));
         let mut cpu = Cpu::new(base + 3072, 0);
         assert!(matches!(
-            cpu.run_scheduled(&mut first, &mut reader, 4096, false),
+            cpu.run_scheduled(&mut first, &mut reader, Some(4096), false),
             SliceOutcome::Syscall { instructions: 1 }
         ));
         drop(second);
@@ -448,7 +448,7 @@ mod tests {
                 let mut engine = crate::Engine::default();
                 let mut cpu = Cpu::new(0x1000, 0);
                 assert!(matches!(
-                    cpu.run_scheduled(&mut engine, &mut a, 4096, false),
+                    cpu.run_scheduled(&mut engine, &mut a, Some(4096), false),
                     SliceOutcome::Syscall { instructions: 1 }
                 ));
                 tx.send(()).unwrap();
@@ -467,7 +467,7 @@ mod tests {
                 let mut engine = crate::Engine::default();
                 let mut cpu = Cpu::new(0x5000, 0);
                 assert!(matches!(
-                    cpu.run_scheduled(&mut engine, &mut b, 4096, false),
+                    cpu.run_scheduled(&mut engine, &mut b, Some(4096), false),
                     SliceOutcome::Syscall { instructions: 1 }
                 ));
                 assert!(engine

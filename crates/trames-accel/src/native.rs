@@ -91,6 +91,32 @@ pub struct Metrics {
     pub nanoseconds: u64,
 }
 impl Metrics {
+    pub(crate) fn record_transfer(&mut self, transfer: Transfer) {
+        self.bytes_read = self
+            .bytes_read
+            .saturating_add(transfer.direct_read + transfer.buffered_read);
+        self.bytes_written = self
+            .bytes_written
+            .saturating_add(transfer.direct_write + transfer.buffered_write);
+        self.direct_bytes_read = self.direct_bytes_read.saturating_add(transfer.direct_read);
+        self.direct_bytes_written = self
+            .direct_bytes_written
+            .saturating_add(transfer.direct_write);
+        self.buffered_bytes_read = self
+            .buffered_bytes_read
+            .saturating_add(transfer.buffered_read);
+        self.buffered_bytes_written = self
+            .buffered_bytes_written
+            .saturating_add(transfer.buffered_write);
+    }
+    pub(crate) fn record_read(&mut self, count: usize, direct: bool) {
+        self.record_transfer(Transfer {
+            direct_read: if direct { count as u64 } else { 0 },
+            buffered_read: if direct { 0 } else { count as u64 },
+            ..Transfer::default()
+        });
+    }
+
     /// Worker-local counters join here after every view user has stopped.
     pub fn merge(&mut self, other: Self) {
         self.compute_calls += other.compute_calls;
@@ -284,18 +310,23 @@ struct CheckedStub {
     last: (u64, u64, u64),
 }
 const VALIDATION_SLOTS: usize = 256;
-#[derive(Debug)]
+/// Solo execution owns its counters. Worker CPUs keep only the reusable cache.
+#[derive(Debug, Default)]
 pub struct Registry {
     pub metrics: Metrics,
+    cache: Cache,
+}
+
+#[derive(Debug)]
+pub struct Cache {
     checked: [Option<CheckedStub>; VALIDATION_SLOTS],
     #[cfg(not(target_os = "none"))]
     streams: crate::streams::Shared,
     timing: bool,
 }
-impl Default for Registry {
+impl Default for Cache {
     fn default() -> Self {
         Self {
-            metrics: Metrics::default(),
             checked: [None; VALIDATION_SLOTS],
             #[cfg(not(target_os = "none"))]
             streams: crate::streams::Shared::default(),
@@ -320,13 +351,89 @@ impl Registry {
     }
     /// Optional diagnostics. Disabled calls do not read the host clock.
     pub fn set_timing(&mut self, enabled: bool) {
-        self.timing = enabled;
+        self.cache.timing = enabled;
+    }
+    pub fn entry(&mut self) -> Invocation<'_> {
+        Invocation {
+            cache: &mut self.cache,
+            metrics: &mut self.metrics,
+            worker: false,
+        }
+    }
+    pub fn authorize_stateful(
+        &mut self,
+        memory: &impl NativeMemory,
+        pc: u64,
+        module: u64,
+        function: u64,
+    ) -> Result<(), Error> {
+        self.entry()
+            .authorize_stateful(memory, pc, module, function)
+    }
+    #[cfg(feature = "guest-amd64")]
+    pub fn authorize_stateful_amd64(
+        &mut self,
+        memory: &impl NativeMemory,
+        pc: u64,
+        module: u64,
+        function: u64,
+    ) -> Result<(), Error> {
+        self.entry()
+            .authorize_stateful_amd64(memory, pc, module, function)
+    }
+    pub fn invoke(
+        &mut self,
+        memory: &mut impl NativeMemory,
+        pc: u64,
+        module: u64,
+        function: u64,
+        a: [u64; 3],
+    ) -> Result<Return, Error> {
+        self.entry().invoke(memory, pc, module, function, a)
+    }
+    pub fn invoke_scoped<T>(
+        &mut self,
+        memory: &mut impl NativeMemory,
+        pc: u64,
+        module: u64,
+        function: u64,
+        a: [u64; 3],
+        scope: impl FnOnce() -> T,
+    ) -> Result<Return, Error> {
+        self.entry()
+            .invoke_scoped(memory, pc, module, function, a, scope)
+    }
+}
+
+/// Neither the CPU cache nor a deferred request holds a task borrow on return.
+pub struct Invocation<'a> {
+    cache: &'a mut Cache,
+    metrics: &'a mut Metrics,
+    worker: bool,
+}
+
+impl Cache {
+    pub fn worker<'a>(&'a mut self, metrics: &'a mut Metrics) -> Invocation<'a> {
+        Invocation {
+            cache: self,
+            metrics,
+            worker: true,
+        }
     }
     #[cfg(not(target_os = "none"))]
     pub fn with_stream_cache(streams: crate::streams::Shared) -> Self {
         Self {
             streams,
             ..Self::default()
+        }
+    }
+}
+
+impl Invocation<'_> {
+    fn accept(&mut self) {
+        self.metrics.calls = self.metrics.calls.saturating_add(1);
+        if self.worker {
+            self.metrics.worker_calls = self.metrics.worker_calls.saturating_add(1);
         }
     }
     /// Recheck executable page permissions, identity, code revision and live
@@ -415,7 +522,7 @@ impl Registry {
         };
         let word_pc = (pc >> 2) as usize;
         let slot = (word_pc ^ (word_pc >> 8)) & (VALIDATION_SLOTS - 1);
-        if self.checked[slot] == Some(key) {
+        if self.cache.checked[slot] == Some(key) {
             self.metrics.validation_hits = self.metrics.validation_hits.saturating_add(1);
             return Ok(true);
         }
@@ -434,7 +541,7 @@ impl Registry {
             return Err(Error::Checkpoint);
         }
         if valid {
-            self.checked[slot] = Some(key);
+            self.cache.checked[slot] = Some(key);
         }
         Ok(valid)
     }
@@ -454,7 +561,7 @@ impl Registry {
             self.metrics.rejected = self.metrics.rejected.saturating_add(1);
             return Err(Error::InvalidEntry);
         }
-        self.metrics.calls = self.metrics.calls.saturating_add(1);
+        self.accept();
         Ok(())
     }
     /// amd64 stateful entry only. Pure-native ARM catalogs keep their original
@@ -486,7 +593,7 @@ impl Registry {
             self.metrics.rejected = self.metrics.rejected.saturating_add(1);
             return Err(Error::InvalidEntry);
         }
-        self.metrics.calls = self.metrics.calls.saturating_add(1);
+        self.accept();
         Ok(())
     }
     pub fn invoke(
@@ -538,9 +645,9 @@ impl Registry {
             self.metrics.rejected = self.metrics.rejected.saturating_add(1);
             return Err(Error::InvalidEntry);
         }
-        self.metrics.calls = self.metrics.calls.saturating_add(1);
+        self.accept();
         let _scope = scope();
-        let began = self.timing.then(Instant::now);
+        let began = self.cache.timing.then(Instant::now);
         let result = if module == PROFILE {
             let count = &mut self.metrics.function_calls[function as usize - 1];
             *count = count.saturating_add(1);
@@ -548,10 +655,10 @@ impl Registry {
         } else if module == crate::bionic::PROFILE {
             self.metrics.bionic_calls = self.metrics.bionic_calls.saturating_add(1);
             self.metrics.bionic_operations[function as usize - 1] += 1;
-            crate::bionic::execute(memory, function, a, &mut self.metrics)
+            crate::bionic::execute(memory, function, a, self.metrics)
         } else if module == crate::callbacks::PROFILE {
             self.metrics.callback_calls = self.metrics.callback_calls.saturating_add(1);
-            crate::callbacks::step(memory, a, &mut self.metrics)
+            crate::callbacks::step(memory, a, self.metrics)
         } else {
             #[cfg(not(target_os = "none"))]
             {
@@ -610,59 +717,26 @@ impl Registry {
         if module == crate::glibc::PROFILE {
             self.metrics.glibc_calls += 1;
             self.metrics.glibc_operations[function as usize - 1] += 1;
-            crate::glibc::execute(memory, function, a, &mut self.metrics)
+            crate::glibc::execute(memory, function, a, self.metrics)
         } else if module == crate::compute::PROFILE {
             self.metrics.compute_calls += 1;
             self.metrics.compute_operations[function as usize - 1] += 1;
-            crate::compute::execute(memory, function, a, &mut self.metrics)
+            crate::compute::execute(memory, function, a, self.metrics)
         } else if module == crate::streams::PROFILE {
             self.metrics.stream_calls += 1;
-            crate::streams::execute(&self.streams, memory, a, &mut self.metrics)
+            crate::streams::execute(&self.cache.streams, memory, a, self.metrics)
         } else if module == crate::allocator::PROFILE {
             self.metrics.allocator_calls = self.metrics.allocator_calls.saturating_add(1);
-            crate::allocator::step(memory, function, a, &mut self.metrics)
+            crate::allocator::step(memory, function, a, self.metrics)
         } else if module == crate::integer::PROFILE {
             self.metrics.integer_calls = self.metrics.integer_calls.saturating_add(1);
-            crate::integer::parse(memory, a, &mut self.metrics)
+            crate::integer::parse(memory, a, self.metrics)
         } else if module == crate::numeric::PROFILE {
             self.metrics.numeric_calls = self.metrics.numeric_calls.saturating_add(1);
-            crate::numeric::parse(memory, a, &mut self.metrics)
+            crate::numeric::parse(memory, a, self.metrics)
         } else {
             unreachable!("authorized native profile")
         }
-    }
-    pub(crate) fn record_transfer(&mut self, transfer: Transfer) {
-        self.metrics.bytes_read = self
-            .metrics
-            .bytes_read
-            .saturating_add(transfer.direct_read + transfer.buffered_read);
-        self.metrics.bytes_written = self
-            .metrics
-            .bytes_written
-            .saturating_add(transfer.direct_write + transfer.buffered_write);
-        self.metrics.direct_bytes_read = self
-            .metrics
-            .direct_bytes_read
-            .saturating_add(transfer.direct_read);
-        self.metrics.direct_bytes_written = self
-            .metrics
-            .direct_bytes_written
-            .saturating_add(transfer.direct_write);
-        self.metrics.buffered_bytes_read = self
-            .metrics
-            .buffered_bytes_read
-            .saturating_add(transfer.buffered_read);
-        self.metrics.buffered_bytes_written = self
-            .metrics
-            .buffered_bytes_written
-            .saturating_add(transfer.buffered_write);
-    }
-    pub(crate) fn record_read(&mut self, count: usize, direct: bool) {
-        self.record_transfer(Transfer {
-            direct_read: if direct { count as u64 } else { 0 },
-            buffered_read: if direct { 0 } else { count as u64 },
-            ..Transfer::default()
-        });
     }
     fn execute(
         &mut self,
@@ -691,7 +765,7 @@ impl Registry {
                         fallback: true,
                     });
                 };
-                self.record_transfer(transfer);
+                self.metrics.record_transfer(transfer);
                 done(dst)
             }
             3 => {
@@ -700,7 +774,7 @@ impl Registry {
                 }
                 let transfer =
                     unsafe { memory.fill_raw_with(dst, src as u8, len, trames_native::fill_raw)? };
-                self.record_transfer(transfer);
+                self.metrics.record_transfer(transfer);
                 done(dst)
             }
             4 | 9 | 10 => {
@@ -718,8 +792,8 @@ impl Registry {
                             raw_reads::compare(left, right, count, function != 4)
                         })
                     }?;
-                    self.record_read(count, ld);
-                    self.record_read(count, rd);
+                    self.metrics.record_read(count, ld);
+                    self.metrics.record_read(count, rd);
                     if let Some(value) = value {
                         return done(value as u32 as u64);
                     }
@@ -744,7 +818,7 @@ impl Registry {
                             raw_reads::first_zero(pointer, count)
                         })
                     }?;
-                    self.record_read(count, direct);
+                    self.metrics.record_read(count, direct);
                     if let Some(index) = index {
                         return done((offset + index) as u64);
                     }
@@ -773,7 +847,7 @@ impl Registry {
                             |pointer| raw_reads::byte(pointer, count, src as u8, function == 7),
                         )
                     }?;
-                    self.record_read(count, direct);
+                    self.metrics.record_read(count, direct);
                     if let Some(index) = index {
                         return done(dst.wrapping_add((offset + index) as u64));
                     }
@@ -781,7 +855,7 @@ impl Registry {
                 }
                 done(0)
             }
-            11..=19 | 29 | 30 => crate::strings::execute(self, memory, function, a),
+            11..=19 | 29 | 30 => crate::strings::execute(self.metrics, memory, function, a),
             20..=27 => crate::strings::search::execute(memory, function - 19, a),
             28 => {
                 let Some(transfer) =
@@ -792,7 +866,7 @@ impl Registry {
                         fallback: true,
                     });
                 };
-                self.record_transfer(transfer);
+                self.metrics.record_transfer(transfer);
                 done(dst.wrapping_add(length))
             }
             #[cfg(target_os = "none")]
@@ -800,7 +874,7 @@ impl Registry {
             #[cfg(not(target_os = "none"))]
             31 => crate::integer::plain(memory, a),
             #[cfg(not(target_os = "none"))]
-            32 => crate::numeric::parse_complete(memory, a, &mut self.metrics),
+            32 => crate::numeric::parse_complete(memory, a, self.metrics),
             _ => unreachable!("signed-in pure profile"),
         }
     }
@@ -827,6 +901,44 @@ mod tests {
         }
         m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         m
+    }
+    #[test]
+    fn calls_follow_task_across_cpus_and_validation_follows_cpu() {
+        let mut m = memory(3);
+        let (mut first, mut second) = (Metrics::default(), Metrics::default());
+        let mut local = Cache::default();
+        let mut remote = Cache::default();
+        let call = |cache: &mut Cache, task: &mut Metrics, m: &mut Memory| {
+            cache
+                .worker(task)
+                .invoke(m, 0x100c, PROFILE, 3, [1, 255, 0])
+                .unwrap();
+        };
+        call(&mut local, &mut first, &mut m);
+        call(&mut local, &mut second, &mut m);
+        call(&mut remote, &mut first, &mut m);
+        assert_eq!(
+            (first.calls, first.worker_calls, first.validation_misses),
+            (2, 2, 2)
+        );
+        assert_eq!(
+            (second.calls, second.worker_calls, second.validation_hits),
+            (1, 1, 1)
+        );
+        assert!(matches!(
+            remote
+                .worker(&mut second)
+                .invoke(&mut m, 0x100c, PROFILE, 4, [0; 3]),
+            Err(Error::InvalidEntry)
+        ));
+        assert_eq!(
+            (second.worker_calls, second.rejected, first.rejected),
+            (1, 1, 0)
+        );
+        let mut solo = Registry::default();
+        solo.invoke(&mut m, 0x100c, PROFILE, 3, [1, 255, 0])
+            .unwrap();
+        assert_eq!((solo.metrics.calls, solo.metrics.worker_calls), (1, 0));
     }
     #[test]
     fn zero_length_fill_does_not_access_an_unmapped_destination() {
@@ -884,7 +996,7 @@ mod tests {
         let mut registry = Registry::default();
         for _ in 0..32 {
             for pc in [0x100c, 0x110c, 0x500c] {
-                assert!(registry.valid(&m, pc, PROFILE, 3).unwrap());
+                assert!(registry.entry().valid(&m, pc, PROFILE, 3).unwrap());
             }
         }
         assert_eq!(registry.metrics.validation_misses, 3);
@@ -892,7 +1004,7 @@ mod tests {
         m.protect(0x5000, PAGE_SIZE, Permissions::RW).unwrap();
         m.write_array(0x5000, 0u32.to_le_bytes()).unwrap();
         m.protect(0x5000, PAGE_SIZE, Permissions::RX).unwrap();
-        assert!(!registry.valid(&m, 0x500c, PROFILE, 3).unwrap());
+        assert!(!registry.entry().valid(&m, 0x500c, PROFILE, 3).unwrap());
     }
     #[test]
     fn device_transport_defers_without_effects_and_rechecks_code_before_authorization() {
@@ -990,7 +1102,7 @@ mod tests {
                 .unwrap();
             assert_eq!(actual, reference, "function {function}");
             drop(view);
-            parallel.commit_parallel().unwrap();
+            parallel.publish_joined().unwrap();
             let mut a = vec![0; PAGE_SIZE as usize * 4];
             let mut b = a.clone();
             owned.read(0x4000, &mut a).unwrap();
@@ -1036,13 +1148,15 @@ mod tests {
         assert_eq!(result.value, 0);
         m.write(0x3ffe, b"y").unwrap();
         assert_eq!(
-            r.execute(&mut m, 4, [0x2ffe, 0x3ffe, u64::MAX])
+            r.entry()
+                .execute(&mut m, 4, [0x2ffe, 0x3ffe, u64::MAX])
                 .unwrap()
                 .value as u32 as i32,
             -1
         );
         assert_eq!(
-            r.execute(&mut m, 6, [0x2ffe, b'x' as u64, u64::MAX])
+            r.entry()
+                .execute(&mut m, 6, [0x2ffe, b'x' as u64, u64::MAX])
                 .unwrap()
                 .value,
             0x2ffe
@@ -1084,34 +1198,40 @@ mod tests {
         m.read(0x110000, &mut out).unwrap();
         assert_eq!(out, data);
         assert!(
-            !r.execute(&mut m, 2, [0x10001, 0x10000, MAX_BULK_BYTES as u64 - 1])
+            !r.entry()
+                .execute(&mut m, 2, [0x10001, 0x10000, MAX_BULK_BYTES as u64 - 1])
                 .unwrap()
                 .fallback
         );
         m.read(0x10001, &mut out[..MAX_BULK_BYTES - 1]).unwrap();
         assert_eq!(&out[..MAX_BULK_BYTES - 1], &data[..MAX_BULK_BYTES - 1]);
         assert!(
-            !r.execute(&mut m, 3, [0x110000, 7, MAX_BULK_BYTES as u64])
+            !r.entry()
+                .execute(&mut m, 3, [0x110000, 7, MAX_BULK_BYTES as u64])
                 .unwrap()
                 .fallback
         );
         assert_eq!(
-            r.execute(&mut m, 6, [0x110000, 7, MAX_BULK_BYTES as u64])
+            r.entry()
+                .execute(&mut m, 6, [0x110000, 7, MAX_BULK_BYTES as u64])
                 .unwrap()
                 .value,
             0x110000
         );
         assert_eq!(
-            r.execute(&mut m, 7, [0x110000, 7, MAX_BULK_BYTES as u64])
+            r.entry()
+                .execute(&mut m, 7, [0x110000, 7, MAX_BULK_BYTES as u64])
                 .unwrap()
                 .value,
             0x20ffff
         );
         assert!(r
+            .entry()
             .execute(&mut m, 1, [1, 1, MAX_BULK_BYTES as u64 + 1])
             .is_err());
         m.unmap(0x200000, PAGE_SIZE).unwrap();
         assert!(r
+            .entry()
             .execute(&mut m, 3, [0x110000, 0, MAX_BULK_BYTES as u64])
             .is_err());
         assert_eq!(m.read_array::<1>(0x110000).unwrap(), [7]);

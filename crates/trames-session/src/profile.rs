@@ -6,6 +6,8 @@ pub(crate) use trames_engine::Aarch64Cpu as Cpu;
 #[cfg(feature = "guest-amd64")]
 pub(crate) use trames_engine::X86_64Cpu as Cpu;
 pub(crate) use trames_kernel::GuestAbi;
+pub(crate) type MemoryAccess<C> = <C as trames_engine::Cpu<GuestAbi>>::Access;
+pub(crate) type MemoryContext<C> = <MemoryAccess<C> as trames_memory::TaskAccess>::Context;
 pub(crate) type CpuFault = trames_engine::CpuFault<GuestAbi>;
 pub(crate) type SliceOutcome = trames_engine::SliceOutcome<GuestAbi>;
 pub(crate) type LoadedElf = trames_elf::LoadedElfFor<GuestAbi>;
@@ -257,7 +259,7 @@ pub(crate) fn complete_native<C: Cpu>(cpu: &mut C, pc: u64, value: u64, fallback
 }
 #[inline(always)]
 pub(crate) fn authorize_native(
-    registry: &mut trames_accel::native::Registry,
+    registry: &mut trames_accel::native::Invocation<'_>,
     memory: &impl trames_memory::NativeMemory,
     pc: u64,
     module: u64,

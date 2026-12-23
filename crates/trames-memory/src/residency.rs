@@ -70,7 +70,12 @@ impl Account {
     // Hosted acquires these same resources synchronously.
     #[inline]
     pub(super) fn copy_may_wait(&self) -> bool {
-        cfg!(target_os = "none") || self.pressure_possible() || crate::CgroupMemoryTarget::active()
+        // Closing the last uffd wakes accepted copies. Until this image
+        // ends those operations can still own a prefix they must not replay.
+        cfg!(target_os = "none")
+            || self.userfault_controlled.load(Ordering::Relaxed)
+            || self.pressure_possible()
+            || crate::CgroupMemoryTarget::active()
     }
 
     // HostManaged has no extra allocation admission. Its native pager already
@@ -169,14 +174,26 @@ impl Account {
         live == 0 || changed >= NATIVE_PEAK_SAMPLE_BYTES.max(live)
     }
     pub(super) fn native_allowed(&self) -> bool {
+        self.native_under(self.local.limit.load(Ordering::Relaxed), None, None)
+    }
+    fn native_under(&self, limit: usize, cgroup: Option<bool>, userfault: Option<bool>) -> bool {
         !CgroupMemoryTarget::active()
-            && !self.cgroup_controlled.load(Ordering::Relaxed)
-            && !self.userfault_controlled.load(Ordering::Relaxed)
-            && self.local.limit.load(Ordering::Relaxed) >= ADDRESS_LIMIT as usize
+            && !cgroup.unwrap_or_else(|| self.cgroup_controlled.load(Ordering::Relaxed))
+            && !userfault.unwrap_or_else(|| self.userfault_controlled.load(Ordering::Relaxed))
+            && limit >= ADDRESS_LIMIT as usize
             && self
                 .total
                 .as_ref()
                 .is_none_or(|b| b.limit.load(Ordering::Relaxed) >= ADDRESS_LIMIT as usize)
+    }
+    // Moving all or part of an extent retains the physical registration.
+    // Only balance the index lifetime hint consumed by prune and Store::drop.
+    pub(super) fn retain_native_index(&self, len: usize) {
+        self.native
+            .get()
+            .expect("registered native extent")
+            .live_bytes
+            .fetch_add(len, Ordering::Relaxed);
     }
     pub(super) fn register_native(
         &self,
@@ -218,14 +235,22 @@ impl Account {
     }
 
     pub(super) fn new(limit: usize) -> Arc<Self> {
+        Self::domain(limit, None, false, false)
+    }
+    fn domain(
+        limit: usize,
+        total: Option<Arc<Budget>>,
+        cgroup: bool,
+        userfault: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             peak: AtomicUsize::new(0),
             local: Budget::new(limit),
-            total: None,
+            total,
             native: Default::default(),
             cow_epoch: AtomicU64::new(0),
-            userfault_controlled: AtomicBool::new(false),
-            cgroup_controlled: AtomicBool::new(false),
+            userfault_controlled: AtomicBool::new(userfault),
+            cgroup_controlled: AtomicBool::new(cgroup),
             reclaimer: Default::default(),
             reclaim_identity: crate::new_backing_identity(),
             reclaim_epoch: AtomicU64::new(0),
@@ -233,19 +258,12 @@ impl Account {
         })
     }
     fn fork(&self) -> Arc<Self> {
-        Arc::new(Self {
-            peak: AtomicUsize::new(0),
-            local: Budget::new(self.local.limit.load(Ordering::Relaxed)),
-            total: self.total.clone(),
-            native: Default::default(),
-            cow_epoch: AtomicU64::new(0),
-            userfault_controlled: AtomicBool::new(false),
-            cgroup_controlled: AtomicBool::new(self.cgroup_controlled.load(Ordering::Relaxed)),
-            reclaimer: Default::default(),
-            reclaim_identity: crate::new_backing_identity(),
-            reclaim_epoch: AtomicU64::new(0),
-            targets: Default::default(),
-        })
+        Self::domain(
+            self.local.limit.load(Ordering::Relaxed),
+            self.total.clone(),
+            self.cgroup_controlled.load(Ordering::Relaxed),
+            false,
+        )
     }
     fn take(&self, bytes: usize) -> Result<(), MemoryError> {
         self.local.take(bytes)?;
@@ -300,16 +318,199 @@ pub(super) struct Charge {
     state: AtomicResidency,
     ownership: Cell<Ownership>,
     major: AtomicBool,
+    // Only an exceptional write needs a retained buffer in ownership.
+    // The kind is published before marking the root slot and reset only
+    // at a full join. Ordinary shared pages never enter the quota guard.
+    write: core::sync::atomic::AtomicU8,
 }
 #[derive(Clone, Default)]
 struct Ownership {
+    // An indirect writer or COW fault temporarily owns bytes which cannot
+    // yet be reached through the backing. Never inherited by another mm.
+    written: Option<Arc<crate::SharedPage>>,
     physical: Option<Arc<crate::cgroup_memory::PhysicalCharge>>,
-    native: Option<(Arc<crate::cgroup_memory::NativeCharge>, usize)>,
-    // Virtual addresses are page aligned. Keep MAP_PRIVATE in the low
-    // bit so the existing cache link still occupies two words.
-    cache: Option<(Arc<crate::cgroup_memory::SharedCharge>, u64)>,
+    link: Link,
 }
+
+// An extent, a page-cache alias, and a detached private page awaiting
+// COW are mutually exclusive. Keep their identity here without growing the
+// per-page record. The unjoined writer pins its actual bytes separately.
+pub(super) type Resolution = trames_shared::Published<Arc<crate::SharedPage>>;
+type CacheLink = (Arc<crate::cgroup_memory::SharedCharge>, u64);
+#[derive(Clone, Default)]
+enum Link {
+    #[default]
+    None,
+    Native(Arc<crate::cgroup_memory::NativeCharge>, usize),
+    Fork(Arc<Resolution>),
+    // An immutable fork origin cannot become a writable SharedPage. Keep
+    // its actual read-only export only for this exact original allocation.
+    Frozen(alloc::sync::Weak<PageBytes>, Arc<SharedPage>),
+    // Virtual addresses are aligned. Preserve MAP_PRIVATE in the low bit.
+    Cache(CacheLink),
+}
+impl Link {
+    fn fork(&self) -> Option<Arc<Resolution>> {
+        if let Self::Fork(page) = self {
+            Some(page.clone())
+        } else {
+            None
+        }
+    }
+    fn take_fork(&mut self) -> Self {
+        if matches!(self, Self::Fork(_) | Self::Frozen(..)) {
+            core::mem::take(self)
+        } else {
+            Self::None
+        }
+    }
+    fn cache(&self) -> Option<&CacheLink> {
+        match self {
+            Self::Cache(link) => Some(link),
+            _ => None,
+        }
+    }
+    fn native(&self) -> (Arc<crate::cgroup_memory::NativeCharge>, usize) {
+        let Self::Native(owner, offset) = self else {
+            unreachable!("native charge must retain its extent")
+        };
+        (owner.clone(), *offset)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum WriteSource {
+    // 0 is the original page, with no extra reference.
+    Deferred = 1,
+    Copy = 2,
+    Split = 3,
+}
+
 impl Charge {
+    pub(super) fn hold_write(&self, bytes: &Arc<crate::SharedPage>, source: WriteSource) {
+        if self.write.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        self.ownership.edit(|o| {
+            let current = o.written.get_or_insert_with(|| bytes.clone());
+            debug_assert!(Arc::ptr_eq(current, bytes));
+            self.write.store(source as u8, Ordering::Relaxed);
+        });
+    }
+    #[inline]
+    pub(super) fn written(&self) -> Option<(WriteSource, Arc<crate::SharedPage>)> {
+        if self.write.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        self.ownership.read(|o| {
+            let bytes = o.written.as_ref()?;
+            let kind = match self.write.load(Ordering::Relaxed) {
+                1 => WriteSource::Deferred,
+                2 => WriteSource::Copy,
+                3 => WriteSource::Split,
+                _ => unreachable!("write source is live"),
+            };
+            Some((kind, bytes.clone()))
+        })
+    }
+    pub(super) fn release_write(&self) {
+        drop(self.ownership.edit(|o| {
+            self.write.store(0, Ordering::Relaxed);
+            (o.written.take(), o.link.take_fork())
+        }));
+    }
+    // Paying for COW and publishing the new writable owner are separate.
+    // A paid, unresolved fault must not bypass an outstanding joined wait.
+    pub(super) fn awaiting_fork(&self) -> bool {
+        // FORK_SHARED alone describes who must pay. A retained writer
+        // may already have isolated the child's physical bytes at fork.
+        self.ownership
+            .read(|o| matches!(&o.link, Link::Fork(decision) if decision.get().is_none()))
+    }
+    pub(super) fn frozen_page(&self, origin: &Arc<PageBytes>) -> Option<Arc<SharedPage>> {
+        self.ownership.read(|owner| match &owner.link {
+            Link::Frozen(bytes, page) if bytes.as_ptr() == Arc::as_ptr(origin) => {
+                Some(page.clone())
+            }
+            _ => None,
+        })
+    }
+    // No allocator, provider or hardware destructor may run under the
+    // ownership lock. Losing proposals are released after publication.
+    pub(super) fn publish_frozen(
+        &self,
+        origin: &Arc<PageBytes>,
+        candidate: Arc<SharedPage>,
+    ) -> Result<Arc<SharedPage>, MemoryError> {
+        let (winner, retired) = self.ownership.edit(|owner| {
+            // The first write may have completed while this reader was
+            // allocating a read-only export of the previous origin.
+            if let Some(page) = &owner.written {
+                return Ok((page.clone(), Link::None));
+            }
+            match &owner.link {
+                Link::Frozen(bytes, page) if bytes.as_ptr() == Arc::as_ptr(origin) => {
+                    return Ok((page.clone(), Link::None))
+                }
+                Link::None | Link::Frozen(..) => {}
+                _ => return Err(MemoryError::InvalidRange),
+            }
+            let next = Link::Frozen(Arc::downgrade(origin), candidate.clone());
+            Ok((candidate.clone(), core::mem::replace(&mut owner.link, next)))
+        })?;
+        drop(retired);
+        Ok(winner)
+    }
+    // Publish the first private allocation directly on the original charge.
+    // A read-only export wins until its exact translation is withdrawn.
+    pub(super) fn split_origin(
+        &self,
+        previous: Option<&Arc<SharedPage>>,
+        candidate: Arc<SharedPage>,
+    ) -> Option<Arc<SharedPage>> {
+        let (winner, old) = self.ownership.edit(|owner| {
+            if let Some(bytes) = &owner.written {
+                return (Some(bytes.clone()), Link::None);
+            }
+            match (&owner.link, previous) {
+                (Link::None, None) => (),
+                (Link::Frozen(_, old), Some(authorized)) if Arc::ptr_eq(old, authorized) => (),
+                _ => return (None, Link::None),
+            }
+            let old = owner.link.take_fork();
+            owner.written = Some(candidate.clone());
+            self.write
+                .store(WriteSource::Split as u8, Ordering::Relaxed);
+            (Some(candidate.clone()), old)
+        });
+        drop(old);
+        winner
+    }
+
+    #[cfg(not(target_os = "none"))]
+    pub(super) fn exported_origin(&self, page: &Arc<SharedPage>) -> bool {
+        self.ownership
+            .read(|owner| matches!(&owner.link, Link::Frozen(_, bytes) if Arc::ptr_eq(bytes, page)))
+    }
+
+    pub(super) fn finish_joined_fork(&self) {
+        drop(self.ownership.edit(|o| o.link.take_fork()));
+    }
+    // The charge belongs to exactly one mapping. Its readers (including
+    // a software translation) must all see the same first private store.
+    pub(super) fn fork_storage(&self) -> Result<Arc<Resolution>, MemoryError> {
+        if let Some(owner) = self.ownership.read(|o| o.link.fork()) {
+            return Ok(owner);
+        }
+        let candidate = crate::fork::try_arc(Resolution::new())?;
+        self.ownership.edit(|o| {
+            if matches!(o.link, Link::None) {
+                o.link = Link::Fork(candidate.clone());
+            }
+            o.link.fork().ok_or(MemoryError::InvalidRange)
+        })
+    }
+
     pub(super) fn fresh(&self) -> Arc<Self> {
         Self::new(&self.account)
     }
@@ -337,6 +538,7 @@ impl Charge {
             state: AtomicResidency::new(Residency::ABSENT),
             ownership: Default::default(),
             major: AtomicBool::new(false),
+            write: Default::default(),
         })
     }
     /// A fresh fork charge has no concurrent consumers until task publication.
@@ -356,15 +558,17 @@ impl Charge {
         old: &Self,
         fork: Option<bool>,
     ) -> Result<Arc<Self>, MemoryError> {
-        let native = old.state.load() == Residency::NATIVE;
         old.materialize_native_owner()?;
         let mut permit = old.ownership.claim()?;
         loop {
             let (state, cow, needs_root) = permit.sample(|owner| {
                 let state = old.state.load();
                 let cow = fork == Some(true)
-                    && (native || matches!(state, Residency::RESIDENT | Residency::FORK_SHARED))
-                    && owner.cache.is_none();
+                    && matches!(
+                        state,
+                        Residency::RESIDENT | Residency::STORED | Residency::FORK_SHARED
+                    )
+                    && owner.link.cache().is_none();
                 (state, cow, cow && owner.physical.is_none())
             });
             let ticket = state
@@ -378,7 +582,14 @@ impl Charge {
                 if needs_root {
                     owner.physical = root.take();
                 }
-                owner.clone()
+                Ownership {
+                    written: None,
+                    physical: owner.physical.clone(),
+                    link: match &owner.link {
+                        Link::Fork(_) | Link::Frozen(..) => Link::None,
+                        link => link.clone(),
+                    },
+                }
             }) else {
                 continue;
             };
@@ -392,6 +603,7 @@ impl Charge {
                 state: AtomicResidency::new(state),
                 ownership: Cell::new(owner),
                 major: AtomicBool::new(fork.is_none() && old.major.load(Ordering::Relaxed)),
+                write: Default::default(),
             };
             // From here Charge::drop owns the RSS refund, including when
             // allocating the Arc fails and drops the unboxed charge.
@@ -407,20 +619,22 @@ impl Charge {
             // Even an untouched native extent needs its block proof withdrawn
             // after fork: a later hardware store must not reach the child's
             // retained zero bytes. This marker carries no resident charge.
-            Residency::ABSENT => self.ownership.read(|owner| owner.physical.is_some()),
+            Residency::STORED => self.ownership.read(|owner| owner.physical.is_some()),
             _ => false,
         }
     }
     /// Called only after all child RSS admissions and fork policies succeeded.
     pub(super) fn commit_fork(&self) {
-        self.ownership.edit(|owner| {
-            if owner.cache.is_none()
+        drop(self.ownership.edit(|owner| {
+            if owner.link.cache().is_none()
                 && owner.physical.is_some()
                 && self.state.load() == Residency::RESIDENT
             {
                 self.state.store(Residency::FORK_SHARED);
+                return owner.link.take_fork();
             }
-        });
+            Link::None
+        }));
     }
     pub(super) fn native(
         account: &Arc<Account>,
@@ -431,10 +645,11 @@ impl Charge {
             account: account.clone(),
             state: AtomicResidency::new(Residency::NATIVE),
             ownership: Cell::new(Ownership {
-                native: Some((native.clone(), offset)),
+                link: Link::Native(native.clone(), offset),
                 ..Default::default()
             }),
             major: AtomicBool::new(false),
+            write: Default::default(),
         })
     }
     pub(super) fn promote_native(&self) -> Result<(), MemoryError> {
@@ -451,10 +666,10 @@ impl Charge {
     }
     fn transfer_native(&self, promote: bool) -> Result<(), MemoryError> {
         let permit = self.ownership.claim()?;
-        let Some((native, offset)) = self.ownership.read(|owner| {
-            (self.state.load() == Residency::NATIVE)
-                .then(|| owner.native.clone().expect("native allocation owner"))
-        }) else {
+        let Some((native, offset)) = self
+            .ownership
+            .read(|owner| (self.state.load() == Residency::NATIVE).then(|| owner.link.native()))
+        else {
             // A concurrent fork can materialize an untouched extent as
             // ABSENT between the optimistic read and this admission.
             drop(permit);
@@ -466,16 +681,19 @@ impl Charge {
             .transpose()?;
         // The native bitmap transfer is irreversible. A concurrent retirement
         // can discard RSS, but must never cause a second materialization.
-        let mut physical = native.materialize(offset, resident);
+        let lease = resident
+            .then(crate::cgroup_memory::PhysicalCharge::root)
+            .transpose()?;
+        let mut physical = native.materialize(offset, lease);
         let (old, extent, live) = self.ownership.edit(|owner| {
             let live = self.state.load() == Residency::NATIVE;
-            let extent = owner.native.take();
+            let extent = core::mem::take(&mut owner.link);
             let old = core::mem::replace(&mut owner.physical, physical.take());
             if live {
                 self.state.store(if resident {
                     Residency::RESIDENT
                 } else {
-                    Residency::ABSENT
+                    Residency::STORED
                 });
             }
             (old, extent, live)
@@ -512,6 +730,25 @@ impl Charge {
     fn record_fault(&self) {
         crate::fault_accounting::fault(self.major.swap(false, Ordering::Relaxed));
     }
+    #[inline]
+    pub(super) fn retains_contents(&self) -> bool {
+        self.state.load().retains_contents()
+    }
+    pub(super) fn inherited(&self) -> bool {
+        let state = self.state.load();
+        state.present() || state == Residency::STORED
+    }
+    /// A real stored read must be admitted before touching user bytes.
+    /// Zero loans and already resident pages retain their old fast paths.
+    #[inline]
+    pub(super) fn read_anonymous(&self) -> Result<(), MemoryError> {
+        match self.state.load() {
+            Residency::STORED => return self.ensure(),
+            Residency::ABSENT => self.note_zero_read(),
+            _ => {}
+        }
+        Ok(())
+    }
     pub(super) fn note_zero_read(&self) {
         if self.state.note_zero_read() {
             self.record_fault();
@@ -522,6 +759,9 @@ impl Charge {
         // and shared CPU/native accesses use their own region/ARM ordering.
         // Do not turn accounting into a second acquire on ordinary accesses.
         self.state.load().resident()
+    }
+    pub(super) fn fork_charge_pending(&self) -> bool {
+        self.state.load() == Residency::FORK_SHARED
     }
     pub(super) fn write_ready(&self) -> bool {
         self.state.load().write_ready()
@@ -536,6 +776,22 @@ impl Charge {
         self.account.targets.push(base);
         self.account.reclaim_epoch.fetch_add(1, Ordering::Release);
     }
+    /// Commit an address change without acquiring a second cache lease.
+    /// A racing invalidation either sees the new base under this same
+    /// ownership guard, or has already marked this ticket for republication.
+    pub(super) fn relocate_cache(&self, base: u64) {
+        debug_assert!(base.is_multiple_of(PAGE_SIZE));
+        let stale = self.ownership.edit(|owner| {
+            let Link::Cache((_, alias)) = &mut owner.link else {
+                return false;
+            };
+            *alias = base | (*alias & 1);
+            self.evicted()
+        });
+        if stale {
+            self.publish_eviction(base);
+        }
+    }
     pub(super) fn attach_cache(
         &self,
         cache: Arc<crate::cgroup_memory::SharedCharge>,
@@ -543,11 +799,12 @@ impl Charge {
         base: u64,
     ) {
         debug_assert!(base.is_multiple_of(PAGE_SIZE));
-        let mut next = Some((cache, base | u64::from(private)));
+        let next = Link::Cache((cache, base | u64::from(private)));
         let old = self.ownership.edit(|owner| {
-            let prev = core::mem::replace(&mut owner.cache, next.take());
+            debug_assert!(!matches!(owner.link, Link::Native(..)));
+            let prev = core::mem::replace(&mut owner.link, next);
             let old = if self.resident() {
-                let physical = owner.cache.as_ref().unwrap().0.existing();
+                let physical = owner.link.cache().unwrap().0.existing();
                 core::mem::replace(&mut owner.physical, physical)
             } else {
                 None
@@ -573,8 +830,8 @@ impl Charge {
     ) {
         let (old, released, base) = self.ownership.edit(|owner| {
             let Some((_, mapping)) = owner
-                .cache
-                .as_ref()
+                .link
+                .cache()
                 .filter(|(original, _)| Arc::ptr_eq(original, cache))
             else {
                 return (None, false, None);
@@ -607,9 +864,6 @@ impl Charge {
         if released {
             self.account.notify_release();
         }
-    }
-    fn reaccount(account: &Arc<Account>, old: &Self) -> Result<Arc<Self>, MemoryError> {
-        Self::copy_to(account, old, None)
     }
     /// Cold I/O preflight only. The final atomic ensure remains authoritative;
     /// a peer already reserving this same page must not get a false quota error.
@@ -660,7 +914,7 @@ impl Charge {
                         .physical
                         .as_ref()
                         .is_some_and(|p| Arc::strong_count(p) > 1);
-                (action, owner.cache.clone(), shared)
+                (action, owner.link.cache().cloned(), shared)
             });
             if action == Admission::Ready {
                 drop(permit);
@@ -702,8 +956,12 @@ impl Charge {
                 } else {
                     core::mem::replace(&mut owner.physical, next.take())
                 };
-                let link = if detach { owner.cache.take() } else { None };
-                let tracked = if first && owner.cache.is_some() {
+                let link = if detach {
+                    core::mem::take(&mut owner.link)
+                } else {
+                    Link::None
+                };
+                let tracked = if first && owner.link.cache().is_some() {
                     owner.physical.clone()
                 } else {
                     None
@@ -730,6 +988,79 @@ impl Charge {
         }
     }
 }
+/// A joined change of account or coarse-grained admission. Admission can
+/// fail, so transfer native ownership and replace file observers only once
+/// all target charges and sparse stores exist. Dropping the unpublished
+/// charges refunds every staged reservation.
+pub(super) struct Rebind<'a> {
+    pub(super) account: &'a Arc<Account>,
+    pub(super) native: bool,
+    transfers: Slots<NativeTransfer>,
+    pub(super) files: Slots<(Arc<Page>, Arc<Page>)>,
+}
+struct NativeTransfer {
+    source: Arc<crate::cgroup_memory::NativeCharge>,
+    offset: usize,
+    target: Arc<Charge>,
+    lease: Option<Arc<crate::cgroup_memory::PhysicalCharge>>,
+}
+
+impl Rebind<'_> {
+    pub(super) fn charge(&mut self, old: &Arc<Charge>) -> Result<Arc<Charge>, MemoryError> {
+        if old.state.load() == Residency::NATIVE {
+            let (source, offset) = old.ownership.read(|o| o.link.native());
+            return self.subpage(&source, offset);
+        }
+        if Arc::ptr_eq(&old.account, self.account) {
+            return Ok(old.clone());
+        }
+        Charge::copy_to(self.account, old, None)
+    }
+
+    pub(super) fn subpage(
+        &mut self,
+        source: &Arc<crate::cgroup_memory::NativeCharge>,
+        offset: usize,
+    ) -> Result<Arc<Charge>, MemoryError> {
+        let target = Charge::try_new(self.account)?;
+        if source.page_resident(offset)? {
+            let ticket = Ticket::reserve(self.account)?;
+            target.state.store(Residency::RESIDENT);
+            ticket.commit();
+        } else {
+            target.state.store(Residency::STORED);
+        }
+        let lease = target
+            .resident()
+            .then(crate::cgroup_memory::PhysicalCharge::root)
+            .transpose()?;
+        self.transfers.try_push(NativeTransfer {
+            source: source.clone(),
+            offset,
+            target: target.clone(),
+            lease,
+        })?;
+        Ok(target)
+    }
+
+    fn publish(self) {
+        for transfer in self.transfers {
+            let target = transfer.target;
+            let physical = transfer.source.materialize(transfer.offset, transfer.lease);
+            target.ownership.edit(|owner| {
+                debug_assert!(owner.physical.is_none());
+                owner.physical = physical;
+            });
+        }
+        for (before, after) in self.files {
+            if let Some(b) = &before.backing {
+                b.detach(&before.charge);
+            }
+            after.register_backing();
+        }
+    }
+}
+
 impl Drop for Charge {
     fn drop(&mut self) {
         if self.state.load().owns_rss() {
@@ -738,36 +1069,29 @@ impl Drop for Charge {
     }
 }
 impl Memory {
-    /// Virtual admission is independent of the number of reached pages.
-    pub fn check_backed_mapping(
-        &self,
-        address: u64,
-        len: u64,
-        _fixed: bool,
-    ) -> Result<(), MemoryError> {
-        Self::mapping_end(address, len).map(|_| ())
-    }
     /// Anonymous zero mappings are not resident until their first write. File
     /// mappings are charged on access; fork still charges each VM.
     pub fn resident_bytes(&self) -> usize {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().resident_bytes();
         }
-        self.account.resident_bytes()
+        self.owner.mm.account.resident_bytes()
     }
     pub fn peak_resident_bytes(&self) -> usize {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().peak_resident_bytes();
         }
-        self.account.peak_bytes()
+        self.owner.mm.account.peak_bytes()
     }
     /// Bind a fresh runtime to one aggregate guest budget before workers start.
     pub fn set_total_limit(&mut self, limit: usize) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().set_total_limit(limit);
         }
         // A resumed session retains its original aggregate quota and PSI OFDs.
         if self
+            .owner
+            .mm
             .account
             .total
             .as_ref()
@@ -775,60 +1099,93 @@ impl Memory {
         {
             return Ok(());
         }
-        self.bind_account(Arc::new(Account {
-            peak: AtomicUsize::new(0),
-            local: Budget::new(self.limit),
-            total: Some(Budget::new(limit)),
-            native: Default::default(),
-            cow_epoch: AtomicU64::new(0),
-            userfault_controlled: AtomicBool::new(
-                self.account.userfault_controlled.load(Ordering::Relaxed),
-            ),
-            cgroup_controlled: AtomicBool::new(
-                self.account.cgroup_controlled.load(Ordering::Relaxed),
-            ),
-            reclaimer: Default::default(),
-            reclaim_identity: crate::new_backing_identity(),
-            reclaim_epoch: AtomicU64::new(0),
-            targets: Default::default(),
-        }))
+        self.bind_total(Some(Budget::new(limit)))
     }
     /// An exec address space joins the old VM's aggregate accounting domain.
     pub fn inherit_total_limit(&mut self, old: &Memory) -> Result<(), MemoryError> {
-        if let Some(shared) = &old.shared {
-            return self.inherit_total_limit(&shared.borrow());
-        }
-        self.bind_account(Arc::new(Account {
-            peak: AtomicUsize::new(0),
-            local: Budget::new(self.limit),
-            total: old.account.total.clone(),
-            native: Default::default(),
-            cow_epoch: AtomicU64::new(0),
-            userfault_controlled: AtomicBool::new(
-                self.account.userfault_controlled.load(Ordering::Relaxed),
-            ),
-            cgroup_controlled: AtomicBool::new(
-                self.account.cgroup_controlled.load(Ordering::Relaxed),
-            ),
-            reclaimer: Default::default(),
-            reclaim_identity: crate::new_backing_identity(),
-            reclaim_epoch: AtomicU64::new(0),
-            targets: Default::default(),
-        }))
+        let total = match old.owner.shared() {
+            Some(shared) => shared.borrow().owner.mm.account.total.clone(),
+            None => old.owner.mm.account.total.clone(),
+        };
+        self.bind_total(total)
     }
-    fn bind_account(&mut self, account: Arc<Account>) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
-            return shared.borrow_mut().bind_account(account);
+    fn bind_total(&mut self, total: Option<Arc<Budget>>) -> Result<(), MemoryError> {
+        if let Some(shared) = self.owner.shared() {
+            return shared.borrow_mut().bind_total(total);
         }
-        let previous_peak = self.account.peak_bytes();
-        self.adopt_anonymous();
-        self.parallel_cache = None;
-        let mut charges = Vec::new();
-        for page in self.frames.iter().flatten() {
-            let charge = Charge::reaccount(&account, &page.charge)?;
-            charges.push(charge);
+        // Two equally sized budgets may account different VMs. Conversely,
+        // joining the very same aggregate must never reserve this mm twice.
+        if match (&self.owner.mm.account.total, &total) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        } {
+            return Ok(());
         }
-        for (page, charge) in self.frames.iter_mut().flatten().zip(charges) {
+        let account = Account::domain(
+            self.owner.limit,
+            total,
+            self.owner
+                .mm
+                .account
+                .cgroup_controlled
+                .load(Ordering::Relaxed),
+            self.owner
+                .mm
+                .account
+                .userfault_controlled
+                .load(Ordering::Relaxed),
+        );
+        let native = account.native_allowed();
+        self.rebind(account, native, self.owner.limit)
+    }
+    fn rebind(
+        &mut self,
+        account: Arc<Account>,
+        native: bool,
+        limit: usize,
+    ) -> Result<(), MemoryError> {
+        if self.has_accessors() || Arc::get_mut(&mut self.owner.mm).is_none() {
+            return Err(MemoryError::InvalidRange);
+        }
+        // Quiescence alone does not imply publication. Drain the old
+        // backend before staging RSS or detaching any mapping. A provider
+        // error leaves both the old policy and the unpaid suffix in place.
+        self.flush_before_edit()?;
+        let same = Arc::ptr_eq(&account, &self.owner.mm.account);
+        if same && !native && !account.has_native() {
+            // A control which only prevents future grants does not touch
+            // existing ordinary owners or file links.
+            self.owner.discard_projection();
+            self.reset_active_mappings(native);
+            return Ok(());
+        }
+        let peak = self.owner.mm.account.peak_bytes();
+        let mut transaction = Rebind {
+            account: &account,
+            native,
+            transfers: Slots::new(),
+            files: Slots::new(),
+        };
+        let mut charges = Slots::new();
+        for page in self.owner.frames.iter().flatten() {
+            charges.try_push(transaction.charge(&page.charge)?)?;
+        }
+        let anonymous = self.owner.anonymous.rebind(&mut transaction)?;
+        // Host residency may have changed since set_limit sampled the
+        // aggregate. Recheck the exact staged pages before the first transfer.
+        if account.local.used.load(Ordering::Relaxed) > limit {
+            return Err(MemoryError::Limit);
+        }
+
+        // No more fallible work. Only the owner may replace the mm roots.
+        self.owner.discard_projection();
+        self.reset_active_mappings(native);
+        transaction.publish();
+        for (page, charge) in self.owner.frames.iter_mut().flatten().zip(charges) {
+            if Arc::ptr_eq(&page.charge, &charge) {
+                continue;
+            }
             if let Some(b) = &mut page.backing {
                 b.detach(&page.charge);
                 b.account_rebound();
@@ -836,53 +1193,56 @@ impl Memory {
             page.charge = charge;
             page.register_backing();
         }
-        self.anonymous = self.anonymous.fork(&account);
-        self.sparse_pages.get_mut().clear();
+        drop(self.owner.mm.mappings.take());
+        self.owner.anonymous = anonymous;
+        if same {
+            if let Some(native) = account.native.get() {
+                native.usage.clear();
+            }
+        }
         self.invalidate_translations();
-        account.record_peak(previous_peak);
-        self.account = account;
+        account.record_peak(peak);
+        Arc::get_mut(&mut self.owner.mm)
+            .expect("joined account")
+            .account = account;
+        if !same {
+            self.owner.mm.rebind_report();
+        }
         Ok(())
     }
-    pub(super) fn replace_native_account(&mut self, limit: usize) -> Result<bool, MemoryError> {
-        if !self.account.has_native() {
-            return Ok(false);
+    pub(super) fn update_resident_limit(
+        &mut self,
+        limit: usize,
+        policy_changed: bool,
+    ) -> Result<(), MemoryError> {
+        if policy_changed {
+            let native = self.owner.mm.account.native_under(limit, None, None);
+            self.rebind(self.owner.mm.account.clone(), native, limit)?;
         }
-        if self.has_parallel_users() {
-            return Err(MemoryError::InvalidRange);
-        }
-        self.bind_account(Arc::new(Account {
-            peak: AtomicUsize::new(0),
-            local: Budget::new(limit),
-            total: self.account.total.clone(),
-            native: Default::default(),
-            cow_epoch: AtomicU64::new(0),
-            userfault_controlled: AtomicBool::new(
-                self.account.userfault_controlled.load(Ordering::Relaxed),
-            ),
-            cgroup_controlled: AtomicBool::new(
-                self.account.cgroup_controlled.load(Ordering::Relaxed),
-            ),
-            reclaimer: Default::default(),
-            reclaim_identity: crate::new_backing_identity(),
-            reclaim_epoch: AtomicU64::new(0),
-            targets: Default::default(),
-        }))?;
-        Ok(true)
-    }
-    pub(super) fn update_resident_limit(&self, limit: usize) {
-        self.account.local.limit.store(limit, Ordering::Relaxed);
+        self.owner
+            .mm
+            .account
+            .local
+            .limit
+            .store(limit, Ordering::Relaxed);
+        self.owner.limit = limit;
+        Ok(())
     }
     pub fn cgroup_controlled(&self) -> bool {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().cgroup_controlled();
         }
-        self.account.cgroup_controlled.load(Ordering::Relaxed)
+        self.owner
+            .mm
+            .account
+            .cgroup_controlled
+            .load(Ordering::Relaxed)
     }
     /// Change coarse extent admission only after the original mm's Views join.
     /// Populated old native granules keep their bytes and original ownership;
     /// future pages use the existing individually admitted hardware-page path.
     pub fn set_cgroup_controlled(&mut self, controlled: bool) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().set_cgroup_controlled(controlled);
         }
         self.set_native_control(Some(controlled), None)
@@ -892,66 +1252,55 @@ impl Memory {
         cgroup: Option<bool>,
         userfault: Option<bool>,
     ) -> Result<(), MemoryError> {
-        if cgroup
-            .is_none_or(|value| self.account.cgroup_controlled.load(Ordering::Relaxed) == value)
-            && userfault.is_none_or(|value| {
-                self.account.userfault_controlled.load(Ordering::Relaxed) == value
-            })
-        {
+        if cgroup.is_none_or(|value| {
+            self.owner
+                .mm
+                .account
+                .cgroup_controlled
+                .load(Ordering::Relaxed)
+                == value
+        }) && userfault.is_none_or(|value| {
+            self.owner
+                .mm
+                .account
+                .userfault_controlled
+                .load(Ordering::Relaxed)
+                == value
+        }) {
             return Ok(());
         }
-        self.revoke_native_storage(cgroup, userfault)
-    }
-    pub(super) fn revoke_native_storage(
-        &mut self,
-        cgroup: Option<bool>,
-        userfault: Option<bool>,
-    ) -> Result<(), MemoryError> {
-        if self.has_parallel_users() {
-            return Err(MemoryError::InvalidRange);
-        }
-        let peak = self.account.peak_bytes();
-        self.adopt_anonymous();
-        self.parallel_cache = None;
-        for page in self.frames.iter_mut().flatten() {
-            if page.charge.state.load() == Residency::NATIVE {
-                // Residency is not proof of zero content (the host may have
-                // paged bytes out). Preserve storage and transfer its observed
-                // resident charge once; cold pages take normal fault admission.
-                page.charge.materialize_native_owner()?;
-            }
-        }
-        if let Some(native) = self.account.native.get() {
-            native.usage.clear();
-        }
+        let native = self
+            .owner
+            .mm
+            .account
+            .native_under(self.owner.limit, cgroup, userfault);
+        self.rebind(self.owner.mm.account.clone(), native, self.owner.limit)?;
         if let Some(value) = cgroup {
-            self.account
+            self.owner
+                .mm
+                .account
                 .cgroup_controlled
                 .store(value, Ordering::Relaxed);
         }
         if let Some(value) = userfault {
-            self.account
+            self.owner
+                .mm
+                .account
                 .userfault_controlled
                 .store(value, Ordering::Relaxed);
         }
-        // Preserve ordinary resident tickets and COW ownership. This is not a
-        // second RSS-budget admission and cannot temporarily double total usage.
-        self.anonymous = self.anonymous.fork(&self.account);
-        self.sparse_pages.get_mut().clear();
-        self.invalidate_translations();
-        self.account.record_peak(peak);
         Ok(())
     }
     pub(super) fn fork_account(&self) -> Arc<Account> {
-        self.account.fork()
+        self.owner.mm.account.fork()
     }
     /// Advisory quota query only. Independent mms can allocate after this
     /// check; guest task creation must use try_fork's fallible accounting.
     pub fn can_fork(&self) -> bool {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().can_fork();
         }
-        self.account.total.as_ref().is_none_or(|total| {
+        self.owner.mm.account.total.as_ref().is_none_or(|total| {
             total
                 .used
                 .load(Ordering::Relaxed)
@@ -959,57 +1308,77 @@ impl Memory {
                 .is_some_and(|used| used <= total.limit.load(Ordering::Relaxed))
         })
     }
-    pub(super) fn materialize_zero(
+    pub(super) fn prepare_joined_store(
         &mut self,
         address: u64,
         len: usize,
     ) -> Result<bool, MemoryError> {
+        let base = address & !(PAGE_SIZE - 1);
         if len <= (PAGE_SIZE - address % PAGE_SIZE) as usize {
-            // The CPU/native caller has already reached this page. Reuse its
-            // TLB entry; ordinary page-sized operations need no BTree walk.
-            let base = address & !(PAGE_SIZE - 1);
             let frame = self.frame(base).expect("validated write page");
-            let page = self.frames[frame].as_mut().expect("mapped page");
-            let refreshed = page.refresh_private_backing();
-            if page.backing.is_some() {
-                page.check_backing(address)?;
-                page.prepare_source(address)?;
-                page.charge.ensure_write()?;
-                return Ok(refreshed);
+            let original = &mut *self.owner;
+            let page = original.frames[frame].as_mut().expect("mapped page");
+            let changed = page.reserve_store(
+                address,
+                original.mm.tracking_mappings(),
+                &mut original.edits.explicit,
+            )?;
+            if page.backing.is_some() || !page.bytes.is_zero() {
+                return Ok(changed);
             }
-            page.charge.ensure_write()?;
-            if !page.bytes.is_zero() {
-                return Ok(false);
-            }
-            let bytes = self
-                .mmu
-                .page(base)
-                .unwrap_or_else(|| Arc::new(PageBytes::new([0; PAGE_SIZE as usize])));
-            self.frames[frame].as_mut().expect("mapped page").bytes = bytes;
+            let bytes = original.allocate_zero(base);
+            original.frames[frame].as_mut().unwrap().bytes = bytes;
             return Ok(true);
         }
         let end = address + len as u64;
         let mut changed = false;
-        // Reserve all reached pages before changing bytes, including native and
-        // cross-page writes. Quota failure leaves guest data unchanged.
-        for (&base, &frame) in self.pages.range(address & !(PAGE_SIZE - 1)..end) {
-            let page = self.frames[frame].as_mut().expect("mapped page");
-            changed |= page.refresh_private_backing();
-            page.check_backing(base.max(address))?;
-            page.prepare_source(base.max(address))?;
-            page.charge.ensure_write()?;
+        // Reserve the entire range before modifying bytes.
+        let original = &mut *self.owner;
+        let tracking = original.mm.tracking_mappings();
+        for (&at, &frame) in original.pages.range(base..end) {
+            let page = original.frames[frame].as_mut().expect("mapped page");
+            changed |=
+                page.reserve_store(at.max(address), tracking, &mut original.edits.explicit)?;
         }
-        for (&base, &frame) in self.pages.range(address & !(PAGE_SIZE - 1)..end) {
-            let page = self.frames[frame].as_mut().expect("mapped page");
+        for (&at, &frame) in original.pages.range(base..end) {
+            let page = original.frames[frame].as_ref().expect("mapped page");
             if page.backing.is_none() && page.bytes.is_zero() {
-                page.bytes = self
-                    .mmu
-                    .page(base)
-                    .unwrap_or_else(|| Arc::new(PageBytes::new([0; PAGE_SIZE as usize])));
+                let bytes = original.allocate_zero(at);
+                original.frames[frame].as_mut().unwrap().bytes = bytes;
                 changed = true;
             }
         }
         Ok(changed)
+    }
+}
+
+impl Page {
+    fn reserve_store(
+        &mut self,
+        address: u64,
+        tracking: bool,
+        edits: &mut alloc::collections::BTreeSet<u64>,
+    ) -> Result<bool, MemoryError> {
+        let refreshed = self.refresh_private_backing();
+        if self.backing.is_some() {
+            self.check_backing(address)?;
+            self.prepare_source(address)?;
+        }
+        self.charge.ensure_write()?;
+        // Joined copies can replace PageBytes via Arc::make_mut without a
+        // hardware write fault. Retire the previous read-only translation
+        // at the same boundary as a fault-driven COW. A unique concurrent
+        // page keeps its physical owner, as do writes to a shared file.
+        if tracking
+            && self.backing.as_ref().is_none_or(|b| !b.shared)
+            && (self.bytes.shared().is_none()
+                || Arc::strong_count(&self.bytes) > 1
+                || self.backing.as_ref().is_some_and(|b| !b.private_current()))
+        {
+            self.charge.finish_joined_fork();
+            edits.insert(address & !(PAGE_SIZE - 1));
+        }
+        Ok(refreshed)
     }
 }
 
@@ -1055,8 +1424,14 @@ mod tests {
             .unwrap();
         m.write_array(0x11000, [42u8]).unwrap();
         assert_eq!(m.resident_bytes(), 2 * P);
-        assert_eq!(m.check_backed_mapping(0x12000, PAGE_SIZE, false), Ok(()));
-        assert_eq!(m.check_backed_mapping(0x10000, PAGE_SIZE, true), Ok(()));
+        // Virtual admission still succeeds with the entire RSS budget in use.
+        let untouched = 0x900000;
+        m.map_shared_anonymous(untouched, PAGE_SIZE, Permissions::RW, false)
+            .unwrap();
+        m.map_shared_anonymous(untouched, PAGE_SIZE, Permissions::R, true)
+            .unwrap();
+        assert_eq!(m.resident_bytes(), 2 * P);
+        m.unmap(untouched, PAGE_SIZE).unwrap();
         assert_eq!(m.write_array(0x12000, [99u8]), Err(MemoryError::Limit));
         assert_eq!(m.read_array::<1>(0x12000), Ok([0]));
         m.discard(0x10000, PAGE_SIZE).unwrap();
@@ -1112,6 +1487,8 @@ mod tests {
             assert_eq!(child.resident_bytes(), 0);
             assert_eq!(
                 parent
+                    .owner
+                    .mm
                     .account
                     .total
                     .as_ref()
@@ -1148,8 +1525,11 @@ mod tests {
                     view.write_array(0x10000, [17u8]).unwrap();
                     view.write_array(0x11000, [23u8]).unwrap();
                     drop(view);
-                    parent.commit_parallel().unwrap();
-                    assert!(parent.pages.is_empty(), "exercise sparse fork charging");
+                    parent.publish_joined().unwrap();
+                    assert!(
+                        parent.owner.pages.is_empty(),
+                        "exercise sparse fork charging"
+                    );
                 } else {
                     parent.write_array(0x10000, [17u8]).unwrap();
                     parent.write_array(0x11000, [23u8]).unwrap();
@@ -1166,13 +1546,13 @@ mod tests {
                 })
                 .join()
                 .unwrap();
-                let epoch = parent.fork_epoch.get();
+                let epoch = parent.owner.fork_epoch.get();
                 let identity = parent.instruction_identity();
-                let total = parent.account.total.as_ref().unwrap();
+                let total = parent.owner.mm.account.total.as_ref().unwrap();
                 assert_eq!(total.used.load(Ordering::Relaxed), 5 * P);
                 assert!(matches!(parent.try_fork(), Err(MemoryError::Limit)));
                 assert_eq!(total.used.load(Ordering::Relaxed), 5 * P);
-                assert_eq!(parent.fork_epoch.get(), epoch);
+                assert_eq!(parent.owner.fork_epoch.get(), epoch);
                 assert_eq!(parent.instruction_identity(), identity);
                 assert_eq!(parent.read_array::<1>(0x10000), Ok([17]));
                 assert_eq!(parent.read_array::<1>(0x11000), Ok([23]));
@@ -1227,7 +1607,7 @@ mod tests {
         assert_eq!(worker.read_array::<1>(0x12000), Ok([0]));
         drop(worker);
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.resident_bytes(), 2 * P, "commit does not charge twice");
         for n in 0..8u64 {
             assert_eq!(m.read_array::<1>(0x11000 + n * 64), Ok([n as u8 + 1]));
@@ -1290,5 +1670,17 @@ mod overcommit_tests {
         memory.unmap(0x10000, PAGE_SIZE).unwrap();
         memory.write_array(0x200000, [19]).unwrap();
         assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
+    }
+}
+
+impl Original {
+    fn allocate_zero(&self, base: u64) -> Arc<PageBytes> {
+        #[cfg(any(feature = "software-execution", test))]
+        if let Some(bytes) = self.mmu.as_ref().and_then(|mmu| mmu.page(base)) {
+            return bytes;
+        }
+        #[cfg(not(any(feature = "software-execution", test)))]
+        let _ = base;
+        Arc::new(PageBytes::new([0; PAGE_SIZE as usize]))
     }
 }

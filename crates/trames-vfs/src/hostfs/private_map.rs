@@ -10,6 +10,8 @@ use trames_memory::{MemoryError, PageBacking, PageSource, SharedPage, PAGE_SIZE}
 struct LoadDomain {
     identity: u64,
     host: Arc<HostFile>,
+    layout: Arc<trames_memory::layout::Layout>,
+    pages: Mutex<alloc::collections::BTreeMap<u64, alloc::sync::Weak<Source>>>,
     generation: AtomicU64,
     changes: Mutex<VecDeque<LoadedRange>>,
 }
@@ -70,38 +72,104 @@ impl LoadDomain {
         (expected == current).then_some(ranges)
     }
 }
+// Only sources reached by this mapping participate. The cache does
+// not retain an application file or a page after its last VMA disappears.
+impl trames_shared::ChangeListener for LoadDomain {
+    fn changed(&self) {
+        self.resized(u64::MAX, 0);
+    }
+    fn resized(&self, old: u64, new: u64) {
+        let start = old.min(new) & !(PAGE_SIZE - 1);
+        let stop = old.max(new);
+        let pages: Vec<_> = self
+            .pages
+            .lock()
+            .unwrap()
+            .range(start..stop)
+            .filter_map(|(_, p)| p.upgrade())
+            .collect();
+        for page in pages {
+            let stale = page.state.with(|s| {
+                s.revision = s.revision.wrapping_add(1);
+                if new < old && page.offset >= new {
+                    s.invalidated = s.invalidated.wrapping_add(1);
+                }
+                s.bytes.take()
+            });
+            drop(stale);
+        }
+        if new < old {
+            trames_memory::backing_invalidated();
+        }
+    }
+}
+#[derive(Default)]
+struct Cached {
+    revision: u64,
+    invalidated: u64,
+    bytes: Option<Arc<SharedPage>>,
+}
 struct Source {
     file: Arc<OpenFile>,
     offset: u64,
-    bytes: trames_shared::Published<Arc<SharedPage>>,
+    state: trames_shared::state::Slot<Cached>,
     domain: Arc<LoadDomain>,
 }
+impl Drop for Source {
+    fn drop(&mut self) {
+        let mut pages = self.domain.pages.lock().unwrap();
+        if pages
+            .get(&self.offset)
+            .is_some_and(|w| core::ptr::eq(w.as_ptr(), self))
+        {
+            pages.remove(&self.offset);
+        }
+    }
+}
+impl Source {
+    fn cached(&self) -> Option<Arc<SharedPage>> {
+        self.state.with(|s| s.bytes.clone())
+    }
+}
 impl PageSource for Source {
+    fn generation(&self) -> u64 {
+        self.state.with(|s| s.revision)
+    }
     fn requires_io(&self) -> bool {
-        self.bytes.get().is_none()
+        self.cached().is_none()
     }
     fn load(&self) -> core::result::Result<Arc<SharedPage>, MemoryError> {
-        if let Some(page) = self.bytes.get() {
-            return Ok(page.clone());
+        loop {
+            let (revision, page) = self.state.with(|s| (s.revision, s.bytes.clone()));
+            if let Some(page) = page {
+                return Ok(page);
+            }
+            let mut bytes = Box::new([0; PAGE_SIZE as usize]);
+            let count = self
+                .file
+                .file
+                .read_at(bytes.as_mut_slice(), self.offset)
+                .map_err(|error| MemoryError::BackingIo(errno(error).0))?;
+            let candidate = (count != 0).then(|| Arc::new(SharedPage::from_box(bytes)));
+            let result = self.state.with(|s| {
+                if revision != s.revision {
+                    return None;
+                }
+                let installed = s.bytes.is_none() && candidate.is_some();
+                if installed {
+                    s.bytes = candidate.clone();
+                }
+                Some((installed, s.bytes.clone()))
+            });
+            let Some((installed, page)) = result else {
+                continue;
+            };
+            if installed {
+                self.domain.loaded(self.offset);
+                trames_memory::backing_changed();
+            }
+            return page.ok_or(MemoryError::Bus(0));
         }
-        let mut bytes = Box::new([0; PAGE_SIZE as usize]);
-        let count = self
-            .file
-            .file
-            .read_at(bytes.as_mut_slice(), self.offset)
-            .map_err(|error| MemoryError::BackingIo(errno(error).0))?;
-        if count == 0 {
-            return Err(MemoryError::Bus(0));
-        }
-        if self
-            .bytes
-            .set(Arc::new(SharedPage::from_box(bytes)))
-            .is_ok()
-        {
-            self.domain.loaded(self.offset);
-            trames_memory::backing_changed();
-        }
-        Ok(self.bytes.get().expect("published private source").clone())
     }
 }
 struct PrivatePage {
@@ -118,20 +186,37 @@ impl PrivatePage {
         offset: u64,
         executable: bool,
     ) -> Arc<Self> {
+        let source = {
+            let mut pages = domain.pages.lock().unwrap();
+            pages
+                .get(&offset)
+                .and_then(alloc::sync::Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let page = Arc::new(Source {
+                        file,
+                        offset,
+                        state: Default::default(),
+                        domain: domain.clone(),
+                    });
+                    pages.insert(offset, Arc::downgrade(&page));
+                    page
+                })
+        };
         Arc::new(Self {
             open,
-            source: Arc::new(Source {
-                file,
-                offset,
-                bytes: trames_shared::Published::new(),
-                domain,
-            }),
+            source,
             identity: trames_memory::new_backing_identity(),
             executable,
         })
     }
 }
 impl PageBacking for PrivatePage {
+    fn layout(&self) -> Option<Arc<trames_memory::layout::Layout>> {
+        Some(self.source.domain.layout.clone())
+    }
+    fn invalidation_generation(&self) -> u64 {
+        self.source.state.with(|s| s.invalidated)
+    }
     fn sync_required(&self) -> bool {
         false
     }
@@ -143,6 +228,12 @@ impl PageBacking for PrivatePage {
     }
     fn parallel_versioned(&self) -> bool {
         true
+    }
+    fn mapping_events(&self) -> Option<(u64, &trames_shared::ChangeSource)> {
+        Some((
+            self.source.domain.identity,
+            &self.source.domain.host.mapping_events,
+        ))
     }
     fn parallel_change_domain(&self) -> Option<(u64, u64)> {
         Some((self.source.domain.identity, self.source.domain.revision()))
@@ -157,13 +248,13 @@ impl PageBacking for PrivatePage {
         true
     }
     fn shared_page(&self) -> Option<Arc<SharedPage>> {
-        self.source.bytes.get().cloned()
+        self.source.cached()
     }
     fn page_source(&self) -> Option<Arc<dyn PageSource>> {
         Some(self.source.clone())
     }
     fn native_resident(&self) -> bool {
-        self.source.bytes.get().is_some()
+        self.source.cached().is_some()
     }
     fn check(&self, address: u64) -> core::result::Result<(), MemoryError> {
         if self.source.offset / PAGE_SIZE
@@ -205,7 +296,7 @@ impl PageBacking for PrivatePage {
             .length_generation
             .load(Ordering::Relaxed)
             .wrapping_mul(2)
-            .wrapping_add(u64::from(self.source.bytes.get().is_some()))
+            .wrapping_add(u64::from(self.source.cached().is_some()))
     }
     fn writable(&self) -> bool {
         false
@@ -230,15 +321,16 @@ impl PageBacking for PrivatePage {
         ))
     }
 }
-pub(crate) fn pages(
+pub(crate) fn source(
     open: Arc<SharedOpenDescription>,
     file: Arc<OpenFile>,
     host: Arc<HostFile>,
+    layout: Arc<trames_memory::layout::Layout>,
     offset: u64,
     len: u64,
     executable: bool,
-) -> Result<Vec<Arc<dyn PageBacking>>> {
-    let end = offset
+) -> Result<Arc<dyn PageBacking>> {
+    offset
         .checked_add(len)
         .filter(|&end| end <= i64::MAX as u64)
         .ok_or(Errno(22))?;
@@ -246,14 +338,12 @@ pub(crate) fn pages(
     let domain = Arc::new(LoadDomain {
         identity: trames_memory::new_backing_identity(),
         host,
+        layout,
+        pages: Mutex::default(),
         generation: AtomicU64::new(0),
         changes: Mutex::default(),
     });
-    Ok((offset..end)
-        .step_by(PAGE_SIZE as usize)
-        .map(|at| {
-            PrivatePage::new(open.clone(), file.clone(), domain.clone(), at, executable)
-                as Arc<dyn PageBacking>
-        })
-        .collect())
+    let listener: Arc<dyn trames_shared::ChangeListener> = domain.clone();
+    domain.host.mapping_events.subscribe(&listener);
+    Ok(PrivatePage::new(open, file, domain, offset, executable))
 }

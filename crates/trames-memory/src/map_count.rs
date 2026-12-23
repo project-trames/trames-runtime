@@ -8,10 +8,10 @@ impl Memory {
     /// Set the VMA policy for this mm and its future children. Lowering a
     /// ceiling does not revoke existing mappings or prevent releasing them.
     pub fn bind_map_count(&mut self, count: MapCount) {
-        if let Some(mm) = &self.shared {
+        if let Some(mm) = self.owner.shared() {
             return mm.borrow_mut().bind_map_count(count);
         }
-        self.max_map_count = Some(count);
+        self.owner.max_map_count = Some(count);
     }
 
     pub(super) fn admit_region(
@@ -78,10 +78,13 @@ impl Memory {
         edit_origins: impl FnOnce(&mut Mappings),
     ) -> Result<(), MemoryError> {
         let limit = self
+            .owner
             .max_map_count
             .as_ref()
             .map_or(MapCount::DEFAULT, MapCount::get) as usize;
         if self
+            .owner
+            .mm
             .region_layout
             .read()
             .admits(limit, edits, extra_origins, edit_origins)
@@ -183,7 +186,7 @@ mod tests {
                     Err(MemoryError::Permission { .. })
                 ));
                 drop(view);
-                mm.commit_parallel().unwrap();
+                mm.publish_joined().unwrap();
             }
         }
         assert_eq!(mm.virtual_bytes(), 65537 * 3 * P);

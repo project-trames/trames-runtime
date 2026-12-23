@@ -1,6 +1,136 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cross-model source, sharing, reservation and epoch regressions.
 #[test]
+fn cold_task_access_rechecks_the_original_mapping_after_the_last_borrow() {
+    use super::*;
+    use crate::TaskAccess;
+    let mut memory = Memory::default();
+    let mut registry = Registry::default();
+    memory.map(PAGE_SIZE, PAGE_SIZE, Permissions::RW).unwrap();
+    let mut original = View::acquire(&mut memory, &mut registry).unwrap().unwrap();
+    original.write_array(PAGE_SIZE, [13]).unwrap();
+    let sibling = View::acquire(&mut memory, &mut registry).unwrap().unwrap();
+    assert_eq!(sibling.read_array::<1>(PAGE_SIZE).unwrap(), [13]);
+    drop((original, sibling));
+    memory.publish_joined().unwrap();
+    memory
+        .protect(PAGE_SIZE, PAGE_SIZE, Permissions::R)
+        .unwrap();
+    let mut cold = View::acquire(&mut memory, &mut registry).unwrap().unwrap();
+    assert!(matches!(
+        cold.write_array(PAGE_SIZE, [21]),
+        Err(MemoryError::Permission {
+            access: Access::Write,
+            ..
+        })
+    ));
+    assert_eq!(cold.read_array::<1>(PAGE_SIZE).unwrap(), [13]);
+    drop(cold);
+    memory.unmap(PAGE_SIZE, PAGE_SIZE).unwrap();
+    memory.map(PAGE_SIZE, PAGE_SIZE, Permissions::RW).unwrap();
+    let mut replacement = View::acquire(&mut memory, &mut registry).unwrap().unwrap();
+    assert_eq!(replacement.read_array::<1>(PAGE_SIZE).unwrap(), [0]);
+    replacement.write_array(PAGE_SIZE, [29]).unwrap();
+    drop(replacement);
+    memory.publish_joined().unwrap();
+    assert_eq!(memory.read_array::<1>(PAGE_SIZE).unwrap(), [29]);
+}
+
+#[test]
+fn active_users_pin_the_original_mm_but_retained_generation_does_not() {
+    use super::*;
+    struct Root(AtomicU64);
+    impl ExecutionState for Root {
+        fn invalidate_instructions(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let mut original = Memory::default();
+    let root = original
+        .get_or_init_execution_state(|| Ok(Arc::new(Root(AtomicU64::new(0)))))
+        .unwrap();
+    let weak = Arc::downgrade(&root);
+    let mut registry = Registry::default();
+    let mut peer = original.share();
+    let mut first = original.parallel_view(&mut registry).unwrap();
+    let second = peer.parallel_view(&mut registry).unwrap();
+    assert!(core::ptr::eq(first.mm(), second.mm()));
+    let cache = first.snapshot.clone();
+    let identity = first.mm().identity;
+    let mut child = peer.try_fork().unwrap();
+    let private = child.parallel_view(&mut registry).unwrap();
+    assert_ne!(identity, private.mm().identity);
+    assert!(private.mm().execution_state::<Root>().is_none());
+    assert!(Arc::ptr_eq(
+        &root,
+        &peer
+            .get_or_init_execution_state::<Root>(|| unreachable!())
+            .unwrap()
+    ));
+    original.invalidate_instruction_cache();
+    first.invalidate_instruction_cache();
+    assert_eq!(root.0.load(Ordering::Relaxed), 2);
+    assert_eq!(second.mm().ic_epoch.load(Ordering::Acquire), 2);
+    assert_eq!(private.mm().ic_epoch.load(Ordering::Acquire), 0);
+    drop((root, peer, original, first));
+    assert!(weak.upgrade().is_some());
+    drop(second);
+    assert!(weak.upgrade().is_none());
+    assert!(cache.users.sole());
+}
+
+#[test]
+fn binding_failure_preserves_the_old_mm_and_its_pending_bytes() {
+    use super::*;
+    struct Old;
+    struct Next;
+    impl ExecutionState for Old {
+        fn invalidate_instructions(&self) {}
+    }
+    impl ExecutionState for Next {
+        fn invalidate_instructions(&self) {}
+    }
+    let mut owner = Memory::default();
+    owner.map(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+    let before = owner
+        .get_or_init_execution_state(|| Ok(Arc::new(Old)))
+        .unwrap();
+    let mut actor = owner.parallel_view(&mut Registry::default()).unwrap();
+    actor.write_array(0x4000, [9; 8]).unwrap();
+    let cache = actor.snapshot.clone();
+    assert!(matches!(
+        owner.get_or_init_execution_state::<Next>(|| unreachable!()),
+        Err(MemoryError::BackingIo(95))
+    ));
+    assert!(Arc::ptr_eq(
+        &before,
+        &actor.mm().execution_state::<Old>().unwrap()
+    ));
+    drop(actor);
+    assert!(matches!(
+        owner.get_or_init_execution_state::<Next>(|| Err(MemoryError::Limit)),
+        Err(MemoryError::Limit)
+    ));
+    assert!(Arc::ptr_eq(
+        &before,
+        &owner.execution_state::<Old>().unwrap()
+    ));
+    let weak = Arc::downgrade(&before);
+    drop(before);
+    let after = owner
+        .get_or_init_execution_state(|| Ok(Arc::new(Next)))
+        .unwrap();
+    assert!(weak.upgrade().is_none());
+    assert_eq!(owner.read_array::<8>(0x4000), Ok([9; 8]));
+    let next = owner.parallel_view(&mut Registry::default()).unwrap();
+    assert!(Arc::ptr_eq(
+        &after,
+        &next.mm().execution_state::<Next>().unwrap()
+    ));
+    assert!(!Arc::ptr_eq(&cache, &next.snapshot));
+}
+
+#[test]
 fn refreshing_unreached_deferred_pages_preserves_shared_and_private_sources() {
     use super::*;
     struct Source(Arc<SharedPage>);
@@ -11,8 +141,14 @@ fn refreshing_unreached_deferred_pages_preserves_shared_and_private_sources() {
     }
     for private in [false, true] {
         let source = Arc::new(SharedPage::new([7; PAGE_SIZE as usize]));
-        let page =
-            ConcurrentPage::deferred(1, Arc::new(Source(source.clone())), private, Arc::default());
+        let page = ConcurrentPage::deferred(
+            1,
+            crate::backing::FileFault::new(
+                crate::backing::FileInput::Page(Arc::new(Source(source.clone()))),
+                private,
+            ),
+            Arc::default(),
+        );
         assert!(page.mutable().is_none());
         page.refresh(&[9; PAGE_SIZE as usize]).unwrap();
         assert_eq!(Arc::ptr_eq(page.mutable().unwrap(), &source), !private);
@@ -25,7 +161,11 @@ fn refreshing_unreached_deferred_pages_preserves_shared_and_private_sources() {
             Err(MemoryError::BackingIo(5))
         }
     }
-    let page = ConcurrentPage::deferred(2, Arc::new(Failed), false, Arc::default());
+    let page = ConcurrentPage::deferred(
+        2,
+        crate::backing::FileFault::new(crate::backing::FileInput::Page(Arc::new(Failed)), false),
+        Arc::default(),
+    );
     assert_eq!(
         page.refresh(&[0; PAGE_SIZE as usize]),
         Err(MemoryError::BackingIo(5))
@@ -41,9 +181,9 @@ fn cached_hardware_metadata_keeps_live_residency_and_fresh_epoch_permissions() {
     m.map(0x1000000, 512 * PAGE_SIZE, Permissions::RW).unwrap();
     m.prepare_hardware().unwrap();
     let mut registry = Registry::default();
-    registry.use_hardware();
+    registry.use_fastmem();
     let mut a = m.parallel_view(&mut registry).unwrap();
-    a.enable_hardware();
+    a.enable_fastmem();
     let mut b = a.clone();
     let before = a.hardware_page_info(0x1000000).unwrap();
     assert!(!before.writable);
@@ -54,10 +194,10 @@ fn cached_hardware_metadata_keeps_live_residency_and_fresh_epoch_permissions() {
     assert_eq!(a.read_array::<11>(0x1000000).unwrap(), *b"native peer");
     drop(a);
     drop(b);
-    m.commit_parallel().unwrap();
+    m.publish_joined().unwrap();
     m.protect(0x1000000, PAGE_SIZE, Permissions::R).unwrap();
     let mut a = m.parallel_view(&mut registry).unwrap();
-    a.enable_hardware();
+    a.enable_fastmem();
     let info = a.hardware_page_info(0x1000000).unwrap();
     assert_eq!(info.permissions, Permissions::R);
     assert!(!info.writable);
@@ -67,23 +207,35 @@ fn cached_hardware_metadata_keeps_live_residency_and_fresh_epoch_permissions() {
     ));
 }
 #[test]
-fn hardware_chunk_cache_does_not_hide_live_additions_or_first_touch_stamps() {
+fn hardware_metadata_sees_live_additions_without_populating_the_page() {
     let mut m = Memory::new(ADDRESS_LIMIT as usize);
     m.map(0x1000000, 512 * PAGE_SIZE, Permissions::RW).unwrap();
     m.prepare_hardware().unwrap();
     let mut registry = Registry::default();
-    registry.use_hardware();
+    registry.use_fastmem();
     let mut view = m.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
+    view.enable_fastmem();
     let next = 0x1200000;
-    assert_eq!(view.hardware_mapping_chunk_version(next), None);
+    assert!(!view
+        .mm()
+        .read_root()
+        .ok()
+        .unwrap()
+        .has_mapping_in(next, next + PAGE_SIZE));
     m.map_anonymous_live(next, 512 * PAGE_SIZE).unwrap();
-    let fallback = view.hardware_mapping_chunk_version(next).unwrap();
-    view.hardware_page_info(next).unwrap();
-    let reached = view.hardware_mapping_chunk_version(next).unwrap();
-    assert_ne!(fallback, reached);
+    assert!(view
+        .mm()
+        .read_root()
+        .ok()
+        .unwrap()
+        .has_mapping_in(next, next + PAGE_SIZE));
+    let reached = view.hardware_page_info(next).unwrap();
     for _ in 0..100 {
-        assert_eq!(view.hardware_mapping_chunk_version(next), Some(reached));
+        assert_eq!(
+            view.hardware_page_info(next).unwrap().storage_id,
+            reached.storage_id
+        );
+        assert!(view.retained_hardware_page(next).is_none());
     }
     assert_eq!(m.resident_bytes(), 0);
 }
@@ -105,9 +257,9 @@ fn hardware_metadata_contention_probe() {
         .unwrap();
     memory.prepare_hardware().unwrap();
     let mut registry = Registry::default();
-    registry.use_hardware();
+    registry.use_fastmem();
     let mut view = memory.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
+    view.enable_fastmem();
     let barrier = Arc::new(Barrier::new(cpus + 1));
     let mut workers = Vec::new();
     for id in 0..cpus {
@@ -125,7 +277,12 @@ fn hardware_metadata_contention_probe() {
                 assert_eq!(info.storage_id, again.storage_id);
                 assert_eq!(info.permissions, Permissions::RW);
                 assert!(!info.writable);
-                assert!(view.hardware_mapping_chunk_version(address).is_some());
+                assert!(view
+                    .mm()
+                    .read_root()
+                    .ok()
+                    .unwrap()
+                    .has_mapping_in(address, address + PAGE_SIZE));
                 sum += u64::from(info.permissions.read) + u64::from(again.permissions.write);
             }
             sum
@@ -190,8 +347,8 @@ fn sparse_publication_survives_frame_reuse_and_repeated_worker_epochs() {
             thread.join().unwrap();
         }
         drop(view);
-        memory.commit_parallel().unwrap();
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
+        memory.publish_joined().unwrap();
         for address in addresses {
             assert_eq!(memory.read_u64(address).unwrap(), epoch);
         }
@@ -210,7 +367,7 @@ fn retained_views_publish_after_an_unrelated_backing_epoch_refresh() {
     earlier.write_array(0x1000, 7u64.to_le_bytes()).unwrap();
     later.write_array(0x2000, 9u64.to_le_bytes()).unwrap();
     drop((earlier, later));
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_u64(0x1000).unwrap(), 7);
     assert_eq!(memory.read_u64(0x2000).unwrap(), 9);
 }
@@ -277,7 +434,7 @@ fn commit_coalesces_dirty_runs_and_preserves_clean_backing_alias_holes() {
         .unwrap();
     let mut registry = Registry::default();
     let mut hardware = memory.parallel_view(&mut registry).unwrap();
-    hardware.enable_hardware();
+    hardware.enable_fastmem();
     // SAFETY: this isolated legacy backing has no native aliases or actors.
     // It cannot export canonical shared bytes; no shadow may be published.
     assert!(matches!(
@@ -292,7 +449,7 @@ fn commit_coalesces_dirty_runs_and_preserves_clean_backing_alias_holes() {
     let mut view = memory.parallel_view(&mut registry).unwrap();
     view.fill_with(0x1000, 4096, |b| b.fill(1)).unwrap();
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(*object.writes.lock().unwrap(), [(0, 4096)]);
     object.writes.lock().unwrap().clear();
     let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -303,7 +460,7 @@ fn commit_coalesces_dirty_runs_and_preserves_clean_backing_alias_holes() {
     // retain it instead of publishing the old snapshot's whole page.
     object.write(64, &[9; 64]).unwrap();
     object.writes.lock().unwrap().clear();
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(*object.writes.lock().unwrap(), [(0, 64), (128, 64)]);
     assert_eq!(memory.read_array::<64>(0x1000).unwrap(), [7; 64]);
     assert_eq!(memory.read_array::<64>(0x1040).unwrap(), [9; 64]);
@@ -312,15 +469,25 @@ fn commit_coalesces_dirty_runs_and_preserves_clean_backing_alias_holes() {
     let mut view = memory.parallel_view(&mut registry).unwrap();
     view.fill_with(0x1000, 128, |b| b.fill(2)).unwrap();
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(*object.writes.lock().unwrap(), [(0, 128)]);
     // A transient persistence failure must keep uncommitted fragments.
     let mut view = memory.parallel_view(&mut registry).unwrap();
     view.write_array(0x3020, 42u64.to_le_bytes()).unwrap();
     drop(view);
     object.fail_once.store(true, Ordering::Relaxed);
-    assert_eq!(memory.commit_parallel(), Err(MemoryError::BackingIo(5)));
-    memory.commit_parallel().unwrap();
+    assert_eq!(memory.publish_joined(), Err(MemoryError::BackingIo(5)));
+    assert!(memory.current_parallel_view().is_none());
+    assert!(memory.parallel_view(&mut registry).is_none());
+    drop(memory.owner.software_cache.take().unwrap());
+    assert!(memory.owner.software_cache.is_none());
+    // A replacement projection must not copy the old bytes over a
+    // failed temporary writer. Only an explicit retry can report I/O.
+    assert!(memory.parallel_view(&mut Registry::default()).is_none());
+    assert!(memory.owner.software_cache.is_none());
+    object.fail_once.store(true, Ordering::Relaxed);
+    assert_eq!(memory.publish_joined(), Err(MemoryError::BackingIo(5)));
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_u64(0x1020).unwrap(), 42);
     // The dispatched wrapper can retire while a blocked, undispatched
     // CLONE_VM task still owns this exact graph. Weak cohort custody must
@@ -333,7 +500,7 @@ fn commit_coalesces_dirty_runs_and_preserves_clean_backing_alias_holes() {
     drop(view);
     drop(memory);
     assert_eq!(peer.coordinator_ownership().1, 1);
-    root.commit_parallel().unwrap();
+    root.publish_joined().unwrap();
     assert_eq!(peer.read_u64(0x1020).unwrap(), 99);
     assert_eq!(
         u64::from_le_bytes(object.bytes.lock().unwrap()[32..40].try_into().unwrap()),
@@ -402,7 +569,7 @@ fn racing_rmw_and_shared_vm_publish_every_increment() {
     for worker in workers {
         worker.join().unwrap();
     }
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_u64(0x1000).unwrap(), 40000);
     assert_eq!(sibling.read_u64(0x1000).unwrap(), 40000);
 }
@@ -425,7 +592,7 @@ fn exclusives_detect_aba_but_allow_an_unrelated_granule() {
     assert!(a
         .exclusive_write(0x1000, &2u64.to_le_bytes(), Some(token))
         .unwrap());
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_u64(0x1000).unwrap(), 2);
     assert_eq!(memory.read_u64(0x1020).unwrap(), 3);
 }
@@ -501,8 +668,8 @@ fn shared_backing_aliases_are_one_transaction_domain_and_fork_cow_stays_private(
             });
         }
     });
-    parent.commit_parallel().unwrap();
-    child.commit_parallel().unwrap();
+    parent.publish_joined().unwrap();
+    child.publish_joined().unwrap();
     assert_eq!(parent.read_u64(0x1000).unwrap(), 2);
     assert_eq!(child.read_u64(0x1000).unwrap(), 2);
     assert_eq!(parent.read_u64(0x2000).unwrap(), 3);
@@ -551,7 +718,7 @@ fn acquire_release_publication_and_page_code_tokens_reach_peers() {
         page_before
     );
     thread.join().unwrap();
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.fetch_u32(0x1000).unwrap(), 0xd503201f);
 }
 
@@ -660,10 +827,10 @@ fn pinned_ordinary_reads_do_not_acquire_regions_or_change_exclusive_tokens() {
         unsafe { reader.with_read(0, 8, |p| crate::raw::read_array::<8>(p)) },
         Some(13u64.to_le_bytes())
     );
-    assert!(!a.read_leases.borrow().is_empty());
+    assert!(!a.operands().loans.read_leases.borrow().is_empty());
     assert!(unsafe { View::try_private_epoch(&mut [&mut a, &mut b]) });
     assert!(
-        !a.read_leases.borrow().is_empty(),
+        !a.operands().loans.read_leases.borrow().is_empty(),
         "read-only leases survive unchanged View admissions"
     );
 }
@@ -710,7 +877,15 @@ fn raw_epoch_promotes_logical_zeros_without_charging_or_retaining_zero_byte_loan
     memory.map(base, 256 * PAGE_SIZE, Permissions::RW).unwrap();
     // Exercise an actual unmaterialized zero even when the default-feature
     // build would otherwise select an eagerly initialized software MMU slot.
-    memory.anonymous.containing(base).unwrap().1.store.get(base);
+    memory
+        .owner
+        .anonymous
+        .containing(base)
+        .unwrap()
+        .1
+        .template
+        .store
+        .get(base);
     let mut a = memory.parallel_view(&mut Default::default()).unwrap();
     let mut b = a.clone();
     a.read_array::<8>(base).unwrap();
@@ -759,9 +934,9 @@ fn additive_protection_reaches_live_views_then_revocation_requires_joined_custod
         memory.reserve(BASE, LEN, false).unwrap();
         memory.prepare_hardware().unwrap();
         let mut registry = Registry::default();
-        registry.use_hardware();
+        registry.use_fastmem();
         let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        view.enable_fastmem();
         assert!(matches!(
             view.read_array::<1>(BASE),
             Err(MemoryError::Permission { .. })
@@ -804,7 +979,7 @@ fn additive_protection_reaches_live_views_then_revocation_requires_joined_custod
             .protect_additive(BASE, LEN, Permissions::NONE)
             .unwrap());
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.protect(BASE, LEN, Permissions::NONE).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
         assert!(matches!(
@@ -812,7 +987,7 @@ fn additive_protection_reaches_live_views_then_revocation_requires_joined_custod
             Err(MemoryError::Permission { .. })
         ));
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.unmap(BASE, LEN).unwrap();
         memory.reserve(BASE, LEN, false).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
@@ -823,7 +998,7 @@ fn additive_protection_reaches_live_views_then_revocation_requires_joined_custod
             "fresh publication after joined retirement"
         );
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.unmap(BASE, LEN).unwrap();
         assert_eq!(memory.virtual_bytes(), 0);
         assert_eq!(memory.resident_bytes(), 0);
@@ -868,13 +1043,13 @@ fn additive_protection_preflights_holes_permissions_locks_and_reservation_split_
             .unwrap();
     }
     let bytes = memory.virtual_bytes();
-    let revision = memory.revision;
+    let revision = memory.owner.revision;
     assert_eq!(
         memory.protect_additive(BASE + PAGE_SIZE, PAGE_SIZE, Permissions::RW),
         Err(MemoryError::Limit)
     );
     assert_eq!(memory.virtual_bytes(), bytes);
-    assert_eq!(memory.revision, revision);
+    assert_eq!(memory.owner.revision, revision);
     assert!(memory.is_reserved(BASE, 3 * PAGE_SIZE));
     assert!(
         memory
@@ -908,9 +1083,20 @@ fn next_mapped_range_skips_reservations_and_holes_but_sees_live_commits() {
     memory.reserve(BASE, LEN, false).unwrap();
     memory.map(BASE + LEN, LEN, Permissions::RW).unwrap();
     let view = memory.parallel_view(&mut Default::default()).unwrap();
-    assert_eq!(view.next_mapped_range(BASE, BASE + LEN), None);
     assert_eq!(
-        view.next_mapped_range(BASE, BASE + 3 * LEN),
+        view.mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .next_mapped_range(BASE, BASE + LEN),
+        None
+    );
+    assert_eq!(
+        view.mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .next_mapped_range(BASE, BASE + 3 * LEN),
         Some(BASE + LEN..BASE + 2 * LEN)
     );
     let commit = BASE + 128 * PAGE_SIZE;
@@ -921,22 +1107,45 @@ fn next_mapped_range_skips_reservations_and_holes_but_sees_live_commits() {
         .map_anonymous_live(BASE + 3 * LEN, 2 * PAGE_SIZE)
         .unwrap();
     assert_eq!(
-        view.next_mapped_range(BASE, BASE + LEN),
+        view.mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .next_mapped_range(BASE, BASE + LEN),
         Some(commit..commit + 4 * PAGE_SIZE)
     );
     assert_eq!(
-        view.next_mapped_range(commit + 4 * PAGE_SIZE, BASE + LEN),
+        view.mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .next_mapped_range(commit + 4 * PAGE_SIZE, BASE + LEN),
         None
     );
     assert_eq!(
-        view.next_mapped_range(BASE + 2 * LEN, BASE + 4 * LEN),
+        view.mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .next_mapped_range(BASE + 2 * LEN, BASE + 4 * LEN),
         Some(BASE + 3 * LEN..BASE + 3 * LEN + 2 * PAGE_SIZE)
     );
     assert_eq!(
-        view.next_mapped_range(commit + 7, commit + 19),
+        view.mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .next_mapped_range(commit + 7, commit + 19),
         Some(commit + 7..commit + 19)
     );
-    assert_eq!(view.next_mapped_range(BASE, BASE), None);
+    assert_eq!(
+        view.mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .next_mapped_range(BASE, BASE),
+        None
+    );
     assert_eq!(
         memory.resident_bytes(),
         0,
@@ -948,12 +1157,17 @@ fn next_mapped_range_skips_reservations_and_holes_but_sees_live_commits() {
 fn hardware_fault_admission_preserves_fault_byte_before_storage() {
     let mut memory = Memory::default();
     memory.map(0x1000, PAGE_SIZE, Permissions::R).unwrap();
+    memory.reserve(0x3000, PAGE_SIZE, false).unwrap();
+    memory.map(0x4000, PAGE_SIZE * 512, Permissions::R).unwrap();
     memory.prepare_hardware().unwrap();
     let mut registry = Registry::default();
-    registry.use_hardware();
+    registry.use_fastmem();
     let mut view = memory.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
+    view.enable_fastmem();
     for (addr, access) in [
+        (0x3fee, Access::Read),
+        (0x4fff, Access::Execute),
+        (0x5011, Access::Write),
         (0x1fff, Access::Write),
         (0x1fea, Access::Execute),
         (0x2801, Access::Read),

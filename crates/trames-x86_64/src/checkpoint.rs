@@ -51,12 +51,31 @@ pub fn location(rip: u64, cs: u16) -> Option<Location> {
 /// Admission for the current fixed LP64, x87/SSE2, zero-selector TLS profile.
 /// This is a cold context operation; ordinary instructions/accesses add no check.
 pub fn restorable(state: &X86_64UserState) -> bool {
+    state.regs.rip < X86_64Abi::ADDRESS_LIMIT
+        && state.regs.rsp < X86_64Abi::ADDRESS_LIMIT
+        && restorable_context(state)
+}
+
+/// A bad instruction or stack pointer can come from ptrace or sigreturn.
+/// Other invalid checkpoint fields remain transport failures.
+pub fn return_vector(state: &X86_64UserState) -> Option<u64> {
+    let vector = if state.regs.rip >= X86_64Abi::ADDRESS_LIMIT {
+        13
+    } else if state.regs.rsp >= X86_64Abi::ADDRESS_LIMIT {
+        12
+    } else {
+        return None;
+    };
+    restorable_context(state).then_some(vector)
+}
+
+fn restorable_context(state: &X86_64UserState) -> bool {
     state.fp.valid()
         && state.cs == USER_CS
         && state.ss == USER_SS
         && state.fs_selector == 0
         && state.gs_selector == 0
-        && [state.regs.rip, state.regs.rsp, state.fs_base, state.gs_base]
+        && [state.fs_base, state.gs_base]
             .iter()
             .all(|address| *address < X86_64Abi::ADDRESS_LIMIT)
         && state.regs.rflags & (0x3000 | 0x4000 | 0x20000) == 0
@@ -66,6 +85,23 @@ pub fn restorable(state: &X86_64UserState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bad_return_address_does_not_hide_a_broken_checkpoint() {
+        let mut s = X86_64UserState::default();
+        s.cs = USER_CS;
+        s.ss = USER_SS;
+        s.regs.rflags = 2;
+        assert!(restorable(&s));
+        assert_eq!(return_vector(&s), None);
+        s.regs.rsp = X86_64Abi::ADDRESS_LIMIT;
+        assert!(!restorable(&s));
+        assert_eq!(return_vector(&s), Some(12));
+        s.regs.rip = X86_64Abi::ADDRESS_LIMIT;
+        assert_eq!(return_vector(&s), Some(13));
+        s.regs.rflags = 0;
+        assert_eq!(return_vector(&s), None);
+        assert!(!restorable(&s));
+    }
     #[test]
     fn private_context_helpers_preserve_checkpoint_direction() {
         for (start, end, expected) in [

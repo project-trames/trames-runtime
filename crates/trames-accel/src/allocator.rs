@@ -587,7 +587,7 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(u32::from_le_bytes(memory.read_array(0x3034).unwrap()), 13);
         for pointer in [p, q] {
             assert_eq!(memory.read_array::<3>(pointer - 3).unwrap(), [255, 0, 0]);

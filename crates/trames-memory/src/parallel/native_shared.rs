@@ -16,8 +16,8 @@ fn regions(offset: usize, len: usize) -> u64 {
 
 impl View {
     pub(super) fn shared_native_available(&self) -> bool {
-        !self.hardware_mode
-            && !self.snapshot.account.pressure_possible()
+        !self.fastmem
+            && !self.mm().account.pressure_possible()
             && !crate::CgroupMemoryTarget::active()
             && !self.userfaults_active()
     }
@@ -33,7 +33,7 @@ impl View {
             || (read && !frame.permissions.read)
             || (write && !frame.permissions.write)
             || frame.bytes.executable.load(Ordering::Relaxed)
-            || frame.bytes.source.is_some()
+            || frame.bytes.source().is_some()
             || !frame.charge.write_ready()
         {
             return None;

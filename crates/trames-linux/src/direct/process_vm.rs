@@ -52,7 +52,7 @@ fn errno(error: TransferError) -> Errno {
     })
 }
 
-fn subscribe_page(pending: &mut PendingIo) -> bool {
+fn subscribe_page(pending: &mut Parked) -> bool {
     let Some(wait) = pending.process_vm.as_ref().and_then(|copy| copy.page()) else {
         return false;
     };
@@ -62,7 +62,7 @@ fn subscribe_page(pending: &mut PendingIo) -> bool {
     }
     true
 }
-impl PendingIo {
+impl Parked {
     pub fn process_transfer(&self) -> bool {
         self.process_vm.is_some()
     }
@@ -72,7 +72,6 @@ impl PendingIo {
     pub fn rebind_transfer(&mut self, tid: u32, wake: &Weak<dyn IoWake>) {
         let Some(copy) = &self.process_vm else { return };
         self._subscriptions.clear();
-        self.target = wake.clone();
         self.signal = IoSignal::new(tid, wake.clone());
         let ready = copy
             .request()
@@ -105,56 +104,36 @@ impl DirectSyscalls {
             Break(result) => return IoAttempt::Complete(result),
             Continue(copy) => copy,
         };
-        let mut pending = PendingIo {
+        let mut pending = Parked {
             process_vm: Some(Box::new(copy)),
-            number,
-            args,
-            signal: IoSignal::new(tid, wake.clone()),
-            target: wake.clone(),
-            binder: None,
-            aio: None,
-            message: None,
-            deadline: None,
-            flock: None,
-            record: None,
-            retained_byte: None,
-            retained_socket: None,
-            native_tcp: None,
-            resource_deadline: None,
-            retained_poll: None,
-            epoll_revision: None,
-            terminal_job: false,
-            _subscriptions: Vec::new(),
-            tcp_interest: None,
-            #[cfg(not(target_os = "none"))]
-            socket_subscriptions: Vec::new(),
-            uring: None,
-            poll_uring: None,
-            file: None,
-            fifo_open: None,
+            ..Parked::new(
+                IoCall::new(number, args, None, IoRequest::None),
+                IoSignal::new(tid, wake.clone()),
+                Vec::new(),
+            )
         };
         if subscribe_page(&mut pending) {
-            return IoAttempt::Blocked(pending);
+            return self.park(pending);
         }
         self.resume_process_vm(pending, memory)
     }
     pub(super) fn resume_process_vm(
         &self,
-        mut pending: PendingIo,
+        mut pending: Parked,
         memory: &mut impl CpuMemory,
     ) -> IoAttempt {
         pending.signal.reset();
         let copy = pending.process_vm.as_mut().unwrap();
         if let Some(wait) = copy.page() {
             if !wait.ready() {
-                return IoAttempt::Blocked(pending);
+                return self.park(pending);
             }
             pending._subscriptions.clear();
         }
         match copy.resume(&mut Caller(memory), &mut Temporary, &pending.signal) {
             Continue(()) => {
                 subscribe_page(&mut pending);
-                IoAttempt::Blocked(pending)
+                self.park(pending)
             }
             Break(result) => IoAttempt::Complete(result),
         }

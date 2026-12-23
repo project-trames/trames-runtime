@@ -11,6 +11,7 @@ std-locks = []
 hosted = ["std-locks", "dep:getrandom", "dep:trames-platform", "dep:parking_lot", "dep:libc", "dep:rustix"]
 
 [dependencies]
+smallvec = { version = "1.16.3", default-features = false }
 getrandom = { version = "=0.3.4", optional = true }
 # Use only the allocator-backed table. The kernel supplies the keyed builder.
 hashbrown = { version = "=0.16.1", default-features = false }

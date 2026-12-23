@@ -4,10 +4,7 @@
 use super::*;
 use crate::readiness::Readiness;
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU32, sync::atomic::AtomicU8};
-use trames_shared::{
-    state::Slot,
-    sync::{ControlMutex, MutexGuard},
-};
+use trames_shared::{state::Slot, Custody, CustodyWrite};
 
 /// Original caller authority captured for this byte/control attempt.
 #[derive(Clone, Copy)]
@@ -22,11 +19,11 @@ pub struct TerminalLock {
     // Master, slave and readiness snapshots may run on different CPUs.
     // Finish each in-memory update synchronously. Queue space, input and
     // job-control waits use the normal resource subscriptions after unlock.
-    data: ControlMutex<Terminal>,
+    data: Custody<Terminal>,
     pub(super) readiness: Arc<Readiness>,
 }
 pub struct TerminalGuard<'a> {
-    guard: Option<MutexGuard<'a, Terminal>>,
+    guard: Option<CustodyWrite<'a, Terminal>>,
     source: &'a TerminalLock,
     before: ([u64; 4], bool),
 }
@@ -44,7 +41,7 @@ fn epochs(tty: &Terminal) -> ([u64; 4], bool) {
 impl TerminalLock {
     fn new(tty: Terminal) -> Self {
         Self {
-            data: ControlMutex::new(tty),
+            data: Custody::new(tty),
             readiness: Arc::default(),
         }
     }
@@ -52,7 +49,12 @@ impl TerminalLock {
         self.borrow_mut()
     }
     pub fn borrow_mut(&self) -> TerminalGuard<'_> {
-        let guard = self.data.lock().unwrap();
+        self.guard(self.data.borrow_mut_control())
+    }
+    fn for_io(&self) -> Result<TerminalGuard<'_>> {
+        crate::resource_io::data(&self.data).map(|data| self.guard(data))
+    }
+    fn guard<'a>(&'a self, guard: CustodyWrite<'a, Terminal>) -> TerminalGuard<'a> {
         let before = epochs(&guard);
         TerminalGuard {
             guard: Some(guard),
@@ -161,7 +163,7 @@ impl PtyIo {
                 return Ok(());
             }
         }
-        let mut tty = self.terminal.borrow_mut();
+        let mut tty = self.terminal.for_io()?;
         let closed = tty.output_queue.is_empty()
             && self.slave_opened.load(Ordering::Relaxed)
             && self.slaves.load(Ordering::Relaxed) == 0;
@@ -195,7 +197,7 @@ impl PtyIo {
     }
     /// Owner input also uses this operation, then delivers the returned signals.
     pub fn master_write(&self, bytes: &[u8]) -> Result<(usize, Vec<u32>)> {
-        let mut tty = self.terminal.borrow_mut();
+        let mut tty = self.terminal.for_io()?;
         let (count, mut signals) = self.input_locked(&mut tty, bytes)?;
         let (session, group) = (tty.session, tty.foreground);
         drop(tty);
@@ -277,7 +279,10 @@ impl PtyIo {
         if master {
             return TerminalIo::Complete(self.master_read(count));
         }
-        let mut tty = self.terminal.borrow_mut();
+        let mut tty = match self.terminal.for_io() {
+            Ok(data) => data,
+            Err(error) => return TerminalIo::Complete(Err(error)),
+        };
         if count == 0 || !self.master_alive.load(Ordering::Relaxed) {
             return TerminalIo::Complete(Ok(Vec::new()));
         }
@@ -303,7 +308,10 @@ impl PtyIo {
         if master {
             return TerminalIo::Complete(self.master_write(bytes).map(|(n, _)| n));
         }
-        let mut tty = self.terminal.borrow_mut();
+        let mut tty = match self.terminal.for_io() {
+            Ok(data) => data,
+            Err(error) => return TerminalIo::Complete(Err(error)),
+        };
         if !self.master_alive.load(Ordering::Relaxed) {
             return TerminalIo::Complete(Err(Errno(5)));
         }
@@ -334,7 +342,10 @@ impl PtyIo {
         if master {
             return Some(self.master_read(count));
         }
-        let mut tty = self.terminal.borrow_mut();
+        let mut tty = match self.terminal.for_io() {
+            Ok(data) => data,
+            Err(error) => return Some(Err(error)),
+        };
         if count == 0 || !self.master_alive.load(Ordering::Relaxed) {
             return Some(Ok(Vec::new()));
         }
@@ -349,7 +360,10 @@ impl PtyIo {
         bytes: &[u8],
         access: Option<TerminalAccess>,
     ) -> Option<Result<usize>> {
-        let mut tty = self.terminal.borrow_mut();
+        let mut tty = match self.terminal.for_io() {
+            Ok(data) => data,
+            Err(error) => return Some(Err(error)),
+        };
         if master {
             let count = bytes.len().min(tty.input_capacity());
             // Check the entire accepted prefix before modifying input or echo.
@@ -391,6 +405,28 @@ mod tests {
             controlling: Some(17),
             ignore_ttou: false,
         }
+    }
+    #[test]
+    fn terminal_admission_does_not_commit_input_or_consume_a_line_twice() {
+        let io = PtyIo::new(17, Terminal::default());
+        let held = io.terminal.borrow_mut();
+        let input =
+            || crate::byte_attempt(|| io.write(true, b"line\n", None).map(|r| r.map(|n| n as u64)));
+        let pending = input().unwrap_err();
+        let read = crate::byte_attempt(|| {
+            io.read(false, 16, Some(access(1)))
+                .map(|r| r.map(|v| v.len() as u64))
+        })
+        .unwrap_err();
+        assert!(!pending.ready() && !read.ready());
+        drop(held);
+        assert!(pending.ready() && read.ready());
+        assert!(matches!(input(), Ok(Some(Ok(5)))));
+        assert_eq!(
+            io.read(false, 16, Some(access(1))),
+            Some(Ok(b"line\n".to_vec()))
+        );
+        assert_eq!(io.read(false, 16, Some(access(1))), Some(Err(Errno(11))));
     }
     #[test]
     fn background_terminal_calls_defer_without_consuming_bytes() {

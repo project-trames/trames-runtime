@@ -27,6 +27,9 @@ impl Residency {
     /// A read-only link from MAP_PRIVATE to the cache, pending first store.
     pub const PRIVATE_CACHE: Self = Self(5);
     pub const FORK_SHARED: Self = Self(6);
+    /// A native provider can retain bytes outside resident RAM. After
+    /// splitting the extent they need a first-touch ticket, not zero fill.
+    pub const STORED: Self = Self(7);
     /// Old pins after truncate retain their lease, with no remaining RSS.
     pub const RETIRED: Self = Self(8);
 
@@ -46,8 +49,15 @@ impl Residency {
         self.resident() || matches!(self, Self::ZERO)
     }
     #[inline]
+    pub const fn retains_contents(self) -> bool {
+        self.resident() || matches!(self, Self::STORED)
+    }
+    #[inline]
     pub const fn needs_quota(self) -> bool {
-        matches!(self, Self::ABSENT | Self::ZERO | Self::EVICTED)
+        matches!(
+            self,
+            Self::ABSENT | Self::ZERO | Self::EVICTED | Self::STORED
+        )
     }
     #[inline]
     pub const fn read_ready(self) -> bool {
@@ -70,7 +80,7 @@ impl Residency {
     /// copy the cache even if only one mapping survives the fork.
     pub const fn child(self, cow: bool) -> Self {
         match self {
-            Self::ZERO | Self::PRIVATE_CACHE => self,
+            Self::ZERO | Self::STORED | Self::PRIVATE_CACHE => self,
             _ if !self.resident() => Self::ABSENT,
             _ if cow => Self::FORK_SHARED,
             _ => Self::RESIDENT,
@@ -111,6 +121,7 @@ mod tests {
             (R::ABSENT, FirstTouch, FirstTouch, R::ABSENT),
             (R::ZERO, FirstTouch, FirstTouch, R::ZERO),
             (R::EVICTED, FirstTouch, FirstTouch, R::ABSENT),
+            (R::STORED, FirstTouch, FirstTouch, R::STORED),
             (R::RESIDENT, Ready, Ready, R::FORK_SHARED),
             (R::NATIVE, Ready, Ready, R::FORK_SHARED),
             (R::PRIVATE_CACHE, Ready, CopyCache, R::PRIVATE_CACHE),
@@ -128,6 +139,10 @@ mod tests {
             );
             assert_eq!(state.owns_rss(), state.resident() && state != R::NATIVE);
             assert_eq!(state.present(), state.resident() || state == R::ZERO);
+            assert_eq!(
+                state.retains_contents(),
+                state.resident() || state == R::STORED
+            );
             let slot = AtomicResidency::new(state);
             assert_eq!(slot.note_zero_read(), state == R::ABSENT);
             assert!(!slot.note_zero_read());

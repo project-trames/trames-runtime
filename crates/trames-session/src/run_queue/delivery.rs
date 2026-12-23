@@ -9,14 +9,14 @@ use trames_kernel::sync::receipt::{Receipt, Source};
 use trames_kernel::{clock::sleep::Remainder, user_access::Failure};
 use trames_memory::{CpuMemory, MemoryError, PageFault};
 use trames_shared::prelude::*;
-use trames_shared::sync::ControlMutex;
 use trames_shared::time::Instant;
+use trames_shared::{queue::Gate, Lock};
 use trames_vfs::{Errno, IoSignal, IoSubscription};
 
 pub(crate) struct Delivery {
     // Only receipt transitions run here. User copies and page waits
     // run after taking the operation out of its slot.
-    state: ControlMutex<Slot>,
+    state: Gate<Slot>,
 }
 type Slot = Receipt<State, Watch, core::convert::Infallible>;
 #[derive(PartialEq)]
@@ -46,7 +46,10 @@ enum Finish {
     Io(Box<IoCall>),
     Child(Box<trames_kernel::children::WaitCall>),
     Remainder(Remainder),
-    Futex { timed: bool },
+    Futex {
+        timed: bool,
+        result: Result<u64, u32>,
+    },
     Interrupted,
     Continue,
 }
@@ -62,21 +65,7 @@ impl State {
     }
     fn cancel(self) {
         if let Finish::Io(io) = self.finish {
-            if let Some(binder) = &io.binder {
-                binder.cancel();
-            }
-            if let Some(uring) = &io.uring {
-                uring.cancel();
-            }
-            if let Some(aio) = &io.aio {
-                aio.cancel();
-            }
-            if let Some(file) = &io.file {
-                file.cancel_import();
-            }
-            if let Some(call) = &io.file_checkpoint {
-                call.cancel();
-            }
+            io.held.cancel();
         }
     }
 }
@@ -88,7 +77,7 @@ impl Delivery {
 
     pub fn deadline(&self) -> Option<Instant> {
         let (subscriptions, page) = {
-            let slot = self.state.lock().unwrap();
+            let slot = self.state.guard();
             (
                 slot.subscription().cloned().flatten(),
                 slot.pending().and_then(|state| state.pending.clone()),
@@ -124,18 +113,16 @@ impl Delivery {
                     let (address, left) = wait.interruption();
                     remainder(address, left)
                 }
-                Some(WaitState::Futex { wait, deadline }) => {
-                    wait.cancel();
-                    Finish::Futex {
-                        timed: deadline.is_some(),
-                    }
-                }
+                Some(WaitState::Futex { wait, deadline }) => Finish::Futex {
+                    timed: deadline.is_some(),
+                    result: wait.interrupt(),
+                },
                 Some(WaitState::Cgroup(_)) | None => Finish::Continue,
                 Some(_) => Finish::Interrupted,
             }
         };
         Arc::new(Self {
-            state: ControlMutex::new(Slot::new(State {
+            state: Gate::from(Slot::new(State {
                 pending: None,
                 sig,
                 info,
@@ -146,7 +133,7 @@ impl Delivery {
     }
     pub fn ready(&self) -> bool {
         let pending = {
-            let slot = self.state.lock().unwrap();
+            let slot = self.state.guard();
             let Some(state) = slot.pending() else {
                 return false;
             };
@@ -156,8 +143,7 @@ impl Delivery {
     }
     pub fn external(&self) -> bool {
         self.state
-            .lock()
-            .unwrap()
+            .guard()
             .pending()
             .is_some_and(|state| state.pending.is_some())
     }
@@ -194,29 +180,36 @@ impl State {
         let mut fault = None;
         let completion = match &mut self.finish {
             Finish::Io(io) => {
-                if let Some(binder) = &io.binder {
+                if let Some(binder) = io.held.binder() {
                     let result = binder.interrupted(memory);
                     fault = binder.copy_fault();
                     result.map(|result| {
                         Interrupted::io(self.action, io.number, io.args, result, IoWait::Binder)
                     })
                 } else {
-                    let result = if let Some(wait) = &io.retained_poll {
+                    let result = if let Some(wait) = io.held.poll() {
                         wait.finish(memory, Err(Errno(4)))
+                    } else if let Some(result) = io.held.interrupt_file(memory) {
+                        match result {
+                            Ok(value) => value,
+                            Err(page) => {
+                                self.pending = Some(page);
+                                return None;
+                            }
+                        }
                     } else {
-                        io.uring
-                            .as_ref()
+                        io.held
+                            .uring()
                             .map(trames_linux::UringEnter::interrupted)
-                            .or_else(|| io.aio.as_ref().map(trames_linux::RetainedAio::interrupted))
-                            .or_else(|| io.file.as_ref()?.interrupted(memory))
-                            .or_else(|| io.retained_byte.as_ref()?.interrupted(memory))
-                            .or_else(|| io.retained_socket.as_ref()?.interrupted(memory))
+                            .or_else(|| io.held.aio().map(trames_linux::RetainedAio::interrupted))
+                            .or_else(|| io.held.byte()?.interrupted(memory))
+                            .or_else(|| io.held.socket()?.interrupted(memory))
                             .unwrap_or(Err(Errno(4)))
                     };
                     fault = trames_linux::DirectSyscalls::interrupted_copy_fault(
-                        io.retained_byte.as_ref(),
-                        io.retained_socket.as_ref(),
-                        io.retained_poll.as_ref(),
+                        io.held.byte(),
+                        io.held.socket(),
+                        io.held.poll(),
                     );
                     let wait = if io.deadline.is_some() {
                         IoWait::Timed
@@ -252,7 +245,9 @@ impl State {
                     }
                 }
             }
-            Finish::Futex { timed } => Some(Interrupted::futex(self.action, *timed)),
+            Finish::Futex { timed, result } => {
+                Some(Interrupted::futex(self.action, *timed, *result))
+            }
             Finish::Interrupted => Some(Interrupted::error(4)),
             Finish::Continue => None,
         };

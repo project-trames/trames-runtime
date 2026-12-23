@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Indexed metadata in small allocations, independent of host VA contiguity.
-use core::ops::{Index, IndexMut};
+use alloc::sync::Arc;
+use core::{
+    cell::Cell,
+    ops::{Deref, DerefMut, Index, IndexMut},
+};
 use trames_shared::prelude::*;
 
 // Hosted allocators can back contiguous virtual ranges with unrelated pages.
@@ -10,6 +14,109 @@ use trames_shared::prelude::*;
 const PAGE: usize = crate::PAGE_SIZE as usize;
 const LEAVES: usize = PAGE / core::mem::size_of::<Vec<usize>>();
 pub(super) type Slots<T> = Table<T, { cfg!(target_os = "none") }>;
+
+// The original mapping owns the only slot array. A reader may copy
+// physical references under a short loan, but cannot keep a reference to
+// the array, its Page records or the PageBytes COW owners. There is no
+// second VA index, page walk, allocation or byte access under this lock.
+type TablePages = Slots<Option<crate::Page>>;
+
+#[derive(Default)]
+pub(super) struct Readers(trames_shared::state::Slot<Option<Arc<TablePages>>>);
+
+impl Readers {
+    pub(super) fn inspect<R>(
+        &self,
+        slot: usize,
+        read: impl FnOnce(&crate::Page) -> R,
+    ) -> Option<R> {
+        self.0
+            .with(|pages| pages.as_ref()?.get(slot)?.as_ref().map(read))
+    }
+}
+
+pub(super) struct Pages {
+    table: Option<Arc<TablePages>>,
+    readers: Cell<Option<Arc<Readers>>>,
+}
+impl Pages {
+    pub(super) fn new() -> Self {
+        Self {
+            table: None,
+            readers: Cell::new(None),
+        }
+    }
+    pub(super) fn from_table(table: TablePages) -> Result<Self, crate::MemoryError> {
+        if table.is_empty() {
+            return Ok(Self::new());
+        }
+        Ok(Self {
+            table: Some(crate::fork::try_arc(table)?),
+            readers: Cell::new(None),
+        })
+    }
+    pub(super) fn try_push(
+        &mut self,
+        value: Option<crate::Page>,
+    ) -> Result<(), crate::MemoryError> {
+        if self.table.is_none() {
+            self.table = Some(crate::fork::try_arc(TablePages::new())?);
+        }
+        self.deref_mut().try_push(value)
+    }
+    pub(super) fn readers(&mut self) -> Option<Arc<Readers>> {
+        self.readers.get_mut().clone()
+    }
+    pub(super) fn expose(&self, next: Option<&Arc<Readers>>) {
+        let Some(next) = next else {
+            return;
+        };
+        if let Some(old) = self.readers.take() {
+            if Arc::ptr_eq(&old, next) {
+                self.readers.set(Some(old));
+                return;
+            }
+            drop(old.0.take());
+        }
+        let previous = next.0.replace(self.table.clone());
+        debug_assert!(previous.is_none());
+        self.readers.set(Some(next.clone()));
+    }
+    // Joined copyout can borrow the table mutably without changing the
+    // VA index. Return it to the *current* root before running another task.
+    pub(super) fn resume(&mut self, mm: &crate::Mm) {
+        if self.readers.get_mut().is_none() && !self.is_empty() {
+            let readers = mm.mappings.with(|root| root.as_ref()?.slots.clone());
+            self.expose(readers.as_ref());
+        }
+    }
+    fn withdraw(&mut self) {
+        if let Some(readers) = self.readers.get_mut().take() {
+            drop(readers.0.take());
+        }
+    }
+}
+impl Drop for Pages {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
+}
+impl Deref for Pages {
+    type Target = TablePages;
+    fn deref(&self) -> &Self::Target {
+        static EMPTY: TablePages = TablePages::new();
+        self.table.as_deref().unwrap_or(&EMPTY)
+    }
+}
+impl DerefMut for Pages {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.withdraw();
+        let table = self
+            .table
+            .get_or_insert_with(|| Arc::new(TablePages::new()));
+        Arc::get_mut(table).expect("exclusive original slots")
+    }
+}
 
 pub(super) struct Table<T, const PAGED: bool> {
     first: Vec<Vec<T>>,
@@ -29,7 +136,7 @@ impl<T, const PAGED: bool> Table<T, PAGED> {
         }
     };
 
-    pub(super) fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             first: Vec::new(),
             more: Vec::new(),
@@ -122,15 +229,6 @@ impl<T, const PAGED: bool> Table<T, PAGED> {
         }
         value
     }
-    pub(super) fn swap_remove(&mut self, index: usize) -> T {
-        assert!(index < self.len);
-        let last = self.pop().unwrap();
-        if index == self.len {
-            last
-        } else {
-            core::mem::replace(&mut self[index], last)
-        }
-    }
     pub(super) fn get(&self, index: usize) -> Option<&T> {
         let (g, c, i) = Self::at(index);
         if index >= self.len {
@@ -203,16 +301,6 @@ impl<T: Clone, const PAGED: bool> Clone for Table<T, PAGED> {
     }
 }
 
-impl<T: Clone, const PAGED: bool> Table<T, PAGED> {
-    pub(super) fn resize(&mut self, len: usize, value: T) {
-        while self.len > len {
-            self.pop();
-        }
-        while self.len < len {
-            self.push(value.clone());
-        }
-    }
-}
 impl<T, const PAGED: bool> Index<usize> for Table<T, PAGED> {
     type Output = T;
     #[inline]
@@ -251,9 +339,123 @@ impl<T, const PAGED: bool> IntoIterator for Table<T, PAGED> {
     }
 }
 
+/// Stable, independently revocable slots. The original owner supplies the
+/// index, so retiring a record never renumbers or moves another record.
+/// Only the directory spans holes. A leaf holds at most one page of slots.
+#[cfg(any(feature = "software-execution", test))]
+pub(super) struct Sparse<T> {
+    leaves: Slots<Leaf<T>>,
+}
+
+#[cfg(any(feature = "software-execution", test))]
+struct Leaf<T> {
+    slots: Vec<Option<T>>,
+    live: usize,
+}
+
+#[cfg(any(feature = "software-execution", test))]
+impl<T> Sparse<T> {
+    const PER_LEAF: usize = {
+        let size = core::mem::size_of::<Option<T>>();
+        if size == 0 || size > PAGE {
+            1
+        } else {
+            PAGE / size
+        }
+    };
+
+    pub(super) fn new() -> Self {
+        Self {
+            leaves: Slots::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, id: usize) -> Option<&T> {
+        self.leaves
+            .get(id / Self::PER_LEAF)?
+            .slots
+            .get(id % Self::PER_LEAF)?
+            .as_ref()
+    }
+
+    pub(super) fn insert(&mut self, id: usize, value: T) -> Result<(), crate::MemoryError> {
+        let index = id / Self::PER_LEAF;
+        while self.leaves.len() <= index {
+            self.leaves.try_push(Leaf {
+                slots: Vec::new(),
+                live: 0,
+            })?;
+        }
+        let leaf = &mut self.leaves[index];
+        if leaf.live == 0 {
+            leaf.slots
+                .try_reserve_exact(Self::PER_LEAF)
+                .map_err(|_| crate::MemoryError::Limit)?;
+            leaf.slots.resize_with(Self::PER_LEAF, || None);
+        }
+        let slot = &mut leaf.slots[id % Self::PER_LEAF];
+        assert!(slot.is_none(), "occupied original slot");
+        *slot = Some(value);
+        leaf.live += 1;
+        Ok(())
+    }
+
+    pub(super) fn remove(&mut self, id: usize) -> Option<T> {
+        let leaf = self.leaves.get_mut(id / Self::PER_LEAF)?;
+        let value = leaf.slots.get_mut(id % Self::PER_LEAF)?.take()?;
+        leaf.live -= 1;
+        if leaf.live == 0 {
+            leaf.slots = Vec::new();
+            while !self.leaves.is_empty() && self.leaves[self.leaves.len() - 1].live == 0 {
+                self.leaves.pop();
+            }
+        }
+        Some(value)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.leaves
+            .iter()
+            .flat_map(|leaf| leaf.slots.iter().flatten())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_slots_reclaim_holes_without_moving_a_neighbor() {
+        type SparseRecords = Sparse<[usize; 19]>;
+        let width = SparseRecords::PER_LEAF;
+        let high = width * (LEAVES * Slots::<Leaf<[usize; 19]>>::CHUNK + 2);
+        let mut records = SparseRecords::new();
+        records.insert(1, [3; 19]).unwrap();
+        let first = core::ptr::from_ref(records.get(1).unwrap());
+        for i in [high, width, high + 1] {
+            records.insert(i, [i; 19]).unwrap();
+        }
+        assert_eq!(
+            records
+                .leaves
+                .iter()
+                .filter(|l| l.slots.capacity() != 0)
+                .count(),
+            3
+        );
+        assert_eq!(records.remove(width), Some([width; 19]));
+        assert_eq!(records.leaves[1].slots.capacity(), 0);
+        assert_eq!(records.remove(high), Some([high; 19]));
+        assert_eq!(records.remove(high), None);
+        assert_eq!(records.get(high + 1), Some(&[high + 1; 19]));
+        assert_eq!(records.get(usize::MAX), None);
+        assert_eq!(records.remove(high + 1), Some([high + 1; 19]));
+        assert_eq!(records.leaves.len(), 1);
+        assert_eq!(first, core::ptr::from_ref(records.get(1).unwrap()));
+        assert_eq!(records.remove(1), Some([3; 19]));
+        assert!(records.leaves.is_empty());
+    }
 
     #[test]
     fn growth_keeps_existing_slots_in_place_and_pairs_cross_chunks() {
@@ -273,11 +475,12 @@ mod tests {
             core::mem::swap(left, right);
         }
         let mut clone = slots.clone();
-        assert_eq!(clone.swap_remove(CHUNK - 1), CHUNK - 1);
-        assert_eq!(clone[CHUNK - 1], CHUNK * 3 - 1);
-        assert_eq!(clone.swap_remove(CHUNK * 3 - 2), CHUNK * 3 - 2);
-        clone.resize(1, 0);
-        clone.resize(CHUNK + 1, 7);
+        while clone.len() > 1 {
+            assert_eq!(clone.pop().unwrap(), clone.len());
+        }
+        for _ in 1..=CHUNK {
+            clone.push(7);
+        }
         assert_eq!(clone[CHUNK], 7);
         assert_eq!(slots.iter().copied().sum::<usize>(), (0..CHUNK * 3).sum());
     }
@@ -320,10 +523,10 @@ mod tests {
         }
         assert_eq!(fork.get(usize::MAX), None);
         assert!(fork.get_mut(len + 1).is_none());
-        assert_eq!(fork.swap_remove(group), [group; 19]);
-        assert_eq!(fork[group], [len; 19]);
         assert_eq!(table[group], [group; 19]);
-        fork.resize(group, [0; 19]);
+        while fork.len() > group {
+            assert_eq!(fork.pop().unwrap(), [fork.len(); 19]);
+        }
         assert_eq!(fork.more.len(), 0);
         assert!(fork.into_iter().enumerate().all(|(i, r)| r == [i; 19]));
         for (i, v) in table.iter_mut().enumerate() {

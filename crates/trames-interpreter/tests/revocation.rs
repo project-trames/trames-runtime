@@ -8,5 +8,5 @@ fn joined_mapping_revocation() {
 }
 #[test]
 fn native_mapping_revocation() {
-    common::native();
+    common::native::<trames_interpreter::Cpu>();
 }

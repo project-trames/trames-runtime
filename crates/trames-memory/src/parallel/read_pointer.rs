@@ -157,8 +157,8 @@ impl View {
     pub(super) fn qualify_private_read(&self, mut entry: Translation) -> Translation {
         let checked = (self.private_mode as u64) << Translation::CHECK_SHIFT;
         let frame = self.snapshot.frame_token(entry.frame);
-        if !self.snapshot.fast_reads
-            || self.hardware_mode
+        if !self.snapshot.fast_reads()
+            || self.fastmem
             || self.userfaults_active()
             || frame.backed
             || frame.error.is_some()
@@ -205,9 +205,9 @@ mod tests {
         assert!(unsafe { v.try_exclusive_private() });
         let alias = v.operand_translation(BASE, Access::Read).unwrap().cpu;
         assert_eq!(v.read_array::<8>(BASE), Ok(73u64.to_le_bytes()));
-        let entry = v.translations.entry(BASE).get();
+        let entry = v.operands().entry(BASE).get();
         assert_eq!(entry.cpu, alias);
-        if v.snapshot.fast_reads {
+        if v.snapshot.fast_reads() {
             assert_ne!(entry.read_data, 0);
         }
         // SAFETY: same live page-contained row; Guarded must decline before
@@ -216,10 +216,12 @@ mod tests {
             unsafe { entry.private_read::<8>(PrivateMode::Guarded, 0) },
             None
         );
-        v.enable_hardware();
-        let retired = v.translations.entry(BASE).get();
-        assert_eq!(retired.read_data, 0);
-        assert_eq!(retired.tag, 0);
+        v.retire_tlb();
+        assert!(v.operands.is_none());
+        v.enable_fastmem();
+        let fresh = v.operands().entry(BASE).get();
+        assert_eq!(fresh.read_data, 0);
+        assert_eq!(fresh.tag, 0);
     }
     #[test]
     fn first_zero_read_does_not_pin_a_pre_materialization_address() {
@@ -229,11 +231,11 @@ mod tests {
         // SAFETY: sole View and idle source; no native or external byte owner.
         assert!(unsafe { v.try_exclusive_private() });
         assert_eq!(v.read_array::<8>(BASE), Ok([0; 8]));
-        assert_eq!(v.translations.entry(BASE).get().read_data, 0);
+        assert_eq!(v.operands().entry(BASE).get().read_data, 0);
         v.write_array(BASE, [29; 8]).unwrap();
         assert_eq!(v.read_array::<8>(BASE), Ok([29; 8]));
-        if v.snapshot.fast_reads {
-            assert_ne!(v.translations.entry(BASE).get().read_data, 0);
+        if v.snapshot.fast_reads() {
+            assert_ne!(v.operands().entry(BASE).get().read_data, 0);
         }
     }
     #[test]
@@ -254,8 +256,8 @@ mod tests {
                 v.read_array::<16>(BASE + at as u64).unwrap(),
                 bytes[at..at + 16]
             );
-            if v.snapshot.fast_reads {
-                assert_ne!(v.translations.entry(BASE).get().read_data, 0);
+            if v.snapshot.fast_reads() {
+                assert_ne!(v.operands().entry(BASE).get().read_data, 0);
             }
         }
         assert!(a.write_array(BASE, [0; 8]).is_err());
@@ -270,7 +272,7 @@ mod tests {
         assert!(unsafe { v.try_exclusive_private() });
         assert_eq!(v.read_array::<8>(BASE), Ok([41; 8]));
         drop(v);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.protect(BASE, PAGE_SIZE, Permissions::NONE).unwrap();
         let mut v = m.parallel_view(&mut registry).unwrap();
         // SAFETY: same quiescent sole-owner admission after the mapping change.
@@ -282,7 +284,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(v.translations.entry(BASE).get().read_data, 0);
+        assert_eq!(v.operands().entry(BASE).get().read_data, 0);
     }
     #[test]
     fn a_joined_cow_replacement_cannot_reuse_the_old_read_pointer() {
@@ -294,7 +296,7 @@ mod tests {
         assert!(unsafe { v.try_exclusive_private() });
         assert_eq!(v.read_array::<8>(BASE), Ok([41; 8]));
         drop(v);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         let child = m.try_fork().unwrap();
         m.write_array(BASE, [73; 8]).unwrap();
         let mut v = m.parallel_view(&mut registry).unwrap();
@@ -331,11 +333,11 @@ mod tests {
         // Check retirement before changing registry mode: a new Snapshot
         // must not accidentally hide a stale software read address.
         let v = m.parallel_view(&mut registry).unwrap();
-        assert_eq!(v.translations.entry(BASE).get().read_data, 0);
+        assert_eq!(v.operands().entry(BASE).get().read_data, 0);
         drop(v);
-        registry.use_hardware();
+        registry.use_fastmem();
         let mut v = m.parallel_view(&mut registry).unwrap();
-        v.enable_hardware();
+        v.enable_fastmem();
         let storage = Arc::new(Storage(core::cell::UnsafeCell::new(
             [0; PAGE_SIZE as usize],
         )));
@@ -414,7 +416,7 @@ mod striped_admission_tests {
         let mut a = m.parallel_view(&mut registry).unwrap();
         let mut b = a.clone();
         assert_eq!(
-            a.snapshot.frames.len(),
+            a.snapshot.frames.iter().count(),
             0,
             "exercise cold sparse Frame publication"
         );
@@ -588,7 +590,7 @@ mod canonical_tests {
         v.write_array(0x40003, [73; 16]).unwrap();
         assert_eq!(v.read_array::<16>(0x40003), Ok([73; 16]));
         drop(v);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.protect(0x40000, PAGE_SIZE, Permissions::RX).unwrap();
         let mut v = m.parallel_view(&mut Registry::default()).unwrap();
         assert!(v.write_array(0x40000, [0; 4]).is_err());

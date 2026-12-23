@@ -14,13 +14,27 @@ struct PidSignal {
 }
 
 impl Signals {
+    #[cfg(test)]
     pub fn publish_policy(&self, namespace: &PidNamespace, can_kill: bool) {
+        let mut credentials = self.io.credentials().read().clone();
+        let bit = 1 << trames_vfs::capabilities::KILL;
+        if can_kill {
+            credentials.caps.effective |= bit;
+        } else {
+            credentials.caps.effective &= !bit;
+        }
+        self.io.credentials().publish(&credentials);
+        self.bind_policy(namespace);
+    }
+
+    /// Signal delivery reads the task's objective credentials. Binding a PID
+    /// namespace must never project an initial-namespace check back onto them.
+    pub fn bind_policy(&self, namespace: &PidNamespace) {
         self.io.inbox.namespace.get_or_publish(|| namespace.clone());
         if let Some(process) = self.io.process.get() {
             process.namespace.get_or_publish(|| namespace.clone());
         }
         let _ = self.io.presence.set(self.presence.visibility());
-        self.io.credentials().publish_kill_permission(can_kill);
         *self.io.policy.write().unwrap() = Some(Policy {
             actions: self.actions.shared(),
             namespace: namespace.clone(),

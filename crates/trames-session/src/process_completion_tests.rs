@@ -74,6 +74,30 @@ fn an_already_exited_root_uses_source_completion_without_a_host_retry_loop() {
 }
 
 #[test]
+fn failed_first_activation_returns_the_original_register_bank() {
+    let mut k = kernel();
+    k.cpu_count = 1;
+    let mut root = admitted_process(&k);
+    executable(&mut root, &[0xd28000e0, 0xd2800ba8, 0xd4000001]);
+    root.cpu.set_x(19, 0x1234);
+    let address = core::ptr::from_ref(&*root.cpu);
+    k.publish_task(1, &root);
+    k.processes.insert(1, root);
+    let occupied = k.workers.occupy_slot(0);
+    let result = k.drive(&mut trames_linux::CapturedOutput::default(), 100000);
+    drop(occupied);
+    assert!(matches!(
+        result,
+        Err(RuntimeError::Arguments("cannot start CPU worker"))
+    ));
+    assert!(k.source_completed);
+    let task = k.processes.read(&1);
+    assert_eq!(core::ptr::from_ref(&*task.cpu), address);
+    assert_eq!(task.cpu.x(19), 0x1234);
+    assert_eq!(k.instructions, 0);
+}
+
+#[test]
 fn single_cpu_root_exit_is_completed_by_the_source_lifecycle() {
     for cpus in [1, 4, 12] {
         let mut k = kernel();
@@ -104,7 +128,7 @@ fn an_unclassified_cpu_yield_requeues_the_original_job_without_host_dispatch() {
         k.per_cpu.resize(cpus, Duration::ZERO);
         let mut p = admitted_process(&k);
         executable(&mut p, &[0xd28000e0, 0xd2800ba8, 0xd4000001]);
-        p.pending_cpu = Some(SliceOutcome::Yield { instructions: 0 });
+        p.entry.outcome = Some(SliceOutcome::Yield { instructions: 0 });
         k.publish_task(1, &p);
         k.processes.insert(1, p);
         assert_eq!(
@@ -261,11 +285,12 @@ fn shared_host_statistics_and_an_accepted_peer_stay_on_their_original_executors(
             peer.cpu.set_x(i, value);
         }
         peer.cpu.set_x(8, 64);
-        peer.pending_cpu = Some(SliceOutcome::Syscall { instructions: 0 });
-        peer.seccomp_entry = Some(
-            peer.seccomp
-                .entry_decision(64, 0x5004, [1, 0x1800, 4, 0, 0, 0]),
-        );
+        peer.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
+        peer.entry.decision = Some(peer.seccomp.entry_decision(
+            64,
+            0x5004,
+            [1, 0x1800, 4, 0, 0, 0],
+        ));
         k.install_proc_source(&root, output.host_memory_source());
         k.publish_task(1, &root);
         k.processes.insert(1, root);
@@ -474,10 +499,10 @@ fn closing_preserves_an_accepted_cpu_trap_without_executing_it_on_the_waiting_ho
     root.cpu.set_x(0, 77);
     root.cpu.set_x(8, 172);
     root.cpu.set_pc(0x4004);
-    root.pending_cpu = Some(SliceOutcome::Syscall { instructions: 0 });
-    root.seccomp_entry = Some(
+    root.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
+    root.entry.decision = Some(
         root.seccomp
-            .entry_decision(172, root.cpu.pc(), args(&root.cpu)),
+            .entry_decision(172, root.cpu.pc(), args(&*root.cpu)),
     );
     // A later policy publication must not re-evaluate the already accepted SVC.
     let filter = [
@@ -506,7 +531,7 @@ fn closing_preserves_an_accepted_cpu_trap_without_executing_it_on_the_waiting_ho
     let control = Arc::new(Control::new(10000));
     let epoch = crate::run_queue::Epoch::with_events(control.clone(), k.workers.events(), true);
     epoch.bind_lifecycle(lifecycle::Lifecycle::capture(&k));
-    let (_, _, view) = k.prepare_parallel_views(&[(1, 0)]).unwrap().pop().unwrap();
+    let (_, _, view) = k.attach_cohort(&[(1, 0)]).unwrap().pop().unwrap();
     epoch.add(k.capture_worker(
         1,
         view,
@@ -523,7 +548,7 @@ fn closing_preserves_an_accepted_cpu_trap_without_executing_it_on_the_waiting_ho
         let root = k.processes.read(&1);
         assert_eq!(root.cpu.x(0), 77, "closed report executed getpid");
         assert!(matches!(
-            root.pending_cpu,
+            root.entry.outcome,
             Some(SliceOutcome::Syscall { .. })
         ));
     }
@@ -544,7 +569,7 @@ fn source_backend_fault_closes_without_returning_to_generic_dispatch() {
     let mut k = kernel();
     let mut root = admitted_process(&k);
     executable(&mut root, &[0x14000000]);
-    root.pending_cpu = Some(SliceOutcome::Fault(trames_engine::CpuFault::Host(
+    root.entry.outcome = Some(SliceOutcome::Fault(trames_engine::CpuFault::Host(
         "original backend failure".into(),
     )));
     k.publish_task(1, &root);
@@ -552,7 +577,7 @@ fn source_backend_fault_closes_without_returning_to_generic_dispatch() {
     let control = Arc::new(Control::new(10000));
     let epoch = crate::run_queue::Epoch::with_events(control.clone(), k.workers.events(), true);
     epoch.bind_lifecycle(lifecycle::Lifecycle::capture(&k));
-    let (_, _, view) = k.prepare_parallel_views(&[(1, 0)]).unwrap().pop().unwrap();
+    let (_, _, view) = k.attach_cohort(&[(1, 0)]).unwrap().pop().unwrap();
     epoch.add(k.capture_worker(
         1,
         view,
@@ -618,7 +643,7 @@ fn reserved_budget_waits_for_actual_source_cpu_quiescence_and_refunds_unused_cre
     let control = Arc::new(Control::with_budget(10, true));
     let epoch = crate::run_queue::Epoch::with_events(control.clone(), k.workers.events(), true);
     epoch.bind_lifecycle(lifecycle::Lifecycle::capture(&k));
-    for (pid, _, view) in k.prepare_parallel_views(&[(1, 0), (2, 0)]).unwrap() {
+    for (pid, _, view) in k.attach_cohort(&[(1, 0), (2, 0)]).unwrap() {
         epoch.add(k.capture_worker(
             pid,
             view,

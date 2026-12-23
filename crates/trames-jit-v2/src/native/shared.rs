@@ -31,8 +31,9 @@ impl Vm {
             && self.generation.load(Ordering::Acquire) == generation
     }
     pub fn sync(&self, view: &mut trames_memory::parallel::View) {
-        let (generation, writes) = view.hardware_view_version();
-        let publication = view.hardware_publication().identity();
+        let generation = view.mm().hardware_generation();
+        let writes = view.fastmem_write_round();
+        let publication = view.mm().hardware_publication().identity();
         if self.synced(generation, writes, publication) {
             return;
         }

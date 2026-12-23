@@ -95,7 +95,9 @@ fn mapped(v: &Vfs, c: &Connection) -> (Arc<File>, Vec<Arc<dyn PageBacking>>) {
     file.attr
         .edit_fixture(|a| a[8..16].copy_from_slice(&(2 * PAGE_SIZE).to_le_bytes()));
     let pages = file
-        .mapping_pages(original, 0, 2 * PAGE_SIZE, true, true)
+        .mapping_source(original, 0, 2 * PAGE_SIZE, true, true)
+        .unwrap()
+        .pages(2 * PAGE_SIZE)
         .unwrap();
     (file, pages)
 }

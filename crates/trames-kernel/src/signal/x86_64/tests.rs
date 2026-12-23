@@ -572,3 +572,23 @@ fn late_xstate_page_wait_keeps_the_accepted_prefix_and_does_not_partially_instal
         }
     }
 }
+
+#[test]
+fn failed_return_matches_stack_and_protection_traps_and_cancels_restart() {
+    for (vector, signal, code) in [(12, 7, 2), (13, 11, 128)] {
+        let mut s = state();
+        s.error_code = 6;
+        s.fault_address = 0x1234;
+        s.orig_rax = 42;
+        let fault = return_exception(&mut s, vector);
+        assert_eq!(
+            (fault.signal, fault.code, fault.address),
+            (signal, code, Some(0))
+        );
+        assert_eq!(
+            (s.trap, s.error_code, s.fault_address, s.orig_rax),
+            (vector, 0, 0, u64::MAX)
+        );
+        assert_eq!((fault.pc, fault.vector), (s.regs.rip, vector as u32));
+    }
+}

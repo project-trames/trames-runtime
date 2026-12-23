@@ -14,26 +14,55 @@ pub(super) struct Exit {
     pub status: i32,
     pub groups: Vec<Arc<trames_kernel::task_control::Group>>,
 }
-// Exit owns these addresses exclusively after try_exit. A permanent user
-// fault is best effort, but a transient page loan is not a failed user
-// store: waking now could let join repark forever on the old value.
-pub(super) fn clear_tid(
-    addresses: &trames_execution::ThreadAddresses,
+// try_exit transfers exclusive ownership to this worker, then to the
+// original task's retirement job. Store no memory view across a suspension.
+pub(super) fn exit_futexes(
+    task: &trames_kernel::signal::IoTask,
     futex: &crate::futex::Authority,
     memory: &mut impl CpuMemory,
 ) -> Option<Arc<trames_memory::PageWait>> {
-    let address = addresses.clear_tid();
-    if address == 0 {
-        return None;
+    use trames_kernel::user_access::Failure;
+    let addresses = task.thread_addresses()?;
+    let table = futex.table.kernel();
+    let mut state = match task.futex_exit.take() {
+        Some(pending) if !pending.1.ready() => {
+            let wait = pending.1.clone();
+            drop(task.futex_exit.replace(Some(pending)));
+            return Some(wait);
+        }
+        Some(pending) => pending.0,
+        None => table.retirement(addresses.take_robust()),
+    };
+    let result = table.retire(
+        &mut state,
+        &mut crate::futex_entry::View(memory),
+        task.local_tid(),
+        futex.vm,
+        |view| {
+            let address = addresses.clear_tid();
+            if address == 0 {
+                return Ok(None);
+            }
+            if let Err(trames_memory::MemoryError::Pending(fault)) = view.0.write(address, &[0; 4])
+            {
+                return Err(Failure::Page(fault.wait));
+            }
+            addresses.set_clear_tid(0);
+            Ok(Some(address))
+        },
+        |selection| futex.record(&futex.table.publish(selection), false),
+    );
+    match result {
+        Ok(()) => None,
+        Err(Failure::Page(wait)) => {
+            let prior = task
+                .futex_exit
+                .replace(Some(Box::new((state, wait.clone()))));
+            debug_assert!(prior.is_none());
+            Some(wait)
+        }
+        Err(Failure::Error(_)) => unreachable!("exit consumes permanent word faults"),
     }
-    if let Err(trames_memory::MemoryError::Pending(fault)) = memory.write(address, &[0; 4]) {
-        return Some(fault.wait);
-    }
-    addresses.set_clear_tid(0);
-    if let Ok(key) = futex_key(memory, futex.vm, address, false) {
-        futex.record(&futex.table.wake_local(key, 1, u32::MAX), false);
-    }
-    None
 }
 
 /// Actual shared resources, used by worker exit and quiescent cold peers.
@@ -64,13 +93,8 @@ impl ExitResources<'_> {
         if let Some(task) = self.task.cgroup() {
             task.exit();
         }
-        if let Some(addresses) = self.task.thread_addresses() {
-            self.futex
-                .robust_exit(memory, addresses.take_robust(), self.task.local_tid());
-            // A contended word remains on the original task. The existing
-            // retirement queue resumes just that store before releasing mm.
-            let _ = clear_tid(addresses, self.futex, memory);
-        }
+        // The retirement job owns any continuation after this turn.
+        let _ = exit_futexes(self.task, self.futex, memory);
         self.session_keys.retire();
         self.files.retire(self.task.tgid());
         if let Some(context) = self.context {
@@ -119,17 +143,13 @@ pub(super) struct Snapshot {
     pub limits: Option<trames_kernel::limits::Authority>,
     pub timers: Option<Arc<trames_kernel::timers::Timers>>,
 
-    pub saved_wait_mask: core::cell::Cell<Option<u64>>,
+    pub restore_on_return: core::cell::Cell<bool>,
     pub io_signals: Arc<trames_kernel::signal::IoTask>,
     pub io_routes: trames_kernel::signal::IoRoutes,
     pub io_wake: Option<Arc<trames_vfs::IoSignal>>,
     pub seccomp: crate::process::seccomp::Seccomp,
     pub task_ids: trames_kernel::identity::TaskIds,
-    pub parent_id: u64,
-    /// Namespace-local uid, euid, gid and egid fallback.
-    pub credential_ids: [u64; 4],
     pub started: Instant,
-    pub processor: u32,
     pub cpus: usize,
     pub profile: bool,
     pub fd_flags: trames_vfs::FdFlags,
@@ -240,12 +260,6 @@ impl<C: Cpu> crate::workers::Work<C> {
             );
             snapshot.io_routes.uid = credentials.uid;
             snapshot.io_routes.euid = credentials.euid;
-            snapshot.credential_ids = [
-                credentials.local_id(false, credentials.uid) as u64,
-                credentials.local_id(false, credentials.euid) as u64,
-                credentials.local_id(true, credentials.gid) as u64,
-                credentials.local_id(true, credentials.egid) as u64,
-            ];
             if let Some(limits) = &mut snapshot.limits {
                 limits.credentials = credentials.clone();
             }
@@ -274,7 +288,7 @@ impl<C: Cpu> crate::workers::Work<C> {
         }
         snapshot.namespaces = Some(state);
         self.trace.finish(
-            &mut self.cpu,
+            &mut *self.cpu,
             result.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
         );
     }
@@ -521,16 +535,17 @@ impl Snapshot {
     /// task owns this Snapshot; its Cell avoids locks for unmasked completions.
     pub fn begin_wait_mask(&self, wait: &trames_linux::RetainedWait) {
         if let Some(mask) = wait.outer_mask() {
-            if self.saved_wait_mask.get().is_none() {
+            if !self.restore_on_return.get() {
                 let mut context = self.io_signals.context.lock().unwrap();
-                self.saved_wait_mask.set(Some(context.adopt_wait(mask)));
+                context.adopt_wait(mask);
+                self.restore_on_return.set(true);
                 self.io_signals.publish_mask(context.mask);
             }
         }
     }
     pub fn finish_wait_mask(&self) -> bool {
         let mut restored = false;
-        if self.saved_wait_mask.take().is_some() {
+        if self.restore_on_return.replace(false) {
             let mut context = self.io_signals.context.lock().unwrap();
             if let Some(mask) = context.restore_wait() {
                 self.io_signals.publish_mask(mask);
@@ -541,8 +556,8 @@ impl Snapshot {
     }
     pub fn finish_event_mask(&self, result: Result<u64, Errno>) {
         if result == Err(Errno(4)) {
-            self.saved_wait_mask
-                .set(self.io_signals.context.lock().unwrap().wait_mask);
+            self.restore_on_return
+                .set(self.io_signals.context.lock().unwrap().wait_mask.is_some());
         } else {
             self.finish_wait_mask();
         }
@@ -635,12 +650,7 @@ impl Snapshot {
     fn commit_io_frame(&self, frame: trames_kernel::signal::FrameState) {
         self.io_signals.publish_mask(frame.mask);
         let mut context = self.io_signals.context.lock().unwrap();
-        context.commit(
-            frame.mask,
-            self.saved_wait_mask.get(),
-            frame.frames,
-            frame.alt_stack,
-        );
+        context.commit(frame.mask, None, frame.frames, frame.alt_stack);
     }
     pub fn enter_io_signal<C: Cpu>(
         &self,
@@ -751,7 +761,7 @@ impl Snapshot {
                 return Ok((None, true));
             }
         };
-        self.saved_wait_mask.take();
+        self.restore_on_return.set(false);
         cpu.restore_architectural_state(&completed.state);
         #[cfg(not(feature = "guest-amd64"))]
         if let Some(registers) = completed.restored_sme {
@@ -1034,7 +1044,32 @@ impl Snapshot {
             cpu.syscall_arguments(),
         )
     }
-    pub fn invoke<C: Cpu>(&self, cpu: &C, memory: &mut impl CpuMemory) -> Option<u64> {
+    fn fd_status(&self, args: [u64; 6]) -> Option<Result<u64, trames_vfs::Errno>> {
+        let fd = args[0] as u32;
+        let result = if args[1] == 4 {
+            if let Some(value) = self.direct.invoke_fcntl(args) {
+                return Some(value);
+            }
+            // Flag-only embeddings lack inode authority for O_NOATIME.
+            if args[2] as u32 & trames_vfs::O_NOATIME != 0 {
+                return None;
+            }
+            self.fd_flags
+                .set_status(&self.direct.descriptors(), fd, args[2] as u32)
+        } else {
+            self.fd_flags.fcntl(fd, args[1], args[2])
+        };
+        self.direct.record_fd_control();
+        Some(result)
+    }
+    pub fn invoke<C: Cpu>(&self, cpu: &C, memory: &mut impl CpuMemory, slot: usize) -> Option<u64> {
+        if crate::profile::native_wire(crate::profile::number(cpu)) {
+            use trames_linux::SessionSyscallAbi;
+            return crate::profile::GuestAbi::wire_status(cpu.captured_syscall(0), |args| {
+                self.fd_status(args)
+            })
+            .map(|r| r.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
+        }
         if let Some(result) = self.direct.invoke_system(
             crate::profile::number(cpu),
             core::array::from_fn(|i| crate::profile::argument(cpu, i)),
@@ -1237,9 +1272,10 @@ impl Snapshot {
                 memory,
                 core::array::from_fn(|i| crate::profile::argument(cpu, i)),
             ),
+            // Synchronous snapshot tests have no Job or epoch. Production
+            // dispatch always carries pending queue operations on the Job.
+            #[cfg(all(test, trames_interpreter_conformance))]
             number if trames_kernel::futex::entry::handles(number) => {
-                // A resident caller without an execution epoch can only
-                // complete queue operations. Never register an orphan wait.
                 let mut call =
                     crate::futex_entry::Call::new(number, crate::profile::arguments(cpu));
                 if call.is_wait() {
@@ -1263,32 +1299,7 @@ impl Snapshot {
                 })
             }
             25 if matches!(crate::profile::argument(cpu, 1), 1..=4) => {
-                let result = if crate::profile::argument(cpu, 1) == 4 {
-                    if let Some(value) = self
-                        .direct
-                        .invoke_fcntl(core::array::from_fn(|i| crate::profile::argument(cpu, i)))
-                    {
-                        return Some(value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
-                    }
-                    // Existing flag-only embeddings need no inode authority
-                    // when the requested status does not add NOATIME.
-                    if crate::profile::argument(cpu, 2) as u32 & trames_vfs::O_NOATIME != 0 {
-                        return None;
-                    }
-                    self.fd_flags.set_status(
-                        &self.direct.descriptors(),
-                        crate::profile::argument(cpu, 0) as u32,
-                        crate::profile::argument(cpu, 2) as u32,
-                    )
-                } else {
-                    self.fd_flags.fcntl(
-                        crate::profile::argument(cpu, 0) as u32,
-                        crate::profile::argument(cpu, 1),
-                        crate::profile::argument(cpu, 2),
-                    )
-                };
-                self.direct.record_fd_control();
-                result
+                self.fd_status(crate::profile::arguments(cpu))?
             }
             25 => {
                 return self
@@ -1359,13 +1370,14 @@ impl Snapshot {
             )?,
             166 => Ok(self.umask.swap(crate::profile::argument(cpu, 0) as u32) as u64),
             214 if crate::profile::argument(cpu, 0) == 0 => Ok(self.program_break.get()),
-            173 => Ok(self.io_signals.family().map_or(self.parent_id, |family| {
+            173 => Ok(self.io_signals.family().map_or(0, |family| {
                 self.io_routes.namespace.local(family.parent()) as u64
             })),
-            number @ 174..=177 => Ok(self
-                .direct
-                .user_identity(number)
-                .unwrap_or(self.credential_ids[(number - 174) as usize])),
+            number @ 174..=177 => Ok(self.direct.user_identity(number).unwrap_or_else(|| {
+                let c = self.io_signals.credentials().read();
+                let id = [c.uid, c.euid, c.gid, c.egid][(number - 174) as usize];
+                c.local_id(number >= 176, id) as u64
+            })),
             number @ (172 | 178) => Ok(u64::from(
                 self.task_ids.query(number).expect("task identity"),
             )),
@@ -1394,7 +1406,7 @@ impl Snapshot {
             )?,
             168 => self.direct.invoke_getcpu(
                 core::array::from_fn(|i| crate::profile::argument(cpu, i)),
-                self.processor,
+                slot as u32,
                 memory,
             )?,
             _ if self.unknown_entry(cpu) => Ok(self.diagnostics.as_ref()?.unsupported(
@@ -1446,7 +1458,11 @@ mod tests {
                 ([0x1000, 132, 1, 1, 0x1005, 0], 22),
                 ([0x1000, 132, i32::MAX as u64 + 1, 1, 0x1004, 0], 22),
                 ([0x1000, 132, 1, i32::MAX as u64 + 1, 0x1004, 0], 22),
-                ([0x1000, 132, 1, 1, 0x2000, 1], 14),
+                // Private requeue compares the source without touching a
+                // valid-range destination. A shared key needs its mapping.
+                ([0x1000, 132, 1, 1, 0x2000, 1], 11),
+                ([0x1000, 4, 1, 1, 0x2000, 1], 14),
+                ([0x1000, 132, 1, 1, u64::MAX - 3, 1], 14),
                 ([0x1000, 132, 1, 1, 0x1004, 1], 11),
                 ([0x1000, 138, 1, 0, 0, 0], 22),
                 ([0x1000, 2, 0, 0, 0, 0], 38),
@@ -1454,11 +1470,11 @@ mod tests {
                 assert_eq!(futex_queue(&table, memory, 7, args).unwrap_err().0, error);
                 assert!(!first.woken() && !second.woken());
             }
-            let result = futex_queue(&table, memory, 7, [0x1000, 132, 1, 1, 0x1004, 0]).unwrap();
+            let result = futex_queue(&table, memory, 7, [0x1000, 132, 1, 1, 0x2000, 0]).unwrap();
             assert_eq!((result.woken, result.moved), (1, 1));
             assert!(first.woken() && !second.woken());
             assert_eq!(table.wake((0, 7, 0x1000), 1, 2), 0);
-            assert_eq!(table.wake((0, 7, 0x1004), 1, 2), 1);
+            assert_eq!(table.wake((0, 7, 0x2000), 1, 2), 1);
         }
         let mut memory = Memory::default();
         memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
@@ -1621,16 +1637,13 @@ mod tests {
             limits: None,
             timers: None,
 
-            saved_wait_mask: Default::default(),
+            restore_on_return: Default::default(),
             io_signals: Default::default(),
             io_routes: Default::default(),
             io_wake: None,
             seccomp: Default::default(),
             task_ids: Default::default(),
-            parent_id: 0,
-            credential_ids: [0; 4],
             started: Instant::now(),
-            processor: 0,
             cpus: 4,
             profile: false,
 
@@ -1646,14 +1659,14 @@ mod tests {
         let mut cpu = Cpu::new(0x4004, 0);
         cpu.set_x(8, 294);
         assert!(!snapshot.unknown_entry(&cpu));
-        assert_eq!(snapshot.invoke(&cpu, &mut view), None);
+        assert_eq!(snapshot.invoke(&cpu, &mut view, 0), None);
         cpu.set_x(8, 98);
         cpu.set_x(0, 0x1004);
         cpu.set_x(1, 129);
         cpu.set_x(2, 1);
-        assert_eq!(snapshot.invoke(&cpu, &mut view), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut view, 0), Some(0));
         cpu.set_x(0, 0x1000);
-        assert_eq!(snapshot.invoke(&cpu, &mut view), Some(1));
+        assert_eq!(snapshot.invoke(&cpu, &mut view, 0), Some(1));
         assert!(first.woken());
         assert!(!second.woken() && !other_vm.woken());
         let mut ready = Vec::new();
@@ -1662,42 +1675,42 @@ mod tests {
         assert!(Arc::ptr_eq(&ready[0], &first.ticket));
         cpu.set_x(1, 138);
         cpu.set_x(5, 4);
-        assert_eq!(snapshot.invoke(&cpu, &mut view), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut view, 0), Some(0));
         cpu.set_x(5, 2);
-        assert_eq!(snapshot.invoke(&cpu, &mut view), Some(1));
+        assert_eq!(snapshot.invoke(&cpu, &mut view, 0), Some(1));
         assert!(second.woken() && !other_vm.woken());
-        assert_eq!(snapshot.invoke(&cpu, &mut view), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut view, 0), Some(0));
         let mut ready = Vec::new();
         table.take_ready(&mut ready);
         assert_eq!(ready.len(), 1);
         assert!(Arc::ptr_eq(&ready[0], &second.ticket));
         cpu.set_x(2, 0);
-        assert_eq!(snapshot.invoke(&cpu, &mut view), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut view, 0), Some(0));
         cpu.set_x(5, 0);
         assert_eq!(
-            snapshot.invoke(&cpu, &mut view),
+            snapshot.invoke(&cpu, &mut view, 0),
             Some(0u64.wrapping_sub(22))
         );
         cpu.set_x(1, 129);
         cpu.set_x(0, 0x1005);
         assert_eq!(
-            snapshot.invoke(&cpu, &mut view),
+            snapshot.invoke(&cpu, &mut view, 0),
             Some(0u64.wrapping_sub(22))
         );
         cpu.set_x(0, 0x2000);
         assert_eq!(
-            snapshot.invoke(&cpu, &mut view),
+            snapshot.invoke(&cpu, &mut view, 0),
             Some(0) // Private wake keys do not dereference the guest word.
         );
         cpu.set_x(0, 0x1004);
         cpu.set_x(2, 1 << 31);
         assert_eq!(
-            snapshot.invoke(&cpu, &mut view),
+            snapshot.invoke(&cpu, &mut view, 0),
             Some(0) // A negative legacy count wakes at most the first waiter.
         );
         cpu.set_x(1, 1); // Shared-key wake must use the actual backing key.
         cpu.set_x(2, 1);
-        assert_eq!(snapshot.invoke(&cpu, &mut view), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut view, 0), Some(0));
         assert_eq!(view.read_array::<4>(0x1000).unwrap(), 17u32.to_le_bytes());
     }
     #[test]
@@ -1772,16 +1785,13 @@ mod tests {
             limits: None,
             timers: None,
 
-            saved_wait_mask: Default::default(),
+            restore_on_return: Default::default(),
             io_signals: Default::default(),
             io_routes: Default::default(),
             io_wake: None,
             seccomp: Default::default(),
             task_ids: Default::default(),
-            parent_id: 0,
-            credential_ids: [0; 4],
             started: Instant::now(),
-            processor: 0,
             cpus: 4,
             profile: false,
 
@@ -1804,7 +1814,7 @@ mod tests {
                 snapshot.started.elapsed()
             };
             cpu.set_x(0, id);
-            assert_eq!(snapshot.invoke(&cpu, &mut view), Some(0));
+            assert_eq!(snapshot.invoke(&cpu, &mut view, 0), Some(0));
             let seconds = view.read_u64(0x1000).unwrap();
             let nanos = view.read_u64(0x1008).unwrap();
             assert!(nanos < 1_000_000_000);
@@ -1817,7 +1827,7 @@ mod tests {
             assert!(before <= stamp && stamp <= after, "clock {id}: {stamp:?}");
             cpu.set_x(8, 114);
             cpu.set_x(1, 0);
-            assert_eq!(snapshot.invoke(&cpu, &mut view), Some(0));
+            assert_eq!(snapshot.invoke(&cpu, &mut view, 0), Some(0));
             cpu.set_x(8, 113);
             cpu.set_x(1, 0x1000);
         }
@@ -1845,16 +1855,13 @@ mod tests {
             limits: None,
             timers: None,
 
-            saved_wait_mask: Default::default(),
+            restore_on_return: Default::default(),
             io_signals: Default::default(),
             io_routes: Default::default(),
             io_wake: None,
             seccomp: Default::default(),
             task_ids: Default::default(),
-            parent_id: 0,
-            credential_ids: [0; 4],
             started: Instant::now(),
-            processor: 0,
             cpus: 4,
             profile: false,
 
@@ -1871,36 +1878,36 @@ mod tests {
         cpu.set_x(8, 25);
         cpu.set_x(0, fd as u64);
         cpu.set_x(1, 1);
-        assert_eq!(snapshot.invoke(&cpu, &mut memory), Some(1));
+        assert_eq!(snapshot.invoke(&cpu, &mut memory, 0), Some(1));
         cpu.set_x(1, 3);
         assert_eq!(
-            snapshot.invoke(&cpu, &mut memory),
+            snapshot.invoke(&cpu, &mut memory, 0),
             Some(trames_vfs::O_NONBLOCK as u64)
         );
         cpu.set_x(1, 4);
-        assert_eq!(snapshot.invoke(&cpu, &mut memory), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut memory, 0), Some(0));
         assert_eq!(vfs.flags(fd).unwrap() & trames_vfs::O_NONBLOCK, 0);
         cpu.set_x(1, 2);
-        assert_eq!(snapshot.invoke(&cpu, &mut memory), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut memory, 0), Some(0));
         assert_eq!(vfs.flags(fd).unwrap() & trames_vfs::O_CLOEXEC, 0);
         cpu.set_x(1, 0);
-        assert_eq!(snapshot.invoke(&cpu, &mut memory), None);
+        assert_eq!(snapshot.invoke(&cpu, &mut memory, 0), None);
         snapshot.direct = trames_linux::DirectSyscalls::default()
             .with_membership(vfs.shared_files())
             .with_resources(vfs.descriptor_factory())
             .with_lock_context(vfs.record_lock_context(1));
         cpu.set_x(1, 1030);
         cpu.set_x(2, 160);
-        assert_eq!(snapshot.invoke(&cpu, &mut memory), Some(160));
+        assert_eq!(snapshot.invoke(&cpu, &mut memory, 0), Some(160));
         cpu.set_x(0, 160);
         cpu.set_x(1, 1);
-        assert_eq!(snapshot.invoke(&cpu, &mut memory), Some(1));
+        assert_eq!(snapshot.invoke(&cpu, &mut memory, 0), Some(1));
         cpu.set_x(8, 24);
         cpu.set_x(1, 200);
         cpu.set_x(2, 0);
-        assert_eq!(snapshot.invoke(&cpu, &mut memory), Some(200));
+        assert_eq!(snapshot.invoke(&cpu, &mut memory, 0), Some(200));
         cpu.set_x(8, 57);
-        assert_eq!(snapshot.invoke(&cpu, &mut memory), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut memory, 0), Some(0));
         assert_eq!(vfs.flags(160), Err(Errno(9)));
         assert!(vfs.flags(fd).is_ok() && vfs.flags(200).is_ok());
         cpu.set_x(8, 198);
@@ -1909,28 +1916,28 @@ mod tests {
         cpu.set_x(2, 0);
         assert!(snapshot.direct.supports_creation(198));
         let socket = snapshot
-            .invoke(&cpu, &mut memory)
+            .invoke(&cpu, &mut memory, 0)
             .expect("worker socket creation") as u32;
         assert_eq!(vfs.socket_fd(socket).unwrap().address_size(), 12);
         cpu.set_x(8, 57);
         cpu.set_x(0, socket as u64);
-        assert_eq!(snapshot.invoke(&cpu, &mut memory), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut memory, 0), Some(0));
         assert_eq!(vfs.fd_kind(socket), Err(Errno(9)));
         cpu.set_x(8, 198);
         cpu.set_x(0, 1);
         cpu.set_x(1, 1);
         let local = snapshot
-            .invoke(&cpu, &mut memory)
+            .invoke(&cpu, &mut memory, 0)
             .expect("worker AF_UNIX creation") as u32;
         assert_eq!(vfs.local_socket(local).unwrap().unwrap().kind(), 1);
         cpu.set_x(8, 57);
         cpu.set_x(0, local as u64);
-        assert_eq!(snapshot.invoke(&cpu, &mut memory), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut memory, 0), Some(0));
         cpu.set_x(8, 25);
         cpu.set_x(0, u32::MAX as u64);
         cpu.set_x(1, 3);
         assert_eq!(
-            snapshot.invoke(&cpu, &mut memory),
+            snapshot.invoke(&cpu, &mut memory, 0),
             Some(0u64.wrapping_sub(9))
         );
     }
@@ -1961,16 +1968,13 @@ mod tests {
             limits: None,
             timers: None,
 
-            saved_wait_mask: Default::default(),
+            restore_on_return: Default::default(),
             io_signals: Default::default(),
             io_routes: Default::default(),
             io_wake: None,
             seccomp: Default::default(),
             task_ids: Default::default(),
-            parent_id: 0,
-            credential_ids: [0; 4],
             started: Instant::now(),
-            processor: 0,
             cpus: 4,
             profile: false,
 
@@ -1990,31 +1994,31 @@ mod tests {
         cpu.set_x(0, alias as u64);
         cpu.set_x(1, 0x5421);
         cpu.set_x(2, 0x1000);
-        assert_eq!(snapshot.invoke(&cpu, &mut memory), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut memory, 0), Some(0));
         assert_eq!(
             vfs.flags(fd).unwrap(),
             trames_vfs::O_CLOEXEC | trames_vfs::O_NONBLOCK | 0x400
         );
         cpu.set_x(2, u64::MAX);
         assert_eq!(
-            snapshot.invoke(&cpu, &mut memory),
+            snapshot.invoke(&cpu, &mut memory, 0),
             Some(0u64.wrapping_sub(14))
         );
         assert_ne!(vfs.flags(fd).unwrap() & trames_vfs::O_NONBLOCK, 0);
         cpu.set_x(0, path as u64);
         assert_eq!(
-            snapshot.invoke(&cpu, &mut memory),
+            snapshot.invoke(&cpu, &mut memory, 0),
             Some(0u64.wrapping_sub(9))
         );
         cpu.set_x(0, u32::MAX as u64);
         assert_eq!(
-            snapshot.invoke(&cpu, &mut memory),
+            snapshot.invoke(&cpu, &mut memory, 0),
             Some(0u64.wrapping_sub(9))
         );
         cpu.set_x(0, fd as u64);
         cpu.set_x(2, 0x1000);
         memory.write_array(0x1000, 0u32.to_le_bytes()).unwrap();
-        assert_eq!(snapshot.invoke(&cpu, &mut memory), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut memory, 0), Some(0));
         assert_eq!(vfs.flags(alias).unwrap(), 0x400);
         assert_eq!(snapshot.direct.fd_control_completed(), 5);
     }
@@ -2042,16 +2046,13 @@ mod tests {
             limits: None,
             timers: None,
 
-            saved_wait_mask: Default::default(),
+            restore_on_return: Default::default(),
             io_signals: Default::default(),
             io_routes: Default::default(),
             io_wake: None,
             seccomp: Default::default(),
             task_ids: trames_kernel::identity::TaskIds { tgid: 1, tid: 2 },
-            parent_id: 0,
-            credential_ids: [1000, 1001, 2000, 2001],
             started: Instant::now(),
-            processor: 3,
             cpus: 4,
             profile: false,
 
@@ -2069,40 +2070,40 @@ mod tests {
         cpu.set_x(0, 1);
         cpu.set_x(1, 0x1ff8);
         assert_eq!(
-            snapshot.invoke(&cpu, &mut view),
+            snapshot.invoke(&cpu, &mut view, 3),
             Some(0u64.wrapping_sub(14))
         );
         assert!(view.read_u64(0x1ff8).unwrap() <= snapshot.started.elapsed().as_secs());
         cpu.set_x(0, 2);
         cpu.set_x(1, 0);
         assert_eq!(
-            snapshot.invoke(&cpu, &mut view),
+            snapshot.invoke(&cpu, &mut view, 3),
             Some(0u64.wrapping_sub(14))
         );
         cpu.set_x(8, 114);
         cpu.set_x(0, 1);
-        assert_eq!(snapshot.invoke(&cpu, &mut view), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut view, 3), Some(0));
         cpu.set_x(1, 0xab00000000001800);
-        assert_eq!(snapshot.invoke(&cpu, &mut view), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut view, 3), Some(0));
         assert_eq!(
             view.read_array::<16>(0x1800).unwrap(),
             [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
         );
         cpu.set_x(8, 113);
-        assert_eq!(snapshot.invoke(&cpu, &mut view), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut view, 3), Some(0));
         assert!(view.read_u64(0x1808).unwrap() < 1_000_000_000);
         cpu.set_x(8, 168);
         cpu.set_x(0, 0x1ff8);
         cpu.set_x(1, 0x2000);
         assert_eq!(
-            snapshot.invoke(&cpu, &mut view),
+            snapshot.invoke(&cpu, &mut view, 3),
             Some(0u64.wrapping_sub(14))
         );
         assert_eq!(view.read_array::<4>(0x1ff8).unwrap(), 3u32.to_le_bytes());
         cpu.set_x(1, 0x1ffc);
-        assert_eq!(snapshot.invoke(&cpu, &mut view), Some(0));
+        assert_eq!(snapshot.invoke(&cpu, &mut view, 3), Some(0));
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(
             memory.read_array::<8>(0x1ff8).unwrap(),
             [3, 0, 0, 0, 0, 0, 0, 0]

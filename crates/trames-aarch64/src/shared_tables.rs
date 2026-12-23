@@ -19,8 +19,9 @@ use std::{
         Arc,
     },
 };
+use trames_execution::memory::changes::TableRefresh;
 use trames_execution::{Aarch64Abi, GuestAbi};
-use trames_memory::{parallel::View, Access, HardwarePageInfo, HardwareRange, HardwareStorage};
+use trames_memory::{Access, HardwarePageInfo, HardwareRange, HardwareStorage, RootRead};
 pub const PAGE: u64 = 4096;
 pub const BLOCK: u64 = 1 << 21;
 const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
@@ -155,7 +156,9 @@ impl<P: TablePage> Mapping<P> {
 struct Chunk<P> {
     directory: Arc<P>,
     mapping: Option<Mapping<P>>,
-    version: Option<u64>,
+    // Last joined edit affecting this installed block. Faults never clear it.
+    // It remains valid even if a later step of reconciliation fails.
+    last_edit: u64,
     barrier: u64,
     published: bool,
 }
@@ -245,6 +248,15 @@ impl<P: TablePage> Tables<P> {
     }
     pub fn completed(&self) -> u64 {
         self.completed.load(Ordering::Acquire)
+    }
+    pub fn note_joined_mappings(&self, generation: u64, ranges: &[Range<u64>]) {
+        trames_memory::visit_table_edits(
+            &self.shards,
+            BLOCK,
+            ranges,
+            |shard| &mut shard.chunks,
+            |chunk| chunk.last_edit = generation,
+        );
     }
     pub fn lock(&self, va: u64) -> Guard<'_, P> {
         let key = va >> 21;
@@ -389,10 +401,11 @@ impl<P: TablePage> Tables<P> {
     /// second shadow cache; the first CPU faults them into this shared root.
     pub fn synchronize<E>(
         &self,
-        memory: &View,
-        changes: Option<&[Range<u64>]>,
+        memory: &RootRead<'_>,
+        refresh: &TableRefresh,
         mut alloc: impl FnMut() -> Result<P, E>,
     ) -> Result<SyncStats, Error<E>> {
+        let changes = refresh.ranges();
         let delta = trames_execution::memory::changes::MappingChanges::new(changes);
         let mut stats = SyncStats::default();
         for (index, mutex) in self.shards.iter().enumerate() {
@@ -404,8 +417,7 @@ impl<P: TablePage> Tables<P> {
             for key in keys {
                 let base = key * BLOCK;
                 let chunk = shard.chunks.get_mut(&key).unwrap();
-                let current = memory.hardware_mapping_chunk_version(base);
-                if changes.is_none() && current.is_some() && chunk.version == current {
+                if !refresh.needs_check(chunk.last_edit) {
                     continue;
                 }
                 stats.chunks += 1;
@@ -417,7 +429,6 @@ impl<P: TablePage> Tables<P> {
                                 .hardware_block_range(base)
                                 .is_some_and(|p| Arc::ptr_eq(owner, &p))
                         {
-                            chunk.version = current;
                             continue;
                         }
                         if !owner.is_live() || delta.covers(base, BLOCK) {
@@ -463,9 +474,6 @@ impl<P: TablePage> Tables<P> {
                 };
                 for r in removed {
                     stats.changed += guard.withdraw(r, &mut alloc)?.0;
-                }
-                if let Some(chunk) = guard.shard.chunks.get_mut(&key) {
-                    chunk.version = current;
                 }
                 shard = guard.shard;
             }
@@ -605,18 +613,13 @@ impl<P: TablePage> Guard<'_, P> {
                 Chunk {
                     directory,
                     mapping: None,
-                    version: None,
+                    last_edit: 0,
                     barrier: 0,
                     published: false,
                 },
             );
         }
         Ok(self.shard.chunks.get_mut(&self.key).unwrap())
-    }
-    pub fn set_version(&mut self, version: Option<u64>) {
-        if let Some(c) = self.shard.chunks.get_mut(&self.key) {
-            c.version = version;
-        }
     }
     pub fn map_4k<E>(
         &mut self,
@@ -1232,7 +1235,7 @@ mod tests {
     }
     #[test]
     fn code_publication_retains_the_canonical_host_owner_after_table_retirement() {
-        use trames_memory::{parallel::Registry, Memory};
+        use trames_memory::Memory;
         let p = Pool::new();
         let t = Tables::new(|| p.page()).unwrap();
         let mut memory = Memory::default();
@@ -1242,18 +1245,21 @@ mod tests {
             .unwrap();
         memory.protect(0x10000, PAGE, Permissions::RX).unwrap();
         memory.prepare_hardware().unwrap();
-        let mut registry = Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        let (owner, info) = unsafe {
-            view.export_hardware_page(0x10000, Access::Execute, |bytes| {
-                let ram = Ram::new(0x10000000, PAGE as usize);
-                if let Some(bytes) = bytes {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ram.pointer(), bytes.len());
-                }
-                Ok(ram as Arc<dyn HardwareStorage>)
-            })
+        let view = memory.task_memory().unwrap();
+        let trames_memory::HardwareAdmission { owner, info, .. } = unsafe {
+            view.mm().hosted_root().resolve_hosted(
+                &view.fault(),
+                0x10000,
+                Access::Execute,
+                |bytes| {
+                    let ram = Ram::new(0x10000000, PAGE as usize);
+                    if let Some(bytes) = bytes {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ram.pointer(), bytes.len());
+                    }
+                    Ok(ram as Arc<dyn HardwareStorage>)
+                },
+                |_| panic!("anonymous import"),
+            )
         }
         .unwrap();
         let weak = Arc::downgrade(&owner);
@@ -1262,16 +1268,17 @@ mod tests {
             .map_4k(0x10000, owner, info, || p.page())
             .unwrap();
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.protect(0x10000, PAGE, Permissions::RW).unwrap();
         memory
             .write_array(0x10000, 0xd503201fu32.to_le_bytes())
             .unwrap();
         memory.protect(0x10000, PAGE, Permissions::RX).unwrap();
         memory.prepare_hardware().unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        let stats = t.synchronize(&view, None, || p.page()).unwrap();
+        let view = memory.task_memory().unwrap();
+        let stats = t
+            .synchronize(&view.mm().hosted_root(), &TableRefresh::All, || p.page())
+            .unwrap();
         assert_eq!(stats.code.len(), 1);
         assert_eq!(stats.code[0].pointer(), pointer);
         let generation = t
@@ -1280,7 +1287,6 @@ mod tests {
         reclaim(&t, generation);
         drop(view);
         drop(memory);
-        drop(registry);
         assert!(
             weak.upgrade().is_some(),
             "publication keeps the exact host alias alive"

@@ -5,7 +5,6 @@ use super::*;
 pub trait SegmentAttachment: Send + Sync {
     fn fork(&self, pid: u32) -> Arc<dyn SegmentAttachment>;
     fn detached_by(&self, pid: u32);
-    fn page(&self, offset: u64) -> Result<Arc<dyn PageBacking>, MemoryError>;
 }
 
 #[derive(Clone)]
@@ -71,17 +70,6 @@ impl Mappings {
         }
         result
     }
-    pub fn extension(
-        &self,
-        end: u64,
-        pages: u64,
-    ) -> Option<Result<Arc<dyn PageBacking>, MemoryError>> {
-        let p = self.0.iter().find(|p| p.start < end && p.end >= end)?;
-        Some(
-            p.owner
-                .page(p.offset + (end - p.start) + (pages - 1) * PAGE_SIZE),
-        )
-    }
     pub fn check_protect(
         &self,
         start: u64,
@@ -132,12 +120,12 @@ impl Memory {
         maximum: Permissions,
         owner: Arc<dyn SegmentAttachment>,
     ) {
-        if let Some(root) = &self.shared {
+        if let Some(root) = self.owner.shared() {
             return root
                 .borrow_mut()
                 .track_attachment(address, length, maximum, owner);
         }
-        self.attachments.0.push(Piece {
+        self.owner.attachments.0.push(Piece {
             start: address,
             end: address + length,
             offset: 0,
@@ -146,11 +134,25 @@ impl Memory {
         });
     }
     pub fn detach_segment(&mut self, address: u64, pid: u32) -> Result<(), MemoryError> {
-        if let Some(root) = &self.shared {
-            return root.borrow_mut().detach_segment(address, pid);
+        match self.detach_segment_progress(address, pid, false)? {
+            Some(MappingProgress::Committed { value, .. }) => value,
+            _ => unreachable!("joined detach"),
+        }
+    }
+    pub fn detach_segment_progress(
+        &mut self,
+        address: u64,
+        pid: u32,
+        live: bool,
+    ) -> Result<Option<MappingProgress<Result<(), MemoryError>>>, MemoryError> {
+        if let Some(root) = self.owner.shared() {
+            return root
+                .borrow_mut()
+                .detach_segment_progress(address, pid, live);
         }
         let matches = |p: &Piece| p.start.checked_sub(p.offset) == Some(address);
         let first = self
+            .owner
             .attachments
             .0
             .iter()
@@ -159,16 +161,27 @@ impl Memory {
             .ok_or(MemoryError::InvalidRange)?;
         let owner = first.owner.clone();
         let spans: Vec<_> = self
+            .owner
             .attachments
             .0
             .iter()
             .filter(|p| matches(p) && Arc::ptr_eq(&p.owner, &owner))
-            .map(|p| (p.start, p.end))
+            .map(|p| p.start..p.end)
             .collect();
-        for (a, b) in spans {
-            self.unmap(a, b - a)?;
+        // One shmdt can span several pieces. Never include a replacement
+        // mapping occupying a hole in the middle of the original attachment.
+        let apply = |mm: &mut Memory| {
+            for r in &spans {
+                mm.unmap(r.start, r.end - r.start)?;
+            }
+            owner.detached_by(pid);
+            Ok(())
+        };
+        if live {
+            self.edit_live_ranges(&spans, None, |mm| Ok(apply(mm)))
+                .transpose()
+        } else {
+            Ok(Some(MappingProgress::ready(apply(self))))
         }
-        owner.detached_by(pid);
-        Ok(())
     }
 }

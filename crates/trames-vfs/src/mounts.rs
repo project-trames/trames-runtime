@@ -102,11 +102,6 @@ impl MountPolicy {
     }
 }
 impl Vfs {
-    // Most paths stay in one mount. Only a deep traversal needs the size
-    // of the live registry, which also contains detached descriptor trees.
-    fn mount_walk(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..8).chain(core::iter::once_with(|| 8..=self.mount_registry.borrow().len()).flatten())
-    }
     fn tmpfs_memory(&self) -> u64 {
         self.pseudo
             .borrow()
@@ -1106,6 +1101,21 @@ impl Vfs {
     // Resolve owner topology only for pathname/namespace operations. Ordinary
     // OFD data/flag access uses shared mount resources without Rc projections.
     pub(super) fn mount_for_path(&self, mount: Option<&OpenMount>) -> Option<Arc<Mount>> {
+        self.display().mount_for_path(mount)
+    }
+    pub(super) fn location(
+        &self,
+        node: &NodeRef,
+        mount: &Option<Arc<Mount>>,
+    ) -> Result<ResolvedPath> {
+        self.display().location(node, mount)
+    }
+    pub(super) fn root_location(&self) -> Result<ResolvedPath> {
+        self.display().root_location()
+    }
+}
+impl PathDisplay<'_> {
+    pub(super) fn mount_for_path(&self, mount: Option<&OpenMount>) -> Option<Arc<Mount>> {
         mount.map(|mount| match mount {
             OpenMount::Owner(owner) => owner.clone(),
             OpenMount::Shared(shared) => self
@@ -1229,7 +1239,7 @@ impl Vfs {
                     proc_binding: proc.binding.clone(),
                 });
             }
-            if let Some(key) = self.pseudo.borrow().path_of(node) {
+            if let Some(key) = self.pseudo_path(node) {
                 return Ok(ResolvedPath {
                     directory_inode: None,
                     fuse_entry: None,
@@ -1242,14 +1252,12 @@ impl Vfs {
                     mount: mount.clone(),
                 });
             }
-            if let Some(query) = &self.query {
+            if let Some(query) = self.task.and_then(|v| v.query.as_ref()) {
                 return query.defer();
             }
         }
         let key = match mount {
-            Some(m) => m
-                .key_of(node)
-                .or_else(|| self.pseudo.borrow().path_of(node)),
+            Some(m) => m.key_of(node).or_else(|| self.pseudo_path(node)),
             None => self.path_of(node).ok(),
         };
         let (key, retained_directory) = match key {
@@ -1272,7 +1280,7 @@ impl Vfs {
         })
     }
     pub(super) fn root_location(&self) -> Result<ResolvedPath> {
-        self.root_location_in(&self.context.paths.borrow())
+        self.root_location_in(&self.paths.borrow())
     }
     pub(super) fn root_location_in(&self, paths: &fs_context::Paths) -> Result<ResolvedPath> {
         if let Some(n) = &paths.root_node {
@@ -1299,11 +1307,13 @@ impl Vfs {
             })
         }
     }
+}
+impl Vfs {
     pub(super) fn follow_mounts(&self, mut path: ResolvedPath) -> Result<ResolvedPath> {
         if path.retained_directory.is_some() {
             return Ok(path);
         }
-        for _ in self.mount_walk() {
+        for _ in self.mount_registry.walk() {
             let Some(current) = &path.mount else {
                 return Ok(path);
             };
@@ -1453,7 +1463,7 @@ impl Vfs {
             return self.location(parent, &path.mount);
         }
         let mut at = path.clone();
-        for _ in self.mount_walk() {
+        for _ in self.mount_registry.walk() {
             let Some(m) = &at.mount else {
                 return Ok(at.parent());
             };
@@ -1524,6 +1534,11 @@ impl Vfs {
         (path.key != b"/").then(|| path.parent())
     }
     pub(super) fn path_visible(&self, path: &ResolvedPath) -> Result<Vec<u8>> {
+        self.display().path_visible(path)
+    }
+}
+impl PathDisplay<'_> {
+    pub(super) fn path_visible(&self, path: &ResolvedPath) -> Result<Vec<u8>> {
         self.render_path::<false>(path, &self.root_location()?)
     }
     pub(super) fn render_path<const GETCWD: bool>(
@@ -1536,7 +1551,7 @@ impl Vfs {
         }
         let mut at = path.clone();
         let mut suffix = Vec::new();
-        for _ in self.mount_walk() {
+        for _ in self.mount_registry.walk() {
             // An OFD opened before CLONE_NEWNS retains its original mount tree.
             // Both namespace roots can still name the same filesystem root;
             // finish that original ancestry rather than exposing its backing
@@ -1608,6 +1623,8 @@ impl Vfs {
         }
         Err(Errno(40))
     }
+}
+impl Vfs {
     pub fn unshare_mounts(&mut self) -> Result<()> {
         if !self.credentials.has_local_cap(capabilities::SYS_ADMIN) {
             return Err(Errno(1));
@@ -1747,8 +1764,12 @@ impl Vfs {
             .as_ref()
             .is_some_and(|m| path.key.as_slice() == m.root_path_view().as_ref())
     }
-    pub(super) fn empty_data_at(&self, path: &ResolvedPath) -> Result<storage::FileData> {
-        Self::filesystem_empty_data(&mut path.filesystem(self).borrow_mut())
+    pub(super) fn empty_data_at(
+        &self,
+        path: &ResolvedPath,
+        creation: &mut storage::Creation,
+    ) -> Result<storage::FileData> {
+        Self::filesystem_empty_data(&mut path.filesystem(self).borrow_mut(), creation)
     }
     pub(super) fn fd_writable(&self, fd: u32) -> Result<()> {
         self.descriptor(fd)?
@@ -1758,6 +1779,8 @@ impl Vfs {
             .as_ref()
             .map_or(Ok(()), |m| m.writable())
     }
+}
+impl DataAccess<'_> {
     pub(super) fn description_available_bytes(&self, open: &OpenDescription) -> u64 {
         #[cfg(all(feature = "hostfs", unix))]
         if open.mount.as_ref().is_some_and(|m| m.fs.host.is_some()) {
@@ -1765,8 +1788,10 @@ impl Vfs {
             // scan cached host inodes or charge them to the private store.
             return u64::MAX;
         }
-        Self::filesystem_bytes(&open.mount.as_ref().map_or(&self.fs, |m| &m.fs).borrow()).2
+        Vfs::filesystem_bytes(&open.mount.as_ref().map_or(self.fs, |m| &m.fs).borrow()).2
     }
+}
+impl Vfs {
     pub fn mapping_executable(&self, fd: u32) -> Result<bool> {
         if self.uring(fd).is_ok() {
             return Ok(false);
@@ -4127,4 +4152,11 @@ pub(super) fn accessed(node: &mut Node, mount: Option<&MountData>) {
         return;
     }
     node.times[0] = now;
+}
+
+impl Registry {
+    // Only deep traversals need the size of the live and detached trees.
+    fn walk(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..8).chain(core::iter::once_with(|| 8..=self.borrow().len()).flatten())
+    }
 }

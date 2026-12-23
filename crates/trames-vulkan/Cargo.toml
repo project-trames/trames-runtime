@@ -21,3 +21,6 @@ workspace = true
 [[example]]
 name = "session_gpu"
 crate-type = ["staticlib"]
+
+[dev-dependencies]
+trames-memory = { path = "../trames-memory", default-features = false, features = ["software-execution"] }

@@ -75,6 +75,9 @@ struct Retry {
     changed: Arc<Readiness>,
 }
 impl crate::ResourceWait for Retry {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         self.released.load(core::sync::atomic::Ordering::Relaxed)
     }
@@ -312,6 +315,11 @@ impl<T> Mutex<T> {
     pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
         self.0.write()
     }
+    /// Acquire for one task transaction. Only the release event can outlive
+    /// this attempt. A failed attempt never idles the current executor.
+    pub fn lock_or_wait(&self) -> Result<MutexGuard<'_, T>, Arc<dyn crate::ResourceWait>> {
+        self.0.write_or_wait()
+    }
     pub fn lock_on(&self, signal: &Arc<IoSignal>) -> Result<MutexGuard<'_, T>, IoSubscription> {
         self.0.write_on(signal)
     }
@@ -373,6 +381,12 @@ impl<T> ControlRwLock<T> {
     pub fn new(value: T) -> Self {
         Self(RwLock::new(value))
     }
+    pub fn read_or_wait(&self) -> Result<RwLockReadGuard<'_, T>, Arc<dyn crate::ResourceWait>> {
+        self.0.read_or_wait()
+    }
+    pub fn write_or_wait(&self) -> Result<RwLockWriteGuard<'_, T>, Arc<dyn crate::ResourceWait>> {
+        self.0.write_or_wait()
+    }
     /// Retain normal scheduler admission on resumable paths. Only the
     /// synchronous metadata callers use the control wait below.
     pub fn reserve_on(&self, signal: &Arc<IoSignal>) -> Result<Reservation<'_>, IoSubscription> {
@@ -424,6 +438,9 @@ impl IoWake for Control {
 // A failed exclusive admission can be retained by a resource operation.
 // Readiness never takes a loan and therefore cannot wake its own subscriber.
 impl<T: Send> crate::ResourceWait for Mutex<T> {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         self.0
             .access

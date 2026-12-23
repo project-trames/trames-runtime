@@ -115,7 +115,9 @@ impl Fixture {
             .contexts
             .lock()
             .unwrap()
+            .live
             .values()
+            .flatten()
             .next()
             .unwrap()
             .clone();
@@ -151,7 +153,16 @@ fn setup_store_wait_keeps_the_original_context_handle_and_copied_prefix() {
         f.id.to_le_bytes()[4..]
     );
     assert!(Arc::ptr_eq(
-        f.aio.0.contexts.lock().unwrap().values().next().unwrap(),
+        f.aio
+            .0
+            .contexts
+            .lock()
+            .unwrap()
+            .live
+            .values()
+            .flatten()
+            .next()
+            .unwrap(),
         &f.context
     ));
     assert_eq!(f.context.state.lock().unwrap().users, 0);
@@ -166,7 +177,7 @@ fn failed_setup_output_removes_its_original_allocation_before_returning_fault() 
         f.direct.resume(f.wait, &mut f.memory),
         IoAttempt::Complete(Err(Errno(14)))
     ));
-    assert!(f.aio.0.contexts.lock().unwrap().is_empty());
+    assert!(f.aio.0.contexts.lock().unwrap().live.is_empty());
     assert!(f.context.state.lock().unwrap().dead);
     assert_eq!(f.context.state.lock().unwrap().users, 0);
     assert!(f.memory.validate_mapped(f.id, PAGE_SIZE).is_err());
@@ -181,7 +192,7 @@ fn abandoned_setup_reaps_its_recorded_moved_range_and_preserves_the_old_address(
     f.memory.map(f.id, PAGE_SIZE, Permissions::RW).unwrap();
     f.memory.write(f.id, b"replacement").unwrap();
     drop(f.wait);
-    assert!(f.aio.0.contexts.lock().unwrap().is_empty());
+    assert!(f.aio.0.contexts.lock().unwrap().live.is_empty());
     assert!(f.memory.mapping_cleanup_pending());
     assert!(f.memory.reap_mapping_cleanup().unwrap());
     assert!(f.memory.validate_mapped(0x9000, PAGE_SIZE).is_err());
@@ -245,17 +256,26 @@ fn abandoned_setup_waits_for_existing_views_and_cannot_publish_a_new_view() {
 }
 #[test]
 fn context_allocation_failure_precedes_handle_output_permissions() {
-    let vfs = trames_vfs::Vfs::default();
-    let aio = Aio::default();
-    let direct =
-        DirectSyscalls::new(vfs.direct_descriptors()).with_aio(aio.clone(), vfs.native_events());
+    let mut linux = Linux::new(0x10000);
+    linux.vfs.set_runtime_info(1, Default::default());
+    let aio = linux.aio.clone();
+    let direct = DirectSyscalls::new(linux.vfs.direct_descriptors()).with_task_aio(&linux);
     let target: Arc<dyn IoWake> = Arc::new(Wake);
     let mut memory = Memory::default();
     memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
-    for _ in 0..128 {
-        memory.write_array(0x1000, 0u64.to_le_bytes()).unwrap();
-        aio.setup([8, 0x1000, 0, 0, 0, 0], &mut memory).unwrap();
-    }
+    // Use a real shared request budget, not a limit on context identifiers.
+    let limits = linux.vfs.aio_limits();
+    let fd = linux
+        .vfs
+        .open_at(trames_vfs::AT_FDCWD, b"/proc/sys/fs/aio-max-nr", 2, 0)
+        .unwrap();
+    linux.vfs.write(fd, b"8").unwrap();
+    let parent = aio.fork();
+    parent.setup([8, 0x1000, 0, 0, 0, 0], &mut memory).unwrap();
+    assert_eq!(limits.used(), 8);
+    let old = parent
+        .context(memory.read_u64(0x1000).unwrap(), &memory)
+        .unwrap();
     memory.write_array(0x1000, 0u64.to_le_bytes()).unwrap();
     memory.protect(0x1000, PAGE_SIZE, Permissions::R).unwrap();
     assert!(matches!(
@@ -271,4 +291,21 @@ fn context_allocation_failure_precedes_handle_output_permissions() {
             .unwrap(),
         IoAttempt::Complete(Err(Errno(11)))
     ));
+    assert!(parent.kill(&old));
+    assert_eq!(limits.used(), 0);
+    assert!(matches!(
+        direct
+            .start(
+                0,
+                [8, 0x1000, 0, 0, 0, 0],
+                &mut memory,
+                1,
+                &Arc::downgrade(&target),
+                None
+            )
+            .unwrap(),
+        IoAttempt::Complete(Err(Errno(14)))
+    ));
+    assert_eq!(limits.used(), 0);
+    assert!(aio.0.contexts.lock().unwrap().live.is_empty());
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Accepted writeback keeps each page and backend phase across suspension.
 use super::*;
+use core::sync::atomic::AtomicBool;
 #[cfg(test)]
 use std::sync::Mutex;
 use trames_memory::{CgroupMemoryContext, PageWait, SyncResource};
@@ -21,6 +22,9 @@ impl Ticket {
     }
 }
 impl ResourceWait for Ticket {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         self.ready()
     }
@@ -34,6 +38,8 @@ struct Page {
     ticket: Option<Arc<Ticket>>,
     generation: u64,
     written: usize,
+    #[cfg(any(target_os = "none", test))]
+    issued: Option<file_data::Issued>,
     done: bool,
     write: bool,
     resources: Option<CgroupResourceContext>,
@@ -46,6 +52,8 @@ impl Page {
             ticket: None,
             generation: 0,
             written: 0,
+            #[cfg(any(target_os = "none", test))]
+            issued: None,
             done: false,
             write,
             resources: None,
@@ -73,7 +81,7 @@ impl Page {
                 return Ok(());
             }
             let dirty = self.page.dirty.swap(false, Ordering::Relaxed);
-            let skip = !dirty || self.page.deferred() || self.page.bytes.load().is_shared();
+            let skip = !dirty || self.page.resident().is_none_or(|p| p.is_shared());
             if skip {
                 drop(_admission);
                 self.complete();
@@ -87,6 +95,18 @@ impl Page {
                 .invalidation_generation
                 .load(Ordering::Relaxed)
                 .wrapping_add(self.page.external_version());
+        }
+        #[cfg(any(target_os = "none", test))]
+        if let Some(issued) = &self.issued {
+            let Some(result) = issued.request.take() else {
+                return Err(issued.request.pending());
+            };
+            self.issued = None;
+            let n = result?.len();
+            if n == 0 {
+                return Err(Errno(5));
+            }
+            self.written += n;
         }
         if self.generation
             != self
@@ -104,15 +124,25 @@ impl Page {
             // their dirty publication; an older parked snapshot must not be
             // copied back into the canonical page after a newer write.
             let mut bytes = [0; PAGE_SIZE as usize];
-            self.page
-                .bytes
-                .load()
-                .copy_read(self.written, &mut bytes[self.written..count]);
+            let Some(source) = self.page.resident_page() else {
+                self.complete();
+                return Ok(());
+            };
+            source.copy_read(self.written, &mut bytes[self.written..count]);
+            let at = self.offset + self.written as u64;
+            let input = &bytes[self.written..count];
+            // Only a retained caller can resume a detached device operation.
+            // Keep a short write's suffix in this ticket, outside the guard.
+            #[cfg(any(target_os = "none", test))]
+            if let Some(issued) =
+                data.submit_write(at, input, file_data::DeviceWrite::Mapped(source))?
+            {
+                let error = issued.request.pending();
+                self.issued = Some(issued);
+                return Err(error);
+            }
             let scope = resource_io::Scope::enter();
-            let result = data.write_at(
-                self.offset + self.written as u64,
-                &bytes[self.written..count],
-            );
+            let result = data.write_at(at, input);
             let pending = scope.finish();
             let progress = match &result {
                 Ok(count) => *count,
@@ -160,8 +190,8 @@ impl Drop for Page {
     }
 }
 
-/// The tree contains original data capabilities, including every mapped layer.
-/// Capturing once prevents a resumed sync from marking finished pages dirty.
+/// The original plain provider owns each physical barrier, including when
+/// reached through mmap, reclamation, a layer, or a filesystem-wide sync.
 pub(crate) struct DataSync {
     operation: Operation,
     step: Step,
@@ -183,7 +213,11 @@ pub(crate) enum Operation {
     },
 }
 enum Step {
-    Plain(Arc<file_data::PlainFile>),
+    Plain {
+        data: Arc<file_data::PlainFile>,
+        #[cfg(any(target_os = "none", test))]
+        barrier: file_data::Barrier,
+    },
     Layer {
         node: NodeRef,
         backing: Box<DataSync>,
@@ -260,7 +294,11 @@ impl DataSync {
             });
         }
         let step = match data {
-            FileData::Plain(data) if backend => Step::Plain(data.clone()),
+            FileData::Plain(data) if backend => Step::Plain {
+                data: data.clone(),
+                #[cfg(any(target_os = "none", test))]
+                barrier: Default::default(),
+            },
             FileData::Plain(_) => Step::Done,
             FileData::Mapped(mapped) => Step::Mapped {
                 data: mapped.data.clone(),
@@ -312,9 +350,21 @@ impl DataSync {
             return Ok(());
         }
         match &mut self.step {
-            Step::Plain(data) => match self.operation {
+            Step::Plain {
+                data,
+                #[cfg(any(target_os = "none", test))]
+                barrier,
+            } => match self.operation {
+                #[cfg(any(target_os = "none", test))]
+                Operation::Dirty => data.sync_cursor(false, true, barrier)?,
+                #[cfg(not(any(target_os = "none", test)))]
                 Operation::Dirty => data.sync_dirty()?,
-                Operation::File(data_only) => data.sync(data_only)?,
+                Operation::File(data_only) => {
+                    #[cfg(any(target_os = "none", test))]
+                    data.sync_cursor(data_only, false, barrier)?;
+                    #[cfg(not(any(target_os = "none", test)))]
+                    data.sync(data_only)?;
+                }
                 Operation::Range {
                     offset,
                     length,
@@ -322,7 +372,11 @@ impl DataSync {
                 } => data.sync_range(offset, length, flags)?,
             },
             Step::Layer { node, backing } => {
-                let _node = node.borrow();
+                let _node = if resource_io::can_suspend() {
+                    node.state.read_for_io()?
+                } else {
+                    node.borrow()
+                };
                 backing.run()?;
             }
             Step::Mapped {
@@ -413,7 +467,11 @@ impl Resource {
             .collect();
         let backing = DataSync {
             operation: Operation::File(false),
-            step: Step::Plain(plain),
+            step: Step::Plain {
+                data: plain,
+                #[cfg(any(target_os = "none", test))]
+                barrier: Default::default(),
+            },
             done: false,
             retired: PageQueue::default(),
         };
@@ -536,9 +594,9 @@ mod tests {
         fn changed(&self) -> bool {
             true
         }
-        fn commit(self: Box<Self>, count: usize) -> Arc<dyn Send + Sync> {
+        fn commit(self: Box<Self>, count: usize) -> trames_shared::allocation::ChargePin {
             self.commits.lock().unwrap().push((self.offset, count));
-            Arc::new(())
+            None
         }
     }
     impl SharedFileAccounting for Account {
@@ -585,8 +643,8 @@ mod tests {
         // A controlled backend supplies deterministic suspension after real
         // writes. The pages exercise the ordinary copied-page writeback path.
         let pages = [
-            FilePage::new(PageStorage::heap(Box::new([1; PAGE_SIZE as usize]))).unwrap(),
-            FilePage::new(PageStorage::heap(Box::new([2; PAGE_SIZE as usize]))).unwrap(),
+            FilePage::new(PageStorage::heap(Box::new([1; PAGE_SIZE as usize]))),
+            FilePage::new(PageStorage::heap(Box::new([2; PAGE_SIZE as usize]))),
         ];
         for (index, page) in pages.iter().enumerate() {
             page.dirty.store(true, Ordering::Relaxed);
@@ -627,11 +685,11 @@ mod tests {
             // These stores happened after the first page and the second-page
             // prefix were written. Only the unfinished suffix belongs to the
             // resumed wave; newly dirty data remains for the next one.
-            pages[0].bytes.load().copy_write(0, &[3]);
+            pages[0].resident().unwrap().copy_write(0, &[3]);
             pages[0].dirty.store(true, Ordering::Relaxed);
             pages[1]
-                .bytes
-                .load()
+                .resident()
+                .unwrap()
                 .copy_write(2, &vec![4; PAGE_SIZE as usize - 2]);
             pages[1].dirty.store(true, Ordering::Relaxed);
             account.wait.finish();
@@ -807,7 +865,7 @@ mod tests {
         assert_eq!(work.run(), Err(Errno(11)));
         assert!(scope.finish().is_some());
         let completed = first_account.commits.lock().unwrap().len();
-        pages[0].bytes.load().copy_write(0, &[7]);
+        pages[0].resident().unwrap().copy_write(0, &[7]);
         pages[0].dirty.store(true, Ordering::Relaxed);
         second_account.wait.finish();
         let scope = resource_io::Scope::enter();
@@ -835,7 +893,7 @@ mod tests {
             assert!(!work.interruptible_wait());
             assert_eq!(file.len(), PAGE_SIZE as usize * 2);
             assert_eq!(original.open.file_position.snapshot(), 5);
-            pages[0].bytes.load().copy_write(0, &[7]);
+            pages[0].resident().unwrap().copy_write(0, &[7]);
             pages[0].dirty.store(true, Ordering::Relaxed);
             v.close(fd).unwrap();
             assert_eq!(v.eventfd(11, 0).unwrap(), fd);
@@ -856,7 +914,7 @@ mod tests {
                 "a newer surviving prefix stays dirty"
             );
             let mut prefix = [0];
-            pages[0].bytes.load().copy_read(0, &mut prefix);
+            pages[0].resident().unwrap().copy_read(0, &mut prefix);
             assert_eq!(prefix, [7]);
             assert_eq!(
                 account
@@ -869,11 +927,8 @@ mod tests {
                 1,
                 "the accepted sync did not repeat its finished page"
             );
-            let descriptor = Descriptor {
-                open: OpenHandle::Shared(original.open.clone()),
-                cloexec: false.into(),
-            };
-            v.sync_description(&descriptor, false).unwrap();
+            v.sync_description(&OpenHandle::Shared(original.open.clone()), false)
+                .unwrap();
             assert_eq!(file.read_at(0, 1).unwrap(), [7]);
             assert!(!pages[0].dirty.load(Ordering::Relaxed));
         }

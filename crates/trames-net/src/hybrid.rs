@@ -564,6 +564,29 @@ impl Socket {
         }
         Ok(out)
     }
+    pub fn poll_state(&self, events: u16) -> Result<(u16, [u64; 2])> {
+        let path = self.path.get();
+        if path == Path::Guest {
+            return self.guest()?.poll_state(events);
+        }
+        let native = self.native()?;
+        let ready = native.poll(events)?;
+        let (other, guest) = if path == Path::Both {
+            self.guest()?.poll_state(events)?
+        } else {
+            (
+                0,
+                self.guest
+                    .borrow()
+                    .as_ref()
+                    .map_or([0; 2], |g| g.poll_epoch()),
+            )
+        };
+        let epoch = native.poll_epoch().map_or([0; 2], |e| {
+            [e[0].wrapping_add(guest[0]), e[1].wrapping_add(guest[1])]
+        });
+        Ok((ready | other, epoch))
+    }
     pub fn set_option_bytes(&self, level: u32, name: u32, value: &[u8]) -> Result<()> {
         let path = self.path.get();
         // These controls belong to the guest network stack. A wildcard socket

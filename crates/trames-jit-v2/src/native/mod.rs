@@ -125,7 +125,7 @@ pub fn run(
             .filter(|(id, _)| *id == vm)
             .and_then(|(_, vm)| vm.upgrade());
         let shared = previous
-            .or_else(|| memory.fastmem_view()?.execution_state::<shared::Vm>())
+            .or_else(|| memory.fastmem_view()?.mm().execution_state::<shared::Vm>())
             .unwrap_or_else(|| shared::acquire(vm));
         if engine
             .native
@@ -956,9 +956,9 @@ mod tests {
         let mut memory = Memory::default();
         memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
+        registry.use_fastmem();
         let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        view.enable_fastmem();
         let mut arena = fastmem::Arena::new().unwrap();
         arena.sync(&mut view);
         assert!(arena.project(&mut view, 0x2000, false));

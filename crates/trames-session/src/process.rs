@@ -2,6 +2,7 @@
 //! Virtual processes and continuous parallel CPU execution. Guest fork/exec stay virtual.
 use super::{Exit, Runtime, RuntimeError};
 use crate::profile::{Cpu, SliceOutcome};
+use crate::run_queue::{Io, IoCall, WaitState};
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::{cell::RefCell, time::Duration};
 #[cfg(all(test, trames_interpreter_conformance))]
@@ -54,7 +55,7 @@ fn fault_info_for<A: trames_execution::ExecutionArchitecture>(
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_linux::SyscallOutcome;
 use trames_linux::{execution_io::Output as GuestOutput, HostState, Linux};
-use trames_memory::{Access, Memory};
+use trames_memory::{Access, AccessContext as _, Memory, TaskAccess as _};
 use trames_vfs::capabilities;
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_vfs::FdKind;
@@ -64,9 +65,7 @@ use trames_vfs::{MAX_FDS, O_NONBLOCK};
 
 #[cfg(all(test, trames_interpreter_conformance))]
 const TOTAL_MAPPED_LIMIT: usize = 1024 * 1024 * 1024;
-use trames_kernel::placement::assign_into;
-#[cfg(all(test, trames_interpreter_conformance))]
-use trames_kernel::scheduling::assign_cpus;
+use trames_kernel::placement::assign_cpus;
 #[cfg(all(test, trames_interpreter_conformance))]
 pub(crate) use trames_kernel::signal::UNBLOCKABLE;
 #[path = "process_birth.rs"]
@@ -75,6 +74,7 @@ mod birth;
 mod caps;
 #[path = "process_compat.rs"]
 mod compat;
+type TaskAttachments<C> = Vec<(u32, usize, Box<crate::profile::MemoryAccess<C>>)>;
 #[path = "process_dispatch.rs"]
 mod dispatch;
 #[path = "process_events.rs"]
@@ -110,71 +110,26 @@ mod vm;
 use crate::signal_actions::Action;
 
 use trames_kernel::signal::{Info, Signals};
-#[derive(Clone)]
+#[cfg_attr(all(test, trames_interpreter_conformance), derive(Clone))]
 enum State {
     Ready,
     Gpu {
         retired: bool,
-        peer_instructions: u64,
-        job: u64,
-        pc: u64,
-        operation: u64,
+        compile: crate::gpu::Compile,
         instructions: u64,
-        began: Instant,
     },
     Blocked(u32, [u64; 6]),
-    #[expect(
-        dead_code,
-        reason = "Legacy state; original child waits use State::Child."
-    )]
-    PidfdWait(trames_kernel::children::Wait),
-    Sleep(Instant, u64),
-    ClockSleep(Arc<crate::clock_sleep::ClockSleep>),
-    #[cfg_attr(
-        not(all(test, trames_interpreter_conformance)),
-        expect(
-            dead_code,
-            reason = "Legacy fixture state; production retains typed Signal waits."
-        )
-    )]
-    Suspend(u64),
-    Completion(Arc<trames_kernel::completion::Completion>),
-    Namespace(Arc<crate::run_queue::NamespaceWait>),
-    Policy(Arc<crate::run_queue::PolicyWait>),
-    Barrier(Arc<crate::barrier::Wait>),
-    Page(Arc<crate::run_queue::PageWait>),
-    Signal(Arc<crate::run_queue::SignalWait>),
-    Child(Arc<crate::run_queue::ChildWait>),
-    Delivery(Arc<crate::run_queue::Delivery>),
-    Futex {
-        wait: alloc::sync::Arc<crate::futex::Wait>,
-        deadline: Option<crate::futex::Deadline>,
-    },
-    #[cfg_attr(
-        not(all(test, trames_interpreter_conformance)),
-        expect(
-            dead_code,
-            reason = "Legacy fixture state; production retains typed Signal waits."
-        )
-    )]
-    Sigwait {
-        mask: u64,
-        info: u64,
-        deadline: Option<Instant>,
-    },
+    Waiting(WaitState),
     Zombie(i32),
 }
 pub(super) struct Continuation {
     started: Instant,
-    outcome: Option<SliceOutcome>,
-    pending_entry: crate::profile::PendingSlot<crate::PendingEntry>,
+    entry: crate::entry::Entry,
     policy: seccomp::Seccomp,
-    entry: Option<seccomp::EntryDecision>,
 }
 pub(crate) struct Process<C: Cpu> {
-    cpu: C,
-    pending_cpu: Option<SliceOutcome>,
-    pending_entry: crate::profile::PendingSlot<crate::PendingEntry>,
+    cpu: crate::registers::Registers<C>,
+    entry: crate::entry::Entry,
     last_cpu: usize,
     memory: Memory,
     linux: Linux,
@@ -186,24 +141,14 @@ pub(crate) struct Process<C: Cpu> {
     signals: Signals,
     wait_event: Arc<trames_kernel::children::Child>,
     children: Arc<trames_kernel::children::Children>,
-    poll_deadline: Option<Instant>,
-    socket_deadline: Option<Instant>,
-    uring_wait: Option<trames_linux::UringEnter>,
-    retained_file: Option<trames_linux::FilePending>,
-    retained_aio: Option<trames_linux::RetainedAio>,
-    retained_binder: Option<trames_linux::RetainedBinder>,
-    retained_message: Option<trames_linux::RetainedMessage>,
-    file_checkpoint: Option<trames_linux::FileCheckpoint>,
-    file_entry: Option<(u64, u32, [u64; 6])>,
+    io: Io,
     layout_wait: Option<tasks::AdmissionWait>,
-    flock_wait: Option<(trames_vfs::FlockRequest, Option<trames_vfs::RetainedFd>)>,
-    record_wait: Option<trames_vfs::RecordWait>,
-    byte_wait: Option<trames_linux::PendingIo>,
-    retained_byte: Option<trames_linux::RetainedByte>,
-    retained_socket: Option<trames_linux::RetainedSocket>,
-    tcp_liveness: Option<trames_net::TcpLease>,
-    retained_poll: Option<Arc<trames_linux::RetainedWait>>,
-    pending_open: Option<trames_vfs::FifoOpen>,
+    #[cfg(all(test, trames_interpreter_conformance))]
+    poll_deadline: Option<Instant>,
+    #[cfg(all(test, trames_interpreter_conformance))]
+    socket_deadline: Option<Instant>,
+    #[cfg(all(test, trames_interpreter_conformance))]
+    file_entry: Option<(u64, u32, [u64; 6])>,
     exec_pending: Option<exec::Preparation<C>>,
     auto_reap: bool,
     vfork: Option<Arc<trames_kernel::vfork::Release>>,
@@ -218,14 +163,52 @@ pub(crate) struct Process<C: Cpu> {
     limits: Arc<trames_kernel::limits::Limits>,
     oom: Arc<trames_vfs::OomTask>,
     seccomp: seccomp::Seccomp,
-    seccomp_entry: Option<seccomp::EntryDecision>,
     trace: crate::syscall_trace::Trace,
 }
 impl<C: Cpu> Process<C> {
+    #[cfg(all(test, trames_interpreter_conformance))]
+    fn suspend_for_test(&mut self) {
+        self.signals.wait_mask = Some(0);
+        self.state = State::Waiting(WaitState::Signal(crate::run_queue::SignalWait::new(
+            trames_kernel::signal::SignalWait::Suspend {
+                mask: self.signals.mask,
+            },
+        )));
+    }
+
+    #[cfg(all(test, trames_interpreter_conformance))]
+    fn serial_entry(&mut self) {
+        let call = self.io.call().unwrap();
+        self.file_entry = (call.held.file().is_some() || call.held.file_checkpoint().is_some())
+            .then(|| (self.cpu.program_counter(), call.number, call.args));
+        if matches!(call.number, 63..=66 | 202 | 203 | 242) {
+            self.socket_deadline = call.deadline;
+        } else {
+            self.poll_deadline = call.deadline;
+        }
+    }
+    #[cfg(all(test, trames_interpreter_conformance))]
+    fn stage(&mut self, number: u32, args: [u64; 6], request: trames_linux::IoRequest) {
+        let deadline = if matches!(number, 63..=66 | 202 | 203 | 242) {
+            self.socket_deadline
+        } else {
+            self.poll_deadline
+        };
+        self.io = Io::detached(IoCall::new(number, args, deadline, request));
+    }
+    fn release_io(&mut self) {
+        self.io = Io::Idle;
+        #[cfg(all(test, trames_interpreter_conformance))]
+        {
+            self.poll_deadline = None;
+            self.socket_deadline = None;
+            self.file_entry = None;
+        }
+    }
     fn aio_must_finish_on_exit(&self) -> bool {
-        self.retained_aio
-            .as_ref()
-            .or_else(|| self.byte_wait.as_ref()?.aio.as_ref())
+        self.io
+            .held()
+            .aio()
             .is_some_and(|call| call.must_finish_on_exit())
     }
     fn stopped(&self) -> bool {
@@ -236,43 +219,30 @@ impl<C: Cpu> Process<C> {
     }
     fn signal_boundary(&self) -> trames_kernel::signal::Boundary {
         use trames_kernel::signal::{Boundary, DeviceWait};
-        let committed = self.pending_cpu.is_some()
+        let committed = self.entry.outcome.is_some()
             || self.signals.io.has_pending_frame()
             || match &self.state {
-                State::Namespace(_)
-                | State::Policy(_)
-                | State::Barrier(_)
-                | State::Page(_)
-                | State::Delivery(_) => true,
-                State::Completion(release) => !release.finished(),
-                State::Signal(wait) => !wait.interruptible(),
-                State::Child(wait) => !wait.interruptible(),
+                State::Waiting(wait) => match wait {
+                    WaitState::Namespace(_)
+                    | WaitState::Policy(_)
+                    | WaitState::Barrier(_)
+                    | WaitState::Page(..) => true,
+                    WaitState::Completion(wait) => !wait.release.finished(),
+                    other => other.copy_pending(),
+                },
                 State::Blocked(number, _) => Boundary::io_committed(*number, || false),
                 _ => false,
             }
             || self.exec_pending.is_some()
             || self.linux.has_pending_mmap()
-            || self.file_checkpoint.is_some()
-            || self
-                .retained_aio
-                .as_ref()
-                .is_some_and(|call| !call.interruptible())
-            || self
-                .retained_binder
-                .as_ref()
-                .is_some_and(|call| !call.interruptible())
-            || self
-                .retained_file
-                .as_ref()
-                .is_some_and(|file| !file.interruptible())
-            || self
-                .byte_wait
-                .as_ref()
-                .is_some_and(crate::run_queue::Retained::io_committed);
+            || self.io.committed();
         Boundary {
             committed,
             device: match self.state {
-                State::Gpu { job: 0, .. } => DeviceWait::BeforeSubmission,
+                State::Gpu {
+                    compile: crate::gpu::Compile { job: 0, .. },
+                    ..
+                } => DeviceWait::BeforeSubmission,
                 State::Gpu { .. } => DeviceWait::Submitted,
                 _ => DeviceWait::None,
             },
@@ -283,25 +253,8 @@ impl<C: Cpu> Process<C> {
         self.signal_boundary().holds_stop()
     }
     fn control_candidate(&self, id: u32) -> bool {
-        matches!(
-            self.state,
-            State::Ready
-                | State::Futex { .. }
-                | State::Sleep(..)
-                | State::ClockSleep(_)
-                | State::Sigwait { .. }
-                | State::Signal(_)
-                | State::Child(_)
-                | State::Suspend(_)
-                | State::Completion(_)
-                | State::Namespace(_)
-                | State::Policy(_)
-                | State::Barrier(_)
-                | State::Page(_)
-                | State::Delivery(_)
-                | State::Blocked(95 | 260, _)
-                | State::PidfdWait(_)
-        ) || self.worker_io_candidate(id)
+        matches!(self.state, State::Ready | State::Waiting(_))
+            || self.worker_io_candidate(id)
             || self.worker_gpu_candidate()
     }
     fn publish_stop_hold(&self, id: u32) {
@@ -319,10 +272,10 @@ impl<C: Cpu> Process<C> {
             .io
             .scheduling
             .publish_credentials(&self.linux.vfs.credentials);
-        self.signals.publish_policy(
-            self.linux.vfs.pid_namespace(),
-            self.linux.vfs.credentials.has_cap(capabilities::KILL),
-        );
+        self.bind_signal_routes();
+    }
+    fn bind_signal_routes(&self) {
+        self.signals.bind_policy(self.linux.vfs.pid_namespace());
         self.linux
             .vfs
             .bind_signal_reader(self.signals.reader(self.linux.vfs.pid_namespace()));
@@ -356,61 +309,34 @@ impl<C: Cpu> Process<C> {
         self.linux.vfs.share_controlling(&original.linux.vfs);
     }
     fn shares_wait_resources(&self, fds: &trames_vfs::DirectFds) -> bool {
-        self.retained_socket
-            .as_ref()
-            .or_else(|| {
-                self.byte_wait
-                    .as_ref()
-                    .and_then(|w| w.retained_socket.as_ref())
-            })
-            .is_some_and(|socket| socket.shares_resources(fds))
-            || self
-                .retained_poll
-                .as_ref()
-                .is_some_and(|poll| poll.shares_resources(fds))
-            || self
-                .retained_byte
-                .as_ref()
-                .is_some_and(|byte| byte.shares_resources(fds))
-            || self
-                .byte_wait
-                .as_ref()
-                .and_then(|wait| wait.retained_byte.as_ref())
-                .is_some_and(|byte| byte.shares_resources(fds))
+        match &self.io.held().request {
+            trames_linux::IoRequest::Socket(call) => call.shares_resources(fds),
+            trames_linux::IoRequest::Poll(call) => call.shares_resources(fds),
+            trames_linux::IoRequest::Byte(call) => call.shares_resources(fds),
+            _ => false,
+        }
     }
     /// Original accepted calls can rearm their actual event source. New calls
     /// still use Snapshot::admit and evaluate policy only at their SVC entry.
     fn worker_event_wait(&self, id: u32) -> bool {
-        if self
-            .byte_wait
-            .as_ref()
-            .is_some_and(|w| w.process_transfer() || w.message.is_some() || w.binder.is_some())
-        {
-            return true;
-        }
-        if self.retained_file.is_some()
-            || self.retained_aio.is_some()
-            || self.retained_binder.is_some()
-            || self.retained_message.is_some()
-        {
-            return true;
-        }
-        if self.retained_socket.is_some()
-            || self
-                .byte_wait
-                .as_ref()
-                .is_some_and(|w| w.retained_socket.is_some())
+        use trames_linux::IoRequest::{Aio, Binder, FifoOpen, File, Message, NativeTcp, Socket};
+        if self.io.waiting().is_some_and(|w| w.process_transfer())
+            || self.io.held().task_operand()
+            || matches!(
+                self.io.held().request,
+                File(_) | FifoOpen(_) | NativeTcp(_) | Aio(_) | Binder(_) | Message(_) | Socket(_)
+            )
         {
             return true;
         }
         let owner = self.memory.instruction_identity().0;
-        if let Some(call) = &self.uring_wait {
+        if let Some(call) = self.io.uring() {
             return call.result().is_some()
                 || call.ring().is_some_and(|ring| {
                     trames_linux::UringEpoch::has_event_wait(&ring, owner, id, call.deadline())
                 });
         }
-        if let Some(poll) = &self.retained_poll {
+        if let Some(poll) = self.io.held().poll() {
             return poll.owner_controls().into_iter().any(|(fd, original)| {
                 self.linux.vfs.matches_open_description(fd, &original)
                     && self.linux.vfs.uring(fd).is_ok_and(|ring| {
@@ -436,77 +362,55 @@ impl<C: Cpu> Process<C> {
     }
 
     fn worker_io_candidate(&self, id: u32) -> bool {
-        if self
-            .byte_wait
-            .as_ref()
-            .is_some_and(|w| w.process_transfer() || w.message.is_some() || w.binder.is_some())
+        let held = self.io.held();
+        if self.io.waiting().is_some_and(|w| w.process_transfer())
+            || held.task_operand()
+            || held.message().is_some()
+            || held.binder().is_some()
         {
             return true;
         }
         if matches!(
             self.state,
-            State::Namespace(_)
-                | State::Policy(_)
-                | State::Barrier(_)
-                | State::Page(_)
-                | State::Delivery(_)
+            State::Waiting(WaitState::Namespace(_))
+                | State::Waiting(WaitState::Policy(_))
+                | State::Waiting(WaitState::Barrier(_))
+                | State::Waiting(WaitState::Page(_, _))
+                | State::Waiting(WaitState::Delivery(_))
         ) {
             return true;
         }
         if !matches!(self.state, State::Blocked(..)) {
             return false;
         }
-        if self.file_checkpoint.is_some() {
-            return false;
-        }
-        if self.retained_file.is_some()
-            || self.retained_aio.is_some()
-            || self.retained_binder.is_some()
-            || self.retained_message.is_some()
-        {
-            return true;
-        }
-        if let Some(poll) = &self.retained_poll {
-            // This original wait has already passed its entry policy. A
-            // cohort handoff must not turn an admitted wait into a new SVC.
-            return poll.supports_worker(&self.linux.vfs);
-        }
-        if self.retained_socket.is_some()
-            || self
-                .byte_wait
-                .as_ref()
-                .is_some_and(|w| w.retained_socket.is_some())
-        {
-            return true;
-        }
-        if self.retained_byte.is_some() || self.byte_wait.is_some() {
-            if self
-                .retained_byte
-                .as_ref()
-                .or_else(|| {
-                    self.byte_wait
-                        .as_ref()
-                        .and_then(|w| w.retained_byte.as_ref())
-                })
-                .is_some_and(|file| file.local_message_entry().is_some() || file.is_pty())
-            {
-                return true;
+        match &held.request {
+            trames_linux::IoRequest::FileCheckpoint(_) => return false,
+            trames_linux::IoRequest::File(_)
+            | trames_linux::IoRequest::Aio(_)
+            | trames_linux::IoRequest::Socket(_) => return true,
+            // An accepted poll has already passed entry policy.
+            trames_linux::IoRequest::Poll(poll) => return poll.supports_worker(&self.linux.vfs),
+            trames_linux::IoRequest::Byte(file) => {
+                return file.local_message_entry().is_some()
+                    || file.is_pty()
+                    || self.seccomp.mode() == 0
             }
-            return self.seccomp.mode() == 0;
+            _ if self.io.waiting().is_some() => return self.seccomp.mode() == 0,
+            _ => {}
         }
         if matches!(self.state, State::Blocked(116, a) if a[0] as u32 == 2) {
             return self.seccomp.mode() == 0;
         }
         if matches!(self.state, State::Blocked(32, _)) {
-            return self.seccomp.mode() == 0 && self.flock_wait.is_some();
+            return self.seccomp.mode() == 0 && held.flock().is_some();
         }
         if matches!(self.state, State::Blocked(25,args) if matches!(args[1],7|38)) {
-            return self.record_wait.is_some();
+            return self.io.held().record().is_some();
         }
         if let State::Blocked(426, a) = self.state {
             return self.seccomp.mode() == 0
                 && a[3] as u32 & !(1 | 2 | 4 | 8 | 32) == 0
-                && self.uring_wait.as_ref().is_some_and(|call| {
+                && self.io.uring().is_some_and(|call| {
                     call.result().is_some()
                         || call
                             .ring()
@@ -551,7 +455,7 @@ impl<C: Cpu> Process<C> {
                 &self.memory,
                 number,
                 args,
-                self.poll_deadline,
+                self.io.call().and_then(|call| call.deadline),
             )
             .is_some_and(|prepared| match prepared {
                 Ok(wait) => wait.fully_bound(),
@@ -561,56 +465,20 @@ impl<C: Cpu> Process<C> {
         // Most retained waits are pipes or Unix sockets. Their eligibility
         // never depends on scanning every native TCP socket.
         trames_linux::DirectSyscalls::new(self.linux.vfs.direct_descriptors())
-            .with_aio(self.linux.aio.clone(), self.linux.vfs.native_events())
+            .with_task_aio(&self.linux)
             .supports_call(number, args)
             || matches!(number, 63..=66) && self.linux.vfs.direct_tcp_fd(args[0] as u32).is_some()
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn byte_wait_deadline(&self) -> Option<Instant> {
         if matches!(self.state, State::Blocked(..)) && (!self.stopped() || self.stop_held()) {
-            self.byte_wait
-                .as_ref()
-                .and_then(|wait| wait.wake_deadline())
+            self.io.waiting().and_then(|wait| wait.wake_deadline())
         } else {
             None
         }
     }
 
     /// Preserve the complete OFD before owner-side close/dup can resume.
-    fn retain_worker_flock(&mut self, call: Option<&crate::run_queue::IoCall>) {
-        self.record_wait = call.and_then(|call| call.record.clone());
-        if let Some(request) = call.and_then(|call| call.flock.as_ref()) {
-            if request.retains_file() {
-                // Already accepted on the executing worker. Numeric membership
-                // may have changed before this join, so never look it up again.
-                self.flock_wait = Some((request.clone(), None));
-                return;
-            }
-            match self.flock_wait.as_mut() {
-                Some((saved, _)) if saved.same_owner(request) => {
-                    // The previous wait may have completed and this same OFD
-                    // started a different lock operation before the join.
-                    // Reuse the full file lease, but always update the request.
-                    *saved = request.clone();
-                }
-                _ => {
-                    // Every worker has stopped; no cold close/dup has run yet.
-                    // Retain the original OFD before table mutation becomes legal.
-                    let call = call.unwrap();
-                    let (current, file) = self
-                        .linux
-                        .vfs
-                        .retain_flock(call.args[0] as u32, call.args[1] as u32)
-                        .expect("frozen flock descriptor");
-                    assert!(current.same_owner(request));
-                    self.flock_wait = Some((request.clone(), file));
-                }
-            }
-        } else {
-            self.flock_wait = None;
-        }
-    }
-
     fn worker_gpu_candidate(&self) -> bool {
         matches!(self.state, State::Gpu { retired: true, .. })
     }
@@ -630,13 +498,17 @@ impl<C: Cpu> Process<C> {
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn fork(&self) -> Box<Self> {
-        let child = self.fork_state(self.memory.clone(), false, false, false, Default::default());
+        let child = self
+            .fork_state(self.memory.clone(), false, false, false, Default::default())
+            .unwrap();
         child.bind_signals();
         child
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn fork_with_memory(&self, memory: Memory) -> Box<Self> {
-        let child = self.fork_state(memory, true, true, true, Default::default());
+        let child = self
+            .fork_state(memory, true, true, true, Default::default())
+            .unwrap();
         child.bind_signals();
         child
     }
@@ -647,6 +519,26 @@ impl<C: Cpu> Process<C> {
         shared_fs: bool,
         shared_actions: bool,
         presence: Arc<trames_kernel::task::Presence>,
+    ) -> Result<Box<Self>, Errno> {
+        let mut signals = self.signals.fork(shared_actions).prepare_task()?;
+        signals.presence = presence;
+        Ok(self.child_state(
+            memory,
+            shared_files,
+            shared_fs,
+            shared_actions,
+            signals,
+            |shared_vm| self.cpu.fork_cpu(shared_vm).into(),
+        ))
+    }
+    fn child_state(
+        &self,
+        memory: Memory,
+        shared_files: bool,
+        shared_fs: bool,
+        shared_actions: bool,
+        signals: Signals,
+        registers: impl FnOnce(bool) -> crate::registers::Registers<C>,
     ) -> Box<Self> {
         // Bind allocation metadata to actual Memory identity, including test
         // and embedding clones; a copied address space must not share a cursor.
@@ -658,13 +550,10 @@ impl<C: Cpu> Process<C> {
         linux.vfs.credentials.caps.no_new_privs =
             self.linux.vfs.credentials.caps.no_new_privs.fork();
         let limits = self.limits.fork(&linux.vfs);
-        let mut signals = self.signals.fork(shared_actions);
-        signals.presence = presence;
         Box::new(Self {
             trace: Default::default(),
-            pending_cpu: None,
-            pending_entry: None,
-            cpu: self.cpu.fork_cpu(shared_vm),
+            entry: Default::default(),
+            cpu: registers(shared_vm),
             last_cpu: self.last_cpu,
             memory,
             linux,
@@ -676,24 +565,14 @@ impl<C: Cpu> Process<C> {
             signals,
             wait_event: Default::default(),
             children: Default::default(),
-            poll_deadline: None,
-            socket_deadline: None,
-            uring_wait: None,
-            retained_file: None,
-            retained_aio: None,
-            retained_binder: None,
-            retained_message: None,
-            file_checkpoint: None,
-            file_entry: None,
+            io: Default::default(),
             layout_wait: None,
-            flock_wait: None,
-            record_wait: None,
-            byte_wait: None,
-            retained_socket: None,
-            retained_byte: None,
-            tcp_liveness: None,
-            retained_poll: None,
-            pending_open: None,
+            #[cfg(all(test, trames_interpreter_conformance))]
+            poll_deadline: None,
+            #[cfg(all(test, trames_interpreter_conformance))]
+            socket_deadline: None,
+            #[cfg(all(test, trames_interpreter_conformance))]
+            file_entry: None,
             exec_pending: None,
             auto_reap: false,
             vfork: None,
@@ -715,7 +594,6 @@ impl<C: Cpu> Process<C> {
             limits,
             oom: Arc::new(self.oom.fork()),
             seccomp: self.seccomp.fork(),
-            seccomp_entry: None,
         })
     }
 }
@@ -794,6 +672,7 @@ type EpochObserver<C> = Arc<std::sync::OnceLock<alloc::sync::Weak<crate::run_que
 
 pub(crate) struct Kernel<C: Cpu> {
     host_launches: Arc<host::Launches<C>>,
+    launch_options: C::Options,
     #[cfg(all(test, trames_interpreter_conformance))]
     byte_target: Arc<dyn trames_vfs::IoWake>,
     exits: exit::Retirements,
@@ -810,7 +689,7 @@ pub(crate) struct Kernel<C: Cpu> {
     futexes: crate::futex::Futexes,
     #[cfg(all(test, trames_interpreter_conformance))]
     futex_ready: Vec<alloc::sync::Arc<crate::futex::Ticket>>,
-    parallel_memory: trames_memory::parallel::Registry,
+    parallel_memory: crate::profile::MemoryContext<C>,
     parallel_rounds: u64,
     cohort_return_syscalls: BTreeMap<u32, u64>,
     cohort_return_native: BTreeMap<(u64, u64), u64>,
@@ -972,7 +851,13 @@ impl<C: Cpu> Kernel<C> {
             if !accelerated(p, trames_audio::AUXV_KEY, trames_audio::PROFILE) {
                 return Err(trames_accel::native::Error::InvalidEntry);
             }
-            crate::profile::authorize_native(&mut self.native, &p.memory, pc, module, function)?;
+            crate::profile::authorize_native(
+                &mut self.native.entry(),
+                &p.memory,
+                pc,
+                module,
+                function,
+            )?;
             let value = crate::devices::audio(
                 &p.audio_context(),
                 Some(&p.linux.vfs.native_events()),
@@ -991,7 +876,13 @@ impl<C: Cpu> Kernel<C> {
             if !accelerated(p, trames_video::AUXV_KEY, trames_video::PROFILE) {
                 return Err(trames_accel::native::Error::InvalidEntry);
             }
-            crate::profile::authorize_native(&mut self.native, &p.memory, pc, module, function)?;
+            crate::profile::authorize_native(
+                &mut self.native.entry(),
+                &p.memory,
+                pc,
+                module,
+                function,
+            )?;
             let images = p.linux.vfs.image_fds();
             let value = crate::devices::video(
                 &p.video_context(),
@@ -1017,7 +908,13 @@ impl<C: Cpu> Kernel<C> {
         if !accelerated(p, trames_vulkan::AUXV_KEY, trames_vulkan::PROFILE) {
             return Err(trames_accel::native::Error::InvalidEntry);
         }
-        crate::profile::authorize_native(&mut self.native, &p.memory, pc, module, function)?;
+        crate::profile::authorize_native(
+            &mut self.native.entry(),
+            &p.memory,
+            pc,
+            module,
+            function,
+        )?;
         let backend = self.gpu_context(p);
         let call = backend
             .prepare(&p.memory, a[0], a[1], a[2])
@@ -1027,12 +924,17 @@ impl<C: Cpu> Kernel<C> {
             // run; retain the original HLT/registers and retry after availability.
             p.state = State::Gpu {
                 retired: false,
-                peer_instructions: 0,
-                job: 0,
-                pc,
-                operation: a[0],
                 instructions: self.instructions,
-                began: Instant::now(),
+                compile: crate::gpu::Compile {
+                    call: crate::gpu::Call {
+                        pc,
+                        operation: a[0],
+                        args: a,
+                    },
+                    job: 0,
+                    began: Instant::now(),
+                    peer_instructions: 0,
+                },
             };
             return Ok(None);
         };
@@ -1074,12 +976,17 @@ impl<C: Cpu> Kernel<C> {
                 self.gpu_peak_pending = self.gpu_peak_pending.max(pending);
                 p.state = State::Gpu {
                     retired,
-                    peer_instructions: 0,
-                    job,
-                    pc,
-                    operation: a[0],
                     instructions: self.instructions,
-                    began: Instant::now(),
+                    compile: crate::gpu::Compile {
+                        call: crate::gpu::Call {
+                            pc,
+                            operation: a[0],
+                            args: a,
+                        },
+                        job,
+                        began: Instant::now(),
+                        peer_instructions: 0,
+                    },
                 };
                 return Ok(None);
             }
@@ -1112,12 +1019,14 @@ impl<C: Cpu> Kernel<C> {
     fn resume_gpu(&mut self, pid: u32, p: &mut Process<C>) -> bool {
         let State::Gpu {
             retired,
-            peer_instructions,
-            job,
-            pc,
-            operation,
             instructions,
-            began,
+            compile:
+                crate::gpu::Compile {
+                    peer_instructions,
+                    job,
+                    began,
+                    call: crate::gpu::Call { pc, operation, .. },
+                },
         } = p.state
         else {
             return false;
@@ -1126,9 +1035,9 @@ impl<C: Cpu> Kernel<C> {
             let context = self.gpu_context(p);
             if let Ok(call) = context.prepare(
                 &p.memory,
-                crate::profile::argument(&p.cpu, 0),
-                crate::profile::argument(&p.cpu, 1),
-                crate::profile::argument(&p.cpu, 2),
+                crate::profile::argument(&*p.cpu, 0),
+                crate::profile::argument(&*p.cpu, 1),
+                crate::profile::argument(&*p.cpu, 2),
             ) {
                 if call.try_lock().is_none() {
                     return false;
@@ -1161,7 +1070,7 @@ impl<C: Cpu> Kernel<C> {
                     );
                 }
                 p.cpu.set_syscall_result(value);
-                crate::profile::restore_argument(&mut p.cpu, 1, 0);
+                crate::profile::restore_argument(&mut *p.cpu, 1, 0);
                 p.cpu.set_pc(pc + 4);
                 if !retired {
                     self.instructions += 1;
@@ -1367,50 +1276,24 @@ impl<C: Cpu> Kernel<C> {
             },
         );
     }
-    fn cancel_native_task(p: &Process<C>) {
+    fn cancel_native_task(p: &mut Process<C>) {
         // Cold exit/exec paths can publish Zombie before owning the old mm.
         // Invalidate retained user-copy handoffs before replacing that state.
         Self::cancel_task_waits(p);
-        if let State::Gpu { job, .. } = p.state {
+        if let State::Gpu { compile, .. } = p.state {
             if let Some(context) = Self::existing_gpu(p) {
-                context.abandon(job);
+                context.abandon(compile.job);
             }
         }
     }
-    fn cancel_task_waits(p: &Process<C>) {
+    fn cancel_task_waits(p: &mut Process<C>) {
         match &p.state {
-            State::Signal(wait) => wait.cancel(),
-            State::Delivery(wait) => wait.cancel(),
-            State::Futex { wait, .. } => wait.cancel(),
+            State::Waiting(WaitState::Signal(wait)) => wait.cancel(),
+            State::Waiting(WaitState::Delivery(wait)) => wait.cancel(),
+            State::Waiting(WaitState::Futex { wait, .. }) => wait.cancel(),
             _ => {}
         }
-        if let Some(call) = p
-            .retained_binder
-            .as_ref()
-            .or_else(|| p.byte_wait.as_ref()?.binder.as_ref())
-        {
-            call.cancel();
-        }
-        if let Some(call) = p
-            .uring_wait
-            .as_ref()
-            .cloned()
-            .or_else(|| p.byte_wait.as_ref()?.uring_enter())
-        {
-            call.cancel();
-        }
-        if let Some(wait) = &p.byte_wait {
-            wait.cancel_copies();
-        }
-        if let Some(call) = &p.retained_aio {
-            call.cancel();
-        }
-        if let Some(file) = &p.retained_file {
-            file.cancel_import();
-        }
-        if let Some(call) = &p.file_checkpoint {
-            call.cancel();
-        }
+        p.io.cancel();
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn close_exit_files(&self, p: &mut Process<C>) {
@@ -1446,9 +1329,6 @@ impl<C: Cpu> Kernel<C> {
         Self::parent_thread_exited(p, None);
         p.linux.vfs.cgroup_exit(pid);
         Self::cancel_native_task(p);
-        if let State::Futex { wait, .. } = &p.state {
-            wait.cancel();
-        }
         // Cancel the original wait before clear_tid can wake a successor.
         p.state = State::Zombie(status);
         let address = p.linux.clear_tid_address();
@@ -1472,26 +1352,12 @@ impl<C: Cpu> Kernel<C> {
         self.collect_exit_projection(pid, p, status);
     }
     fn clear_exit_resources(p: &mut Process<C>) {
-        p.pending_entry = None;
+        p.entry = Default::default();
         Self::cancel_task_waits(p);
         p.linux.cancel_pending_mmap();
         p.layout_wait = None;
-        p.uring_wait = None;
-        p.flock_wait = None;
-        p.record_wait = None;
-        p.byte_wait = None;
-        p.retained_file = None;
-        p.retained_aio = None;
-        p.retained_binder = None;
-        p.retained_message = None;
-        p.pending_open = None;
+        p.release_io();
         p.exec_pending = None;
-        p.file_checkpoint = None;
-        p.file_entry = None;
-        p.retained_socket = None;
-        p.retained_byte = None;
-        p.tcp_liveness = None;
-        p.retained_poll = None;
         p.linux.executing_file = None;
         p.linux.executable_file = None;
     }
@@ -1507,7 +1373,7 @@ impl<C: Cpu> Kernel<C> {
         }
         if pid != 1 {
             p.linux.vfs.retire_task_namespace();
-            p.memory = Memory::default();
+            drop(p.memory.take_address_space());
         }
         p.state = State::Zombie(status);
         p.signals.io.finish_exit(pid);
@@ -1576,7 +1442,7 @@ impl<C: Cpu> Kernel<C> {
         for id in members.iter().copied().filter(|id| *id != p.tgid) {
             if let Some(mut thread) = self.processes.remove(&id) {
                 thread.signals.io.begin_exit(id, status);
-                Self::cancel_native_task(&thread);
+                Self::cancel_native_task(&mut thread);
                 {
                     let task = &mut *thread;
                     task.linux.cancel_uring(&mut task.memory, id)
@@ -1595,7 +1461,7 @@ impl<C: Cpu> Kernel<C> {
                     .io
                     .lifecycle()
                     .retain_image_peak(thread.memory.peak_resident_bytes());
-                thread.memory = Memory::default();
+                drop(thread.memory.take_address_space());
                 Self::release_vfork(&mut thread);
                 thread.signals.io.finish_exit(id);
             }
@@ -1867,7 +1733,7 @@ impl<C: Cpu> Kernel<C> {
                 pid,
                 Arc::downgrade(&self.byte_target),
             ));
-            p.state = State::Page(wait);
+            p.state = State::Waiting(WaitState::page(wait));
             return;
         }
         p.linux.vfs.log(
@@ -1911,7 +1777,7 @@ impl<C: Cpu> Kernel<C> {
     fn deliver(&mut self, pid: u32, p: &mut Process<C>) -> Result<bool, Errno> {
         loop {
             if let Some(state) = (!(p.signals.io.has_pending_frame()
-                || matches!(p.state, State::Delivery(_))))
+                || matches!(p.state, State::Waiting(WaitState::Delivery(_)))))
             .then(|| p.signals.io.take_trace_update())
             .flatten()
             {
@@ -1932,7 +1798,7 @@ impl<C: Cpu> Kernel<C> {
                 }
             }
             let Some((sig, shared)) = selected else {
-                if matches!(p.state, State::Delivery(_)) {
+                if matches!(p.state, State::Waiting(WaitState::Delivery(_))) {
                     return self.resume_delivery(pid, p);
                 }
                 return self.resume_signal_frame(pid, p);
@@ -1944,7 +1810,7 @@ impl<C: Cpu> Kernel<C> {
             let disposition = trames_kernel::signal::disposition(sig, action);
             use trames_kernel::signal::Disposition;
             if matches!(disposition, Disposition::Handler | Disposition::Stop) {
-                if matches!(p.state, State::Delivery(_)) {
+                if matches!(p.state, State::Waiting(WaitState::Delivery(_))) {
                     return self.resume_delivery(pid, p);
                 }
                 if p.signals.io.has_pending_frame() {
@@ -1958,10 +1824,10 @@ impl<C: Cpu> Kernel<C> {
                 && (!boundary.allows_handler()
                     || matches!(p.state, State::Blocked(..))
                         && p.file_entry.is_some()
-                        && p.retained_file.is_none()
-                        && p.byte_wait
-                            .as_ref()
-                            .and_then(trames_linux::PendingIo::interruptible_file_wait)
+                        && p.io.held().file().is_none()
+                        && p.io
+                            .waiting()
+                            .and_then(|wait| wait.interruptible_file_wait())
                             .is_none())
                 || disposition == Disposition::Stop && boundary.holds_stop()
             {
@@ -2018,7 +1884,7 @@ impl<C: Cpu> Kernel<C> {
             if disposition == trames_kernel::signal::Disposition::Ignore {
                 return Ok(true);
             }
-            let (waiting, io) = self.interrupted_delivery(pid, p);
+            let (waiting, io) = self.interrupted_delivery(p);
             let delivery = crate::run_queue::Delivery::new(sig, info, action, waiting, io);
             if let Some(delivered) = delivery.progress(&mut p.memory) {
                 return self.finish_delivery(pid, p, delivered);
@@ -2027,104 +1893,46 @@ impl<C: Cpu> Kernel<C> {
                 pid,
                 Arc::downgrade(&self.byte_target),
             ));
-            p.state = State::Delivery(delivery);
+            p.state = State::Waiting(WaitState::Delivery(delivery));
             return Ok(true);
         }
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn interrupted_delivery(
         &self,
-        pid: u32,
         p: &mut Process<C>,
     ) -> (
         Option<crate::run_queue::WaitState>,
         Option<crate::run_queue::IoCall>,
     ) {
-        use crate::run_queue::{ChildWait, IoCall, WaitState};
         let mut io = None;
         let waiting = match p.state.clone() {
-            State::Child(wait) => Some(WaitState::Child(wait)),
-            State::PidfdWait(request) => Some(WaitState::Child(ChildWait::new(request))),
-            State::Blocked(number @ (95 | 260), args) => Some(WaitState::Child(
-                ChildWait::accepted(trames_kernel::children::WaitCall::prepare(
-                    pid,
+            State::Waiting(wait) => Some(wait),
+            State::Blocked(number, args) => {
+                io = Some(p.io.interrupt().unwrap_or_else(|| IoCall {
                     number,
                     args,
-                    &p.linux.vfs.fd_flags_snapshot(),
-                    p.linux.vfs.pid_namespace(),
-                )),
-            )),
-            State::Blocked(number, args) => {
-                io = Some(if let Some(wait) = p.byte_wait.take() {
-                    IoCall::from(&wait)
-                } else {
-                    IoCall {
-                        binder: p.retained_binder.take(),
-                        number,
-                        args,
-                        deadline: p.socket_deadline.or(p.poll_deadline),
-                        aio: p.retained_aio.take(),
-                        message: p.retained_message.take(),
-                        retained_byte: p.retained_byte.take(),
-                        retained_socket: p.retained_socket.take(),
-                        retained_poll: p.retained_poll.take(),
-                        tcp_liveness: p.tcp_liveness.take(),
-                        file: p.retained_file.take(),
-                        file_checkpoint: p.file_checkpoint.take(),
-                        flock: p.flock_wait.take().map(|(wait, _)| wait),
-                        record: p.record_wait.take(),
-                        uring: None,
-                    }
-                });
+                    ..Default::default()
+                }));
                 None
-            }
-            State::Sleep(deadline, remaining) => Some(WaitState::Sleep {
-                deadline,
-                remaining,
-            }),
-            State::ClockSleep(wait) => Some(WaitState::ClockSleep(wait)),
-            State::Futex { wait, deadline } => Some(WaitState::Futex { wait, deadline }),
-            State::Signal(wait) => Some(WaitState::Signal(wait)),
-            State::Sigwait { .. } => Some(WaitState::OwnerEvent),
-            State::Suspend(old) => {
-                p.signals.wait_mask = Some(old);
-                Some(WaitState::OwnerEvent)
             }
             _ => None,
         };
         if io.as_ref().is_some_and(|io| {
-            io.retained_poll
-                .as_ref()
-                .is_some_and(|wait| wait.native_mask())
-                || io.uring.as_ref().is_some_and(|call| call.native_mask())
-                || io.aio.as_ref().is_some_and(|call| call.native_mask())
+            io.held.poll().is_some_and(|wait| wait.native_mask())
+                || io.held.uring().is_some_and(|call| call.native_mask())
+                || io.held.aio().is_some_and(|call| call.native_mask())
         }) {
             p.signals.finish_io();
         } else {
             p.signals.begin_io();
         }
-        p.pending_open = None;
-        p.poll_deadline = None;
-        p.socket_deadline = None;
-        p.uring_wait = None;
-        p.flock_wait = None;
-        p.record_wait = None;
-        p.byte_wait = None;
-        p.retained_file = None;
-        p.retained_aio = None;
-        p.retained_binder = None;
-        p.retained_message = None;
-        p.file_checkpoint = None;
-        p.file_entry = None;
-        p.retained_socket = None;
-        p.retained_byte = None;
-        p.tcp_liveness = None;
-        p.retained_poll = None;
+        p.release_io();
         (waiting, io)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn resume_delivery(&self, pid: u32, p: &mut Process<C>) -> Result<bool, Errno> {
-        let State::Delivery(delivery) = &p.state else {
+        let State::Waiting(WaitState::Delivery(delivery)) = &p.state else {
             return Ok(false);
         };
         if !delivery.ready() {
@@ -2148,7 +1956,7 @@ impl<C: Cpu> Kernel<C> {
         delivered: crate::run_queue::Delivered,
     ) -> Result<bool, Errno> {
         p.signals.finish_io();
-        delivered.finish_call(&p.signals.io, &mut p.cpu, &mut p.trace);
+        delivered.finish_call(&p.signals.io, &mut *p.cpu, &mut p.trace);
         let (sig, info, action) = (delivered.sig, delivered.info, delivered.action);
         let state = p.cpu.architectural_state();
         let sme = p.cpu.sme_config().map(|config| {
@@ -2182,14 +1990,14 @@ impl<C: Cpu> Kernel<C> {
             pid,
             Arc::downgrade(&self.byte_target),
         ));
-        p.state = State::Page(wait);
+        p.state = State::Waiting(WaitState::page(wait));
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn resume_signal_frame(&self, pid: u32, p: &mut Process<C>) -> Result<bool, Errno> {
         if !p.signals.io.has_pending_frame() {
             return Ok(false);
         }
-        if matches!(&p.state, State::Page(wait) if !wait.ready()) {
+        if matches!(&p.state, State::Waiting(WaitState::Page(wait, _)) if !wait.ready()) {
             return Ok(false);
         }
         let Some(progress) = p.signals.io.resume_frame(&mut p.memory) else {
@@ -2338,7 +2146,8 @@ impl<C: Cpu> Kernel<C> {
                 return Err(error);
             }
             trames_kernel::signal::FrameProgress::ReturnPage { fault, partial } => {
-                p.state = State::Page(crate::run_queue::PageWait::new(fault.wait));
+                p.state =
+                    State::Waiting(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
                 (partial, Some(Errno(14)))
             }
             _ => unreachable!("original sigreturn boundary"),
@@ -2424,25 +2233,13 @@ impl<C: Cpu> Kernel<C> {
                 )
                 .map(Some),
             32 => {
-                let (request, file) = match p.flock_wait.take() {
-                    Some(wait) => wait,
-                    None => {
-                        // Uncontended calls need no persistent request/extra
-                        // OFD lease. Retain only when this invocation parks.
-                        match p.linux.vfs.flock(a[0] as u32, a[1] as u32) {
-                            Err(Errno(11)) if a[1] as u32 & 4 == 0 => {
-                                p.flock_wait =
-                                    Some(p.linux.vfs.retain_flock(a[0] as u32, a[1] as u32)?);
-                                p.state = State::Blocked(number, a);
-                                return Ok(None);
-                            }
-                            result => return result.map(|()| Some(0)),
-                        }
-                    }
+                let request = match p.io.extract(trames_linux::IoResources::take_flock) {
+                    Some(request) => request,
+                    None => p.linux.vfs.retain_flock(a[0] as u32, a[1] as u32)?,
                 };
                 match request.try_lock() {
                     Err(Errno(11)) if !request.nonblocking() => {
-                        p.flock_wait = Some((request, file));
+                        p.stage(number, a, trames_linux::IoRequest::Flock(request));
                         p.state = State::Blocked(number, a);
                         Ok(None)
                     }
@@ -2505,14 +2302,14 @@ impl<C: Cpu> Kernel<C> {
                         result.map(Some)
                     },
                     trames_vfs::TaskNamespaceOwnerAttempt::Waiting(work) => {
-                        p.state = State::Namespace(crate::run_queue::NamespaceWait::new(*work));
+                        p.state = State::Waiting(WaitState::Namespace(crate::run_queue::NamespaceWait::new(*work)));
                         Ok(None)
                     }
                 }
             },
             number @ (270 | 271 | 117 | 448) if number != 117 || trames_kernel::process_vm::trace_word(number,a[0]) => {
                 let direct = trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors());
-                let attempt = if let Some(wait) = p.byte_wait.take() {
+                let attempt = if let Some(wait) = p.io.take_wait() {
                     direct.resume(wait, &mut p.memory)
                 } else {
                     if number == 448 {
@@ -2535,7 +2332,7 @@ impl<C: Cpu> Kernel<C> {
                 };
                 match attempt {
                     trames_linux::IoAttempt::Complete(result) => result.map(Some),
-                    trames_linux::IoAttempt::Blocked(wait) => { p.byte_wait = Some(wait); Ok(None) }
+                    trames_linux::IoAttempt::Blocked(wait) => { p.io = Io::Armed(wait); Ok(None) }
                     _ => unreachable!("process memory transfer"),
                 }
             },
@@ -2545,7 +2342,7 @@ impl<C: Cpu> Kernel<C> {
             },
             173 => Ok(Some(p.linux.vfs.visible_pid(p.family.parent()) as u64)),
             96 => {
-                p.linux.dispatch_task_untraced(pid, &mut p.cpu, &mut p.memory, io);
+                p.linux.dispatch_task_untraced(pid, &mut *p.cpu, &mut p.memory, io);
                 Ok(Some(p.linux.vfs.visible_pid(pid) as u64))
             },
             220 | 435 => {
@@ -2595,7 +2392,7 @@ impl<C: Cpu> Kernel<C> {
                 self.begin_task_copy_call(pid,p,call)
             },
             167 if prctl::entry(a) => prctl::call(
-                &mut p.cpu, &p.linux.command_name, Some(&p.parentage), Some(&p.family), (&p.signals.io, p.linux.vfs.pid_namespace()), a, &mut p.memory
+                &mut *p.cpu, &p.linux.command_name, Some(&p.parentage), Some(&p.family), (&p.signals.io, p.linux.vfs.pid_namespace()), a, &mut p.memory
             ).expect("original task controls").map(Some),
             72 | 73 => self.poll(pid, p, number, a, io),
             22 | 441 => self.epoll(pid, p, number, a, io),
@@ -2640,18 +2437,14 @@ impl<C: Cpu> Kernel<C> {
                 }
             },
             101 | 115 => {
-                p.state = match crate::worker_syscalls::sleep_wait(&p.memory,number,a,self.started,&p.linux.vfs.monotonic,Some(p.linux.boot_clock()),&p.signals.io,None)? {
-                    crate::run_queue::WaitState::Sleep{deadline,remaining}=>State::Sleep(deadline,remaining),
-                    crate::run_queue::WaitState::ClockSleep(wait)=>State::ClockSleep(wait),
-                    _=>unreachable!(),
-                };
+                p.state = State::Waiting(crate::worker_syscalls::sleep_wait(&p.memory,number,a,self.started,&p.linux.vfs.monotonic,Some(p.linux.boot_clock()),&p.signals.io,None)?);
                 Ok(None)
             },
             99 => trames_kernel::signal::IoRoutes { directory: p.signals.io_directory.clone(), namespace: p.linux.vfs.pid_namespace().clone(), uid: p.linux.vfs.credentials.uid, euid: p.linux.vfs.credentials.euid }.robust_list(&p.signals.io, number, a, &mut p.memory).map(Some),
             113|114|168|169 => self.metadata_call(pid,p,number,a,None),
             160..=162 | 278 => self.metadata_call(pid,p,number,a,None),
             179 => {
-                if p.byte_wait.is_some() || p.retained_file.is_some() {
+                if p.io.waiting().is_some() || p.io.held().file().is_some() {
                     return self.metadata_call(pid,p,number,a,None);
                 }
                 let vm_id = p.vm_id;
@@ -2689,7 +2482,7 @@ impl<C: Cpu> Kernel<C> {
                 }
             },
             25 if matches!(a[1], 7 | 38) => {
-                let request = match p.record_wait.take() {
+                let request = match p.io.extract(trames_linux::IoResources::take_record) {
                     Some(r) => r,
                     None => {
                         let request=crate::profile::prepare_record_lock(&p.linux,&mut p.memory,a)?;
@@ -2703,7 +2496,7 @@ impl<C: Cpu> Kernel<C> {
                 match request.try_lock() {
                     Ok(()) => Ok(Some(0)),
                     Err(Errno(11)) => {
-                        p.record_wait = Some(request);
+                        p.stage(number,a,trames_linux::IoRequest::Record(request));
                         Ok(None)
                     }
                     Err(e) => Err(e),
@@ -2717,9 +2510,11 @@ impl<C: Cpu> Kernel<C> {
             },
             @fallback => {
                 if number == 56 {
-                    if let Some(wait) = &mut p.pending_open {
-                        let Some(result) = wait.finish() else { return Ok(None) };
-                        p.pending_open = None;
+                    if let Some(mut wait) = p.io.extract(trames_linux::IoResources::take_fifo_open) {
+                        let Some(result) = wait.finish() else {
+                            p.stage(number, a, trames_linux::IoRequest::FifoOpen(wait));
+                            return Ok(None);
+                        };
                         return result.map(|fd| Some(u64::from(fd)));
                     }
                 }
@@ -2728,28 +2523,29 @@ impl<C: Cpu> Kernel<C> {
                         let signal =
                             trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target));
                         let mut subscriptions = vec![layout.subscribe(&signal)];
-                        subscriptions.push(p.memory.subscribe_parallel_idle(&signal));
-                        p.memory.commit_retired_parallel().map_err(|_| Errno(5))?;
+                        subscriptions.push(p.memory.subscribe_last_task(&signal));
+                        p.memory.publish_retiring().map_err(|_| Errno(5))?;
                         if p.linux.admit_mmap_for::<crate::profile::GuestAbi>(a, &p.memory).is_err() {
                             p.linux.retain_mmap_wait(signal, subscriptions);
                             return Ok(None);
                         }
                     }
                 }
-                let outcome = p.linux.dispatch_task_untraced(pid, &mut p.cpu, &mut p.memory, io);
+                let outcome = p.linux.dispatch_task_untraced(pid, &mut *p.cpu, &mut p.memory, io);
                 if let SyscallOutcome::Exit(code) = outcome {
                     self.exit(pid, p, (code as i32) << 8);
                     return Ok(None);
                 }
                 if outcome == SyscallOutcome::Deferred {
                     if let Some(call)=p.linux.take_task_copy(pid) {return self.begin_task_copy_call(pid,p,call);}
-                    p.byte_wait = p.linux.take_ioctl_wait(pid).or_else(||p.linux.take_uring_wait(pid));
-                    p.retained_file = p.byte_wait.as_ref().and_then(|wait|wait.file_pending());
-                    p.uring_wait = p.byte_wait.as_ref().and_then(|wait|wait.uring_enter());
-                    p.file_checkpoint = p.linux.take_ioctl_checkpoint(pid).or_else(||p.linux.take_uring_checkpoint(pid));
+                    if let Some(wait) = p.linux.take_ioctl_wait(pid).or_else(||p.linux.take_uring_wait(pid)) {
+                        p.io = Io::Armed(wait);
+                    } else if let Some(file) = p.linux.take_ioctl_checkpoint(pid).or_else(||p.linux.take_uring_checkpoint(pid)) {
+                        p.stage(number, a, trames_linux::IoRequest::FileCheckpoint(file));
+                    }
                     return Ok(None);
                 }
-                let raw = crate::profile::argument(&p.cpu, 0);
+                let raw = crate::profile::argument(&*p.cpu, 0);
                 // A blocking FIFO open reserves a hidden descriptor. Resolve its
                 // rendezvous before descriptor-based PTY inspection, which must
                 // reject that descriptor while the open is still pending.
@@ -2758,7 +2554,7 @@ impl<C: Cpu> Kernel<C> {
                         match wait.finish() {
                             Some(result) => { result?; }
                             None => {
-                                p.pending_open = Some(wait);
+                                p.stage(number, a, trames_linux::IoRequest::FifoOpen(wait));
                                 return Ok(None);
                             }
                         }
@@ -2872,7 +2668,7 @@ impl<C: Cpu> Kernel<C> {
             Some(self.file_layout_work().sync_executor()),
         );
         p.linux.vfs.sync_task_namespaces();
-        if p.byte_wait.as_ref().is_some_and(|wait| {
+        if p.io.waiting().is_some_and(|wait| {
             !wait.signal.ready()
                 && !wait.external_wait()
                 && !wait
@@ -2886,7 +2682,7 @@ impl<C: Cpu> Kernel<C> {
         let began = self.profile_syscalls.then(Instant::now);
         self.syscalls += 1;
         if !matches!(p.state, State::Blocked(..)) && self.filter_syscall(pid, p, number, a) {
-            p.tcp_liveness = None;
+            p.io.extract(trames_linux::IoResources::take_native_tcp);
             if matches!(p.state, State::Zombie(_))
                 || p.signals.io.lifecycle().termination().is_some()
             {
@@ -3011,8 +2807,8 @@ impl<C: Cpu> Kernel<C> {
                 );
             }
         }
-        crate::profile::restore_number(&mut p.cpu, number as u64);
-        put_args(&mut p.cpu, a);
+        crate::profile::restore_number(&mut *p.cpu, number as u64);
+        put_args(&mut *p.cpu, a);
         let ids = |c: &trames_vfs::Credentials| {
             [
                 c.euid, c.egid, c.fsuid, c.fsgid, c.uid, c.gid, c.suid, c.sgid,
@@ -3020,19 +2816,13 @@ impl<C: Cpu> Kernel<C> {
         };
         let before_ids =
             (!trames_linux::credential_entry(number, a)).then(|| ids(&p.linux.vfs.credentials));
-        let socket = p
-            .byte_wait
-            .as_ref()
-            .and_then(|wait| wait.retained_socket.clone())
-            .or_else(|| p.retained_socket.take());
+        let socket = p.io.held().socket().cloned();
         let socket_signal_source = socket.clone();
-        let local = p
-            .byte_wait
-            .as_ref()
-            .and_then(|wait| wait.retained_byte.as_ref())
-            .or(p.retained_byte.as_ref())
-            .filter(|file| file.local_message_entry().is_some())
-            .cloned();
+        let local =
+            p.io.held()
+                .byte()
+                .filter(|file| file.local_message_entry().is_some())
+                .cloned();
         let batch_signal_source = local.clone();
         let packet_unix = if matches!(number, 64 | 66 | 206 | 211 | 269 | 287) {
             local
@@ -3049,13 +2839,9 @@ impl<C: Cpu> Kernel<C> {
             false
         };
         let accepted_file = p.file_entry == Some((p.cpu.program_counter(), number, a));
-        let file_boundary = accepted_file && p.file_checkpoint.is_some();
+        let file_boundary = accepted_file && p.io.held().file_checkpoint().is_some();
         let retained_file = if accepted_file {
-            p.retained_file.take().or_else(|| {
-                p.byte_wait
-                    .as_ref()
-                    .and_then(trames_linux::PendingIo::file_pending)
-            })
+            p.io.held().file().cloned()
         } else {
             None
         };
@@ -3079,10 +2865,11 @@ impl<C: Cpu> Kernel<C> {
         }
         let byte = if file_boundary {
             Some(trames_linux::IoAttempt::FileCheckpoint(
-                p.file_checkpoint.take().unwrap(),
+                p.io.extract(trames_linux::IoResources::take_file_checkpoint)
+                    .unwrap(),
             ))
         } else if let Some(file) = retained_file {
-            p.byte_wait = None;
+            p.io = Io::Idle;
             let event = trames_linux::event_wait(number);
             if event {
                 p.signals.finish_io();
@@ -3111,8 +2898,8 @@ impl<C: Cpu> Kernel<C> {
         } else if owned_file.is_some() {
             owned_file
         } else if let Some(file) = local {
-            p.byte_wait = None;
-            p.retained_byte = None;
+            p.io = Io::Idle;
+            p.io.extract(trames_linux::IoResources::take_byte);
             Some(
                 trames_linux::DirectSyscalls::default()
                     .start_local_transfer(
@@ -3127,7 +2914,7 @@ impl<C: Cpu> Kernel<C> {
                     .expect("accepted original Unix message"),
             )
         } else if let Some(socket) = socket {
-            p.byte_wait = None;
+            p.io = Io::Idle;
             Some(
                 trames_linux::DirectSyscalls::default().retry_owned_socket_vfs(
                     socket,
@@ -3141,22 +2928,22 @@ impl<C: Cpu> Kernel<C> {
             || matches!(number, 182 | 183 | 185..=193)
         {
             let direct = trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors())
-                .with_aio(p.linux.aio.clone(), p.linux.vfs.native_events())
+                .with_task_aio(&p.linux)
                 .with_resources(p.linux.vfs.descriptor_factory())
                 .with_task_signal(p.signals.io.clone())
                 .with_paths(p.linux.vfs.path_queries())
                 .with_file_executor(self.workers.file_executor())
                 .with_file_layouts(self.file_layout_work());
-            if let Some(wait) = p.byte_wait.take() {
+            if let Some(wait) = p.io.take_wait() {
                 Some(direct.resume(wait, &mut p.memory))
-            } else if let Some(call) = p.retained_message.take() {
+            } else if let Some(call) = p.io.extract(trames_linux::IoResources::take_message) {
                 Some(direct.start_retained_message(
                     call,
                     &mut p.memory,
                     pid,
                     &Arc::downgrade(&self.byte_target),
                 ))
-            } else if let Some(call) = p.retained_aio.take() {
+            } else if let Some(call) = p.io.extract(trames_linux::IoResources::take_aio) {
                 Some(direct.start_retained_aio(
                     call,
                     &mut p.memory,
@@ -3208,9 +2995,9 @@ impl<C: Cpu> Kernel<C> {
                 .with_paths(p.linux.vfs.path_queries())
                 .with_resources(p.linux.vfs.descriptor_factory())
                 .with_terminal_task(p.linux.vfs.terminal_task());
-            if let Some(wait) = p.byte_wait.take() {
+            if let Some(wait) = p.io.take_wait() {
                 Some(direct.resume(wait, &mut p.memory))
-            } else if let Some(call) = p.retained_binder.take() {
+            } else if let Some(call) = p.io.extract(trames_linux::IoResources::take_binder) {
                 Some(direct.start_retained_binder(
                     call,
                     &mut p.memory,
@@ -3228,10 +3015,8 @@ impl<C: Cpu> Kernel<C> {
                 )
             }
         } else if number == 29
-            && (p.retained_binder.is_some()
-                || p.byte_wait
-                    .as_ref()
-                    .is_some_and(trames_linux::PendingIo::is_binder)
+            && (p.io.held().binder().is_some()
+                || p.io.waiting().is_some_and(|wait| wait.is_binder())
                 || p.linux
                     .vfs
                     .binder_file(a[0] as u32)
@@ -3241,9 +3026,9 @@ impl<C: Cpu> Kernel<C> {
         {
             let direct = trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors())
                 .with_resources(p.linux.vfs.descriptor_factory());
-            if let Some(wait) = p.byte_wait.take() {
+            if let Some(wait) = p.io.take_wait() {
                 Some(direct.resume(wait, &mut p.memory))
-            } else if let Some(call) = p.retained_binder.take() {
+            } else if let Some(call) = p.io.extract(trames_linux::IoResources::take_binder) {
                 Some(direct.start_retained_binder(
                     call,
                     &mut p.memory,
@@ -3276,12 +3061,13 @@ impl<C: Cpu> Kernel<C> {
         } else if matches!(number, 63..=66)
             || number == 29
                 && (p
-                    .retained_byte
-                    .as_ref()
+                    .io
+                    .held()
+                    .byte()
                     .is_some_and(trames_linux::RetainedByte::is_pty)
-                    || p.byte_wait
-                        .as_ref()
-                        .and_then(|w| w.retained_byte.as_ref())
+                    || p.io
+                        .waiting()
+                        .and_then(|w| w.held.byte())
                         .is_some_and(trames_linux::RetainedByte::is_pty)
                     || p.linux.vfs.pty(a[0] as u32).ok().flatten().is_some())
                 && p.linux.vfs.terminal_task().is_some()
@@ -3295,11 +3081,11 @@ impl<C: Cpu> Kernel<C> {
                     p.linux.vfs.credentials.uid,
                     p.linux.vfs.credentials.gid,
                 ]);
-            if let Some(wait) = p.byte_wait.take() {
+            if let Some(wait) = p.io.take_wait() {
                 Some(direct.resume_owned_byte(wait, &mut p.memory))
             } else {
                 direct.start_owned_byte(
-                    p.retained_byte.take(),
+                    p.io.extract(trames_linux::IoResources::take_byte),
                     number,
                     a,
                     &mut p.memory,
@@ -3313,7 +3099,7 @@ impl<C: Cpu> Kernel<C> {
         let byte = match byte {
             Some(trames_linux::IoAttempt::SocketCheckpoint(call)) => Some(
                 trames_linux::DirectSyscalls::default().retry_owned_socket_vfs(
-                    call,
+                    *call,
                     &mut p.linux.vfs,
                     &mut p.memory,
                     pid,
@@ -3330,7 +3116,7 @@ impl<C: Cpu> Kernel<C> {
                         p.linux.vfs.credentials.gid,
                     ])
                     .start_retained_byte(
-                        file,
+                        *file,
                         number,
                         a,
                         &mut p.memory,
@@ -3348,14 +3134,18 @@ impl<C: Cpu> Kernel<C> {
             }
             Some(trames_linux::IoAttempt::Complete(result)) => result.map(Some),
             Some(trames_linux::IoAttempt::Blocked(wait)) => {
-                if wait.retained_socket.is_some() {
+                if wait.call.held.socket().is_some() {
                     p.socket_deadline = wait.deadline;
                 }
-                p.byte_wait = Some(wait);
+                p.io = Io::Armed(wait);
                 Ok(None)
             }
             Some(trames_linux::IoAttempt::FileCheckpoint(checkpoint)) => {
-                p.file_checkpoint = Some(checkpoint);
+                p.stage(
+                    number,
+                    a,
+                    trames_linux::IoRequest::FileCheckpoint(checkpoint),
+                );
                 p.file_entry = Some((p.cpu.program_counter(), number, a));
                 self.start_file_checkpoint(pid, p, number, a)
             }
@@ -3363,14 +3153,14 @@ impl<C: Cpu> Kernel<C> {
                 // Capability-less/bootstrap callers bind their originals once;
                 // production PTY job-control never takes this checkpoint.
                 assert!(file.pty_endpoint().is_some(), "owner local message retry");
-                p.retained_byte = Some(file);
+                p.stage(number, a, trames_linux::IoRequest::Byte(*file));
                 self.terminal_call(pid, p, number, a, io)
             }
             Some(trames_linux::IoAttempt::SocketCheckpoint(_)) => {
                 unreachable!("owner socket retry")
             }
             Some(trames_linux::IoAttempt::WaitCheckpoint(wait)) => {
-                p.retained_poll = Some(wait);
+                p.stage(number, a, trames_linux::IoRequest::Poll(wait));
                 self.poll(pid, p, number, a, io)
             }
             Some(trames_linux::IoAttempt::Checkpoint) => {
@@ -3392,7 +3182,7 @@ impl<C: Cpu> Kernel<C> {
             Ok(Some(raw)) => {
                 if trames_linux::event_wait(number) {
                     p.poll_deadline = None;
-                    p.retained_poll = None;
+                    p.io.extract(trames_linux::IoResources::take_poll);
                     if let Some(mask) = p.signals.wait_mask.take() {
                         p.signals.set_mask(mask);
                     }
@@ -3405,7 +3195,7 @@ impl<C: Cpu> Kernel<C> {
             Ok(None) => {
                 if matches!(p.state, State::Ready) && !matches!(number, 221 | 281 | 139 | 93 | 94) {
                     p.state = State::Blocked(number, a);
-                    put_args(&mut p.cpu, a);
+                    put_args(&mut *p.cpu, a);
                 }
                 None
             }
@@ -3416,7 +3206,7 @@ impl<C: Cpu> Kernel<C> {
                     // does. Do not leak its deadline or temporary signal mask
                     // into a later read, poll, or runnable CPU epoch.
                     p.poll_deadline = None;
-                    p.retained_poll = None;
+                    p.io.extract(trames_linux::IoResources::take_poll);
                     if e.0 != 4 {
                         if let Some(mask) = p.signals.wait_mask.take() {
                             p.signals.set_mask(mask);
@@ -3439,12 +3229,12 @@ impl<C: Cpu> Kernel<C> {
             }
         };
         if raw.is_some() {
-            p.seccomp_entry = None;
+            p.entry.decision = None;
             p.file_entry = None;
-            p.retained_file = None;
-            p.file_checkpoint = None;
-            p.tcp_liveness = None;
-            p.retained_byte = None;
+            p.io.extract(trames_linux::IoResources::take_file);
+            p.io.extract(trames_linux::IoResources::take_file_checkpoint);
+            p.io.extract(trames_linux::IoResources::take_native_tcp);
+            p.io.extract(trames_linux::IoResources::take_byte);
         }
         let batch_pipe_signal = p.linux.take_batch_pipe_signal()
             || socket_signal_source
@@ -3474,7 +3264,7 @@ impl<C: Cpu> Kernel<C> {
             p.trace.record(value);
             p.trace.flush();
         } else if matches!(p.state, State::Ready | State::Zombie(_)) {
-            p.seccomp_entry = None;
+            p.entry.decision = None;
             p.trace.replaced();
             p.trace.flush();
         } else {
@@ -3491,14 +3281,16 @@ impl<C: Cpu> Kernel<C> {
             State::Blocked(63 | 65, a) => {
                 p.linux.vfs.fd_kind(a[0] as u32).ok() == Some(FdKind::Stdin)
             }
-            State::Blocked(73, _) => p
-                .retained_poll
-                .as_ref()
-                .is_some_and(|poll| poll.waits_for_stdin(&p.linux.vfs)),
-            State::Blocked(72, _) => p
-                .retained_poll
-                .as_ref()
-                .is_some_and(|select| select.waits_for_stdin(&p.linux.vfs)),
+            State::Blocked(73, _) => {
+                p.io.held()
+                    .poll()
+                    .is_some_and(|poll| poll.waits_for_stdin(&p.linux.vfs))
+            }
+            State::Blocked(72, _) => {
+                p.io.held()
+                    .poll()
+                    .is_some_and(|select| select.waits_for_stdin(&p.linux.vfs))
+            }
             State::Blocked(22 | 441, a) => p
                 .linux
                 .vfs
@@ -3517,7 +3309,7 @@ impl<C: Cpu> Kernel<C> {
         a: [u64; 6],
         io: &mut impl GuestOutput,
     ) -> Result<Option<u64>, Errno> {
-        if p.retained_poll.is_none()
+        if p.io.held().poll().is_none()
             && (trames_memory::CpuMemory::async_faults_possible(&p.memory)
                 || trames_linux::WaitInput::masked(number, a))
         {
@@ -3536,16 +3328,15 @@ impl<C: Cpu> Kernel<C> {
             match attempt {
                 trames_linux::IoAttempt::Complete(result) => return result.map(Some),
                 trames_linux::IoAttempt::Blocked(wait) => {
-                    p.retained_file = wait.file_pending();
                     p.file_entry = Some((p.cpu.program_counter(), number, a));
-                    p.byte_wait = Some(wait);
+                    p.io = Io::Armed(wait);
                     return Ok(None);
                 }
                 trames_linux::IoAttempt::WaitCheckpoint(wait) => {
-                    p.retained_poll = Some(wait);
+                    p.stage(number, a, trames_linux::IoRequest::Poll(wait));
                 }
                 trames_linux::IoAttempt::FileCheckpoint(file) => {
-                    p.file_checkpoint = Some(file);
+                    p.stage(number, a, trames_linux::IoRequest::FileCheckpoint(file));
                     p.file_entry = Some((p.cpu.program_counter(), number, a));
                     return Ok(None);
                 }
@@ -3556,7 +3347,7 @@ impl<C: Cpu> Kernel<C> {
                 _ => unreachable!("original poll input"),
             }
         }
-        let wait = if let Some(retained) = p.retained_poll.take() {
+        let wait = if let Some(retained) = p.io.extract(trames_linux::IoResources::take_poll) {
             retained
         } else {
             Arc::new(
@@ -3596,7 +3387,7 @@ impl<C: Cpu> Kernel<C> {
                 p.signals.set_mask(mask & !UNBLOCKABLE);
             }
             p.poll_deadline = wait.deadline;
-            p.retained_poll = Some(wait);
+            p.stage(number, a, trames_linux::IoRequest::Poll(wait));
             Ok(None)
         } else {
             let result = wait.finish(&mut p.memory, result);
@@ -3643,10 +3434,8 @@ impl<C: Cpu> Kernel<C> {
             p.signals.set_mask(mask & !UNBLOCKABLE);
         }
         p.poll_deadline = None;
-        p.retained_poll = Some(call.clone());
-        p.retained_file = wait.file_pending();
         p.file_entry = Some((p.cpu.program_counter(), call.number, call.args));
-        p.byte_wait = Some(wait);
+        p.io = Io::Armed(wait);
         true
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -3658,11 +3447,12 @@ impl<C: Cpu> Kernel<C> {
         a: [u64; 6],
         io: &mut impl GuestOutput,
     ) -> Result<Option<u64>, Errno> {
-        if p.retained_byte
-            .as_ref()
+        if p.io
+            .held()
+            .byte()
             .and_then(|file| file.pty_endpoint())
             .is_some()
-            || p.byte_wait.is_some()
+            || p.io.waiting().is_some()
             || p.linux.vfs.pty(a[0] as u32)?.is_some()
         {
             // Bootstrap/test callers bind the same original resources. Live
@@ -3672,12 +3462,12 @@ impl<C: Cpu> Kernel<C> {
                 .with_membership(p.linux.vfs.shared_files())
                 .with_resources(p.linux.vfs.descriptor_factory())
                 .with_terminal_task(p.linux.vfs.terminal_task());
-            let attempt = if let Some(wait) = p.byte_wait.take() {
+            let attempt = if let Some(wait) = p.io.take_wait() {
                 direct.resume_owned_byte(wait, &mut p.memory)
             } else {
                 direct
                     .start_owned_byte(
-                        p.retained_byte.take(),
+                        p.io.extract(trames_linux::IoResources::take_byte),
                         number,
                         a,
                         &mut p.memory,
@@ -3694,7 +3484,7 @@ impl<C: Cpu> Kernel<C> {
                 }
                 trames_linux::IoAttempt::Complete(result) => result.map(Some),
                 trames_linux::IoAttempt::Blocked(wait) => {
-                    p.byte_wait = Some(wait);
+                    p.io = Io::Armed(wait);
                     Ok(None)
                 }
                 _ => unreachable!("original PTY control/bytes never need an owner checkpoint"),
@@ -3816,9 +3606,9 @@ impl<C: Cpu> Kernel<C> {
                 let began = Instant::now();
                 p.signals.io.proc_view.begin_accounting(began, p.last_cpu);
                 let a = [
-                    crate::profile::argument(&p.cpu, 0),
-                    crate::profile::argument(&p.cpu, 1),
-                    crate::profile::argument(&p.cpu, 2),
+                    crate::profile::argument(&*p.cpu, 0),
+                    crate::profile::argument(&*p.cpu, 1),
+                    crate::profile::argument(&*p.cpu, 2),
                 ];
                 // Views can defer before effects when code changes during
                 // validation or backing writes need coordinator authority. A
@@ -3833,7 +3623,7 @@ impl<C: Cpu> Kernel<C> {
                 match result {
                     Ok(Some(value)) => {
                         crate::profile::complete_native(
-                            &mut p.cpu,
+                            &mut *p.cpu,
                             pc,
                             value.value,
                             value.fallback,
@@ -3848,7 +3638,7 @@ impl<C: Cpu> Kernel<C> {
                             Error::Memory(error) => trames_engine::CpuFault::Memory { pc, error },
                             Error::InvalidEntry | Error::Checkpoint => {
                                 p.linux.vfs.log(4, &format!("pid={id} NativeCall rejected module={module:#x} function={function} pc={pc:#x} comm={:?}", String::from_utf8_lossy(&p.linux.command_name.get())));
-                                crate::profile::rejected_native(&mut p.cpu, pc)
+                                crate::profile::rejected_native(&mut *p.cpu, pc)
                             }
                         };
                         self.synchronous_fault(id, p, &fault);
@@ -3865,8 +3655,8 @@ impl<C: Cpu> Kernel<C> {
                 if account {
                     self.instructions += instructions
                 };
-                let number = crate::profile::number(&p.cpu);
-                let a = args(&p.cpu);
+                let number = crate::profile::number(&*p.cpu);
+                let a = args(&*p.cpu);
                 let return_pc = p.cpu.program_counter();
                 self.call(id, p, number, a, io);
                 // Queries and shared timer controls have no task/FD/mapping
@@ -3883,18 +3673,15 @@ impl<C: Cpu> Kernel<C> {
         }
         immediate_return
     }
-    fn prepare_parallel_views(
-        &mut self,
-        chosen: &[(u32, usize)],
-    ) -> Option<Vec<(u32, usize, Box<trames_memory::parallel::View>)>> {
-        self.prepare_views(chosen, false)
+    fn attach_cohort(&mut self, chosen: &[(u32, usize)]) -> Option<TaskAttachments<C>> {
+        self.attach_tasks(chosen, false)
     }
-    fn prepare_views(
+    fn attach_tasks(
         &mut self,
         chosen: &[(u32, usize)],
         reuse_retained: bool,
-    ) -> Option<Vec<(u32, usize, Box<trames_memory::parallel::View>)>> {
-        dispatch::prepare_views(
+    ) -> Option<TaskAttachments<C>> {
+        dispatch::attach_tasks(
             &self.processes.directory(),
             &mut self.parallel_memory,
             chosen,
@@ -3902,21 +3689,34 @@ impl<C: Cpu> Kernel<C> {
             &mut self.backend_error,
         )
     }
-    fn admit_private_views(
+    fn admit_software_group(&mut self, views: &mut [(u32, usize, Box<C::Access>)]) {
+        self.admit_software(views, |_| unreachable!("initial dispatch holds all CPUs"));
+    }
+
+    fn admit_software(
         &mut self,
-        views: &mut [(u32, usize, Box<trames_memory::parallel::View>)],
+        views: &mut [(u32, usize, Box<C::Access>)],
+        dispatched_raw: impl Fn(u32) -> bool,
     ) {
+        // Native tasks reference only the mm. No cohort scan, software
+        // raw grants or per-task translation setup on this path.
+        if !C::Access::SOFTWARE {
+            return;
+        }
         // Count actual Memory roots, including blocked/zombie processes. vm_id
         // alone cannot detect a retired handle or an alias in a host callback.
         let mut spaces = BTreeMap::<u64, (usize, usize, bool)>::new();
-        for p in self.processes.values() {
+        for (id, p) in self.processes.iter() {
             let (identity, owners) = p.memory.coordinator_ownership();
             let counts = spaces.entry(identity).or_insert((0, owners, true));
             counts.0 += 1;
             counts.1 = owners;
-            counts.2 &= p.cpu.shared_raw_memory();
+            counts.2 &= p
+                .cpu
+                .local()
+                .map_or_else(|| dispatched_raw(id), |cpu| cpu.shared_raw_memory());
         }
-        let mut groups = BTreeMap::<u64, Vec<&mut trames_memory::parallel::View>>::new();
+        let mut groups = BTreeMap::<u64, Vec<&mut C::Access>>::new();
         for (id, _, view) in views {
             let (identity, _) = self.processes.read(id).memory.coordinator_ownership();
             groups.entry(identity).or_default().push(view.as_mut());
@@ -3926,31 +3726,9 @@ impl<C: Cpu> Kernel<C> {
             if local != owners {
                 continue;
             }
-            // SAFETY: all Views have been prepared before dispatch, this group
-            // contains every chosen CPU of this VM and every coordinate handle
-            // belongs to this Kernel. All runnable/parked cohort Views are
-            // prepared here; moving their owned Box does not clone a View.
-            // Maps/signals and coordinate byte access wait for the whole cohort
-            // to stop and release its Views. Worker futex reads use their own
-            // View and queue synchronization, never coordinate bytes. Services take
-            // this very View while its CPU is parked, never another byte owner;
-            // async disk jobs use host buffers only. Admission requires matching
-            // snapshots and no external View in any generation. Raw-capable CPUs use the admitted initialized anonymous RAM cohort;
-            // custom, backed, monitored and retained fork storage keep their
-            // original access protocol. CPU rollback selects legacy admission.
-            if unsafe {
-                if raw {
-                    trames_memory::parallel::View::try_shared_raw_epoch(&mut group)
-                } else {
-                    trames_memory::parallel::View::try_private_epoch(&mut group)
-                }
-            } {
-                if group.len() == 1 {
-                    self.parallel_memory.metrics.exclusive_private_views += 1;
-                } else {
-                    self.parallel_memory.metrics.readonly_private_views += group.len() as u64;
-                }
-            }
+            // SAFETY: every structural owner is represented and the
+            // caller is holding the original stopped tasks.
+            unsafe { C::Access::admit_group(&mut group, raw, &mut self.parallel_memory) };
         }
     }
     fn parallel_candidate(&self, host_events: bool) -> bool {
@@ -3958,7 +3736,10 @@ impl<C: Cpu> Kernel<C> {
             !p.frozen(id)
                 && matches!(
                     p.state,
-                    State::Policy(_) | State::Barrier(_) | State::Page(_) | State::Delivery(_)
+                    State::Waiting(WaitState::Policy(_))
+                        | State::Waiting(WaitState::Barrier(_))
+                        | State::Waiting(WaitState::Page(_, _))
+                        | State::Waiting(WaitState::Delivery(_))
                 )
         }) {
             return true;
@@ -3989,7 +3770,10 @@ impl<C: Cpu> Kernel<C> {
             // Interactive transports can wake retained I/O while every CPU is
             // parked. The solo-CPU admission branch below remains unchanged.
             if (host_events
-                || self.processes.values().any(|p| p.retained_file.is_some())
+                || self
+                    .processes
+                    .values()
+                    .any(|p| p.io.held().file().is_some())
                 || self
                     .processes
                     .get(&1)
@@ -4036,18 +3820,15 @@ impl<C: Cpu> Kernel<C> {
             other != id
                 && !p.frozen(other)
                 && (p.stopped()
-                    || matches!(&p.state, State::Completion(release)
-                        if first.vfork.as_ref().is_some_and(|producer| Arc::ptr_eq(producer, release)))
-                    || matches!(p.state, State::Blocked(95 | 260, _) | State::PidfdWait(_) | State::Child(_))
+                    || matches!(&p.state, State::Waiting(WaitState::Completion(release))
+                        if first.vfork.as_ref().is_some_and(|producer| Arc::ptr_eq(producer, &release.release)))
+                    || matches!(p.state, State::Waiting(WaitState::Child(_)))
                         && first.family.parent() == p.tgid
-                    || matches!(p.state, State::Futex { .. }) && p.vm_id == first.vm_id
-                    || matches!(p.state, State::Sigwait { .. } | State::Signal(_) | State::Suspend(_))
+                    || matches!(p.state, State::Waiting(WaitState::Futex { .. })) && p.vm_id == first.vm_id
+                    || matches!(p.state, State::Waiting(WaitState::Signal(_)))
                     || p.worker_io_candidate(other)
-                        && (p
-                            .flock_wait
-                            .as_ref()
-                            .is_some_and(|(r, _)| first.linux.vfs.shares_flock(r))
-                            || p.record_wait.as_ref().is_some_and(|wait|first.linux.vfs.shares_record_wait(wait))
+                        && (p.io.held().flock().is_some_and(|r| first.linux.vfs.shares_flock(r))
+                            || p.io.held().record().is_some_and(|wait|first.linux.vfs.shares_record_wait(wait))
                             || matches!(p.state, State::Blocked(116, _))
                                 && first.linux.vfs.can_write_kernel_log_for(&p.linux.vfs)
                             || fds.shares_resources(&p.linux.vfs.direct_descriptors())
@@ -4098,8 +3879,7 @@ impl<C: Cpu> Kernel<C> {
             // A root already retired before admission still uses the existing
             // source completion executor. The host receives only its result.
             let control = Arc::new(crate::workers::Control::with_budget(u64::MAX, true));
-            let epoch =
-                crate::run_queue::Epoch::with_events(control.clone(), self.workers.events(), true);
+            let epoch = crate::run_queue::Epoch::for_pool(control.clone(), &self.workers, true);
             epoch.bind_session(true);
             epoch.bind_lifecycle(lifecycle::Lifecycle::capture(self));
             control.close(crate::execution_control::End::Exited);
@@ -4179,7 +3959,11 @@ impl<C: Cpu> Kernel<C> {
                             task.linux.progress_uring(&mut task.memory, id)
                         };
                     }
-                    if !matches!(p.state, State::Policy(_) | State::Barrier(_)) {
+                    if !matches!(
+                        p.state,
+                        State::Waiting(WaitState::Policy(_))
+                            | State::Waiting(WaitState::Barrier(_))
+                    ) {
                         self.resume_event(&mut p);
                     }
                     if self.deliver(id, &mut p).is_err() {
@@ -4189,25 +3973,20 @@ impl<C: Cpu> Kernel<C> {
                     p.publish_stop_hold(id);
                     match p.state.clone() {
                         State::Blocked(..) if p.stopped() && !p.stop_held() => {}
-                        State::Blocked(..)
-                            if p.worker_io_candidate(id)
-                                || matches!(
-                                    p.state,
-                                    State::Blocked(95 | 260, _)
-                                        | State::PidfdWait(_)
-                                        | State::Child(_)
-                                ) =>
-                        {
+                        State::Blocked(..) if p.worker_io_candidate(id) => {
                             // The worker owns the retry; do not perform byte I/O in
                             // the coordinator before preparing its execution View.
                         }
                         State::Blocked(number, a) => self.call(id, &mut p, number, a, io),
-                        State::ClockSleep(ref wait) if wait.ready() => {
+                        State::Waiting(WaitState::ClockSleep(ref wait)) if wait.ready() => {
                             p.state = State::Ready;
                             p.cpu.set_syscall_result(0);
                             p.trace.record(0);
                         }
-                        State::Sleep(deadline, _) if Instant::now() >= deadline => {
+                        State::Waiting(WaitState::Sleep {
+                            deadline,
+                            remaining: _,
+                        }) if Instant::now() >= deadline => {
                             p.state = State::Ready;
                             p.cpu.set_syscall_result(0);
                             p.trace.record(0);
@@ -4251,24 +4030,23 @@ impl<C: Cpu> Kernel<C> {
                     || (p.linux.worker_uring_pending(&p.memory, id)
                         && !matches!(p.state, State::Ready | State::Zombie(_))
                         && !p.worker_gpu_candidate())
-                    || (matches!(p.state, State::Futex { .. })
-                        && (terminal || vms.contains(&p.vm_id)))
-                    || (matches!(p.state, State::Sleep(..) | State::ClockSleep(_))
+                    || (matches!(p.state, State::Waiting(WaitState::Futex { .. }))
                         && (terminal || vms.contains(&p.vm_id)))
                     || (matches!(
                         p.state,
-                        State::Sigwait { .. }
-                            | State::Signal(_)
-                            | State::Child(_)
-                            | State::Suspend(_)
-                            | State::Blocked(95 | 260, _)
-                            | State::PidfdWait(_)
-                            | State::Completion(_)
-                            | State::Namespace(_)
-                            | State::Policy(_)
-                            | State::Barrier(_)
-                            | State::Page(_)
-                            | State::Delivery(_)
+                        State::Waiting(WaitState::Sleep { .. })
+                            | State::Waiting(WaitState::ClockSleep(_))
+                    ) && (terminal || vms.contains(&p.vm_id)))
+                    || (matches!(
+                        p.state,
+                        State::Waiting(WaitState::Signal(_))
+                            | State::Waiting(WaitState::Child(_))
+                            | State::Waiting(WaitState::Completion(_))
+                            | State::Waiting(WaitState::Namespace(_))
+                            | State::Waiting(WaitState::Policy(_))
+                            | State::Waiting(WaitState::Barrier(_))
+                            | State::Waiting(WaitState::Page(_, _))
+                            | State::Waiting(WaitState::Delivery(_))
                     ))
                     || p.worker_io_candidate(id))
                 .then_some((id, 0))
@@ -4280,13 +4058,16 @@ impl<C: Cpu> Kernel<C> {
                 let p = self.processes.read(id);
                 p.worker_gpu_candidate()
                     || p.linux.worker_uring_pending(&p.memory, *id)
-                    || matches!(p.state, State::Policy(_) | State::Barrier(_))
+                    || matches!(
+                        p.state,
+                        State::Waiting(WaitState::Policy(_))
+                            | State::Waiting(WaitState::Barrier(_))
+                    )
             })
         {
             return Ok(false);
         }
-        let mut assignments = [(0, 0); 32];
-        let mut chosen = assign_into(
+        let mut chosen = assign_cpus(
             members
                 .iter()
                 .filter(|(id, _)| {
@@ -4304,10 +4085,9 @@ impl<C: Cpu> Kernel<C> {
                     )
                 }),
             self.cpu_count,
-            &mut assignments,
         );
         if terminal && chosen.is_empty() && !members.is_empty() {
-            chosen = assign_into(
+            chosen = assign_cpus(
                 members.iter().take(1).map(|(id, _)| {
                     (
                         *id,
@@ -4315,7 +4095,6 @@ impl<C: Cpu> Kernel<C> {
                     )
                 }),
                 self.cpu_count,
-                &mut assignments,
             );
         }
         if chosen.is_empty() {
@@ -4342,7 +4121,9 @@ impl<C: Cpu> Kernel<C> {
                 (!warm.contains(&id)
                     && matches!(
                         p.state,
-                        State::Futex { .. } | State::Sleep(..) | State::ClockSleep(_)
+                        State::Waiting(WaitState::Futex { .. })
+                            | State::Waiting(WaitState::Sleep { .. })
+                            | State::Waiting(WaitState::ClockSleep(_))
                     ))
                 .then_some(id)
             })
@@ -4355,22 +4136,7 @@ impl<C: Cpu> Kernel<C> {
                     return true;
                 }
                 let p = self.processes.read(id);
-                !matches!(
-                    p.state,
-                    State::Futex { .. }
-                        | State::Sleep(..)
-                        | State::ClockSleep(_)
-                        | State::Sigwait { .. }
-                        | State::Signal(_)
-                        | State::Child(_)
-                        | State::Suspend(_)
-                        | State::Completion(_)
-                        | State::Namespace(_)
-                        | State::Policy(_)
-                        | State::Barrier(_)
-                        | State::Page(_)
-                        | State::Delivery(_)
-                )
+                !matches!(p.state, State::Waiting(_))
             })
             .collect();
         if terminal {
@@ -4379,7 +4145,7 @@ impl<C: Cpu> Kernel<C> {
             }));
         }
         let began = Instant::now();
-        let mut views = self.prepare_parallel_views(&prepare).unwrap_or_default();
+        let mut views = self.attach_cohort(&prepare).unwrap_or_default();
         if let Some(error) = self.backend_error.take() {
             return Err(RuntimeError::Backend(error));
         }
@@ -4391,20 +4157,17 @@ impl<C: Cpu> Kernel<C> {
         } else {
             Vec::new()
         };
-        self.admit_private_views(&mut views);
+        self.admit_software_group(&mut views);
         self.parallel_memory_time += began.elapsed();
-        for &(_, slot) in chosen {
+        for &(_, slot) in &chosen {
             self.workers
                 .ensure(slot)
                 .map_err(|_| RuntimeError::Arguments("cannot start CPU worker"))?;
         }
         let control =
             alloc::sync::Arc::new(crate::workers::Control::with_budget(remaining, terminal));
-        let epoch = crate::run_queue::Epoch::<C>::with_events(
-            control.clone(),
-            self.workers.events(),
-            persistent,
-        );
+        let epoch =
+            crate::run_queue::Epoch::<C>::for_pool(control.clone(), &self.workers, persistent);
         #[cfg(all(test, trames_interpreter_conformance))]
         if let Some(observer) = &self.execution_epoch_for_test {
             assert!(observer.set(Arc::downgrade(&epoch)).is_ok());
@@ -4451,18 +4214,25 @@ impl<C: Cpu> Kernel<C> {
         #[cfg(all(test, trames_interpreter_conformance))]
         let owned_waiters: alloc::collections::BTreeSet<_> =
             members.iter().map(|(id, _)| *id).collect();
-        epoch.assign(chosen);
-        for &(_, slot) in chosen {
-            self.workers
-                .launch(slot, epoch.clone())
-                .map_err(|_| RuntimeError::Arguments("CPU worker disconnected"))?;
+        epoch.assign(&chosen);
+        for &(_, slot) in &chosen {
+            if self.workers.launch(slot, epoch.clone()).is_err() {
+                // start_slot closed admission. The epoch already owns the
+                // register banks, even if its first activation failed.
+                // Join any live peers and drain through source completion.
+                debug_assert!(epoch.activation_failed() && control.closing());
+                break;
+            }
         }
         self.parallel_dispatch_time += began.elapsed();
         let mut stopped = 0;
         let mut checkpoint_error;
         #[cfg(all(test, trames_interpreter_conformance))]
         let mut proc_waits: Vec<proc::ProcReadWait<C>> = Vec::new();
-        if terminal {
+        if epoch.activation_failed() {
+            // Report with late activation failures after join.
+            checkpoint_error = None;
+        } else if terminal {
             checkpoint_error = self.wait_source(&epoch, io).err();
         } else {
             #[cfg(all(test, trames_interpreter_conformance))]
@@ -4647,7 +4417,7 @@ impl<C: Cpu> Kernel<C> {
         let began = Instant::now();
         // Native file work owns its resources and publishes directly to its
         // accepted source. Joining CPU Views never waits for unrelated disk I/O.
-        while stopped < epoch.active_slots().count_ones() as usize {
+        while stopped < epoch.active_slots().count() {
             match self
                 .workers
                 .event_timeout(Duration::from_secs(1))
@@ -4759,8 +4529,8 @@ impl<C: Cpu> Kernel<C> {
                 }
                 return Err(error);
             }
-            if completed.iter().any(|r| r.outcome.is_none()) {
-                for done in completed {
+            if completed.iter().any(|r| r.entry.outcome.is_none()) {
+                for mut done in completed {
                     let mut task =
                         done.task
                             .as_ref()
@@ -4770,7 +4540,7 @@ impl<C: Cpu> Kernel<C> {
                                     .get_mut(&done.pid)
                                     .expect("dispatched process")
                             });
-                    task.cpu = done.cpu;
+                    done.cpu.transfer_to(&mut task.cpu);
                     task.trace = done.trace;
                 }
                 return Err(RuntimeError::Arguments("CPU worker panicked"));
@@ -4797,7 +4567,7 @@ impl<C: Cpu> Kernel<C> {
                     && !self.exits.waiting(id)
                     && committed.insert(p.memory.coordinator_ownership().0)
                 {
-                    p.memory.commit_parallel()?;
+                    p.memory.publish_joined()?;
                 }
             }
             self.parallel_memory_time += began.elapsed();
@@ -4873,23 +4643,23 @@ impl<C: Cpu> Kernel<C> {
                 trames_shared::eprintln!("trames: {fault}");
             }
         }
-        if let Some((pc, module, function)) = done.rejected_native {
+        if let Some((pc, module, function)) = done.stats.rejected_native {
             p.linux.vfs.log(4,&format!("pid={} NativeCall rejected module={module:#x} function={function} pc={pc:#x} comm={:?}",done.pid,String::from_utf8_lossy(&p.linux.command_name.get())));
         }
-        if let Some((pc, operation, error)) = done.gpu.last_fault.as_deref() {
+        if let Some((pc, operation, error)) = done.stats.gpu.last_fault.as_deref() {
             p.linux.vfs.log(
                 4,
                 &format!("pid={} Vulkan op={operation} pc={pc:#x} {error}", done.pid),
             );
         }
-        if let Some((pc, operation, value)) = done.gpu.last_error {
+        if let Some((pc, operation, value)) = done.stats.gpu.last_error {
             p.linux.vfs.log(
                 4,
                 &format!(
                     "pid={} Vulkan op={operation} result={} pc={pc:#x} errors={} comm={:?}",
                     done.pid,
                     value as i64,
-                    done.gpu.errors,
+                    done.stats.gpu.errors,
                     String::from_utf8_lossy(&p.linux.command_name.get())
                 ),
             );
@@ -4911,11 +4681,11 @@ impl<C: Cpu> Kernel<C> {
         let pid = done.pid;
         let thread_exit = done.thread_exit;
         if joined && self.profile_syscalls && thread_exit.is_none() {
-            match &done.outcome {
+            match &done.entry.outcome {
                 Some(SliceOutcome::Syscall { .. }) => {
                     *self
                         .cohort_return_syscalls
-                        .entry(crate::profile::number(&done.cpu))
+                        .entry(crate::profile::number(&*done.cpu))
                         .or_default() += 1;
                 }
                 Some(SliceOutcome::NativeCall {
@@ -4935,16 +4705,17 @@ impl<C: Cpu> Kernel<C> {
             .map(|task| task.write())
             .unwrap_or_else(|| self.processes.get_mut(&pid).expect("dispatched process"));
         let published = returns::publish(&mut custody, done, self.instructions);
+        let outcome = custody
+            .entry
+            .outcome
+            .take()
+            .expect("checked worker completion");
         drop(custody);
         for group in published.groups {
             self.queue_exit_group(group);
         }
         self.account_worker_stats(published.stats);
-        (
-            pid,
-            thread_exit,
-            published.outcome.expect("checked worker completion"),
-        )
+        (pid, thread_exit, outcome)
     }
     fn account_worker_stats(&mut self, stats: crate::run_queue::Stats) {
         self.native.metrics.merge(stats.native);
@@ -4963,7 +4734,7 @@ impl<C: Cpu> Kernel<C> {
         self.worker_futex_woken += stats.futex_woken;
         self.worker_futex_requeues += stats.futex_requeues;
         self.serviced_syscalls += stats.serviced_syscalls;
-        self.vm_local_syscalls += stats.additive_mmaps + stats.live_mapping_edits;
+        self.vm_local_syscalls += stats.live_mapping_edits;
         self.parallel_memory_time += stats.live_mapping_time;
         self.service_wait += stats.service_wait;
         self.syscalls += stats.syscalls + stats.serviced_syscalls;
@@ -5017,12 +4788,11 @@ impl<C: Cpu> Kernel<C> {
             if owned_waiters.is_some_and(|owned| owned.contains(&id))
                 && matches!(
                     p.state,
-                    State::Futex { .. }
-                        | State::Sleep(..)
-                        | State::ClockSleep(_)
-                        | State::Sigwait { .. }
-                        | State::Signal(_)
-                        | State::Child(_)
+                    State::Waiting(WaitState::Futex { .. })
+                        | State::Waiting(WaitState::Sleep { .. })
+                        | State::Waiting(WaitState::ClockSleep(_))
+                        | State::Waiting(WaitState::Signal(_))
+                        | State::Waiting(WaitState::Child(_))
                 )
             {
                 continue;
@@ -5037,7 +4807,7 @@ impl<C: Cpu> Kernel<C> {
             for deadline in [
                 (!local_wait).then(|| p.linux.uring_deadline()).flatten(),
                 (!local_wait)
-                    .then(|| p.uring_wait.as_ref().and_then(|call| call.deadline()))
+                    .then(|| p.io.uring().and_then(|call| call.deadline()))
                     .flatten(),
             ]
             .into_iter()
@@ -5063,10 +4833,10 @@ impl<C: Cpu> Kernel<C> {
             for deadline in [poll, timerfd, socket].into_iter().flatten() {
                 timeout = timeout.min(deadline.saturating_duration_since(now));
             }
-            if let State::Futex {
+            if let State::Waiting(WaitState::Futex {
                 deadline: Some(ref d),
                 ..
-            } = p.state
+            }) = p.state
             {
                 // Same-VM futex waiters are retained by the worker deadline
                 // queue. Their owner snapshot can already be expired while a
@@ -5077,23 +4847,21 @@ impl<C: Cpu> Kernel<C> {
                     }
                 }
             }
-            if let State::Signal(wait) = &p.state {
+            if let State::Waiting(WaitState::Signal(wait)) = &p.state {
                 if let Some(deadline) = wait.deadline() {
                     timeout = timeout.min(deadline.saturating_duration_since(now));
                 }
             }
-            if let State::Sigwait {
-                deadline: Some(d), ..
-            } = p.state
-            {
-                timeout = timeout.min(d.saturating_duration_since(now));
-            }
-            if let State::ClockSleep(ref wait) = p.state {
+            if let State::Waiting(WaitState::ClockSleep(ref wait)) = p.state {
                 if let Some(d) = wait.deadline() {
                     timeout = timeout.min(d.saturating_duration_since(now));
                 }
             }
-            if let State::Sleep(d, _) = p.state {
+            if let State::Waiting(WaitState::Sleep {
+                deadline: d,
+                remaining: _,
+            }) = p.state
+            {
                 let retained = worker_vms.contains(&p.vm_id);
                 if !retained {
                     timeout = timeout.min(d.saturating_duration_since(now));
@@ -5162,6 +4930,9 @@ pub(super) fn run<C: Cpu>(
 ) -> Result<Exit, RuntimeError> {
     runtime.memory_limits.validate()?;
     let host_memory_source = runtime.memory_limits.source(io)?;
+    // Reopen before binding pressure, publishing proc metadata or moving the
+    // address space into the new root. A continuation keeps its live service.
+    runtime.memory.renew_memory_report()?;
     let host_memory = host_memory_source.as_ref().map(|sample| sample());
     runtime
         .memory
@@ -5188,6 +4959,9 @@ pub(super) fn run<C: Cpu>(
     runtime.linux.vfs.monotonic.epoch(started);
     runtime.linux.set_uring_clock(started);
     super::clock::initialize::<C>(&mut runtime.memory, &mut runtime.linux, started)?;
+    let root_signals = Signals::default()
+        .prepare_task()
+        .map_err(|_| trames_memory::MemoryError::Limit)?;
     let mut linux = core::mem::replace(&mut runtime.linux, Linux::new(0));
     linux.vfs.reset_terminal_task();
     let limits = trames_kernel::limits::Limits::new(&linux.vfs);
@@ -5200,25 +4974,21 @@ pub(super) fn run<C: Cpu>(
             .expect("initial task slot")
             .into_presence(),
     );
-    let (pending_cpu, pending_entry, policy, entry) =
-        if let Some(continuation) = runtime.continuation.take() {
-            let (policy, entry) = continuation.policy.resume_binding(continuation.entry);
-            (
-                continuation.outcome,
-                continuation.pending_entry,
-                policy,
-                entry,
-            )
-        } else {
-            (None, None, seccomp::Seccomp::default(), None)
-        };
+    let (policy, entry) = if let Some(mut continuation) = runtime.continuation.take() {
+        let (policy, decision) = continuation
+            .policy
+            .resume_binding(continuation.entry.decision);
+        continuation.entry.decision = decision;
+        (policy, continuation.entry)
+    } else {
+        Default::default()
+    };
     let mut root = Process::<C> {
-        pending_cpu,
-        pending_entry,
+        entry,
         trace: Default::default(),
-        cpu: core::mem::take(&mut runtime.cpu),
+        cpu: core::mem::take(&mut runtime.cpu).into(),
         last_cpu: 0,
-        memory: core::mem::take(&mut runtime.memory),
+        memory: runtime.memory.take_address_space(),
         linux,
         family: Arc::default(),
         parentage: Arc::default(),
@@ -5227,28 +4997,18 @@ pub(super) fn run<C: Cpu>(
         state: State::Ready,
         signals: Signals {
             presence: root_presence,
-            ..Signals::default()
+            ..root_signals
         },
         wait_event: Default::default(),
         children: Default::default(),
-        poll_deadline: None,
-        socket_deadline: None,
-        uring_wait: None,
-        retained_file: None,
-        retained_aio: None,
-        retained_binder: None,
-        retained_message: None,
-        file_checkpoint: None,
-        file_entry: None,
+        io: Default::default(),
         layout_wait: None,
-        flock_wait: None,
-        record_wait: None,
-        byte_wait: None,
-        retained_socket: None,
-        retained_byte: None,
-        tcp_liveness: None,
-        retained_poll: None,
-        pending_open: None,
+        #[cfg(all(test, trames_interpreter_conformance))]
+        poll_deadline: None,
+        #[cfg(all(test, trames_interpreter_conformance))]
+        socket_deadline: None,
+        #[cfg(all(test, trames_interpreter_conformance))]
+        file_entry: None,
         exec_pending: None,
         auto_reap: false,
         vfork: None,
@@ -5266,16 +5026,16 @@ pub(super) fn run<C: Cpu>(
         limits,
         oom: Arc::new(trames_vfs::OomTask::default()),
         seccomp: policy,
-        seccomp_entry: entry,
     };
+    let count = runtime.execution_slots();
     root.signals
         .io
         .scheduling
-        .set_affinity((1u64 << runtime.cpu_count.clamp(1, 32)) - 1);
+        .set_affinity(trames_shared::cpu_set::CpuSet::possible(count));
     root.bind_signals();
-    let count = runtime.cpu_count.clamp(1, 32);
     let mut kernel = Kernel::<C> {
         host_launches: Default::default(),
+        launch_options: root.cpu.execution_options(),
         #[cfg(all(test, trames_interpreter_conformance))]
         byte_target: Arc::new(JoinedByteWake(std::thread::current())),
         exits: Default::default(),
@@ -5292,7 +5052,7 @@ pub(super) fn run<C: Cpu>(
         futexes: crate::futex::Futexes::with_clock(root.linux.vfs.monotonic.clone()),
         #[cfg(all(test, trames_interpreter_conformance))]
         futex_ready: Vec::new(),
-        parallel_memory: trames_memory::parallel::Registry::default(),
+        parallel_memory: C::memory_context(),
         parallel_rounds: 0,
         cohort_return_syscalls: BTreeMap::new(),
         cohort_return_native: BTreeMap::new(),
@@ -5414,7 +5174,7 @@ pub(super) fn run<C: Cpu>(
     };
     runtime.metrics = super::RuntimeMetrics {
         instructions: kernel.instructions,
-        parallel_snapshots: kernel.parallel_memory.metrics,
+        parallel_snapshots: kernel.parallel_memory.statistics(),
         cpu_count: kernel.cpu_count,
         parallel_rounds: kernel.parallel_rounds,
         cohort_return_syscalls: kernel.cohort_return_syscalls,
@@ -5492,13 +5252,11 @@ pub(super) fn run<C: Cpu>(
     }
     if let Some(p) = kernel.processes.remove(&1) {
         let p = p.into_inner();
-        runtime.cpu = p.cpu;
+        runtime.cpu = p.cpu.into_cpu();
         runtime.continuation = Some(Continuation {
             started: kernel.started,
-            outcome: p.pending_cpu,
-            pending_entry: p.pending_entry,
+            entry: p.entry,
             policy: p.seccomp,
-            entry: p.seccomp_entry,
         });
         runtime.memory = p.memory;
         runtime.linux = p.linux;
@@ -5829,10 +5587,14 @@ mod boundary_tests {
         assert_eq!(c.local_id(false, c.uid), 65534);
         assert!(c.has_local_cap(capabilities::SYS_ADMIN));
         assert!(!c.has_cap(capabilities::SYS_ADMIN));
-        assert_eq!(
-            child.signals.io.credentials().read().user_namespace,
-            c.user_namespace
-        );
+        let published = child.signals.io.credentials().read();
+        assert_eq!(&*published, c);
+        assert!(published.has_local_cap(capabilities::KILL));
+        assert!(!published.has_cap(capabilities::KILL));
+        // Renewing the directory and policies cannot replace the child's
+        // credentials with an initial-namespace capability projection.
+        child.bind_signals();
+        assert_eq!(&*child.signals.io.credentials().read(), c);
         assert!(child.linux.vfs.descriptor_factory().can_admin_network());
         assert!(p.linux.vfs.credentials.user_namespace.is_initial());
     }
@@ -5894,13 +5656,17 @@ mod boundary_tests {
         let mut p = process();
         let (fd, ring) = p.linux.vfs.uring_create(2, 4).unwrap();
         p.state = State::Blocked(426, [fd as u64, 0, 1, 1, 0, 0]);
-        p.uring_wait = Some(trames_linux::UringEnter::retained(
-            ring.clone(),
-            1,
+        p.stage(
+            426,
             [fd as u64, 0, 1, 1, 0, 0],
-            0,
-            None,
-        ));
+            trames_linux::IoRequest::Uring(trames_linux::UringEnter::retained(
+                ring.clone(),
+                1,
+                [fd as u64, 0, 1, 1, 0, 0],
+                0,
+                None,
+            )),
+        );
         assert!(p.worker_io_candidate(1));
         p.linux.trace = true;
         assert!(
@@ -5908,26 +5674,34 @@ mod boundary_tests {
             "logging preserves the original ring admission"
         );
         p.linux.trace = false;
-        p.uring_wait = Some(trames_linux::UringEnter::retained(
-            ring.clone(),
-            1,
+        p.stage(
+            426,
             [fd as u64, 0, 1, 1, 0, 0],
-            0,
-            Some(Instant::now()),
-        ));
-        assert!(p.worker_io_candidate(1));
-        p.uring_wait = Some(trames_linux::UringEnter::retained(
-            ring.clone(),
-            1,
-            [fd as u64, 0, 1, 1, 0, 0],
-            0,
-            None,
-        ));
-        let mut idle = process();
-        idle.state = State::Sleep(
-            Instant::now() + Duration::from_secs(3600),
-            Default::default(),
+            trames_linux::IoRequest::Uring(trames_linux::UringEnter::retained(
+                ring.clone(),
+                1,
+                [fd as u64, 0, 1, 1, 0, 0],
+                0,
+                Some(Instant::now()),
+            )),
         );
+        assert!(p.worker_io_candidate(1));
+        p.stage(
+            426,
+            [fd as u64, 0, 1, 1, 0, 0],
+            trames_linux::IoRequest::Uring(trames_linux::UringEnter::retained(
+                ring.clone(),
+                1,
+                [fd as u64, 0, 1, 1, 0, 0],
+                0,
+                None,
+            )),
+        );
+        let mut idle = process();
+        idle.state = State::Waiting(WaitState::Sleep {
+            deadline: Instant::now() + Duration::from_secs(3600),
+            remaining: Default::default(),
+        });
         k.processes.insert(1, idle);
         k.processes.insert(2, p);
         assert!(!k.parallel_candidate(false));
@@ -5953,11 +5727,11 @@ mod boundary_tests {
         p.memory.write_array(0x1208, 0u64.to_le_bytes()).unwrap();
         let args = [fd as u64, 0, 1, 9, 0x1100, 24];
         assert_eq!(k.syscall(1, &mut p, 426, args, &mut io), Ok(None));
-        let wait = p.uring_wait.as_mut().unwrap();
+        let wait = p.io.uring().unwrap();
         let original_deadline = wait.deadline();
         p.memory.write(0x1100, &[255; 24]).unwrap();
         assert_eq!(k.syscall(1, &mut p, 426, args, &mut io), Ok(None));
-        assert_eq!(p.uring_wait.as_ref().unwrap().deadline(), original_deadline);
+        assert_eq!(p.io.uring().unwrap().deadline(), original_deadline);
     }
     #[test]
     fn blocked_uring_enter_retains_original_ring_across_fd_close_and_reuse() {
@@ -5994,7 +5768,7 @@ mod boundary_tests {
         p.memory.write_array(0x10004, 1u32.to_le_bytes()).unwrap();
         let args = [fd as u64, 1, 1, 1, 0, 0];
         assert_eq!(k.syscall(1, &mut p, 426, args, &mut io), Ok(None));
-        assert!(p.uring_wait.is_some());
+        assert!(p.io.uring().is_some());
         p.linux.vfs.close(fd).unwrap();
         let replacement = p
             .linux
@@ -6005,7 +5779,7 @@ mod boundary_tests {
         assert!(p.linux.vfs.uring(fd).is_err());
         p.linux.vfs.write(write, b"x").unwrap();
         assert_eq!(k.syscall(1, &mut p, 426, args, &mut io), Ok(Some(1)));
-        assert!(p.uring_wait.is_none());
+        assert!(p.io.uring().is_none());
         assert_eq!(p.memory.read_array::<1>(0x1f00).unwrap(), *b"x");
         // A new enter sees the replacement regular file (EOPNOTSUPP).
         assert_eq!(k.syscall(1, &mut p, 426, args, &mut io), Err(Errno(95)));

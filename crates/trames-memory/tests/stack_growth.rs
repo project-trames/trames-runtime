@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![recursion_limit = "512"]
 use std::sync::Arc;
 use trames_memory::{
     parallel::Registry,
     regions::{initial_stack, Change, MemoryPolicy, RegionLayout, GUARD},
-    Access, CpuMemory, Memory, MemoryError, PageFault, Permissions, PAGE_SIZE as P,
+    Access, CpuMemory, Memory, MemoryError, PageFault, Permissions, TaskAccess, PAGE_SIZE as P,
 };
 const TOP: u64 = 1 << 30;
 fn limits() -> Arc<MemoryPolicy> {
@@ -72,7 +73,7 @@ fn same_mm_faults_follow_the_issuers_live_policy_and_coalesce() {
     assert_eq!(other.read_array::<1>(a), Err(MemoryError::Unmapped(a)));
     assert_eq!(report.vm_sizes().stack, P);
     drop((v, other));
-    mm.commit_parallel().unwrap();
+    mm.publish_joined().unwrap();
     policy.set(9, 48 << 20);
     assert!(mm.activate_proc_reads() && fault.wait.ready());
     assert_eq!(report.vm_sizes().stack, 48 << 20);
@@ -83,7 +84,7 @@ fn same_mm_faults_follow_the_issuers_live_policy_and_coalesce() {
     assert_eq!(v.read_array::<1>(a), Ok([42]));
     assert_eq!(v.read_array::<1>(a - 1), Err(MemoryError::Unmapped(a - 1)));
     drop(v);
-    mm.commit_parallel().unwrap();
+    mm.publish_joined().unwrap();
     assert_eq!(mm.read_array::<1>(a), Ok([42]));
     assert_eq!(report.resident_bytes(), P as usize);
 }
@@ -93,18 +94,21 @@ fn hardware_fault_revalidates_limits_and_unmaps_before_publication() {
         let mut mm = Memory::default();
         mm.map_initial_stack(TOP - P, P).unwrap();
         mm.prepare_hardware().unwrap();
-        let mut registry = Registry::default();
-        registry.use_hardware();
-        let mut v = mm.parallel_view(&mut registry).unwrap();
-        v.enable_hardware();
+        let mut v = mm.attach_hardware().unwrap();
         let policy = limits();
         v.bind_stack_limits(policy.clone());
         let a = TOP - 3 * P + 7;
-        let fault = v.with_mapping_read(|view| {
+        let fault = v.mm().with_hosted_root(|root| {
             // SAFETY: sole installer in the mapping read scope. No physical
             // export may take place before the missing VMA has been extended.
             let err = unsafe {
-                view.admit_hardware_page(a, Access::Write, |_| unreachable!(), |_| unreachable!())
+                root.resolve_hosted(
+                    &v.fault(),
+                    a,
+                    Access::Write,
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                )
             }
             .err()
             .unwrap();
@@ -112,14 +116,14 @@ fn hardware_fault_revalidates_limits_and_unmaps_before_publication() {
         });
         assert_eq!(fault.address, a);
         drop(v);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         if unmap {
             mm.unmap(TOP - P, P).unwrap();
         } else {
             policy.set(3, P);
         }
         assert!(mm.activate_proc_reads() && fault.wait.ready());
-        let mut v = mm.parallel_view(&mut registry).unwrap();
+        let mut v = mm.task_memory().unwrap();
         v.bind_stack_limits(policy);
         assert_eq!(v.read_array::<1>(a), Err(MemoryError::Unmapped(a)));
     }

@@ -58,6 +58,11 @@ pub(super) struct Wsi {
     pub device_enabled: bool,
 }
 impl Wsi {
+    pub(super) fn retire_unpublished(&mut self, id: u64) {
+        if let Some(chain) = self.swapchains.get_mut(&id) {
+            chain.retired = true;
+        }
+    }
     pub(super) fn clear_device(&mut self) {
         self.swapchains.clear();
         self.device_enabled = false;
@@ -256,6 +261,142 @@ impl Backend {
         }
         Ok(())
     }
+    // Wayland reserves a host-owned image provisionally. For a native
+    // swapchain, a successful driver call is irreversible even when the
+    // result destination faults. Only the result may be resumed.
+    pub(super) fn acquire_next(
+        &mut self,
+        m: &mut impl CpuMemory,
+        a: [u64; 16],
+    ) -> Result<Invocation> {
+        let device = self.device(a[0])?;
+        if !self.wsi.device_enabled {
+            return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT.into());
+        }
+        if self.wayland.has_chain(a[1]) {
+            return self
+                .wayland_device(m, 90, a)
+                .map(|()| Invocation::Complete(0));
+        }
+        let loader = &device.commands.swapchain;
+        output(m, a[4], 4)?;
+        let chain = self
+            .wsi
+            .swapchains
+            .get_mut(&a[1])
+            .ok_or(Failure::Vk(vk::Result::ERROR_OUT_OF_DATE_KHR))?;
+        if chain.retired {
+            return Err(vk::Result::ERROR_OUT_OF_DATE_KHR.into());
+        }
+        if chain.acquired.iter().all(|acquired| *acquired) {
+            return Err(vk::Result::NOT_READY.into());
+        }
+        if !self.display.current(&chain.native.surface.target) {
+            return Err(vk::Result::ERROR_SURFACE_LOST_KHR.into());
+        }
+        // Resolve objects before taking mutable chain access below.
+        let semaphore = if a[2] == 0 {
+            None
+        } else {
+            Some({
+                let semaphore = self.object(a[2], Kind::Semaphore)?;
+                if semaphore.flags != 0 {
+                    return invalid();
+                }
+                semaphore
+            })
+        };
+        let fence = if a[3] == 0 {
+            None
+        } else {
+            Some(self.object(a[3], Kind::Fence)?)
+        };
+        if semaphore.as_ref().is_some_and(|s| s.state.get() != 0)
+            || semaphore.is_none() && fence.is_none()
+        {
+            return invalid();
+        }
+        if let Some(f) = &fence {
+            if f.acquisition.borrow().is_some()
+                || Self::fence_ready(f)?
+                || self.submissions.iter().any(|s| Arc::ptr_eq(&s.fence, f))
+            {
+                return invalid();
+            }
+        }
+        // A successful acquire can precede availability (including in
+        // original MoltenVK). Only its fence completion proves that old
+        // present waits are finished. Never free them just on API return.
+        // A guest fence may be reset as soon as acquisition is ready,
+        // while MoltenVK keeps and later re-signals its acquire fence.
+        // Always isolate the original driver's per-use native backing.
+        let completion = self.private_fence(device.clone(), fence.as_deref())?;
+        let chain = self.wsi.swapchains.get_mut(&a[1]).unwrap();
+        let (index, suboptimal) = unsafe {
+            loader.acquire_next_image(
+                chain.native.raw,
+                0,
+                semaphore
+                    .as_ref()
+                    .map_or(vk::Semaphore::null(), |s| vk::Semaphore::from_raw(s.raw)),
+                vk::Fence::from_raw(completion.raw),
+            )
+        }?;
+        if index as usize >= chain.images.len() {
+            return Err(vk::Result::ERROR_DEVICE_LOST.into());
+        }
+        chain.acquired[index as usize] = true;
+        if let Some(fence) = fence {
+            *fence.acquisition.borrow_mut() = Some(completion.clone());
+        }
+        let mut retained = Vec::new();
+        if let Some(s) = semaphore {
+            s.state.set(1);
+            retained.push(s);
+        }
+        retained.push(completion.clone());
+        let previous = chain
+            .native
+            .retained
+            .borrow_mut()
+            .insert(index, retained)
+            .unwrap_or_default();
+        let image = self.objects[&chain.images[index as usize]].clone();
+        let mut resources = previous;
+        resources.push(image);
+        // The image keeps the swapchain alive, and its current retained
+        // set keeps completion/semaphore objects through final cleanup.
+        completion
+            .pending_submissions
+            .set(completion.pending_submissions.get() + 1);
+        self.submissions.push(Submission {
+            fence: completion,
+            commands: Vec::new(),
+            resource_ids: Default::default(),
+            descriptor_sets: Vec::new(),
+            _resources: resources,
+            timeline_completion: Vec::new(),
+            commands_complete: false,
+            // Acquire backing can be signaled again at later present
+            // completion. It never enters the queue bookkeeping pool.
+            recyclable: false,
+            _capture: None,
+            coherent_scope: Default::default(),
+            write_scope: Default::default(),
+        });
+        self.deliver(
+            m,
+            None,
+            a[4],
+            Delivery::Image {
+                chain: a[1],
+                index,
+                suboptimal,
+            },
+        )
+        .map_err(Into::into)
+    }
+
     pub(super) fn wsi_device(
         &mut self,
         m: &mut impl CpuMemory,
@@ -402,121 +543,6 @@ impl Backend {
                 write(m, a[2], &(count as u32).to_le_bytes())?;
                 if count < chain.images.len() {
                     return Err(vk::Result::INCOMPLETE.into());
-                }
-            }
-            90 => {
-                output(m, a[4], 4)?;
-                let chain = self
-                    .wsi
-                    .swapchains
-                    .get_mut(&a[1])
-                    .ok_or(Failure::Vk(vk::Result::ERROR_OUT_OF_DATE_KHR))?;
-                if chain.retired {
-                    return Err(vk::Result::ERROR_OUT_OF_DATE_KHR.into());
-                }
-                if chain.acquired.iter().all(|acquired| *acquired) {
-                    return Err(vk::Result::NOT_READY.into());
-                }
-                if !self.display.current(&chain.native.surface.target) {
-                    return Err(vk::Result::ERROR_SURFACE_LOST_KHR.into());
-                }
-                // Resolve objects before taking mutable chain access below.
-                let semaphore = if a[2] == 0 {
-                    None
-                } else {
-                    Some({
-                        let semaphore = self.object(a[2], Kind::Semaphore)?;
-                        if semaphore.flags != 0 {
-                            return invalid();
-                        }
-                        semaphore
-                    })
-                };
-                let fence = if a[3] == 0 {
-                    None
-                } else {
-                    Some(self.object(a[3], Kind::Fence)?)
-                };
-                if semaphore.as_ref().is_some_and(|s| s.state.get() != 0)
-                    || semaphore.is_none() && fence.is_none()
-                {
-                    return invalid();
-                }
-                if let Some(f) = &fence {
-                    if f.acquisition.borrow().is_some()
-                        || Self::fence_ready(f)?
-                        || self.submissions.iter().any(|s| Arc::ptr_eq(&s.fence, f))
-                    {
-                        return invalid();
-                    }
-                }
-                // A successful acquire can precede availability (including in
-                // original MoltenVK). Only its fence completion proves that old
-                // present waits are finished. Never free them just on API return.
-                // A guest fence may be reset as soon as acquisition is ready,
-                // while MoltenVK keeps and later re-signals its acquire fence.
-                // Always isolate the original driver's per-use native backing.
-                let completion = self.private_fence(device.clone(), fence.as_deref())?;
-                let chain = self.wsi.swapchains.get_mut(&a[1]).unwrap();
-                let (index, suboptimal) = unsafe {
-                    loader.acquire_next_image(
-                        chain.native.raw,
-                        0,
-                        semaphore
-                            .as_ref()
-                            .map_or(vk::Semaphore::null(), |s| vk::Semaphore::from_raw(s.raw)),
-                        vk::Fence::from_raw(completion.raw),
-                    )
-                }?;
-                if index as usize >= chain.images.len() {
-                    return Err(vk::Result::ERROR_DEVICE_LOST.into());
-                }
-                chain.acquired[index as usize] = true;
-                if let Some(fence) = fence {
-                    *fence.acquisition.borrow_mut() = Some(completion.clone());
-                }
-                let mut retained = Vec::new();
-                if let Some(s) = semaphore {
-                    s.state.set(1);
-                    retained.push(s);
-                }
-                retained.push(completion.clone());
-                let previous = chain
-                    .native
-                    .retained
-                    .borrow_mut()
-                    .insert(index, retained)
-                    .unwrap_or_default();
-                let image = self.objects[&chain.images[index as usize]].clone();
-                let mut resources = previous;
-                resources.push(image);
-                // The image keeps the swapchain alive, and its current retained
-                // set keeps completion/semaphore objects through final cleanup.
-                completion
-                    .pending_submissions
-                    .set(completion.pending_submissions.get() + 1);
-                self.submissions.push(Submission {
-                    fence: completion,
-                    commands: Vec::new(),
-                    resource_ids: Default::default(),
-                    descriptor_sets: Vec::new(),
-                    _resources: resources,
-                    timeline_completion: Vec::new(),
-                    commands_complete: false,
-                    // Acquire backing can be signaled again at later present
-                    // completion. It never enters the queue bookkeeping pool.
-                    recyclable: false,
-                    _capture: None,
-                    coherent_scope: Default::default(),
-                    write_scope: Default::default(),
-                });
-                if let Err(error) = write(m, a[4], &index.to_le_bytes()) {
-                    // Native acquisition happened: do not reuse an unpublished index.
-                    chain.retired = true;
-                    return Err(error);
-                }
-                if suboptimal {
-                    return Err(vk::Result::SUBOPTIMAL_KHR.into());
                 }
             }
             91 => {

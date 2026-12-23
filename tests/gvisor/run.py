@@ -83,6 +83,17 @@ PEER_SUITES = {'bind_external', 'connect_external', 'pipe_external', 'ping_socke
 def fixture_binary(suite):
     return ['/opt/gvisor/peer-fixture', suite] if suite in PEER_SUITES else []
 
+def guest_executables(plan, binaries):
+    """Stage each selected program and the independent peer used by its wrapper."""
+    suites = [s['name'] for s in plan['suites'] if s['cases']]
+    files = [binaries / (name + '_test') for name in suites]
+    plan.pop('peer_fixture_sha256', None)
+    if PEER_SUITES.intersection(suites):
+        peer = binaries / 'peer-fixture'
+        plan['peer_fixture_sha256'] = digest(peer)
+        files.append(peer)
+    return files
+
 def guest_binary(suite):
     # The TUN/TAP fixtures own 10.0.0.1/24 and use .2 as the remote peer.
     # Run in an empty netns, matching the native harness, to avoid eth0's subnet.
@@ -94,8 +105,11 @@ def guest_test_work(suite):
         # Keep the original XML on persistent storage for the later export.
         return 'mkdir -p "$1/tmpfs"; mount -t tmpfs -o mode=1777 tmpfs "$1/tmpfs"; cd "$1/tmpfs"; export TEST_TMPDIR="$PWD"; '
     work = 'mkdir -p "$1"; cd "$1"; export TEST_TMPDIR="$1"; '
-    if suite == 'concurrency':
-        return work + 'export GVISOR_PLATFORM_SUPPORT=MULTIPROCESS:TRUE; '
+    if suite in ('concurrency', 'exceptions', 'ptrace'):
+        # Keep the same platform description as the desktop reference. The
+        # x86 tests abort the entire process when a queried key is absent.
+        return work + ('export GVISOR_PLATFORM_SUPPORT='
+                       '32BIT:FALSE,ALIGNMENT_CHECK:FALSE,INT3:TRUE,VSYSCALL:FALSE,MULTIPROCESS:TRUE; ')
     if suite in ('rename','mount'):
         # The native reference has writable sysfs. Linux rejects even a
         # same-inode rename on an explicitly read-only mount.
@@ -103,7 +117,21 @@ def guest_test_work(suite):
     return work
 
 
-def guest_wrapper(suite, *, pid2, test_on_gvisor=False, mount_fusectl=False):
+def reference_nofile(plan):
+    # Older frozen plans omitted the native harness's soft/hard pair.
+    if 'nofile' in plan:
+        limits = plan['nofile']
+        if not isinstance(limits, (tuple, list)) or not limits:
+            raise ValueError('invalid reference RLIMIT_NOFILE')
+        value = limits[0]
+    else:
+        value = plan.get('nofile_soft', 1 << 20)
+    if type(value) is not int or value <= 0:
+        raise ValueError('invalid reference RLIMIT_NOFILE')
+    return value
+
+
+def guest_wrapper(suite, *, pid2, nofile, test_on_gvisor=False, mount_fusectl=False):
     wrapper = (
         'export TEST_SRCDIR=/opt/gvisor/runfiles RUNFILES_DIR=/opt/gvisor/runfiles; '
         + guest_test_work(suite)
@@ -115,6 +143,11 @@ def guest_wrapper(suite, *, pid2, test_on_gvisor=False, mount_fusectl=False):
         wrapper = 'mkdir -p "$1/fusectl"; mount -t fusectl fusectl "$1/fusectl"; ' + wrapper
     if test_on_gvisor:
         wrapper += 'export TEST_ON_GVISOR=trames; '
+    # Raise only this test shell's soft limit and its descendants. Test
+    # setup must fail visibly if the requested native limit isn't available.
+    if type(nofile) is not int or nofile <= 0:
+        raise ValueError('invalid reference RLIMIT_NOFILE')
+    wrapper = f'ulimit -Sn {nofile} || exit 125; ' + wrapper
     return wrapper + ('"$@" & child=$!; wait "$child"' if pid2 else 'exec "$@"')
 
 
@@ -222,6 +255,7 @@ UDP_INTERFACE_SUITES = {'socket_ipv4_udp_unbound_external_networking',
 SINGLE_CASE_SUITES = frozenset({'affinity', 'socket_inet_loopback_isolated', 'socket_stress', 'tuntap'})
 NATIVE_UDP_INTERFACES = Path(__file__).with_name('native-udp-interfaces.sh').resolve()
 SUITE_FIXTURES = {
+    'peer_fixture_sha256': PEER_SUITES,
     'native_udp_interfaces_sha256': UDP_INTERFACE_SUITES,
     'tun_netns_per_case': {'tuntap'},
     'host_pty_fixture': {'host_pty'},
@@ -272,7 +306,7 @@ def reuse_rows(args, plan):
         return {}
     if any(old[name] != suites[name] for name in shared):
         raise RuntimeError('Cannot reuse results from different binaries')
-    for key in ('kernel', 'uid', 'runtime_sha256', 'nofile', 'machine', 'network',
+    for key in ('kernel', 'uid', 'runtime_sha256', 'nofile', 'nofile_soft', 'machine', 'network',
                 'cpus', 'rootfs_sha256', 'runfiles_sha256', 'process_context',
                 'native_init_sha256', 'fresh_store', 'custom_rootfs', 'upstream_userspace_abi'):
         if previous.get(key) != plan.get(key):
@@ -430,6 +464,7 @@ def trames(args, output):
         if digest(binaries/(suite['name']+'_test')) != suite['sha256']:
             raise RuntimeError('Reference/guest binary mismatch: '+suite['name'])
     if not any(s['cases'] for s in plan['suites']):raise RuntimeError('No cases selected')
+    executables = guest_executables(plan, binaries)
     plan['runtime_sha256']=digest(args.runner.resolve())
     plan['process_context']='pid2' if args.network=='internal' else 'pid1'
     plan['case_execution']={'chunk_size':args.chunk_size,'fresh_store':args.fresh_store,'timeout_base':args.timeout,'suite_timeouts':args.suite_timeouts,'upstream_wait_timeouts':UPSTREAM_WAIT_TIMEOUTS,'reference_timing_extension':'max(base,min(90,native_seconds*3+2))'}
@@ -444,6 +479,7 @@ def trames(args, output):
     if any(s['name'] in ('rename','mount') for s in plan['suites']):plan['writable_sysfs_fixture'] = True
     plan['runfiles_sha256']={str(p.relative_to(binaries)):digest(p) for p in (binaries/'runfiles').rglob('*') if p.is_file()}
 
+    plan['nofile_soft'] = reference_nofile(plan)
     plan.pop('kernel',None);plan.pop('uid',None);plan.pop('nofile',None);plan.pop('native_init_sha256',None);plan.pop('native_udp_interfaces_sha256',None)
     if any(s['name'] == 'concurrency' for s in plan['suites']):
         plan['multiprocess_fixture'] = 'MULTIPROCESS:TRUE'
@@ -478,9 +514,8 @@ def trames(args, output):
     # Import only this worker's suites, sharing immutable host binaries via hard links.
     with tempfile.TemporaryDirectory(prefix='selected-',dir=output) as selected:
         selected=Path(selected)
-        for suite in plan['suites']:
-            if not suite['cases']:continue
-            os.link(binaries/(suite['name']+'_test'), selected/(suite['name']+'_test'))
+        for binary in executables:
+            os.link(binary, selected / binary.name)
         if (binaries/'runfiles').is_dir():
             shutil.copytree(binaries/'runfiles',selected/'runfiles')
         control('-e',name,'files','cp','-r',str(selected),'guest:/opt/gvisor')
@@ -526,7 +561,7 @@ def trames(args, output):
             work = '/tmp/gvisor-'+token+'-'+str(index)
             guest_xml = work+'/result.xml'
             xml = output/'logs'/(str(index)+'.xml')
-            wrapper = guest_wrapper(suite['name'], pid2=args.network == 'internal',
+            wrapper = guest_wrapper(suite['name'], nofile=plan['nofile_soft'], pid2=args.network == 'internal',
                                     test_on_gvisor=args.test_on_gvisor, mount_fusectl=args.mount_fusectl)
             terminal, wrapper = guest_terminal(suite['name'], wrapper)
             argv = [runner,'debug','env-run',name,'--no-windows',terminal,'--','/bin/sh','-ec',wrapper,'trames-gvisor',work,

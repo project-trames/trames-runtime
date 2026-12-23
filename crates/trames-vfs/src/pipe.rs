@@ -55,7 +55,7 @@ pub struct PipeEndpoint {
 }
 impl PipeEndpoint {
     fn open(data: Arc<PipeResource>, flags: u32, fifo: bool) -> Result<Arc<Self>> {
-        let admission = data.lock().unwrap().open(flags, fifo)?;
+        let admission = data.lock().open(flags, fifo)?;
         Ok(Self::admitted(data, admission))
     }
     fn admitted(
@@ -91,10 +91,7 @@ impl PipeEndpoint {
         self.waiting.load(Ordering::Relaxed)
     }
     pub(super) fn peer_ready(&self) -> bool {
-        self.data
-            .lock()
-            .unwrap()
-            .open_ready(self.read, self.wait_epoch)
+        self.data.lock().open_ready(self.read, self.wait_epoch)
     }
     pub(super) fn open_ready(&self) -> bool {
         if !self.has_waiter() {
@@ -111,7 +108,7 @@ impl PipeEndpoint {
 }
 impl Drop for PipeEndpoint {
     fn drop(&mut self) {
-        self.data.lock().unwrap().close(self.read, self.write);
+        self.data.lock().close(self.read, self.write);
     }
 }
 
@@ -131,10 +128,9 @@ impl PipeEnd {
         }
         let data = pipe.data.clone();
         let user = vfs.next_open.pipe_user(vfs.credentials.uid);
-        let admission =
-            data.lock()
-                .unwrap()
-                .open_fifo(flags, user, privileges(&vfs.credentials))?;
+        let admission = data
+            .lock()
+            .open_fifo(flags, user, privileges(&vfs.credentials))?;
         let endpoint = PipeEndpoint::admitted(data, admission);
         // open checks direct I/O support after FIFO peer admission. A
         // blocking handshake completes this check in FifoOpen::finish.
@@ -199,16 +195,15 @@ impl SharedFd {
             watch::SET_SIZE => pipe
                 .data
                 .lock()
-                .unwrap()
                 .set_watch_size(arg as u32, privileges(caller))?,
             watch::SET_FILTER => {
-                if !pipe.data.lock().unwrap().notification() {
+                if !pipe.data.lock().notification() {
                     return Err(Errno(19));
                 }
                 let filters = watch::Filters::import(arg, |at, bytes| {
                     memory.read(at, bytes).map_err(|_| Errno(14))
                 })?;
-                pipe.data.lock().unwrap().set_watch_filter(filters)?;
+                pipe.data.lock().set_watch_filter(filters)?;
             }
             _ => return Err(Errno(25)),
         }
@@ -403,13 +398,13 @@ mod tests {
         v.close(writer).unwrap();
         drop(v);
         assert!(inode.upgrade().is_some());
-        assert_eq!(data.lock().unwrap().writers, 1);
+        assert_eq!(data.lock().writers, 1);
         let copy = end.clone();
         std::thread::spawn(move || drop(end)).join().unwrap();
-        assert_eq!(data.lock().unwrap().writers, 1);
+        assert_eq!(data.lock().writers, 1);
         std::thread::spawn(move || drop(copy)).join().unwrap();
-        assert_eq!(data.lock().unwrap().writers, 0);
-        assert_eq!(data.lock().unwrap().read(1).unwrap(), b"");
+        assert_eq!(data.lock().writers, 0);
+        assert_eq!(data.lock().read(1).unwrap(), b"");
         assert!(inode.upgrade().is_none());
     }
 
@@ -432,17 +427,14 @@ mod tests {
         let path_fd = v.open_at(AT_FDCWD, b"/fifo", O_PATH, 0).unwrap();
         let copy = pipe.clone();
         std::thread::spawn(move || {
-            assert_eq!(
-                (copy.data.lock().unwrap().readers, copy.inode),
-                (0, pipe.inode)
-            );
+            assert_eq!((copy.data.lock().readers, copy.inode), (0, pipe.inode));
             assert!(Arc::ptr_eq(&copy.data, &pipe.data));
             let reader = PipeEndpoint::open(copy.data.clone(), O_NONBLOCK, true).unwrap();
             let writer = PipeEndpoint::open(copy.data.clone(), 1 | O_NONBLOCK, true).unwrap();
-            assert_eq!(copy.data.lock().unwrap().write(b"shared"), Ok(6));
-            assert_eq!(copy.data.lock().unwrap().read(6).unwrap(), b"shared");
+            assert_eq!(copy.data.lock().write(b"shared"), Ok(6));
+            assert_eq!(copy.data.lock().read(6).unwrap(), b"shared");
             drop((reader, writer));
-            let data = copy.data.lock().unwrap();
+            let data = copy.data.lock();
             assert_eq!((data.readers, data.writers), (0, 0));
         })
         .join()
@@ -473,7 +465,7 @@ mod tests {
         v.close(reader).unwrap();
         v.close(writer).unwrap();
         assert!(old_node.upgrade().is_none());
-        let data = old.data.lock().unwrap();
+        let data = old.data.lock();
         assert_eq!((data.readers, data.writers), (0, 0));
         assert!(data.buffered() == 0);
     }
@@ -517,7 +509,6 @@ mod tests {
             .unwrap()
             .data
             .lock()
-            .unwrap()
             .set_watch_size(1, Privileges::default())
             .unwrap();
         fds
@@ -643,7 +634,7 @@ mod tests {
         drop(end);
         v.close(writer).unwrap();
         assert_eq!(v.read(reader, 1), Err(Errno(11)));
-        assert_eq!(data.lock().unwrap().writers, 1);
+        assert_eq!(data.lock().writers, 1);
         let wake = Arc::new(Wake {
             reader: bytes.get(reader).unwrap().clone(),
             calls: AtomicUsize::new(0),
@@ -654,7 +645,7 @@ mod tests {
         std::thread::spawn(move || drop(lease)).join().unwrap();
         assert!(signal.ready());
         assert_eq!(wake.calls.load(Ordering::Relaxed), 1);
-        assert_eq!(data.lock().unwrap().writers, 0);
+        assert_eq!(data.lock().writers, 0);
         assert_eq!(bytes.get(reader).unwrap().poll_ready(1), Some(16));
         assert!(v.read(reader, 1).unwrap().is_empty());
         drop(subscription);
@@ -670,14 +661,14 @@ mod tests {
         let lease = v.retain_uring_fd(writer).unwrap().pipe_endpoint().unwrap();
         let data = lease.data.clone();
         let clones: Vec<_> = (0..8).map(|_| lease.clone()).collect();
-        assert_eq!(data.lock().unwrap().writers, 1);
+        assert_eq!(data.lock().writers, 1);
         v.close(writer).unwrap();
         v.close(alias).unwrap();
         let other = PipeEndpoint::anonymous(data.clone(), false, true);
-        assert_eq!(data.lock().unwrap().writers, 2);
+        assert_eq!(data.lock().writers, 2);
         drop(other);
         drop(lease);
-        assert_eq!(data.lock().unwrap().writers, 1);
+        assert_eq!(data.lock().writers, 1);
         let gate = Arc::new(std::sync::Barrier::new(clones.len()));
         let mut threads = Vec::new();
         for lease in clones {
@@ -690,7 +681,7 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
-        assert_eq!(data.lock().unwrap().writers, 0);
+        assert_eq!(data.lock().writers, 0);
         assert!(v.read(reader, 1).unwrap().is_empty());
     }
     #[test]
@@ -726,7 +717,7 @@ mod tests {
             PipeEndpoint::open(data.clone(), 1 | O_NONBLOCK, true),
             Err(Errno(6))
         ));
-        assert_eq!(data.lock().unwrap().writers, 0);
+        assert_eq!(data.lock().writers, 0);
         let reader = PipeEndpoint::open(data.clone(), 0, true).unwrap();
         assert!(reader.has_waiter() && !reader.open_ready());
         let writer_data = data.clone();
@@ -737,14 +728,14 @@ mod tests {
         .unwrap();
         assert!(reader.open_ready());
         assert!(!reader.has_waiter());
-        assert_eq!(data.lock().unwrap().writers, 0);
-        assert!(data.lock().unwrap().read(1).unwrap().is_empty());
+        assert_eq!(data.lock().writers, 0);
+        assert!(data.lock().read(1).unwrap().is_empty());
         drop(reader);
         let writer = PipeEndpoint::open(data.clone(), 1, true).unwrap();
         assert!(writer.has_waiter() && !writer.open_ready());
         drop(PipeEndpoint::open(data.clone(), O_NONBLOCK, true).unwrap());
         assert!(writer.open_ready());
-        assert_eq!(data.lock().unwrap().write(b"x"), Err(Errno(32)));
+        assert_eq!(data.lock().write(b"x"), Err(Errno(32)));
     }
     #[test]
     fn racing_fifo_nonblocking_open_and_last_reader_close_preserves_counts() {
@@ -764,7 +755,7 @@ mod tests {
                 assert!(writer.is_ok() || matches!(writer, Err(Errno(6))));
                 drop(writer);
             });
-            let p = data.lock().unwrap();
+            let p = data.lock();
             assert_eq!((p.readers, p.writers), (0, 0));
         }
     }
@@ -796,7 +787,7 @@ mod tests {
         assert_eq!(bytes.get(writer).unwrap().poll_ready(0), Some(8));
         assert_eq!(bytes.get(writer).unwrap().poll_ready(4), Some(8 | 4));
         v.close(writer).unwrap();
-        let p = data.lock().unwrap();
+        let p = data.lock();
         assert_eq!((p.readers, p.writers), (0, 0));
         assert!(p.buffered() == 0);
     }

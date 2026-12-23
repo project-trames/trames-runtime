@@ -73,7 +73,7 @@ impl<R: Read, W: Write + Default> HostEditWork<R, W> {
         let _resumed = self.wait.take();
         let _resources = self.resources.enter();
         if !self.staged_ready && !self.no_space {
-            match self.staged.run(&self.view, &cancelled) {
+            match self.staged.run(&self.view.fs, &cancelled) {
                 Ok(true) => self.staged_ready = true,
                 Ok(false) => {
                     self.wait = self.staged.wait().cloned();

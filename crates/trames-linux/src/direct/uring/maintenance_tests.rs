@@ -556,7 +556,7 @@ fn cold_packet_binding_keeps_the_accepted_ofd_through_numeric_reuse() {
         .start_owned_byte(None, 64, args, &mut memory, 7, &Arc::downgrade(&target))
         .unwrap()
     {
-        IoAttempt::ByteCheckpoint(file) => file,
+        IoAttempt::ByteCheckpoint(file) => *file,
         _ => panic!("a packet without its factory needs its original binding"),
     };
     linux.vfs.close(fd).unwrap();

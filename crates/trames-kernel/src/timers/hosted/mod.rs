@@ -290,6 +290,9 @@ impl Timers {
                         .cpu_intervals
                         .update(which, || group.cpu_time(), times, address.is_some())
                         .map_err(Errno)?;
+                    if times.is_some_and(|t| !t.value.is_zero()) {
+                        group.cpu_deadline_changed(Some(caller));
+                    }
                     if let (Some(address), Some(times)) = (address, prior) {
                         output.record(address, &times.encode(true));
                     }
@@ -405,6 +408,7 @@ impl Timers {
                         let absolute = a[1] as u32 & 1 != 0;
                         if let Some(cpu) = &timer.cpu {
                             cpu.update(
+                                caller,
                                 id,
                                 &timer,
                                 state,

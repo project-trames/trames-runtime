@@ -3,83 +3,100 @@
 use super::*;
 impl Memory {
     pub fn virtual_bytes(&self) -> u64 {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().virtual_bytes();
         }
-        self.region_layout.read().index.bytes()
+        self.owner.mm.region_layout.read().index.bytes()
     }
     pub fn validate_mapped(&self, address: u64, len: u64) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().validate_mapped(address, len);
         }
         let end = Self::mapping_end(address, len)?;
         self.check_mapped_range(address, end)
     }
     pub fn is_reserved(&self, address: u64, len: u64) -> bool {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().is_reserved(address, len);
         }
-        Self::mapping_end(address, len)
-            .is_ok_and(|end| self.reserved_end(address).is_some_and(|stop| stop >= end))
+        Self::mapping_end(address, len).is_ok_and(|end| self.reservation(address, end))
     }
-    pub(super) fn reserved_end(&self, address: u64) -> Option<u64> {
-        self.reservations.end_at(address)
+    pub(super) fn reservation(&self, start: u64, end: u64) -> bool {
+        !self.owner.anonymous.overlaps(start, end)
+            && self.owner.pages.range(start..end).next().is_none()
+            && self
+                .owner
+                .mm
+                .region_layout
+                .read()
+                .index
+                .covers_with(start..end, |p| p == Permissions::NONE)
     }
-    pub(super) fn reservation_collision_end(&self, start: u64, end: u64) -> Option<u64> {
-        self.reserved_end(start).or_else(|| {
-            self.reservations
-                .spans()
-                .range(start..end)
-                .next()
-                .map(|(_, &stop)| stop)
+    // Called only after validating coverage. Within a mapped interval the
+    // holes in the union of explicit pages and templates are reservations.
+    // A denied backed page keeps its bytes. Never walk one slot per guard.
+    pub(super) fn unbacked_intervals(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let mut pages = self
+            .owner
+            .pages
+            .range(start..end)
+            .map(|(&a, _)| (a, a + PAGE_SIZE))
+            .peekable();
+        let mut ranges = self
+            .owner
+            .anonymous
+            .overlapping(start, end)
+            .map(|(a, r)| (a, r.end))
+            .peekable();
+        let mut at = start;
+        core::iter::from_fn(move || {
+            while at < end {
+                let (base, stop) = match (pages.peek(), ranges.peek()) {
+                    (Some(p), Some(r)) if p.0 < r.0 => pages.next(),
+                    (Some(_), None) => pages.next(),
+                    _ => ranges.next(),
+                }
+                .unwrap_or((end, end));
+                let lo = at;
+                at = at.max(stop);
+                if lo < base {
+                    return Some((lo, base));
+                }
+            }
+            None
         })
-    }
-    pub(super) fn reservation_overlaps(&self, start: u64, end: u64) -> bool {
-        self.reservation_collision_end(start, end).is_some()
     }
     pub fn admits_growth(&self, limit: u64, len: u64, replace: Option<u64>) -> bool {
         if limit == u64::MAX || len == 0 {
             return true;
         }
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().admits_growth(limit, len, replace);
         }
-        self.region_layout.read().admits_growth(limit, len, replace)
-    }
-    pub(super) fn remove_reservations(&mut self, start: u64, end: u64) {
-        if self.reservation_overlaps(start, end) {
-            self.reservations.remove(start, end);
-            if self.parallel_cache.is_some() {
-                self.reservation_changes.insert(start, end);
-            }
-        }
+        self.owner
+            .mm
+            .region_layout
+            .read()
+            .admits_growth(limit, len, replace)
     }
     pub(super) fn missing_page(&self, address: u64, access: Access) -> MemoryError {
-        if self.reserved_end(address).is_some() {
+        if self.owner.mm.region_layout.read().index.at(address) == Some(Permissions::NONE) {
             MemoryError::Permission { address, access }
         } else {
             MemoryError::Unmapped(address)
         }
     }
     pub(super) fn check_mapped_range(&self, start: u64, end: u64) -> Result<(), MemoryError> {
-        let mut address = start;
-        while address < end {
-            if let Some((_, r)) = self.anonymous.containing(address) {
-                address = r.end.min(end);
-            } else if let Some(stop) = self.reserved_end(address) {
-                address = stop.min(end);
-            } else if self.pages.contains_key(&address) {
-                address += PAGE_SIZE;
-            } else {
-                return Err(MemoryError::Unmapped(address));
-            }
-        }
-        Ok(())
+        anonymous::validate(&self.owner.mm.region_layout.read().index, start, end)
     }
     /// Reserve private anonymous PROT_NONE addresses, including guard ranges.
     /// Commit through protect(); committed bytes retain the normal memory cap.
     pub fn reserve(&mut self, address: u64, len: u64, fixed: bool) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().reserve(address, len, fixed);
         }
         let end = Self::mapping_end(address, len)?;
@@ -97,11 +114,10 @@ impl Memory {
         address: u64,
         end: u64,
     ) -> Result<(), MemoryError> {
-        self.reservations.insert(address, end);
-        if self.parallel_cache.is_some() {
-            self.reservation_changes.insert(address, end);
-        }
-        self.revision = self.revision.wrapping_add(1);
+        // Only the layout changes. A fixed replacement has already
+        // registered the withdrawal of any previous backing.
+        self.owner.edits.sparse = true;
+        self.owner.revision = self.owner.revision.wrapping_add(1);
         self.advance_mapping_revision(address, end, Some(Permissions::NONE));
         Ok(())
     }
@@ -192,5 +208,112 @@ mod tests {
         thread.unmap(start, len).unwrap();
         assert_eq!(m.mapped_bytes(), 0);
         assert!(m.regions().is_empty());
+    }
+
+    #[test]
+    fn reservations_and_denied_pages_keep_distinct_ownership_through_mixed_edits() {
+        assert_eq!(
+            core::mem::size_of::<anonymous::Range>(),
+            2 * core::mem::size_of::<u64>()
+        );
+        const P: u64 = PAGE_SIZE;
+        const B: u64 = 0x400000;
+        let mut mm = Memory::default();
+        for i in [0, 2, 4, 1, 3] {
+            mm.reserve(B + i * P, P, false).unwrap();
+        }
+        assert!(mm.owner.anonymous.ranges.is_empty());
+        assert_eq!(mm.regions().len(), 1);
+        mm.protect(B + P, 3 * P, Permissions::NONE).unwrap();
+        assert!(mm.is_reserved(B, 5 * P));
+        assert_eq!(mm.mapped_bytes(), 0);
+        assert!(mm.owner.anonymous.ranges.is_empty());
+        assert_eq!(mm.regions().len(), 1);
+        mm.protect(B + P, P, Permissions::RW).unwrap();
+        mm.write_array(B + P, 42u64.to_le_bytes()).unwrap();
+        mm.protect(B + 3 * P, P, Permissions::RW).unwrap();
+        mm.write_array(B + 3 * P, 84u64.to_le_bytes()).unwrap();
+        mm.protect(B, 5 * P, Permissions::NONE).unwrap();
+        assert_eq!(mm.regions(), [(B, B + 5 * P, Permissions::NONE)]);
+        assert_eq!(mm.mapped_bytes(), 2 * P as usize);
+        assert!(mm.is_reserved(B, P));
+        assert!(!mm.is_reserved(B + P, P));
+        assert_eq!(mm.resident(B, 5 * P).unwrap(), [0, 1, 0, 1, 0]);
+        let mut child = mm.try_fork().unwrap();
+        child.discard(B, 3 * P).unwrap();
+        assert!(child.is_reserved(B, P));
+        assert!(child.is_reserved(B + 2 * P, P));
+        child.protect(B, 5 * P, Permissions::RW).unwrap();
+        assert_eq!(child.read_u64(B + P), Ok(0));
+        assert_eq!(child.read_u64(B + 3 * P), Ok(84));
+        mm.protect(B, 5 * P, Permissions::RW).unwrap();
+        assert_eq!(mm.read_u64(B + P), Ok(42));
+        mm.reserve(B, 5 * P, true).unwrap();
+        assert!(mm.owner.anonymous.ranges.is_empty());
+        assert_eq!(mm.regions().len(), 1);
+        mm.remap(B + P, 2 * P, B + 8 * P, 3 * P, false).unwrap();
+        assert!(mm.is_reserved(B + 8 * P, 3 * P));
+        assert_eq!(
+            mm.validate_mapped(B, 5 * P),
+            Err(MemoryError::Unmapped(B + P))
+        );
+        assert_eq!(mm.find_free(B, 2 * P), Some(B + P));
+        mm.reserve(B + P, 2 * P, false).unwrap();
+        mm.protect(B, 5 * P, Permissions::RW).unwrap();
+        assert_eq!(mm.read_u64(B + P), Ok(0));
+    }
+
+    #[test]
+    fn guard_replacements_match_an_independent_page_model_across_fork_and_join() {
+        const B: u64 = 0x600000;
+        const P: u64 = PAGE_SIZE;
+        let mut memory = Memory::default();
+        let mut registry = parallel::Registry::default();
+        let mut expected = [false; 64];
+        let mut seed = 53u32;
+        for i in 0..1024 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let a = (seed >> 26) as usize;
+            let b = (a + 1 + ((seed >> 16) & 15) as usize).min(expected.len());
+            let start = B + a as u64 * P;
+            let len = (b - a) as u64 * P;
+            let reserve = seed & 8 != 0;
+            if reserve {
+                memory.reserve(start, len, true).unwrap();
+            } else {
+                memory.unmap(start, len).unwrap();
+            }
+            expected[a..b].fill(reserve);
+            if i % 7 == 0 || i == 1023 {
+                let child = memory.try_fork().unwrap();
+                let view = memory.parallel_view(&mut registry).unwrap();
+                assert_eq!(
+                    view.mm()
+                        .read_root()
+                        .ok()
+                        .unwrap()
+                        .next_mapped_range(B, B + 64 * P),
+                    None
+                );
+                for (index, &present) in expected.iter().enumerate() {
+                    let at = B + index as u64 * P;
+                    assert_eq!(child.is_reserved(at, P), present);
+                    assert_eq!(memory.is_free(at, P), !present);
+                    let error = if present {
+                        MemoryError::Permission {
+                            address: at,
+                            access: Access::Read,
+                        }
+                    } else {
+                        MemoryError::Unmapped(at)
+                    };
+                    assert_eq!(view.read_u64(at), Err(error));
+                }
+                drop(view);
+                memory.publish_joined().unwrap();
+                assert_eq!(memory.mapped_bytes(), 0);
+                assert_eq!(memory.resident_bytes(), 0);
+            }
+        }
     }
 }

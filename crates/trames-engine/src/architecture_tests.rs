@@ -23,10 +23,15 @@ impl<A: ExecutionArchitecture> Default for ContextCpu<A> {
 macro_rules! contract_cpu {
     ($abi:ty, $features:expr) => {
         impl Cpu<$abi> for ContextCpu<$abi> {
+            type Access = trames_memory::TaskMemory;
             type Engine = LocalEngine;
+            type Options = ();
             const FEATURES: <$abi as ExecutionArchitecture>::Features = $features;
             const FEATURE_NAMES: &'static str = "contract fixture";
             const EXACT_INSTRUCTIONS: bool = false;
+            fn initialize_mm(memory: &mut Memory) -> Result<(), MemoryError> {
+                memory.prepare_hardware()
+            }
             fn new(pc: u64, sp: u64) -> Self {
                 Self {
                     state: <$abi>::initial_state(pc, sp),
@@ -65,11 +70,12 @@ macro_rules! contract_cpu {
             fn run(&mut self, _: &mut Self::Engine, _: &mut Memory, _: u64) -> SliceOutcome<$abi> {
                 SliceOutcome::Yield { instructions: 0 }
             }
-            fn run_parallel(
+            fn run_scheduled(
                 &mut self,
                 _: &mut Self::Engine,
-                _: &mut View,
-                _: u64,
+                _: &mut trames_memory::TaskMemory,
+                _: Option<u64>,
+                _: bool,
             ) -> SliceOutcome<$abi> {
                 SliceOutcome::Yield { instructions: 0 }
             }

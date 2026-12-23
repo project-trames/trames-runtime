@@ -3,7 +3,6 @@
 use super::*;
 use core::ops::Range;
 mod domain;
-pub(super) type Gate = trames_shared::access::Gate<false>;
 pub(super) use domain::{Actor, Owner, Publication};
 
 /// Software engines share the publication protocol, not hardware page tables.
@@ -17,8 +16,8 @@ impl ExecutionState for Software {
     fn software_mappings(&self) -> bool {
         true
     }
-    fn invalidate_mappings(&self, _: Range<u64>) -> Result<u64, MemoryError> {
-        Ok(0)
+    fn invalidate_mappings(&self, _: &[Range<u64>]) -> Result<MappingWithdrawal, MemoryError> {
+        Ok(0.into())
     }
     fn complete_mapping_edit(&self, _: u64) -> Result<(), MemoryError> {
         Ok(())
@@ -27,43 +26,43 @@ impl ExecutionState for Software {
 impl Memory {
     /// Cold executor admission. Does not create a hardware map or extra worker.
     pub fn prepare_interpreter_mappings(&mut self) -> Result<(), MemoryError> {
-        if let Some(shared) = self.shared.clone() {
+        if let Some(shared) = self.owner.shared().cloned() {
             return shared.borrow_mut().prepare_interpreter_mappings();
         }
-        if self.execution_state.is_some() {
+        if self.owner.mm.state.is_some()
+            || self
+                .owner
+                .software_cache
+                .as_ref()
+                .is_some_and(|cache| cache.fastmem())
+        {
             return Ok(());
         }
-        let state: Arc<dyn ExecutionState> = Arc::new(Software);
-        if let Some(cache) = self.parallel_cache.as_mut() {
-            // External/service Views can predate the first executor entry.
-            // Retain their original Snapshot and pending writeback custody;
-            // they keep legacy joined edits until a later idle admission.
-            if cache.snapshot.hardware {
-                return Ok(());
-            }
-            let Some(snapshot) = Arc::get_mut(&mut cache.snapshot) else {
-                return Ok(());
-            };
-            snapshot.execution_state = Some(state.clone());
+        // Service users may predate first execution. Preserve their admission
+        // and the journal until every active user has returned. A retained
+        // cache alone never prevents attaching the software backend.
+        if let Some(mm) = Arc::get_mut(&mut self.owner.mm) {
+            mm.state = Some(Arc::new(Software));
         }
-        self.execution_state = Some(state);
         Ok(())
     }
 }
 
 impl View {
     pub(super) fn software_mapping_edits(&self) -> bool {
-        self.snapshot
-            .execution_state
-            .as_ref()
-            .is_some_and(|state| state.software_mappings())
+        self.operands.is_some()
+            && self
+                .mm()
+                .state
+                .as_ref()
+                .is_some_and(|state| state.software_mappings())
     }
     fn park_mapping_issuer(&mut self) -> Option<u64> {
         if !self.software_mapping_edits() {
             return None;
         }
         self.refresh_mappings();
-        let target = self.cached_tlb_epoch;
+        let target = self.operands().loans.epoch;
         // Two issuers must not wait on each other's completed access scopes.
         self.park_mappings();
         Some(target)
@@ -74,7 +73,7 @@ impl View {
     #[must_use]
     pub fn request_mapping_completion(&mut self) -> Option<Arc<PageWait>> {
         let target = self.park_mapping_issuer()?;
-        if let Some(wait) = self.snapshot.mapping.completion(target) {
+        if let Some(wait) = self.snapshot.translations().mapping.completion(target) {
             return Some(PageWait::resource(wait));
         }
         self.refresh_mappings();
@@ -84,7 +83,7 @@ impl View {
     #[cfg(not(target_os = "none"))]
     pub fn finish_mapping_edit(&mut self) {
         if let Some(target) = self.park_mapping_issuer() {
-            self.snapshot.mapping.wait(target);
+            self.snapshot.translations().mapping.wait(target);
             self.refresh_mappings();
         }
     }
@@ -93,77 +92,185 @@ impl View {
     /// queue while waiting on futex/I/O. Resume through refresh_mappings.
     pub fn park_mappings(&mut self) {
         if !self
-            .snapshot
-            .execution_state
+            .mm()
+            .state
             .as_ref()
             .is_some_and(|state| state.concurrent_mappings())
         {
             return;
         }
         if !self.software_mapping_edits() {
-            self.interpreter_scope = None;
-            self.read_leases.get_mut().clear();
+            if let Some(operands) = &mut self.operands {
+                operands.loans.scope = None;
+                operands.loans.read_leases.get_mut().clear();
+            }
         }
         self.retire_raw_writes();
         self.scoped_frames.get_mut().clear();
-        self.mapping_actor.park();
-        self.snapshot.mapping.reclaim();
+        if let Some(active) = &self.operands {
+            let translations = self.snapshot.translations();
+            translations
+                .mapping
+                .park(&active.actor, &translations.tlb_epoch);
+        }
     }
     /// End the previous CPU/native access scope and admit the current mapping
     /// generation. Ordinary guest loads/stores do not poll or lock this state.
     /// The mutable borrow excludes outstanding safe Frame borrows. Unsafe CPU
     /// capabilities must observe the new interpreter_scope before reuse.
     pub fn refresh_mappings(&mut self) {
-        let epoch = self.mapping_epoch_for_entry();
-        self.refresh_to(epoch);
+        if let Some(epoch) = self.mapping_epoch_for_entry() {
+            self.refresh_to(epoch);
+        } else {
+            self.scoped_frames.get_mut().clear();
+        }
     }
-    pub(super) fn mapping_epoch_for_entry(&self) -> u64 {
-        self.snapshot
+    pub(super) fn mapping_epoch_for_entry(&self) -> Option<u64> {
+        let active = self.operands.as_ref()?;
+        let translations = self.snapshot.translations();
+        translations
             .mapping
-            .activate(&self.mapping_actor, &self.snapshot.tlb_epoch);
-        self.snapshot.tlb_epoch.load(Ordering::Acquire)
+            .activate(&active.actor, &translations.tlb_epoch);
+        Some(translations.tlb_epoch.load(Ordering::Acquire))
     }
     pub(super) fn refresh_to(&mut self, epoch: u64) {
-        if epoch == self.cached_tlb_epoch {
+        let previous = self.operands().loans.epoch;
+        if epoch == previous {
             self.scoped_frames.get_mut().clear();
             return;
         }
         if !self.software_mapping_edits() {
-            self.interpreter_scope = None;
+            self.operands.as_mut().unwrap().loans.scope = None;
         }
-        if let Some(ranges) = self.snapshot.mapping.since(self.cached_tlb_epoch, epoch) {
+        if let Some(ranges) = self.snapshot.translations().mapping.since(previous, epoch) {
             let affected = |base| ranges.iter().any(|range| range.contains(&base));
             // Iterate only dirty software table slots, never the full table or virtual range.
-            for slot in self.translations.dirty_slots() {
-                let entry = self.translations.entries[slot].get();
+            for slot in self.operands().dirty_slots() {
+                let entry = self.operands().entries[slot].get();
                 let base = entry.tag & !(PAGE_SIZE - 1);
                 if entry.tag & Translation::VALID != 0 && affected(base) {
                     self.clear_cached_page(base);
                 }
             }
-            self.read_leases
+            self.operands
+                .as_mut()
+                .unwrap()
+                .loans
+                .read_leases
                 .get_mut()
                 .retain(|(base, _), _| !affected(*base));
         } else {
             self.clear_tlb();
-            self.read_leases.get_mut().clear();
         }
         // InterpreterRead carries auxiliary lease addresses. The CPU revokes
         // affected accessors before acknowledgement; unaffected leases and hot
         // translations remain stable. A history gap revokes the whole scope.
         self.scoped_frames.get_mut().clear();
-        for hint in &self.hardware_chunks {
-            hint.set((u64::MAX, 0));
-        }
-        self.cached_tlb_epoch = epoch;
-        self.mapping_actor.acknowledge(epoch);
-        self.snapshot.mapping.reclaim();
+        let active = self.operands.as_mut().unwrap();
+        active.loans.epoch = epoch;
+        active.actor.acknowledge(epoch);
+        self.snapshot.translations().mapping.reclaim();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn park_racing_publication_retires_the_owner_and_signals_the_last_observer() {
+        use std::sync::Barrier;
+        use trames_shared::{IoSignal, IoWake};
+        struct Listener;
+        impl IoWake for Listener {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+        }
+
+        const ROUNDS: usize = 2048;
+        let domain = Publication::default();
+        let epoch = AtomicU64::new(0);
+        let actor = domain.register(&epoch);
+        let phase = Barrier::new(2);
+        let listener: Arc<dyn IoWake> = Arc::new(Listener);
+        let mut missed = 0;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..ROUNDS {
+                    domain.activate(&actor, &epoch);
+                    phase.wait();
+                    domain.park(&actor, &epoch);
+                    phase.wait();
+                }
+            });
+            for n in 0..ROUNDS {
+                let bytes = Arc::new(n);
+                let weak = Arc::downgrade(&bytes);
+                let signal = IoSignal::new(1, Arc::downgrade(&listener));
+                let owners = if n % 2 == 0 {
+                    vec![bytes as Owner]
+                } else {
+                    drop(bytes);
+                    Vec::new()
+                };
+                phase.wait();
+                let target = domain.publish(&epoch, 0..PAGE_SIZE, owners);
+                domain.reclaim();
+                let wait = domain.completion(target);
+                let _interest = wait.as_ref().map(|w| w.subscribe(&signal));
+                let blocked = wait.as_ref().is_some_and(|w| !w.ready());
+                phase.wait();
+                // Test before any subsequent edit, unregister, or reclaim.
+                // The next activation cannot borrow an older generation.
+                if weak.upgrade().is_some()
+                    || (blocked && !signal.ready())
+                    || wait.as_ref().is_some_and(|w| !w.ready())
+                {
+                    missed += 1;
+                }
+            }
+        });
+        assert_eq!(missed, 0);
+    }
+
+    #[test]
+    fn unchanged_handoffs_never_revisit_the_mapping_journal() {
+        let base = 0x1000_0000;
+        let mut memory = Memory::default();
+        memory.map(base, 2 * 1024 * 1024, Permissions::RW).unwrap();
+        memory.prepare_interpreter_mappings().unwrap();
+        let mut issuer = memory.parallel_view(&mut Registry::default()).unwrap();
+        let mut peer = issuer.clone();
+        let mut sleepers: Vec<_> = (0..96).map(|_| issuer.clone()).collect();
+        for sleeper in &mut sleepers {
+            sleeper.park_mappings();
+        }
+        let snapshot = issuer.snapshot.clone();
+        let quiet = |view: &mut View| {
+            let before = snapshot.translations().mapping.reclaims();
+            for _ in 0..1024 {
+                view.park_mappings();
+                view.refresh_mappings();
+            }
+            assert_eq!(snapshot.translations().mapping.reclaims(), before);
+        };
+        quiet(&mut issuer);
+        for index in 0..2 {
+            let addr = base + index * PAGE_SIZE;
+            peer.read_array::<8>(addr).unwrap();
+            memory
+                .edit_anonymous_live(addr, PAGE_SIZE, AnonymousEdit::Unmap)
+                .unwrap()
+                .unwrap();
+            let wait = issuer.request_mapping_completion().unwrap();
+            assert!(!wait.ready());
+            peer.park_mappings();
+            assert!(wait.ready());
+            peer.refresh_mappings();
+            issuer.refresh_mappings();
+            quiet(&mut peer);
+            quiet(&mut issuer);
+        }
+    }
 
     #[test]
     fn software_completion_resumes_after_park_or_drop_without_reissuing_the_edit() {
@@ -185,7 +292,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let wait = CpuMemory::request_mapping_completion(&mut issuer).unwrap();
-            assert!(issuer.mapping_actor.parked());
+            assert!(issuer.operands.as_ref().unwrap().actor.parked());
             let listener: Arc<dyn IoWake> = Arc::new(Listener);
             let signal = IoSignal::new(1, Arc::downgrade(&listener));
             let _subscriptions = wait.subscribe(&signal);
@@ -197,7 +304,7 @@ mod tests {
             }
             assert!(signal.ready() && wait.ready());
             issuer.refresh_mappings();
-            assert!(!issuer.mapping_actor.parked());
+            assert!(!issuer.operands.as_ref().unwrap().actor.parked());
             assert_eq!(
                 issuer.read_array::<8>(base),
                 Err(MemoryError::Unmapped(base))
@@ -211,18 +318,24 @@ mod tests {
         let mut memory = Memory::default();
         let mut view = memory.parallel_view(&mut Registry::default()).unwrap();
         let snapshot = view.snapshot.clone();
-        let previous = view.cached_tlb_epoch;
-        let first = snapshot.mapping.publish(&snapshot.tlb_epoch, 1..2, vec![]);
+        let previous = view.operands().loans.epoch;
+        let first = snapshot.translations().mapping.publish(
+            &snapshot.translations().tlb_epoch,
+            1..2,
+            vec![],
+        );
         let owner = Arc::new(32u64);
         let weak = Arc::downgrade(&owner);
         let acknowledged = view.refresh_interpreter_mappings(previous, |ranges| {
             assert_eq!(ranges.unwrap(), core::slice::from_ref(&(1..2)));
-            snapshot
-                .mapping
-                .publish(&snapshot.tlb_epoch, 2..3, vec![owner]);
+            snapshot.translations().mapping.publish(
+                &snapshot.translations().tlb_epoch,
+                2..3,
+                vec![owner],
+            );
         });
         assert_eq!(acknowledged, first);
-        assert_eq!(view.mapping_actor.epoch(), first);
+        assert_eq!(view.operands.as_ref().unwrap().actor.epoch(), first);
         assert!(weak.upgrade().is_some());
         view.refresh_interpreter_mappings(first, |ranges| {
             assert_eq!(ranges.unwrap(), core::slice::from_ref(&(2..3)));
@@ -234,7 +347,7 @@ mod tests {
     fn installer_wait_holds_no_view_guard_and_invokes_the_callback_only_after_retry() {
         let mut memory = Memory::default();
         let mut view = memory.parallel_view(&mut Registry::default()).unwrap();
-        let gate = view.snapshot.anonymous.index().gate.clone();
+        let gate = view.mm().admission.clone();
         let writer = gate.write().unwrap();
         let wait = view
             .try_with_mapping_read(|_| panic!("premature installer"))
@@ -255,18 +368,18 @@ mod tests {
         old.write_array(base, [37; 8]).unwrap();
         memory.prepare_interpreter_mappings().unwrap();
         assert!(
-            memory.execution_state.is_none(),
+            memory.owner.mm.state.is_none(),
             "retained actor must keep old admission"
         );
         assert_eq!(
-            Arc::as_ptr(&memory.parallel_cache.as_ref().unwrap().snapshot),
+            Arc::as_ptr(&memory.owner.software_cache.as_ref().unwrap().snapshot),
             identity
         );
         drop(old);
         memory.prepare_interpreter_mappings().unwrap();
-        assert!(memory.execution_state.as_ref().unwrap().software_mappings());
+        assert!(memory.owner.mm.state.as_ref().unwrap().software_mappings());
         assert_eq!(
-            Arc::as_ptr(&memory.parallel_cache.as_ref().unwrap().snapshot),
+            Arc::as_ptr(&memory.owner.software_cache.as_ref().unwrap().snapshot),
             identity
         );
         let view = memory.parallel_view(&mut Registry::default()).unwrap();
@@ -282,7 +395,7 @@ mod tests {
         memory.prepare_interpreter_mappings().unwrap();
         let mut issuer = memory.parallel_view(&mut Registry::default()).unwrap();
         let mut reader = issuer.clone();
-        assert!(!issuer.snapshot.hardware);
+        assert!(!issuer.snapshot.fastmem());
         reader.read_array::<8>(base).unwrap();
         let mut parked: Vec<_> = (0..20).map(|_| issuer.clone()).collect();
         for view in &mut parked {
@@ -471,21 +584,23 @@ mod tests {
         let mut view = memory.parallel_view(&mut Registry::default()).unwrap();
         view.read_array::<8>(0x40000).unwrap();
         view.read_array::<8>(0x41000).unwrap();
-        let kept = view.translations.entry(0x41000).get();
-        view.snapshot
-            .mapping
-            .publish(&view.snapshot.tlb_epoch, 0x40000..0x41000, vec![]);
+        let kept = view.operands().entry(0x41000).get();
+        view.snapshot.translations().mapping.publish(
+            &view.snapshot.translations().tlb_epoch,
+            0x40000..0x41000,
+            vec![],
+        );
         view.refresh_mappings();
-        assert_eq!(view.translations.entry(0x40000).get().tag, 0);
-        assert_eq!(view.translations.entry(0x41000).get().tag, kept.tag);
+        assert_eq!(view.operands().entry(0x40000).get().tag, 0);
+        assert_eq!(view.operands().entry(0x41000).get().tag, kept.tag);
         for i in 0..9 {
-            view.snapshot.mapping.publish(
-                &view.snapshot.tlb_epoch,
+            view.snapshot.translations().mapping.publish(
+                &view.snapshot.translations().tlb_epoch,
                 i * PAGE_SIZE..(i + 1) * PAGE_SIZE,
                 vec![],
             );
         }
         view.refresh_mappings();
-        assert_eq!(view.translations.entry(0x41000).get().tag, 0);
+        assert_eq!(view.operands().entry(0x41000).get().tag, 0);
     }
 }

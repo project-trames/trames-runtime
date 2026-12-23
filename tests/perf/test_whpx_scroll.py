@@ -1,11 +1,95 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Regression tests for matching page callbacks to cumulative WHPX samples."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
 from pathlib import Path
 import runpy
+import subprocess
+import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 tools = runpy.run_path(str(Path(__file__).with_name("whpx-scroll.py")))
 summarize = tools["summarize"]
+probe = runpy.run_path(str(Path(__file__).with_name("firefox-scroll.py")))
+
+
+class ViewportTest(unittest.TestCase):
+    def test_match_inner_size_with_window_decorations(self):
+        client = Mock()
+        client.command.side_effect = [{"value": [1332, 1024, 1280, 839, 2]}, {},
+                                      {"value": [1332, 1073, 1280, 888, 2]}]
+        with patch("time.sleep"):
+            probe["match_viewport"](client, 1280, 888, 2)
+        self.assertEqual(client.command.call_args_list[1].args, (
+            "WebDriver:SetWindowRect", {"width": 1332, "height": 1073}))
+
+    def test_reject_wrong_density_or_ignored_resize(self):
+        for scale in (1, 2):
+            client = Mock()
+            client.command.return_value = {"value": [1332, 1024, 1280, 839, scale]}
+            with patch("time.sleep"), self.assertRaisesRegex(RuntimeError, "requested viewport"):
+                probe["match_viewport"](client, 1280, 888, 2)
+
+
+class ExitTest(unittest.TestCase):
+    def test_only_browser_threads_with_complete_stat_are_sampled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for tid, contents in (("8", "8 (task ) one) R " + "0 " * 10 + "11 22 33"),
+                                  ("9", "9 (exiting) S")):
+                (root / tid).mkdir()
+                (root / tid / "stat").write_text(contents)
+            sample = probe["shutdown_sample"]
+            constructor = Mock(return_value=root)
+            with patch.dict(sample.__globals__, Path=constructor):
+                self.assertEqual(sample(8), [[8, "task ) one", "R", 11, 22]])
+                constructor.assert_called_once_with("/proc", "8", "task")
+                (root / "8/io").write_text("rchar: 7\nsyscw: 1\nother: 2\n")
+                self.assertEqual(sample(8)[0][-1], {"rchar": 7, "syscw": 1})
+
+    def test_observation_never_converts_timeout_to_success(self):
+        wait = probe["wait_for_exit"]
+        timeout = subprocess.TimeoutExpired("firefox", 20)
+        for observe, outcomes in ((False, [timeout]), (True, [timeout, 0]),
+                                  (True, [timeout] * 4)):
+            process = Mock(pid=7)
+            process.wait.side_effect = outcomes
+            out, err = StringIO(), StringIO()
+            with patch.dict(wait.__globals__, shutdown_sample=lambda pid: []), \
+                    redirect_stdout(out), redirect_stderr(err), \
+                    self.assertRaises(subprocess.TimeoutExpired) as failed:
+                wait(process, observe, {"passes": []}, {"scroll_report": 10})
+            self.assertIs(failed.exception, timeout)
+            self.assertEqual(process.wait.call_count, len(outcomes))
+            self.assertEqual(process.wait.call_args_list[0].kwargs, {"timeout": 20})
+            if observe:
+                partial = json.loads(out.getvalue())
+                self.assertFalse(partial["valid"])
+                self.assertTrue(partial["partial"])
+                self.assertEqual(partial["milestones_s"], {"scroll_report": 10})
+                self.assertEqual("late_exit" in err.getvalue(), outcomes[-1] == 0)
+            else:
+                self.assertFalse(out.getvalue() or err.getvalue())
+        process.wait.side_effect = [0]
+        self.assertEqual(wait(process, True, {}, {}), 0)
+
+
+class BatchTest(unittest.TestCase):
+    def test_counts_full_batches_in_completion_order_and_rejects_partial_work(self):
+        rates = probe["batch_rates"]
+        direct = {"start": 5, "completed": [[1, 5], [0, 25]]}
+        fetch = {"start": 31, "completed": [[0, 2], [1, 10]]}
+        blob = {"start": 42, "completed": [[1, 1], [0, 8]]}
+        data = dict(sizes=[19, 23], direct=direct, fetch_batch=fetch, blob_decode=blob)
+        self.assertEqual(rates(data, [19, 23]), dict(direct=80, fetch_batch=200, blob_decode=250))
+        for change in (dict(sizes=[23, 19]), dict(blob_decode=dict(blob, start=39)),
+                       dict(fetch_batch=dict(fetch, completed=[[1, 5]])),
+                       dict(direct=dict(direct, completed=[[1, 1], [1, 10]])),
+                       dict(direct=dict(direct, completed=[[1, 8], [0, 3]]))):
+            with self.assertRaises(ValueError):
+                rates(dict(data, **change), [19, 23])
 
 
 class ScrollTest(unittest.TestCase):
@@ -99,6 +183,7 @@ class ScrollTest(unittest.TestCase):
         self.assertEqual(result["page_origin_unix_ns"], 10_000_000_000)
         first = result["passes"][0]
         self.assertEqual(first["presentation"]["acks"], 3)
+        self.assertNotIn("ack_gaps_at_least_100ms", first["presentation"])
         self.assertNotIn("calls", first)
         self.assertNotIn("pause_union_ns", first)
         self.assertNotIn("outside_both_ns", first["presentation"]["gaps_over_500ms"][0])
@@ -106,6 +191,23 @@ class ScrollTest(unittest.TestCase):
             summarize(self.report, None, None, events[:-1])
         with self.assertRaises(ValueError):
             summarize(self.report, [], None, events)
+
+    def test_inter_ack_gap_accounts_for_overlapping_later_scene(self):
+        events = self.timed_frames()
+        for i, (event, submitted) in enumerate(zip(
+                events, (11_100_000, 11_101_000, 13_400_000, 13_000_000))):
+            event.update(revision=i, picked_us=event["queued_us"], scene=dict(
+                revision=i, submitted_us=submitted, ready_us=submitted,
+                published_us=submitted, gpu_submission=True))
+        def stalls():
+            first = summarize(self.report, None, None, events)["passes"][0]
+            return first["presentation"]["ack_gaps_at_least_100ms"]
+        self.assertEqual(stalls(), [dict(gap_ns=[1_152_000_000, 3_450_000_000],
+                                        before_next_submit_ns=2_248_000_000,
+                                        outside_scenes_ns=1_848_000_000)])
+        events[2]["scene"]["submitted_us"] = 11_000_000
+        self.assertEqual(stalls()[0]["before_next_submit_ns"], 0)
+        self.assertEqual(stalls()[0]["outside_scenes_ns"], 0)
 
     def test_clipped_concurrent_pauses_and_frame_intervals(self):
         events = self.timed_frames()

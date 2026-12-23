@@ -59,7 +59,7 @@ fn consumed_timer_remains_live_until_its_original_signal_callback_returns() {
     epoch.bind_timers(timers.clone());
     let directory = trames_kernel::signal::IoDirectory::default();
     let task = Arc::new(trames_kernel::signal::IoTask::default());
-    directory.publish(&task, 42, 42, 42, 0, 0);
+    directory.publish_task(&task, 42, 42, 42);
     let publication = Arc::new(Publication {
         epoch: Arc::downgrade(&epoch),
         timers: Some(timers.clone()),

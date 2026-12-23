@@ -85,9 +85,9 @@ impl Backing {
     fn map(self: &Arc<Self>, memory: &mut Memory, address: u64) -> trames_memory::MappingLease {
         let objects: Vec<Arc<dyn PageBacking>> = vec![self.clone()];
         memory
-            .map_backed(address, objects.clone(), true, Permissions::RW, false)
+            .map_backed(address, objects, true, Permissions::RW, false)
             .unwrap();
-        memory.mapping_lease(objects)
+        memory.mapping_lease(address)
     }
 }
 impl PageBacking for Backing {

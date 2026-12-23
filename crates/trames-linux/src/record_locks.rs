@@ -1,100 +1,117 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One flock ABI for owner Memory and worker Views; deferral precedes effects.
-use crate::Linux;
-use trames_kernel::files::locks::abi;
-use trames_memory::{Access, CpuMemory};
+//! LP64 POSIX and OFD record locks. fdget precedes the input copy. A successful
+//! query freezes its result before the first byte is returned to userspace.
+use trames_kernel::{
+    files::locks::abi,
+    user_access::{Cursor, Failure},
+};
+use trames_memory::{CpuMemory, PageFault};
+use trames_vfs::{Errno, RecordFile, RecordLockRequest};
 #[cfg(test)]
-use trames_shared::prelude::*;
-use trames_vfs::{Errno, RecordLock};
+use {crate::Linux, trames_shared::prelude::*};
+
 type Result<T> = core::result::Result<T, Errno>;
 
+pub(crate) struct Call {
+    file: RecordFile,
+    bytes: [u8; 32],
+    cursor: Cursor,
+    reporting: bool,
+}
+
+fn error(e: Errno) -> Failure<PageFault> {
+    Failure::Error(e.0)
+}
+
+impl Call {
+    pub(crate) fn new(file: RecordFile) -> Self {
+        Self {
+            file,
+            bytes: [0; 32],
+            cursor: Cursor::default(),
+            reporting: false,
+        }
+    }
+
+    /// The saved syscall owns the command and user address. Only SETLKW may
+    /// hand a request to the lock waiter. No range has been set on a page wait.
+    pub(crate) fn progress(
+        &mut self,
+        command: u64,
+        address: u64,
+        memory: &mut impl CpuMemory,
+    ) -> core::result::Result<Option<RecordLockRequest>, Failure<PageFault>> {
+        if !self.reporting {
+            if self.file.flags() & trames_vfs::O_PATH != 0 {
+                return Err(Failure::Error(9));
+            }
+            self.cursor.copy_from(memory, address, &mut self.bytes)?;
+            let input = abi::decode(&self.bytes);
+            let query = matches!(command, 5 | 36);
+            // Only POSIX GETLK rejects F_UNLCK before range conversion.
+            if command == 5 && input.kind > 1 {
+                return Err(Failure::Error(22));
+            }
+            let mut requested = self
+                .file
+                .normalize(input.kind, input.whence, input.start, input.length)
+                .map_err(error)?;
+            if command >= 36 {
+                if input.pid != 0 {
+                    // fcntl_setlk checks f_mode before the OFD pid.
+                    return Err(Failure::Error(
+                        if !query && !requested.permitted(self.file.flags()) {
+                            9
+                        } else {
+                            22
+                        },
+                    ));
+                }
+                requested = self.file.ofd(requested).map_err(error)?;
+            }
+            if matches!(command, 7 | 38) {
+                return self.file.request(requested).map(Some).map_err(error);
+            }
+            if !query {
+                self.file.set(requested).map_err(error)?;
+                return Ok(None);
+            }
+            let conflict = self.file.conflict(requested).map_err(error)?;
+            abi::report(&mut self.bytes, conflict, |owner| {
+                self.file.visible_pid(owner)
+            });
+            self.reporting = true;
+        }
+        self.cursor.copy_to(memory, address, &self.bytes)?;
+        Ok(None)
+    }
+
+    // The synchronous embedding has no page waiter. The Session executor
+    // retains the call and uses progress() until the copy actually completes.
+    pub(crate) fn synchronous(
+        mut self,
+        command: u64,
+        address: u64,
+        memory: &mut impl CpuMemory,
+    ) -> Result<Option<RecordLockRequest>> {
+        self.progress(command, address, memory)
+            .map_err(|e| match e {
+                Failure::Page(_) => Errno(14),
+                Failure::Error(code) => Errno(code),
+            })
+    }
+}
+
 pub(crate) fn control(
-    file: &trames_vfs::RecordFile,
+    file: RecordFile,
     command: u64,
     address: u64,
     memory: &mut impl CpuMemory,
 ) -> Result<u64> {
-    if file.flags() & trames_vfs::O_PATH != 0 {
-        return Err(Errno(9));
+    if let Some(request) = Call::new(file).synchronous(command, address, memory)? {
+        request.try_lock()?;
     }
-    call(
-        memory,
-        command,
-        address,
-        |kind, whence, start, length| {
-            Some(file.normalize(kind, whence, start, length, command >= 36))
-        },
-        |requested| file.conflict(requested),
-        |requested| file.set(requested),
-        |owner| file.visible_pid(owner),
-    )
-    .expect("original file lock body cannot defer")
-}
-pub(crate) fn prepare(
-    file: &trames_vfs::RecordFile,
-    command: u64,
-    address: u64,
-    memory: &mut impl CpuMemory,
-) -> Result<trames_vfs::RecordLockRequest> {
-    if file.flags() & trames_vfs::O_PATH != 0 {
-        return Err(Errno(9));
-    }
-    let mut request = None;
-    call(
-        memory,
-        command,
-        address,
-        |kind, whence, start, length| {
-            Some(file.normalize(kind, whence, start, length, command >= 36))
-        },
-        |requested| file.conflict(requested),
-        |requested| {
-            request = Some(file.request(requested)?);
-            Ok(())
-        },
-        |owner| file.visible_pid(owner),
-    )
-    .expect("original file lock body cannot defer")?;
-    request.ok_or(Errno(22))
-}
-
-pub(crate) fn call(
-    memory: &mut impl CpuMemory,
-    command: u64,
-    address: u64,
-    normalize: impl FnOnce(u16, u16, i64, i64) -> Option<Result<RecordLock>>,
-    conflict: impl FnOnce(RecordLock) -> Result<Option<RecordLock>>,
-    set: impl FnOnce(RecordLock) -> Result<()>,
-    visible_pid: impl FnOnce(u32) -> u32,
-) -> Option<Result<u64>> {
-    let parameters = (|| {
-        Linux::check(memory, address, 32, Access::Read)?;
-        if matches!(command, 5 | 36) {
-            Linux::check(memory, address, 32, Access::Write)?;
-        }
-        memory.read_array::<32>(address).map_err(|_| Errno(14))
-    })();
-    let mut bytes = match parameters {
-        Ok(bytes) => bytes,
-        Err(e) => return Some(Err(e)),
-    };
-    let Ok(input) = abi::decode(&bytes, matches!(command, 36..=38)) else {
-        return Some(Err(Errno(22)));
-    };
-    let requested = normalize(input.kind, input.whence, input.start, input.length)?;
-    Some((|| {
-        let requested = requested?;
-        if matches!(command, 5 | 36) {
-            if input.kind == 2 {
-                return Err(Errno(22));
-            }
-            abi::report(&mut bytes, conflict(requested)?, visible_pid);
-            memory.write_array(address, bytes).map_err(|_| Errno(14))?;
-        } else {
-            set(requested)?;
-        }
-        Ok(0)
-    })())
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -116,26 +133,6 @@ mod tests {
         bytes[16..24].copy_from_slice(&length.to_le_bytes());
         bytes
     }
-    fn owner_call(
-        linux: &Linux,
-        memory: &mut impl CpuMemory,
-        fd: u32,
-        command: u64,
-        address: u64,
-    ) -> Result<u64> {
-        call(
-            memory,
-            command,
-            address,
-            |kind, whence, start, length| {
-                Some(linux.vfs.normalize_lock(fd, kind, whence, start, length))
-            },
-            |r| linux.vfs.record_lock_conflict(fd, r),
-            |r| linux.vfs.record_lock_set(fd, r),
-            |owner| linux.vfs.visible_pid(owner),
-        )
-        .unwrap()
-    }
     #[test]
     fn maximum_byte_ofd_conflict_reports_eof_and_no_process_owner() {
         let mut linux = Linux::new(0x8000);
@@ -146,7 +143,7 @@ mod tests {
         request[24..28].fill(0);
         m.write_array(0x1000, request).unwrap();
         let file = linux.vfs.record_file(a).unwrap();
-        control(&file, 37, 0x1000, &mut m).unwrap();
+        control(file, 37, 0x1000, &mut m).unwrap();
         let mut epoch = FileEpoch::default();
         let direct = crate::DirectSyscalls::new(linux.vfs.direct_descriptors())
             .with_files(epoch.capture(&linux.vfs, true))
@@ -199,10 +196,10 @@ mod tests {
                         .invoke_file(25, [fd as u64, command, 0x1000, 0, 0, 0], &mut view)
                         .unwrap();
                     drop(view);
-                    m.commit_parallel().unwrap();
+                    m.publish_joined().unwrap();
                     result
                 } else {
-                    owner_call(&linux, &mut m, fd, command, 0x1000)
+                    control(linux.vfs.record_file(fd).unwrap(), command, 0x1000, &mut m)
                 };
                 assert_eq!(result, expected);
                 outputs.push(m.read_array::<32>(0x1000).unwrap());
@@ -241,10 +238,11 @@ mod tests {
             direct.invoke_file(25, [read_only as u64, 6, 0x1000, 0, 0, 0], &mut m),
             Some(Err(Errno(9)))
         );
-        for command in [5, 6] {
-            // File controls use invoke_file, not the blocking byte-I/O state
-            // machine (which requires a byte descriptor and treats EAGAIN as wait).
-            assert!(!direct.supports_call(25, [fd as u64, command, 0x1000, 0, 0, 0]));
+        for command in [5, 6, 7, 36, 37, 38] {
+            // A page can block any lock command. Only SETLKW waits on EAGAIN.
+            assert!(direct.supports_call(25, [fd as u64, command, 0x1000, 0, 0, 0]));
+        }
+        for command in [5, 6, 36, 37] {
             assert_eq!(
                 direct.invoke_file(25, [fd as u64, command, 0x1ff0, 0, 0, 0], &mut m),
                 Some(Err(Errno(14)))
@@ -285,7 +283,7 @@ mod tests {
         ) else {
             panic!("the original conflicting lock must park")
         };
-        assert!(wait.record.is_some());
+        assert!(wait.held.record().is_some());
         drop(wait);
         let missing = crate::DirectSyscalls::default()
             .with_resources(linux.vfs.descriptor_factory())

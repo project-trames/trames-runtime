@@ -6,11 +6,14 @@ extern void *session_gpu_open(size_t, void (*)(uint32_t));
 extern uint64_t session_gpu_display(void *, void *, size_t);
 extern void session_gpu_events(void *, void *);
 extern void session_gpu_ring(void *, void *);
+extern void session_gpu_extend(void *, size_t);
 extern uint64_t session_gpu_memory(void *, void *, size_t, size_t);
 extern void *session_gpu_lane(void);
 extern void session_gpu_free(void *);
 extern void session_gpu_submit(void *, void *, void *, size_t);
 extern void session_gpu_close(void *);
+extern void session_gpu_enable_queue(void *, void (*)(void));
+extern void session_gpu_service(void *);
 
 static void *gpu_device, **gpu_lanes;
 static unsigned char *gpu_windows;

@@ -10,7 +10,7 @@ impl DirectSyscalls {
                 Err(error) => return Some(Err(error)),
             }
         } else {
-            self.files.get(fd)?.shared_file()?
+            self.files.get(fd)?.shared_file()
         };
         context.file(fd, file).map(Ok)
     }
@@ -19,38 +19,28 @@ impl DirectSyscalls {
         args: [u64; 6],
         memory: &mut impl CpuMemory,
     ) -> Option<Result<u64, Errno>> {
-        // Preserve the existing prepared regular-file path: no inode borrow
-        // or wait-graph lookup is added to ordinary uncontended controls.
-        if let (Some(context), Some(file)) = (&self.lock_context, self.files.get(args[0] as u32)) {
-            let value = if !file.allows_record_locks() {
-                Some(Err(Errno(9)))
-            } else {
-                crate::record_locks::call(
-                    memory,
-                    args[1],
-                    args[2],
-                    |kind, whence, start, length| {
-                        if args[1] >= 36 {
-                            file.normalize_ofd_lock(kind, whence, start, length)
-                        } else {
-                            file.normalize_lock(kind, whence, start, length, context.owner)
-                        }
-                    },
-                    |requested| Ok(file.record_lock_conflict(requested)),
-                    |requested| file.record_lock_set_at(context, args[0] as u32, requested),
-                    |owner| context.visible_pid(owner),
-                )
-            };
-            if let Some(value) = value {
-                self.record_fd_control();
-                return Some(value);
-            }
+        if self.file_prepared(25, args) {
+            return None;
         }
         let file = match self.record_file(args[0] as u32)? {
             Ok(file) => file,
             Err(error) => return Some(Err(error)),
         };
-        let result = crate::record_locks::control(&file, args[1], args[2], memory);
+        let mut call = crate::record_locks::Call::new(file);
+        let result = match call.progress(args[1], args[2], memory) {
+            Err(trames_kernel::user_access::Failure::Page(fault)) => {
+                self.prepare_input(
+                    file_input::Accepted::Record(Box::new(call)),
+                    fault,
+                    25,
+                    args,
+                );
+                return None;
+            }
+            Err(trames_kernel::user_access::Failure::Error(e)) => Err(Errno(e)),
+            Ok(None) => Ok(0),
+            Ok(Some(_)) => unreachable!("blocking lock needs a wait target"),
+        };
         self.record_fd_control();
         Some(result)
     }
@@ -65,18 +55,47 @@ impl DirectSyscalls {
             Ok(file) => file,
             Err(error) => return Some(self.complete(25, args, Err(error))),
         };
-        let request = match crate::record_locks::prepare(&file, args[1], args[2], memory) {
-            Ok(request) => request,
-            Err(error) => return Some(self.complete(25, args, Err(error))),
+        Some(self.resume_record_lock(
+            crate::record_locks::Call::new(file),
+            args,
+            memory,
+            pid,
+            target,
+        ))
+    }
+    pub(super) fn resume_record_lock(
+        &self,
+        mut call: crate::record_locks::Call,
+        args: [u64; 6],
+        memory: &mut impl CpuMemory,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> IoAttempt {
+        let request = match call.progress(args[1], args[2], memory) {
+            Err(trames_kernel::user_access::Failure::Page(fault)) => {
+                return self.park_input(
+                    file_input::Accepted::Record(Box::new(call)),
+                    fault,
+                    25,
+                    args,
+                    pid,
+                    target,
+                );
+            }
+            Err(trames_kernel::user_access::Failure::Error(e)) => {
+                return self.complete(25, args, Err(Errno(e)))
+            }
+            Ok(None) => return self.complete(25, args, Ok(0)),
+            Ok(Some(request)) => request,
         };
         match request.try_lock() {
             Err(Errno(11)) => {}
-            result => return Some(self.complete(25, args, result.map(|()| 0))),
+            result => return self.complete(25, args, result.map(|()| 0)),
         }
-        Some(match request.wait() {
+        match request.wait() {
             Ok(wait) => self.start_record_wait(wait, args, memory, pid, target),
             Err(error) => self.complete(25, args, Err(error)),
-        })
+        }
     }
     pub fn start_record_wait(
         &self,
@@ -92,35 +111,12 @@ impl DirectSyscalls {
         }
         let signal = IoSignal::new(pid, target.clone());
         let subscriptions = vec![request.subscribe(&signal)];
-        self.resume(
-            PendingIo {
-                process_vm: None,
-                binder: None,
-                aio: None,
-                message: None,
-                number: 25,
-                args,
-                deadline: None,
+        self.try_armed(
+            Parked::new(
+                IoCall::new(25, args, None, IoRequest::Record(request)),
                 signal,
-                flock: None,
-                record: Some(request),
-                retained_byte: None,
-                retained_socket: None,
-                native_tcp: None,
-                resource_deadline: None,
-                epoll_revision: None,
-                retained_poll: None,
-                terminal_job: false,
-                _subscriptions: subscriptions,
-                tcp_interest: None,
-                #[cfg(not(target_os = "none"))]
-                socket_subscriptions: Vec::new(),
-                uring: None,
-                poll_uring: None,
-                target: target.clone(),
-                file: None,
-                fifo_open: None,
-            },
+                subscriptions,
+            ),
             memory,
         )
     }

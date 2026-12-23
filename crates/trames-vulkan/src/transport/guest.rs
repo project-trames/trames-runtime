@@ -5,10 +5,8 @@ use super::{
     snapshot::{Mapping, Snapshot},
     *,
 };
-use crate::{
-    Budget, Buffers, Device, Graph, Job, JobSubscription, Request, Submission, SurfaceLease,
-    TransferMetrics,
-};
+use crate::resident::{Device, DisplaySession, Graph, Job, Request, Submission, SurfaceLease};
+use crate::{Budget, Buffers, JobSubscription, TransferMetrics};
 use alloc::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use core::{
     sync::atomic::{AtomicU64, Ordering},
@@ -21,6 +19,12 @@ use trames_shared::sync::Mutex;
 use trames_shared::{time::Instant, IoSignal, Readiness};
 
 pub trait Channel: Send + Sync {
+    /// A successful offer transfers an independent reference to the board
+    /// until retirement, including after Linux closes the last descriptor.
+    fn offer(&self, _len: usize) -> Option<(u64, u64, trames_memory::SharedMapping)> {
+        None
+    }
+    fn retire(&self, _token: u64) {}
     fn capacity(&self) -> usize;
     fn exchange(&self, p: &mut Packet, input: &[u8]) -> Result<Vec<u8>, i32>;
     fn exchange_dma(
@@ -33,6 +37,10 @@ pub trait Channel: Send + Sync {
     }
 }
 use super::events::Bell;
+
+#[cfg(test)]
+#[path = "guest_tests.rs"]
+mod tests;
 
 #[derive(Clone)]
 pub struct Connector {
@@ -52,10 +60,13 @@ impl Connector {
             bells: Arc::new(core::array::from_fn(|_| Bell::default())),
         }
     }
+    pub fn retire_ram(&self, token: u64) {
+        self.channel.retire(token);
+    }
     pub fn events(&self) -> &Arc<Events> {
         &self.events
     }
-    pub fn bind_display(&self, session: crate::DisplaySession) -> bool {
+    pub fn bind_display(&self, session: DisplaySession) -> bool {
         self.display.set(Arc::downgrade(&session)).is_ok()
     }
     pub fn display(
@@ -113,6 +124,7 @@ impl Packet {
 impl Device for Connector {
     fn open(&self, _: Budget) -> Result<Arc<dyn Graph>, i32> {
         let mut p = Packet::new(OPEN, 0, 0);
+        p.args[0] = RETAINED_RAM;
         self.channel.exchange(&mut p, &[])?;
         if p.status != DONE || p.context == 0 || p.value != 0 {
             return Err(-4);
@@ -123,7 +135,9 @@ impl Device for Connector {
             id: p.context,
             plans: p.args[0] & MAPPING_PLAN != 0,
             batching: p.args[0] & CALL_BATCH != 0,
+            queue_events: p.args[0] & QUEUE_EVENTS != 0,
             direct_dma: p.args[0] & DIRECT_DMA != 0,
+            retained_ram: p.args[0] & RETAINED_RAM != 0,
             client_ids: p.args[0] & CLIENT_IDS != 0,
             max_alloc: p.args[2],
             next_client_id: AtomicU64::new(1),
@@ -201,12 +215,15 @@ struct LocalState {
 #[derive(Clone, Default)]
 struct Memory {
     sizes: CatalogMap<u64, u64>,
+    shared: CatalogMap<u64, (u64, trames_memory::SharedMapping)>,
     active: CatalogMap<u64, Mapping>,
 }
 struct Session {
     plans: bool,
     batching: bool,
+    queue_events: bool,
     direct_dma: bool,
+    retained_ram: bool,
     client_ids: bool,
     max_alloc: u64,
     next_client_id: AtomicU64,
@@ -769,8 +786,10 @@ impl Session {
                         mem.active.remove(&a[1]);
                         if op == 15 {
                             mem.sizes.remove(&a[1]);
+                            mem.shared.remove(&a[1]);
                         }
                     }
+                    17 if a[8] != 0 && mem.shared.contains_key(&a[1]) => (),
                     17 => {
                         if let Some(&size) = mem.sizes.get(&a[1]) {
                             mem.active.insert(
@@ -986,6 +1005,38 @@ impl Graph for Remote {
             return Ok(Submission::Complete(value));
         }
         let channel = &self.0.device.channel;
+        // The monitor never chooses a virtual address or follows user
+        // arguments as RAM offsets. Only this graph can attach an offer.
+        let a = &r.args;
+        let direct = if r.operation == 17 && a[5] == MAP_SHARED {
+            self.0.devices.with_snapshot(|devices| {
+                let mem = devices.get(&a[0])?;
+                let (token, mapping) = mem.shared.get(&a[1])?;
+                let size = *mem.sizes.get(&a[1])?;
+                let len = if a[3] == u64::MAX {
+                    size.checked_sub(a[2])?
+                } else {
+                    a[3]
+                };
+                let page = trames_memory::PAGE_SIZE;
+                let pad = a[2] % page;
+                if len == 0 || a[2].checked_add(len)? > size || a[4] % page != pad {
+                    return None;
+                }
+                let span = len.checked_add(pad)?.checked_next_multiple_of(page)?;
+                let view = mapping.with_offset((a[2] - pad) as usize)?;
+                Some((*token, a[4] - pad, span, view))
+            })
+        } else {
+            None
+        };
+        if let Some((_, address, len, _)) = &direct {
+            if !m.can_import() {
+                return Ok(Submission::Checkpoint);
+            }
+            m.check(*address, *len as usize, trames_memory::Access::Read)?;
+            m.check(*address, *len as usize, trames_memory::Access::Write)?;
+        }
         let mut snapshot = Snapshot {
             data: Vec::new(),
             limit: channel.capacity(),
@@ -1008,7 +1059,7 @@ impl Graph for Remote {
             Err(error) => return Err(error),
         }
         let command_len = snapshot.data.len();
-        let inline_plan = if Snapshot::uses_mappings(r.operation) {
+        let inline_plan = if direct.is_none() && Snapshot::uses_mappings(r.operation) {
             if matches!(r.operation, 17..=20) {
                 match self
                     .0
@@ -1064,7 +1115,8 @@ impl Graph for Remote {
         // CALL.job is otherwise reserved for authenticated surfaces on
         // 110/111. Only operations that can suspend need a subscription.
         let route = if self.0.device.job_events
-            && matches!(r.operation, 2 | 9 | 27 | 70 | 201 | 202 | 251)
+            && (matches!(r.operation, 2 | 9 | 27 | 70 | 201 | 202 | 251)
+                || self.0.queue_events && queue_call(r.operation))
         {
             let Ok(route) = self.0.device.events.register::<1>() else {
                 return Ok(Submission::Complete(OOM));
@@ -1100,7 +1152,33 @@ impl Graph for Remote {
         p.action = action;
         p.input = payload.len() as u64;
         r.metrics.upload_bytes += p.input;
-        let expected_out = self.0.expected_output(r.operation, &r.args);
+        let mut offer = None;
+        if r.operation == 14 {
+            p.args[8..10].fill(0);
+            if self.0.retained_ram
+                && a[5] == 1
+                && a[7] == 0
+                && a[1] != 0
+                && a[1] <= self.0.max_alloc
+                && a[1].is_multiple_of(trames_memory::PAGE_SIZE)
+            {
+                offer = channel.offer(a[1] as usize);
+                if let Some((token, offset, _)) = &offer {
+                    p.args[8] = *token;
+                    p.args[9] = *offset;
+                }
+            }
+        } else if r.operation == 17 {
+            p.args[8] = direct.as_ref().map_or(0, |d| d.0);
+            if direct.is_none() && p.args[5] == MAP_SHARED {
+                p.args[5] = 0;
+            }
+        }
+        let expected_out = if direct.is_some() {
+            0
+        } else {
+            self.0.expected_output(r.operation, &r.args)
+        };
         let mut reply = match self.0.exchange(&mut p, &payload, expected_out) {
             Ok(data) => data,
             Err(e) => {
@@ -1135,10 +1213,50 @@ impl Graph for Remote {
                 }
             };
         }
-        let command_slice = if snapshot.data.len() == command_len {
-            &snapshot.data[..]
+        let captured = snapshot.data;
+        if let Some((token, _, allocation)) = offer {
+            if p.status == DONE && p.value == 0 && p.args[8] == token {
+                let Some(id) = record(&reply).and_then(|(_, b, _)| word(b, 0)) else {
+                    return Ok(Submission::Complete(LOST));
+                };
+                self.0.devices.edit(|devices| {
+                    if devices.get(&a[0]).is_none() {
+                        devices.insert(a[0], Memory::default());
+                    }
+                    devices
+                        .get_mut(&a[0])
+                        .unwrap()
+                        .shared
+                        .insert(id, (token, allocation.clone()));
+                });
+            } else if p.status == DONE && p.args[8] == 0 {
+                // Only a confirmed rejection permits immediate reclamation.
+                // A lost reply must leave the driver reference intact.
+                channel.retire(token);
+            }
+        }
+        if let Some((_, address, len, view)) = direct {
+            if p.status == DONE && p.value == 0 {
+                if let Err(error) = m.import(address, len, view) {
+                    // Roll back the driver map before allowing a page wait
+                    // or a retry. No second vkMapMemory on a live mapping.
+                    let mut undo = Packet::new(CALL, self.0.id, 0);
+                    undo.operation = 18;
+                    undo.args[..2].copy_from_slice(&a[..2]);
+                    if channel.exchange(&mut undo, &[]).is_err()
+                        || undo.status != DONE
+                        || undo.value != 0
+                    {
+                        return Ok(Submission::Complete(LOST));
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let command_slice = if captured.len() == command_len {
+            &captured[..]
         } else {
-            &snapshot.data[snapshot.data.len() - command_len..]
+            &captured[captured.len() - command_len..]
         };
         let targets = self.0.fences.begin(r.operation, &r.args, command_slice);
         let pending = p.status == PENDING && p.job != 0;
@@ -1186,7 +1304,7 @@ impl Graph for Remote {
                 Some(output)
             }
             Err(error) => {
-                if pending {
+                if pending && !queue_call(p.operation) {
                     self.0.release(CANCEL, p.job);
                 }
                 return Err(error);
@@ -1199,15 +1317,20 @@ impl Graph for Remote {
                 None if pending => Wake::Legacy,
                 _ => Wake::Writeback(Bell::default()),
             },
-            observed: AtomicU64::new(observed),
             session: self.0.clone(),
             op: p.operation,
             args: p.args,
-            id: AtomicU64::new(if pending { p.job } else { 0 }),
             compile: pending && p.value != 0,
-            started: Instant::now(),
-            delay: AtomicU64::new(if pending { p.deadline_ns } else { u64::MAX }),
-            output: deferred.into(),
+            progress: Slot::new(Some(Progress {
+                id: if pending { p.job } else { 0 },
+                observed,
+                deadline: if pending {
+                    deadline(p.deadline_ns)
+                } else {
+                    None
+                },
+                output: deferred,
+            })),
         })))
     }
 }
@@ -1220,15 +1343,27 @@ enum Wake {
 struct Ticket {
     targets: Vec<fences::Generation>,
     wake: Wake,
-    observed: AtomicU64,
     op: u64,
     args: [u64; 16],
     session: Arc<Session>,
-    id: AtomicU64,
     compile: bool,
-    started: Instant,
-    delay: AtomicU64,
-    output: trames_shared::state::Slot<Option<Reply>>,
+    progress: Slot<Option<Progress>>,
+}
+
+// Only the context lease can poll. It takes the entire operation, including
+// responsibility for cancelling a rearmed host job. Closing the slot is final.
+#[derive(Default)]
+struct Progress {
+    id: u64,
+    observed: u64,
+    deadline: Option<Instant>,
+    output: Option<Reply>,
+}
+fn deadline(ns: u64) -> Option<Instant> {
+    if ns == u64::MAX {
+        return None;
+    }
+    Instant::now().checked_add(Duration::from_nanos(ns))
 }
 impl Ticket {
     fn bell(&self) -> &Bell {
@@ -1238,39 +1373,41 @@ impl Ticket {
             Wake::Legacy => self.session.bell(),
         }
     }
-    fn publish(&self, mut output: Reply, m: &mut dyn Buffers) -> Result<Option<u64>, MemoryError> {
+    fn publish(
+        &self,
+        current: &mut Progress,
+        mut output: Reply,
+        m: &mut dyn Buffers,
+    ) -> Result<Option<u64>, MemoryError> {
         // Only the context lease may poll. Take ownership before accessing
         // user memory, so cancellation never waits on a page under the gate.
         let result = output.copy(m);
         if matches!(result, Err(MemoryError::Pending(_))) {
             output.suspend(&self.session.fences, self.args[0]);
-            drop(self.output.replace(Some(output)));
+            current.output = Some(output);
         }
         result
     }
-}
-impl Job for Ticket {
-    fn subscribe(&self, signal: &Arc<IoSignal>) -> JobSubscription {
-        (self.bell().ready.subscribe(signal), None)
-    }
-    fn poll(
+    fn advance(
         &self,
+        current: &mut Progress,
         m: &mut dyn Buffers,
         metrics: &mut TransferMetrics,
     ) -> Result<Option<u64>, MemoryError> {
-        if let Some(output) = self.output.take() {
-            if let Some(value) = self.publish(output, m)? {
+        if let Some(output) = current.output.take() {
+            if let Some(value) = self.publish(current, output, m)? {
                 return Ok(Some(value));
             }
         }
-        let id = self.id.load(Ordering::Acquire);
+        let id = current.id;
         if id == 0 {
             return Ok(Some(LOST));
         }
         // If the shared wakeup ring already delivered a zero-output completion,
         // retire the ticket locally without an extra POLL VM exit.
         if let Some((value, clean_device)) = self.bell().take_completion() {
-            if self.id.swap(0, Ordering::AcqRel) == 0 {
+            current.id = 0;
+            if self.progress.with(|slot| slot.is_none()) {
                 return Ok(Some(LOST));
             }
             let mut p = Packet::new(POLL, self.session.id, 0);
@@ -1282,11 +1419,15 @@ impl Job for Ticket {
                 .response((self.op, &self.args), &p, &[], &[], &self.targets, true);
             return Ok(Some(value));
         }
+        // Ring-only replies carry the complete result. A racing wake
+        // cannot be converted to a POLL against a driver job with that id.
+        if queue_call(self.op) {
+            return Ok(None);
+        }
         // The host subscribed before its own deciding poll. Until this
         // job is signalled or its timer expires no new exit is needed.
         let generation = self.bell().generation();
-        if generation == self.observed.load(Ordering::Acquire)
-            && self.deadline().is_none_or(|end| Instant::now() < end)
+        if generation == current.observed && current.deadline.is_none_or(|end| Instant::now() < end)
         {
             return Ok(None);
         }
@@ -1346,7 +1487,6 @@ impl Job for Ticket {
             metrics.download_bytes += reply.len() as u64;
             self.session
                 .apply_plan(&mut snapshot, self.op, &self.args, &reply)?;
-            self.observed.store(generation, Ordering::Release);
             p = Packet::new(POLL, self.session.id, id);
             p.input = snapshot.data.len() as u64;
             metrics.upload_bytes += p.input;
@@ -1355,30 +1495,24 @@ impl Job for Ticket {
                 return Ok(Some(LOST));
             };
             reply = data;
-        } else {
-            self.observed.store(generation, Ordering::Release);
         }
-        if p.status == PENDING {
-            // Cancellation may have overtaken the rearm on another CPU.
-            if self.id.load(Ordering::Acquire) == 0 {
-                self.session.release(CANCEL, id);
-                return Ok(Some(LOST));
-            }
-            let elapsed = Instant::now()
-                .saturating_duration_since(self.started)
-                .as_nanos() as u64;
-            self.delay
-                .store(elapsed.saturating_add(p.deadline_ns), Ordering::Release);
-            return self.publish(Reply::new(reply, None, metrics), m);
+        current.observed = generation;
+        if p.status != PENDING {
+            current.id = 0;
         }
-        if self.id.swap(0, Ordering::AcqRel) == 0 || p.status != DONE {
+        if self.progress.with(|slot| slot.is_none()) || !matches!(p.status, PENDING | DONE) {
             self.session.fences.forget(self.args[0]);
             return Ok(Some(LOST));
         }
+        if p.status == PENDING {
+            current.deadline = deadline(p.deadline_ns);
+            return self.publish(current, Reply::new(reply, None, metrics), m);
+        }
+        current.deadline = None;
         if p.value == 0 {
             self.session.committed(self.op, &self.args, &reply)
         }
-        let result = self.publish(Reply::new(reply, Some(p.value), metrics), m);
+        let result = self.publish(current, Reply::new(reply, Some(p.value), metrics), m);
         self.session.fences.response(
             (self.op, &self.args),
             &p,
@@ -1389,22 +1523,55 @@ impl Job for Ticket {
         );
         result
     }
-    fn cancel(&self) {
-        let id = self.id.swap(0, Ordering::AcqRel);
-        if id != 0 {
-            self.session.release(CANCEL, id);
+    fn release(&self, current: Progress) {
+        // An accepted queue submission owns its resources even when the
+        // caller goes away. Dropping the route retires only the listener.
+        if current.id != 0 && !queue_call(self.op) {
+            self.session.release(CANCEL, current.id);
         }
-        // The last device reply can be in a poller's hands (id already
-        // zero). Wake that subscriber even when the slot is empty.
-        drop(self.output.take());
-        self.bell().signal();
+    }
+}
+impl Job for Ticket {
+    fn subscribe(&self, signal: &Arc<IoSignal>) -> JobSubscription {
+        (self.bell().ready.subscribe(signal), None)
+    }
+    fn poll(
+        &self,
+        m: &mut dyn Buffers,
+        metrics: &mut TransferMetrics,
+    ) -> Result<Option<u64>, MemoryError> {
+        let Some(mut current) = self
+            .progress
+            .with(|slot| slot.as_mut().map(core::mem::take))
+        else {
+            return Ok(Some(LOST));
+        };
+        let result = self.advance(&mut current, m, metrics);
+        // No user access, exchange, notification or reply destructor under the
+        // gate. Cancellation while polling must also win against a page wait.
+        let waiting = matches!(result, Ok(None) | Err(MemoryError::Pending(_)));
+        let active = self.progress.with(|slot| {
+            if slot.is_none() {
+                return false;
+            }
+            *slot = waiting.then(|| core::mem::take(&mut current));
+            true
+        });
+        self.release(current);
+        if waiting && !active {
+            Ok(Some(LOST))
+        } else {
+            result
+        }
+    }
+    fn cancel(&self) {
+        if let Some(current) = self.progress.take() {
+            self.bell().signal();
+            self.release(current);
+        }
     }
     fn deadline(&self) -> Option<Instant> {
-        let delay = self.delay.load(Ordering::Acquire);
-        if delay == u64::MAX {
-            return None;
-        }
-        self.started.checked_add(Duration::from_nanos(delay))
+        self.progress.with(|slot| slot.as_ref()?.deadline)
     }
     fn is_compile(&self) -> bool {
         self.compile
@@ -1412,10 +1579,8 @@ impl Job for Ticket {
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
-        // An ordinary completed job has no remote id or live subscribers.
-        let id = *self.id.get_mut();
-        if id != 0 {
-            self.session.release(CANCEL, id);
+        if let Some(current) = self.progress.get_mut().take() {
+            self.release(current);
         }
     }
 }

@@ -159,7 +159,7 @@ mod tests {
     fn retry_preserves_only_completed_fragments_until_clear() {
         let mut mm = Memory::default();
         mm.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
-        mm.has_async_sources = true;
+        mm.owner.mm.note_async_provider();
         mm.write(0x1ffd, b"one").unwrap();
         let input = CopiedInput::default();
         let mut bytes = [0; 6];

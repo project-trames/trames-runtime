@@ -8,9 +8,25 @@ use trames_memory::{Access, CpuMemory, MemoryError, ADDRESS_LIMIT};
 use trames_shared::time::Instant;
 use trames_shared::{IoSignal, IoWake};
 
-/// Bounded, revocable access to Guest supervisor heap RAM during a synchronous
-/// doorbell exit. No reference or pointer into VM memory survives a call.
+/// Synchronous DMA ranges expire at doorbell return. An optional, separately
+/// pinned allocation may instead remain live through driver destruction.
 pub trait GuestRam: Send + Sync {
+    /// Independent capability. The owner must retain RAM through the last
+    /// driver reference and acknowledge retirement using the wake ring.
+    fn supports_import(&self) -> bool {
+        false
+    }
+    fn pin_buffer(
+        &self,
+        _token: u64,
+        _offset: u64,
+        _len: usize,
+    ) -> Option<trames_memory::SharedMapping> {
+        None
+    }
+    fn retained(&self, _token: u64) -> bool {
+        false
+    }
     fn read_range(&self, offset: u64, dst: &mut [u8]) -> bool;
     fn write_range(&self, offset: u64, src: &[u8]) -> bool;
 }
@@ -160,61 +176,94 @@ impl Lane {
 
 // The driver can notify during subscribe or the deciding poll. Publish
 // exactly once, and only if that poll actually left a job pending.
-struct InlineJob {
+struct JobRoute {
     binding: Weak<Binding>,
     job: u64,
-    require_clean: bool,
+    op: u64,
 }
 struct JobWake {
     events: Arc<dyn trames_wayland::device::Events>,
     token: u64,
     state: AtomicU8,
-    inline: Option<InlineJob>,
+    route: Option<JobRoute>,
 }
 impl JobWake {
     const FIRED: u8 = 1;
     const ARMED: u8 = 2;
     fn arrive(&self, bit: u8) {
         let previous = self.state.fetch_or(bit, Ordering::AcqRel);
-        if matches!(
+        if !matches!(
             (previous, bit),
             (Self::FIRED, Self::ARMED) | (Self::ARMED, Self::FIRED)
         ) {
-            if let Some(inline) = &self.inline {
-                if self.events.supports_completion() {
-                    if let Some(binding) = inline.binding.upgrade() {
-                        let call = binding.context.prepare_job(inline.job);
-                        if let Some(mut lease) = call.try_lock() {
-                            if !inline.require_clean || lease.clean_device() != u64::MAX {
-                                if !binding.jobs.lock().unwrap().contains_key(&inline.job) {
-                                    return;
-                                }
-                                let mut empty = Image {
-                                    input: &[],
-                                    output: Vec::new(),
-                                    capacity: 0,
-                                };
-                                if let Ok(Some(value)) = lease.poll(&mut empty, inline.job) {
-                                    if empty.output.is_empty() {
-                                        let clean = lease.clean_device();
-                                        let removed =
-                                            binding.jobs.lock().unwrap().remove(&inline.job);
-                                        let won = removed.is_some();
-                                        drop(lease);
-                                        drop(removed);
-                                        if won {
-                                            self.events.post_done(self.token, value, clean);
-                                        }
-                                        return;
-                                    }
-                                }
-                            }
-                        };
-                    }
-                }
-            }
-            self.events.post(self.token);
+            return;
         }
+        if let Some(route) = &self.route {
+            let Some(binding) = route.binding.upgrade() else {
+                return;
+            };
+            if matches!(route.op, 2 | 9 | 201 | 202)
+                && self.events.supports_completion()
+                && self.complete_inline(&binding, route)
+            {
+                return;
+            }
+            if !self.current(&binding, route.job) {
+                return;
+            }
+        }
+        self.events.post(self.token);
+    }
+    // A re-poll can arm a different subscription to the very same job.
+    // Only the callback installed by that poll may consume its reply.
+    fn current(&self, binding: &Binding, job: u64) -> bool {
+        binding
+            .jobs
+            .lock()
+            .unwrap()
+            .get(&job)
+            .is_some_and(|pending| pending.belongs_to(self))
+    }
+    fn complete_inline(&self, binding: &Binding, route: &JobRoute) -> bool {
+        let call = binding.context.prepare_job(route.job);
+        let Some(mut lease) = call.try_lock() else {
+            return false;
+        };
+        if matches!(route.op, 201 | 202) && lease.clean_device() == u64::MAX {
+            return false;
+        }
+        if !self.current(binding, route.job) {
+            return true;
+        }
+        let mut empty = Image {
+            input: &[],
+            output: Vec::new(),
+            capacity: 0,
+        };
+        let Ok(Some(value)) = lease.poll(&mut empty, route.job) else {
+            return false;
+        };
+        if !empty.output.is_empty() {
+            return false;
+        }
+        let clean = lease.clean_device();
+        let removed = {
+            let mut jobs = binding.jobs.lock().unwrap();
+            if jobs
+                .get(&route.job)
+                .is_some_and(|pending| pending.belongs_to(self))
+            {
+                jobs.remove(&route.job)
+            } else {
+                None
+            }
+        };
+        drop(lease);
+        if let Some(job) = removed {
+            drop(job);
+            self.events.post_done(self.token, value, clean);
+        }
+        true
     }
 }
 impl IoWake for JobWake {
@@ -230,6 +279,13 @@ struct PendingJob {
     _subscription: JobSubscription,
 }
 
+impl PendingJob {
+    fn belongs_to(&self, wake: &JobWake) -> bool {
+        self.wake
+            .as_deref()
+            .is_some_and(|active| core::ptr::eq(active, wake))
+    }
+}
 struct Binding {
     context: Context,
     // A subscription owns its signal through completion. Only table edits
@@ -242,7 +298,19 @@ impl Drop for Binding {
         self.context.retire();
     }
 }
+// Only fully captured, result-only queue calls enter the board event loop.
+// The next call on this context can finish the same entry before proceeding.
+// Neither a borrowed DMA range nor a device lease survives the doorbell.
+struct Submission {
+    packet: Packet,
+    binding: Arc<Binding>,
+    input: Vec<u8>,
+    _charge: crate::budget::Charge,
+    run: std::sync::Once,
+}
 pub struct Service {
+    pub queue_kick: Option<extern "C" fn()>,
+    queued: Mutex<BTreeMap<u64, Arc<Submission>>>,
     pub display: Option<trames_wayland::device::Device>,
     pub events: Option<Arc<dyn trames_wayland::device::Events>>,
     pub ram: Option<Arc<dyn GuestRam>>,
@@ -255,6 +323,7 @@ pub struct Service {
     pub uploads: AtomicU64,
     pub downloads: AtomicU64,
     pub submissions: AtomicU64,
+    pub queued_submissions: AtomicU64,
     pub recordings: AtomicU64,
     pub polls: AtomicU64,
     pub lost: AtomicU64,
@@ -264,6 +333,8 @@ impl Service {
         Self {
             budget,
             graphics: true,
+            queue_kick: None,
+            queued: Default::default(),
             display: None,
             events: None,
             ram: None,
@@ -274,6 +345,7 @@ impl Service {
             uploads: Default::default(),
             downloads: Default::default(),
             submissions: Default::default(),
+            queued_submissions: Default::default(),
             recordings: Default::default(),
             polls: Default::default(),
             lost: Default::default(),
@@ -458,9 +530,16 @@ impl Service {
             else {
                 return;
             };
+            // Match host_buffer_importable. On Windows the driver retains
+            // its BAR allocation and cannot consume a Guest RAM offer.
+            let imports = self
+                .ram
+                .as_ref()
+                .filter(|r| !cfg!(windows) && p.args[0] & RETAINED_RAM != 0 && r.supports_import());
             let entry = Arc::new(Binding {
                 context: Context::new(
                     Backend::staged(self.budget.clone())
+                        .with_ram(imports.cloned())
                         .with_wayland(self.display.as_ref().map(|d| d.server().clone())),
                 ),
                 jobs: Default::default(),
@@ -475,11 +554,28 @@ impl Service {
             p.context = id;
             p.args[0] = MAPPING_PLAN
                 | CALL_BATCH
+                | if self.queue_kick.is_some()
+                    && self
+                        .events
+                        .as_ref()
+                        .is_some_and(|e| e.supports_completion())
+                {
+                    QUEUE_EVENTS
+                } else {
+                    0
+                }
                 | CLIENT_IDS
+                | if imports.is_some() { RETAINED_RAM } else { 0 }
                 | if self.ram.is_some() { DIRECT_DMA } else { 0 };
             p.args[2] = self.budget.max_allocation();
             p.finish(0);
             return;
+        }
+        if self.queue_kick.is_some() {
+            let previous = self.queued.lock().unwrap().get(&p.context).cloned();
+            if let Some(previous) = previous {
+                self.finish_submission(previous);
+            }
         }
         if p.action == CLOSE {
             let retired = self.bindings.lock().unwrap().remove(&p.context);
@@ -537,7 +633,9 @@ impl Service {
             }
             CALL | BATCH_CALL | CALL_PLAN | BATCH_CALL_PLAN => {
                 let check_plan = matches!(p.action, CALL_PLAN | BATCH_CALL_PLAN);
-                self.dispatch_call(&binding, p, &mut image, check_plan);
+                if !self.defer_submission(&binding, p, &mut image, check_plan) {
+                    self.dispatch_call(&binding, p, &mut image, check_plan);
+                }
             }
             POLL | BATCH_POLL | POLL_PLAN | BATCH_POLL_PLAN => {
                 let check_plan = matches!(p.action, POLL_PLAN | BATCH_POLL_PLAN);
@@ -642,6 +740,108 @@ impl Service {
         }
         Some(cursor)
     }
+    fn defer_submission(
+        &self,
+        binding: &Arc<Binding>,
+        p: &mut Packet,
+        image: &mut Image<'_>,
+        check_plan: bool,
+    ) -> bool {
+        if !queue_call(p.operation) || p.job == 0 {
+            return false;
+        }
+        let Some(kick) = self.queue_kick else {
+            return false;
+        };
+        if !self
+            .events
+            .as_ref()
+            .is_some_and(|e| e.supports_completion())
+        {
+            return false;
+        }
+        if check_plan {
+            let call = binding.context.prepare_arguments(p.operation, Some(p.args));
+            if let Some(plan) = call.mapping_inputs(image, image.capacity) {
+                if !plan.is_empty() {
+                    image.output = plan;
+                    p.status = NEED_MAPPINGS;
+                    p.value = 0;
+                    return true;
+                }
+            }
+        }
+        let Some(charge) = self.budget.charge(image.input.len() as u64) else {
+            return false;
+        };
+        let mut input = Vec::new();
+        if input.try_reserve_exact(image.input.len()).is_err() {
+            return false;
+        }
+        input.extend_from_slice(image.input);
+        let item = Arc::new(Submission {
+            packet: *p,
+            input,
+            binding: binding.clone(),
+            _charge: charge,
+            run: std::sync::Once::new(),
+        });
+        loop {
+            let previous = {
+                let mut queued = self.queued.lock().unwrap();
+                match queued.entry(p.context) {
+                    alloc::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(item);
+                        break;
+                    }
+                    alloc::collections::btree_map::Entry::Occupied(slot) => slot.get().clone(),
+                }
+            };
+            self.finish_submission(previous);
+        }
+        p.status = PENDING;
+        p.value = 0;
+        p.deadline_ns = u64::MAX;
+        // Another context may have arrived after the owner took its batch.
+        // Eventfd/the platform event coalesces kicks without losing that edge.
+        kick();
+        true
+    }
+    fn finish_submission(&self, item: Arc<Submission>) {
+        item.run.call_once(|| {
+            self.queued_submissions.fetch_add(1, Ordering::Relaxed);
+            let mut packet = item.packet;
+            let mut image = Image {
+                input: &item.input,
+                output: Vec::new(),
+                capacity: 0,
+            };
+            self.dispatch_call(&item.binding, &mut packet, &mut image, false);
+            let value = if packet.status == DONE && image.output.is_empty() {
+                packet.value
+            } else {
+                LOST
+            };
+            self.events
+                .as_ref()
+                .unwrap()
+                .post_done(item.packet.job, value, packet.deadline_ns);
+        });
+        let mut queued = self.queued.lock().unwrap();
+        if queued
+            .get(&item.packet.context)
+            .is_some_and(|current| Arc::ptr_eq(current, &item))
+        {
+            queued.remove(&item.packet.context);
+        }
+    }
+    /// Driven by the monitor's existing external event owner.
+    pub fn service_submissions(&self) {
+        let batch: Vec<_> = self.queued.lock().unwrap().values().cloned().collect();
+        for item in batch {
+            self.finish_submission(item);
+        }
+    }
     fn dispatch_call(
         &self,
         binding: &Arc<Binding>,
@@ -702,8 +902,14 @@ impl Service {
                 self.advance(binding, op, p, image, token);
             }
             Ok(Invocation::Complete(value)) => {
+                if op == 14
+                    && p.args[8] != 0
+                    && !self.ram.as_ref().is_some_and(|r| r.retained(p.args[8]))
+                {
+                    p.args[8] = 0;
+                }
                 if value == 0 {
-                    if matches!(op, 52 | 56 | 120 | 271) {
+                    if queue_call(op) {
                         self.submissions.fetch_add(1, Ordering::Relaxed);
                     }
                     if matches!(op, 276 | 277) {
@@ -762,14 +968,14 @@ impl Service {
         &self,
         context: u64,
         token: u64,
-        inline: Option<InlineJob>,
+        route: Option<JobRoute>,
     ) -> (Arc<IoSignal>, Option<Arc<JobWake>>) {
         if let Some(events) = self.events.as_ref().filter(|_| token != 0) {
             let wake = Arc::new(JobWake {
                 events: events.clone(),
                 token,
                 state: AtomicU8::new(0),
-                inline,
+                route,
             });
             let target: Arc<dyn IoWake> = wake.clone();
             return (IoSignal::new(0, Arc::downgrade(&target)), Some(wake));
@@ -800,12 +1006,12 @@ impl Service {
         image: &mut Image<'_>,
         token: u64,
     ) {
-        let inline = matches!(op, 2 | 9 | 201 | 202).then(|| InlineJob {
+        let route = JobRoute {
             binding: Arc::downgrade(binding),
             job: p.job,
-            require_clean: matches!(op, 201 | 202),
-        });
-        let (signal, wake) = self.subscribe_job(p.context, token, inline);
+            op,
+        };
+        let (signal, wake) = self.subscribe_job(p.context, token, Some(route));
         let subscription = lease.subscribe_compile(p.job, &signal);
         match lease.poll(image, p.job) {
             Ok(Some(value)) => {
@@ -825,7 +1031,7 @@ impl Service {
                         .min(u128::from(u64::MAX - 1)) as u64;
                 }
                 let is_compile = u64::from(lease.is_compile(p.job));
-                binding.jobs.lock().unwrap().insert(
+                let displaced = binding.jobs.lock().unwrap().insert(
                     p.job,
                     PendingJob {
                         op,
@@ -837,6 +1043,7 @@ impl Service {
                 // Release the graph lease before arming JobWake so an immediate
                 // inline completion never contends with or deadlocks this thread.
                 drop(lease);
+                drop(displaced);
                 if let Some(wake) = wake {
                     wake.arrive(JobWake::ARMED);
                 }
@@ -891,6 +1098,59 @@ mod tests {
     }
 
     #[test]
+    fn queue_admission_owns_input_and_finishes_once_before_close() {
+        #[derive(Default)]
+        struct Completions(Mutex<Vec<(u64, u64)>>);
+        impl trames_wayland::device::Events for Completions {
+            fn supports_completion(&self) -> bool {
+                true
+            }
+            fn post(&self, _: u64) {
+                panic!("must carry a result")
+            }
+            fn post_done(&self, token: u64, value: u64, _: u64) {
+                self.0.lock().unwrap().push((token, value));
+            }
+            fn overflow(&self, _: &mut Vec<u8>) -> trames_shared::io::Result<()> {
+                Ok(())
+            }
+        }
+        extern "C" fn kick() {}
+        let events = Arc::new(Completions::default());
+        let mut s = device();
+        s.events = Some(events.clone());
+        s.queue_kick = Some(kick);
+        for op in [52, 56, 120, 271] {
+            let id = open(&s);
+            let mut p = packet(CALL, id);
+            p.operation = op;
+            p.job = op;
+            let mut input = [0u8; 24];
+            input[8] = 8;
+            p.input = input.len() as u64;
+            s.submit(&mut Lane::default(), &mut p, &mut input);
+            assert_eq!(p.status, PENDING);
+            input.fill(255);
+            let retained = s.queued.lock().unwrap()[&id].clone();
+            assert_eq!(retained.input[8], 8);
+            assert!(events.0.lock().unwrap().is_empty());
+            if op % 2 == 0 {
+                s.service_submissions();
+            }
+            let mut close = packet(CLOSE, id);
+            s.submit(&mut Lane::default(), &mut close, &mut []);
+            assert_eq!(close.status, DONE);
+            s.finish_submission(retained);
+            s.service_submissions();
+            let mut results = events.0.lock().unwrap();
+            assert_eq!(results.len(), 1);
+            let (token, value) = results.pop().unwrap();
+            assert_eq!(token, op);
+            assert_ne!(value, 0); // no device was created
+            assert_eq!(s.budget.used(), 0);
+        }
+    }
+    #[test]
     fn job_wake_requires_both_a_pending_reply_and_a_callback() {
         let queue = Arc::new(Queue::default());
         let mut service = device();
@@ -913,6 +1173,50 @@ mod tests {
         second.arrive(JobWake::FIRED);
         assert_eq!(*queue.0.lock().unwrap(), [11, 12]);
         assert!(service.subscribe(1, 0).1.is_none());
+    }
+
+    #[test]
+    fn old_callback_cannot_consume_or_wake_a_rearmed_job() {
+        let queue = Arc::new(Queue::default());
+        let mut service = device();
+        service.events = Some(queue.clone());
+        let id = open(&service);
+        let binding = service.bindings.lock().unwrap()[&id].clone();
+        let install = |token| {
+            let (signal, wake) = service.subscribe_job(
+                id,
+                token,
+                Some(JobRoute {
+                    binding: Arc::downgrade(&binding),
+                    job: 7,
+                    op: 9,
+                }),
+            );
+            let wake = wake.unwrap();
+            let source = Arc::new(trames_shared::Readiness::default());
+            let old = binding.jobs.lock().unwrap().insert(
+                7,
+                PendingJob {
+                    op: 9,
+                    wake: Some(wake.clone()),
+                    _subscription: (source.subscribe(&signal), None),
+                    _signal: signal,
+                },
+            );
+            drop(old);
+            wake.arrive(JobWake::ARMED);
+            wake
+        };
+        let old = install(10);
+        let fresh = install(11);
+        old.arrive(JobWake::FIRED);
+        assert!(queue.0.lock().unwrap().is_empty());
+        fresh.arrive(JobWake::FIRED);
+        assert_eq!(*queue.0.lock().unwrap(), [11]);
+        let late = install(12);
+        drop(binding.jobs.lock().unwrap().remove(&7));
+        late.arrive(JobWake::FIRED);
+        assert_eq!(*queue.0.lock().unwrap(), [11]);
     }
 
     #[test]

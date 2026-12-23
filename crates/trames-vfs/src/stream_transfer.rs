@@ -2,6 +2,7 @@
 //! Accepted cross-resource transfers. Pipe reservations protect the original
 //! prefix/capacity without holding a pipe mutex over disk I/O or a parked task.
 use super::*;
+use crate::file_work::Progress;
 use trames_shared::io;
 use trames_shared::time::Instant;
 
@@ -11,7 +12,7 @@ pub(super) struct ReadLease {
 impl ReadLease {
     pub(super) fn take_bytes(pipe: Arc<PipeResource>, count: usize) -> Result<(Self, Vec<u8>)> {
         let bytes = {
-            let mut data = pipe.lock().unwrap();
+            let mut data = pipe.for_io()?;
             let n = data.read_limit(count);
             data.reserve_read(n)?
         };
@@ -19,7 +20,7 @@ impl ReadLease {
     }
     pub(super) fn take(pipe: Arc<PipeResource>, count: usize) -> Result<(Self, Vec<u8>)> {
         let bytes = {
-            let mut data = pipe.lock().unwrap();
+            let mut data = pipe.for_io()?;
             if data.notification() {
                 return Err(Errno(22));
             }
@@ -28,17 +29,17 @@ impl ReadLease {
         Ok((Self { pipe }, bytes))
     }
     pub(super) fn commit(&self, count: usize) {
-        self.pipe.lock().unwrap().consume(count);
+        self.pipe.lock().consume(count);
     }
 }
 impl Drop for ReadLease {
     fn drop(&mut self) {
-        self.pipe.lock().unwrap().release_read();
+        self.pipe.lock().release_read();
     }
 }
 impl read_reply::CommitRead for ReadLease {
     fn commit(&mut self, copied: usize) {
-        self.pipe.lock().unwrap().consume_read(copied);
+        self.pipe.lock().consume_read(copied);
     }
 }
 pub(super) struct WriteLease {
@@ -60,27 +61,23 @@ impl WriteLease {
         read: Option<&ReadLease>,
         duplicate: bool,
     ) -> Result<usize> {
-        let layout = read.map(|lease| lease.pipe.lock().unwrap().layout(bytes.len(), duplicate));
+        let layout = read.map(|lease| lease.pipe.lock().layout(bytes.len(), duplicate));
         self.pipe
             .lock()
-            .unwrap()
             .commit_transfer(&mut self.count, bytes, layout.as_deref())
     }
     pub(super) fn take(pipe: Arc<PipeResource>, count: usize) -> Result<Self> {
-        let count = pipe.lock().unwrap().reserve_write(count)?;
+        let count = pipe.for_io()?.reserve_write(count)?;
         Ok(Self { pipe, count })
     }
     pub(super) fn commit(&mut self, bytes: &[u8]) -> Result<usize> {
-        self.pipe
-            .lock()
-            .unwrap()
-            .commit_write(&mut self.count, bytes)
+        self.pipe.lock().commit_write(&mut self.count, bytes)
     }
 }
 impl Drop for WriteLease {
     fn drop(&mut self) {
         if self.count != 0 {
-            self.pipe.lock().unwrap().release_write(self.count);
+            self.pipe.lock().release_write(self.count);
         }
     }
 }
@@ -95,14 +92,19 @@ struct Stage {
 /// Fully accepted original OFDs. Only one executing source/disk job owns this
 /// state; FileWork moves it across readiness/layout boundaries without FD lookup.
 pub struct StreamTransfer {
-    pub(super) io: transfer_io::Io,
     pub(crate) input: SharedFd,
     pub(crate) output: SharedFd,
-    from: Result<Option<u64>>,
-    to: Result<Option<u64>>,
+    from: Option<u64>,
+    to: Option<u64>,
     requested: u64,
     mode: TransferMode,
     flags: u32,
+    saved: Option<Box<StreamCursor>>,
+}
+#[derive(Default)]
+struct StreamCursor {
+    io: transfer_io::Io,
+    tee: bool,
     stage: Option<Stage>,
     blocked: Option<bool>, // true: output; false: input
     deadline: Option<Instant>,
@@ -137,7 +139,7 @@ impl Drop for CancelledTransfer {
         }
     }
 }
-impl Drop for StreamTransfer {
+impl Drop for StreamCursor {
     fn drop(&mut self) {
         let request = self.io.fuse_signal_request();
         transfer_io::retire(request, self.cancel_pending());
@@ -167,9 +169,9 @@ impl TransferWait {
         self.deadline.is_none()
     }
 }
-impl StreamTransfer {
+impl StreamCursor {
     fn cancel_pending(&mut self) -> CancelledTransfer {
-        let prefix = if self.mode == TransferMode::Tee {
+        let prefix = if self.tee {
             0
         } else {
             self.stage.as_ref().map_or(0, |stage| {
@@ -196,6 +198,15 @@ impl StreamTransfer {
             stage: self.stage.take(),
             prefix,
         }
+    }
+}
+
+impl StreamTransfer {
+    pub(super) fn io(&self) -> Option<&transfer_io::Io> {
+        self.saved.as_ref().map(|cursor| &cursor.io)
+    }
+    pub(super) fn io_mut(&mut self) -> Option<&mut transfer_io::Io> {
+        self.saved.as_mut().map(|cursor| &mut cursor.io)
     }
     pub(super) fn daemon_backed(&self) -> bool {
         [&self.input, &self.output].iter().any(|f| {
@@ -237,14 +248,13 @@ impl StreamTransfer {
     pub fn new(
         input: SharedFd,
         output: SharedFd,
-        from: Result<Option<u64>>,
-        to: Result<Option<u64>>,
+        from: Option<u64>,
+        to: Option<u64>,
         count: u64,
         splice: bool,
         flags: u32,
     ) -> Self {
         Self {
-            io: Default::default(),
             input,
             output,
             from,
@@ -256,17 +266,11 @@ impl StreamTransfer {
                 TransferMode::Sendfile
             },
             flags,
-            stage: None,
-            blocked: None,
-            deadline: None,
-            read_from: None,
-            source_position: None,
-            output_position: None,
-            validated: false,
+            saved: None,
         }
     }
     pub fn tee(input: SharedFd, output: SharedFd, count: u64, flags: u32) -> Result<Self> {
-        let mut transfer = Self::new(input, output, Ok(None), Ok(None), count, true, flags);
+        let mut transfer = Self::new(input, output, None, None, count, true, flags);
         let source = &transfer.input.open;
         let dest = &transfer.output.open;
         if !fd_can_read(source.flags.get()) || !fd_can_write(dest.flags.get()) {
@@ -294,12 +298,6 @@ impl StreamTransfer {
     fn count(&self) -> usize {
         self.requested.min(storage::MAX_TRANSFER as u64) as usize
     }
-    fn descriptor(file: &SharedFd) -> Descriptor {
-        Descriptor {
-            open: OpenHandle::Shared(file.open.clone()),
-            cloexec: false.into(),
-        }
-    }
     pub(crate) fn host_work(&self) -> bool {
         [&self.input, &self.output].iter().any(|f| {
             f.file_target().is_some_and(|target| {
@@ -323,10 +321,15 @@ impl StreamTransfer {
             && self.host_work())
     }
     pub(crate) fn waits(&self) -> bool {
-        if self.io.blocked() {
+        self.saved
+            .as_deref()
+            .is_some_and(|cursor| self.would_wait(cursor))
+    }
+    fn would_wait(&self, cursor: &StreamCursor) -> bool {
+        if cursor.io.blocked() {
             return true;
         }
-        let Some(write) = self.blocked else {
+        let Some(write) = cursor.blocked else {
             return false;
         };
         let file = if write { &self.output } else { &self.input };
@@ -334,13 +337,13 @@ impl StreamTransfer {
             && !(self.mode != TransferMode::Sendfile
                 && self.flags & 2 != 0
                 && file.open.pipe.is_some())
-            && !self.deadline.is_some_and(|d| Instant::now() >= d)
+            && !cursor.deadline.is_some_and(|d| Instant::now() >= d)
     }
-    fn blocked(&mut self, write: bool) {
-        self.blocked = Some(write);
-        if self.deadline.is_none() {
+    fn blocked(&self, cursor: &mut StreamCursor, write: bool) {
+        cursor.blocked = Some(write);
+        if cursor.deadline.is_none() {
             let file = if write { &self.output } else { &self.input };
-            self.deadline = file
+            cursor.deadline = file
                 .open
                 .socket
                 .as_ref()
@@ -349,23 +352,26 @@ impl StreamTransfer {
         }
         // No output has committed. Return an accepted pipe prefix before
         // sleeping on a different resource; other readers can continue.
-        if self.stage.as_ref().is_some_and(|s| s.read.is_some()) {
-            self.stage = None;
+        if cursor.stage.as_ref().is_some_and(|s| s.read.is_some()) {
+            cursor.stage = None;
         }
     }
     pub(crate) fn ready(&self) -> bool {
-        if !self.waits() {
+        let Some(cursor) = self.saved.as_deref() else {
+            return true;
+        };
+        if !self.would_wait(cursor) {
             return true;
         }
-        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+        if cursor.deadline.is_some_and(|d| Instant::now() >= d) {
             return true;
         }
-        let Some(write) = self.blocked else {
+        let Some(write) = cursor.blocked else {
             return true;
         };
         let file = if write { &self.output } else { &self.input };
         if let Some(pipe) = &file.open.pipe {
-            let data = pipe.data.lock().unwrap();
+            let data = pipe.data.lock();
             if write {
                 data.readers == 0 || data.write_room() != 0
             } else {
@@ -381,7 +387,11 @@ impl StreamTransfer {
     }
     #[cfg(not(target_os = "none"))]
     pub(crate) fn native_wait_fds(&self) -> Vec<HostFd> {
-        self.blocked
+        let Some(cursor) = self.saved.as_deref() else {
+            return Vec::new();
+        };
+        cursor
+            .blocked
             .and_then(|write| {
                 if write {
                     self.output.open.socket.as_ref()
@@ -395,14 +405,15 @@ impl StreamTransfer {
             })
     }
     pub(crate) fn wait_sources(&self, signal: &Arc<IoSignal>) -> io::Result<TransferWait> {
-        if self.io.blocked() {
-            return self.io.wait_sources(signal);
+        let cursor = self.saved.as_deref().expect("accepted transfer wait");
+        if cursor.io.blocked() {
+            return cursor.io.wait_sources(signal);
         }
-        let write = self.blocked.expect("accepted transfer wait");
+        let write = cursor.blocked.expect("accepted transfer wait");
         let file = if write { &self.output } else { &self.input };
         let mut wait = TransferWait {
             subscriptions: vec![],
-            deadline: self.deadline,
+            deadline: cursor.deadline,
             ..Default::default()
         };
         if file.open.socket.is_some() {
@@ -431,10 +442,32 @@ impl StreamTransfer {
         }
         Ok(wait)
     }
-    pub(crate) fn execute(&mut self, v: &mut Vfs) -> Result<FileValue> {
+    pub(super) fn local_data(&self) -> bool {
+        [&self.input, &self.output]
+            .into_iter()
+            .all(|f| f.open.pipe.is_some() || FileTarget(f.clone()).local_data())
+    }
+    pub(crate) fn execute(&mut self, v: &mut transfer_io::Session<'_>) -> Result<FileValue> {
+        let mut progress = Progress::resume(self.saved.take(), || {
+            let mut state = StreamCursor::default();
+            state.tee = self.mode == TransferMode::Tee;
+            state
+        });
+        let cursor = progress.current();
+        let result = self.drive(cursor, v);
+        if cursor.io.suspended(v) || self.would_wait(cursor) {
+            self.saved = Some(progress.park());
+        }
+        result
+    }
+    fn drive(
+        &self,
+        cursor: &mut StreamCursor,
+        v: &mut transfer_io::Session<'_>,
+    ) -> Result<FileValue> {
         let source = &self.input.open;
         let dest = &self.output.open;
-        if !self.validated {
+        if !cursor.validated {
             if self.mode != TransferMode::Sendfile && self.flags & !15 != 0 {
                 return Err(Errno(22));
             }
@@ -457,7 +490,7 @@ impl StreamTransfer {
         }
         let from_seekable = transfer_io::Io::regular(&self.input);
         let to_seekable = transfer_io::Io::regular(&self.output);
-        if !self.validated
+        if !cursor.validated
             && (Arc::ptr_eq(source, dest)
                 || source_pipe
                     .as_ref()
@@ -466,40 +499,41 @@ impl StreamTransfer {
         {
             return Err(Errno(22));
         }
-        if !self.validated
-            && (!matches!(self.from, Ok(None)) && !from_seekable
-                || !matches!(self.to, Ok(None)) && !to_seekable)
+        if !cursor.validated
+            && (self.from.is_some() && !from_seekable || self.to.is_some() && !to_seekable)
         {
             return Err(Errno(29));
         }
-        if !self.validated
+        if !cursor.validated
             && (self.mode != TransferMode::Sendfile && source_pipe.is_none() && dest_pipe.is_none()
                 || self.mode == TransferMode::Sendfile && !from_seekable && dest_pipe.is_none())
         {
             return Err(Errno(22));
         }
-        let from = self.from?;
-        let to = self.to?;
-        let start = if from_seekable && self.stage.is_none() {
+        let from = self.from;
+        let to = self.to;
+        let start = if from_seekable && cursor.stage.is_none() {
             if from.is_none() && self.input.open.file_position.busy() {
-                return self
+                return cursor
                     .io
                     .wait_position(v, self.input.open.file_position.clone());
             }
-            let pos = if let Some(pos) = self.read_from.or(from) {
+            let pos = if let Some(pos) = cursor.read_from.or(from) {
                 pos
             } else {
                 if self.input.open.is_regular_file() {
-                    if self.source_position.is_none() {
-                        self.source_position =
+                    if cursor.source_position.is_none() {
+                        cursor.source_position =
                             Some(transfer_io::Position::capture(self.input.clone(), None));
                     }
-                    self.source_position.as_ref().unwrap().offset
+                    cursor.source_position.as_ref().unwrap().offset
                 } else {
-                    self.io.seek(v, &Self::descriptor(&self.input), 0, 1)?
+                    cursor
+                        .io
+                        .seek(v, &OpenHandle::Shared(self.input.open.clone()), 0, 1)?
                 }
             };
-            if !self.validated {
+            if !cursor.validated {
                 Vfs::check_io_range(pos, self.requested)?;
             }
             pos
@@ -509,21 +543,24 @@ impl StreamTransfer {
         if to_seekable
             && to.is_none()
             && self.output.open.is_regular_file()
-            && self.output_position.is_none()
+            && cursor.output_position.is_none()
         {
-            self.output_position = Some(transfer_io::Position::capture(self.output.clone(), None));
+            cursor.output_position =
+                Some(transfer_io::Position::capture(self.output.clone(), None));
         }
-        if to_seekable && !self.validated {
+        if to_seekable && !cursor.validated {
             let pos = if let Some(to) = to {
                 to
-            } else if let Some(position) = &self.output_position {
+            } else if let Some(position) = &cursor.output_position {
                 position.offset
             } else {
-                self.io.seek(v, &Self::descriptor(&self.output), 0, 1)?
+                cursor
+                    .io
+                    .seek(v, &OpenHandle::Shared(self.output.open.clone()), 0, 1)?
             };
             Vfs::check_io_range(pos, self.requested.min(Vfs::MAX_RW_COUNT))?;
         }
-        self.validated = true;
+        cursor.validated = true;
         let count = self.count();
         if count == 0 {
             return Ok(FileValue::Transfer {
@@ -532,16 +569,16 @@ impl StreamTransfer {
                 to,
             });
         }
-        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+        if cursor.deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(Errno(11));
         }
-        self.blocked = None;
+        cursor.blocked = None;
         // EOF in a drained pipe never waits for space in an unrelated sink.
-        if let Some(pipe) = source_pipe.as_ref().filter(|_| self.stage.is_none()) {
-            let data = pipe.lock().unwrap();
+        if let Some(pipe) = source_pipe.as_ref().filter(|_| cursor.stage.is_none()) {
+            let data = pipe.lock();
             if self.mode == TransferMode::Tee && !data.can_read() {
                 drop(data);
-                self.blocked(false);
+                self.blocked(cursor, false);
                 return Err(Errno(11));
             }
             if data.eof() {
@@ -552,7 +589,7 @@ impl StreamTransfer {
                 });
             }
         }
-        let mut destination = if self.stage.as_ref().is_some_and(|s| s.written.is_some()) {
+        let mut destination = if cursor.stage.as_ref().is_some_and(|s| s.written.is_some()) {
             None
         } else if let Some(pipe) = dest_pipe {
             let reserve = if source_pipe.is_some() {
@@ -563,7 +600,7 @@ impl StreamTransfer {
             match reserve {
                 Ok(lease) => Some(lease),
                 Err(Errno(11)) => {
-                    self.blocked(true);
+                    self.blocked(cursor, true);
                     return Err(Errno(11));
                 }
                 Err(e) => return Err(e),
@@ -572,10 +609,10 @@ impl StreamTransfer {
             None
         };
         let count = destination.as_ref().map_or(count, |r| r.count.min(count));
-        if self.stage.is_none() {
-            let input = Self::descriptor(&self.input);
+        if cursor.stage.is_none() {
+            let input = OpenHandle::Shared(self.input.open.clone());
             let from = start;
-            self.read_from = Some(from);
+            cursor.read_from = Some(from);
             let result = if let Some(pipe) = source_pipe {
                 ReadLease::take(pipe, count).map(|(lease, bytes)| Stage {
                     bytes,
@@ -585,28 +622,11 @@ impl StreamTransfer {
                     source_committed: false,
                     output_committed: false,
                 })
-            } else if matches!(source.control, Some(events::SharedControl::FuseFile(_))) {
-                self.io
-                    .call(
-                        &input,
-                        v,
-                        FileCommand::Read {
-                            count,
-                            offset: Some(from),
-                        },
-                        transfer_io::Step::Read,
-                    )
-                    .and_then(transfer_io::Io::bytes)
-                    .map(|bytes| Stage {
-                        bytes,
-                        read: None,
-                        from,
-                        written: None,
-                        source_committed: false,
-                        output_committed: false,
-                    })
-            } else if from_seekable {
-                self.io
+            } else if from_seekable
+                || matches!(source.control, Some(events::SharedControl::FuseFile(_)))
+            {
+                cursor
+                    .io
                     .call(
                         &input,
                         v,
@@ -626,34 +646,36 @@ impl StreamTransfer {
                         output_committed: false,
                     })
             } else {
-                v.read_description(&input, count).map(|bytes| Stage {
-                    bytes,
-                    read: None,
-                    from,
-                    written: None,
-                    source_committed: false,
-                    output_committed: false,
-                })
+                v.control()
+                    .read_description(&input, count)
+                    .map(|bytes| Stage {
+                        bytes,
+                        read: None,
+                        from,
+                        written: None,
+                        source_committed: false,
+                        output_committed: false,
+                    })
             };
             match result {
                 Ok(stage) => {
-                    self.stage = Some(stage);
-                    self.read_from = None;
+                    cursor.stage = Some(stage);
+                    cursor.read_from = None;
                 }
                 Err(Errno(11)) => {
-                    self.blocked(false);
+                    self.blocked(cursor, false);
                     return Err(Errno(11));
                 }
                 Err(e) => return Err(e),
             }
         }
-        let stage = self.stage.as_mut().unwrap();
+        let stage = cursor.stage.as_mut().unwrap();
         let length = stage.bytes.len().min(count);
-        let output = Self::descriptor(&self.output);
+        let output = OpenHandle::Shared(self.output.open.clone());
         let written = if let Some(written) = stage.written {
             Ok(written)
-        } else if to_seekable && (self.io.retained() || length != 0) {
-            self.io.write(&output, v, &mut stage.bytes, to, None)
+        } else if to_seekable && (cursor.io.retained() || length != 0) {
+            cursor.io.write(&output, v, &mut stage.bytes, to, None)
         } else if length == 0 {
             Ok(0)
         } else if let Some(lease) = &mut destination {
@@ -666,7 +688,8 @@ impl StreamTransfer {
             dest.control,
             Some(events::SharedControl::FuseFile(_) | events::SharedControl::Fuse(_))
         ) {
-            self.io
+            cursor
+                .io
                 .call(
                     &output,
                     v,
@@ -678,22 +701,23 @@ impl StreamTransfer {
                 )
                 .and_then(transfer_io::Io::count)
         } else {
-            v.write_description(&output, &stage.bytes[..length])
+            v.control()
+                .write_description(&output, &stage.bytes[..length])
         };
         let n = match written {
             Ok(n) => n,
-            Err(error) if self.io.retained() || self.io.pending() => return Err(error),
+            Err(error) if cursor.io.retained() || cursor.io.pending() => return Err(error),
             Err(Errno(11)) if to_seekable && dest.file_position.busy() => {
                 let position = dest.file_position.clone();
-                self.blocked(true);
-                return self.io.wait_position(v, position);
+                self.blocked(cursor, true);
+                return cursor.io.wait_position(v, position);
             }
-            Err(e) if self.io.blocked() => {
-                self.blocked(true);
+            Err(e) if cursor.io.blocked() => {
+                self.blocked(cursor, true);
                 return Err(e);
             }
             Err(Errno(11)) => {
-                self.blocked(true);
+                self.blocked(cursor, true);
                 return Err(Errno(11));
             }
             Err(e) => return Err(e),
@@ -714,23 +738,27 @@ impl StreamTransfer {
         }
         let position = stage.from + n as u64;
         if from_seekable && from.is_none() {
-            if let Some(receipt) = &self.source_position {
+            if let Some(receipt) = &cursor.source_position {
                 if n != 0 && !receipt.try_record(position) {
-                    return self.io.wait_position(v, receipt.position());
+                    return cursor.io.wait_position(v, receipt.position());
                 }
             } else {
-                self.io
-                    .seek(v, &Self::descriptor(&self.input), position as i64, 0)?;
+                cursor.io.seek(
+                    v,
+                    &OpenHandle::Shared(self.input.open.clone()),
+                    position as i64,
+                    0,
+                )?;
             }
             stage.source_committed = true;
         }
-        if let Some(receipt) = &self.output_position {
+        if let Some(receipt) = &cursor.output_position {
             if n != 0 {
-                receipt.record(self.io.write_end().unwrap_or(receipt.offset + n as u64));
+                receipt.record(cursor.io.write_end().unwrap_or(receipt.offset + n as u64));
             }
             stage.output_committed = true;
         }
-        self.stage = None;
+        cursor.stage = None;
         Ok(FileValue::Transfer {
             count: n as u64,
             from: position,
@@ -750,15 +778,15 @@ mod tests {
         FileWork::from_vfs(
             v,
             output.filesystem_target(),
-            FileCommand::Transfer(Box::new(StreamTransfer::new(
+            FileCommand::Transfer(StreamTransfer::new(
                 file(v, input),
                 output,
-                Ok(None),
-                Ok(None),
+                None,
+                None,
                 n,
                 true,
                 0,
-            ))),
+            )),
         )
     }
     fn finish(work: FileWork) -> Result<u64> {
@@ -826,7 +854,7 @@ mod tests {
             Ok(PIPE_CAPACITY - 2)
         );
         drop(write);
-        assert_eq!(pipe.lock().unwrap().buffered(), PIPE_CAPACITY - 2);
+        assert_eq!(pipe.lock().buffered(), PIPE_CAPACITY - 2);
         assert_eq!(v.write(w, b"ab"), Ok(2));
         assert_eq!(v.read(r, 4096).unwrap(), vec![5; 4096]);
         let write = WriteLease::take(pipe.clone(), 2).unwrap();

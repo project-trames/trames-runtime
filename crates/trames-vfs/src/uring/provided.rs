@@ -17,7 +17,11 @@ enum Storage {
 pub(super) struct Region {
     identity: u64,
     pages: Vec<Arc<SharedPage>>,
-    owners: Vec<Arc<trames_memory::MappedResidents>>,
+    owners: Owners,
+}
+enum Owners {
+    File(Vec<Arc<mapped::FilePage>>),
+    Local(Vec<trames_memory::MappedResidents>),
 }
 struct Page {
     region: Arc<Region>,
@@ -25,13 +29,13 @@ struct Page {
     open: Arc<SharedOpenDescription>,
 }
 impl Uring {
-    pub(crate) fn map_queue(
+    pub(crate) fn queue_source(
         &self,
         open: Arc<SharedOpenDescription>,
         offset: u64,
         len: u64,
         shared: bool,
-    ) -> Result<Vec<Arc<dyn PageBacking>>> {
+    ) -> Result<Arc<dyn PageBacking>> {
         let base = self.mapping_offset(offset, len, shared)?;
         // Give each region an independent bound and stable alias identity.
         // Keep the exact pages and accounting from setup admission.
@@ -45,13 +49,14 @@ impl Uring {
             Arc::new(Region {
                 identity: trames_memory::new_backing_identity(),
                 pages: self.pages[range.clone()].to_vec(),
-                owners: self.file_pages[range]
-                    .iter()
-                    .map(|page| page.owners.clone())
-                    .collect(),
+                owners: Owners::File(self.file_pages[range].to_vec()),
             })
         });
-        region.map(open, len)
+        Ok(Arc::new(Page {
+            region: region.clone(),
+            index: 0,
+            open,
+        }))
     }
 
     pub fn allocate_descriptors(&self, size: u64, limit: u64) -> Result<DescriptorRing> {
@@ -67,19 +72,19 @@ impl Uring {
         let region = Region {
             identity: trames_memory::new_backing_identity(),
             pages: (0..n).map(|_| Arc::new(SharedPage::zero())).collect(),
-            owners: (0..n).map(|_| Default::default()).collect(),
+            owners: Owners::Local((0..n).map(|_| Default::default()).collect()),
         };
         Ok(DescriptorRing(Storage::Mapped {
             region: Arc::new(region),
             _charge: charge,
         }))
     }
-    pub(crate) fn descriptor_pages(
+    pub(crate) fn descriptor_source(
         &self,
         open: Arc<SharedOpenDescription>,
         id: u16,
         len: u64,
-    ) -> Result<Vec<Arc<dyn PageBacking>>> {
+    ) -> Result<Arc<dyn PageBacking>> {
         if len == 0 {
             return Err(Errno(22));
         }
@@ -98,36 +103,11 @@ impl Uring {
         if n < region.pages.len() {
             return Err(Errno(14));
         }
-        region.map(open, len)
-    }
-}
-impl Region {
-    fn map(
-        self: &Arc<Self>,
-        open: Arc<SharedOpenDescription>,
-        len: u64,
-    ) -> Result<Vec<Arc<dyn PageBacking>>> {
-        let n = usize::try_from(len.div_ceil(PAGE_SIZE)).map_err(|_| Errno(12))?;
-        let mut pages = Vec::<Arc<dyn PageBacking>>::new();
-        pages.try_reserve_exact(n).map_err(|_| Errno(12))?;
-        for index in 0..n.min(self.pages.len()) {
-            pages.push(Arc::new(Page {
-                region: self.clone(),
-                index,
-                open: open.clone(),
-            }));
-        }
-        if pages.len() < n {
-            pages.resize(
-                n,
-                Arc::new(Page {
-                    region: self.clone(),
-                    index: usize::MAX,
-                    open,
-                }),
-            );
-        }
-        Ok(pages)
+        Ok(Arc::new(Page {
+            region,
+            index: 0,
+            open,
+        }))
     }
 }
 impl DescriptorRing {
@@ -168,6 +148,9 @@ impl Page {
     }
 }
 impl PageBacking for Page {
+    fn write_tracking(&self) -> trames_memory::WriteTracking {
+        trames_memory::WriteTracking::Ram
+    }
     fn proc_file(&self) -> Option<trames_memory::MappingFileInfo> {
         Some(trames_memory::MappingFileInfo {
             device: 16,
@@ -177,7 +160,10 @@ impl PageBacking for Page {
         })
     }
     fn mapped_residents(&self) -> Option<&trames_memory::MappedResidents> {
-        self.region.owners.get(self.index).map(Arc::as_ref)
+        match &self.region.owners {
+            Owners::File(pages) => pages.get(self.index).map(|p| &p.owners),
+            Owners::Local(owners) => owners.get(self.index),
+        }
     }
     fn after_discard(&self) -> Option<Arc<dyn PageBacking>> {
         (self.index != usize::MAX).then(|| {
@@ -187,6 +173,12 @@ impl PageBacking for Page {
                 open: self.open.clone(),
             }) as Arc<dyn PageBacking>
         })
+    }
+    fn mapping_remap(
+        &self,
+    ) -> core::result::Result<Option<Arc<dyn trames_memory::MappingRemap>>, MemoryError> {
+        // io_uring_get_unmapped_area rejects a requested destination.
+        Err(MemoryError::BackingIo(22))
     }
     fn expandable(&self) -> bool {
         false
@@ -273,7 +265,24 @@ impl PageBacking for Page {
             .get(self.index)
             .map_or(0, |p| p.revision())
     }
-    fn next_page(&self, _: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
-        Err(MemoryError::BackingIo(14))
+    fn linear_mapping(&self) -> bool {
+        true
+    }
+    fn fixed_storage(&self) -> bool {
+        true
+    }
+    fn next_page(&self, pages: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
+        // Both an oversized VMA and a discarded subrange keep holes. Do
+        // not wrap them back into the queue or its neighbouring SQEs.
+        let index = self.index.saturating_add(pages as usize);
+        Ok(Arc::new(Self {
+            region: self.region.clone(),
+            index: if index < self.region.pages.len() {
+                index
+            } else {
+                usize::MAX
+            },
+            open: self.open.clone(),
+        }))
     }
 }

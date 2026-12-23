@@ -1,0 +1,637 @@
+boot,page,phase,metric,label,value
+g615,png,first_decode,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,58
+g615,png,first_decode,sample,memset,54
+g615,png,first_decode,sample,<main::session::arena::Pool>::single_batch,38
+g615,png,first_decode,sample,"<trames_vulkan::transport::Packet>::transfer_dma::<<main::session::gpu::Board>::dma_offset, <main::session::gpu::Board as trames_vulkan::transport::guest::Channel>::exchange_dma::{closure#0}>",34
+g615,png,first_decode,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,32
+g615,png,first_decode,sample,memcpy,24
+g615,png,first_decode,sample,<main::session::disk::Board as trames_vfs::storage::provider::device::Channel>::submit,17
+g615,png,first_decode,sample,<trames_session::workers::Starter<main::cpu::User>>::runner::<<trames_session::workers::resident::Prepared<main::cpu::User>>::start::{closure#1}>::{closure#0}::{closure#1}::{closure#6},10
+g615,png,first_decode,sample,<trames_shared::embedding::resident::Driver>::idle::{closure#0}::{closure#0},10
+g615,png,first_decode,sample,[unknown],9
+g615,png,first_decode,call,f8/0/0,3275
+g615,png,first_decode,call,fa/9/250,521
+g615,png,first_decode,call,fa/13/0,211
+g615,png,first_decode,call,fa/9/33,109
+g615,png,first_decode,call,fa/2/90,98
+g615,png,first_decode,call,fa/2/51,83
+g615,png,first_decode,call,fa/7/3,58
+g615,png,first_decode,call,fa/7/4,56
+g615,png,first_decode,call,fa/2/59,54
+g615,png,first_decode,call,fb/0/0,51
+g615,png,first_decode,ticks,fa/2+dma/120,418245
+g615,png,first_decode,ticks,fa/13/0,234229
+g615,png,first_decode,ticks,f8/21/0,218498
+g615,png,first_decode,ticks,f8/0/0,116610
+g615,png,first_decode,ticks,fa/2/91,93504
+g615,png,first_decode,ticks,fa/9/250,91623
+g615,png,first_decode,ticks,fa/2/14,74637
+g615,png,first_decode,ticks,f8/5/0,64837
+g615,png,first_decode,ticks,f8/16/0,43721
+g615,png,first_decode,ticks,fb/0/0,35157
+g615,png,before_scroll,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,39
+g615,png,before_scroll,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,29
+g615,png,before_scroll,sample,memset,22
+g615,png,before_scroll,sample,<main::session::disk::Board as trames_vfs::storage::provider::device::Channel>::submit,13
+g615,png,before_scroll,sample,<main::session::arena::Pool>::single_batch,12
+g615,png,before_scroll,sample,memcpy,11
+g615,png,before_scroll,sample,<trames_shared::embedding::resident::Driver>::idle::{closure#0}::{closure#0},10
+g615,png,before_scroll,sample,"<trames_vulkan::transport::Packet>::transfer_dma::<<main::session::gpu::Board>::dma_offset, <main::session::gpu::Board as trames_vulkan::transport::guest::Channel>::exchange_dma::{closure#0}>",9
+g615,png,before_scroll,sample,<main::session::disk::Board as trames_vfs::storage::provider::device::Channel>::exchange,7
+g615,png,before_scroll,sample,<trames_session::workers::Starter<main::cpu::User>>::runner::<<trames_session::workers::resident::Prepared<main::cpu::User>>::start::{closure#1}>::{closure#0}::{closure#1}::{closure#6},6
+g615,png,before_scroll,call,f8/0/0,2815
+g615,png,before_scroll,call,fa/9/250,129
+g615,png,before_scroll,call,fa/13/0,54
+g615,png,before_scroll,call,fa/9/33,36
+g615,png,before_scroll,call,fa/2/90,33
+g615,png,before_scroll,call,fa/2/51,30
+g615,png,before_scroll,call,fa/7/4,26
+g615,png,before_scroll,call,fa/7/3,25
+g615,png,before_scroll,call,fb/0/0,23
+g615,png,before_scroll,call,f8/5/0,18
+g615,png,before_scroll,ticks,f8/21/0,218498
+g615,png,before_scroll,ticks,fa/2+dma/120,199174
+g615,png,before_scroll,ticks,f8/0/0,100053
+g615,png,before_scroll,ticks,f8/5/0,59738
+g615,png,before_scroll,ticks,fa/13/0,56317
+g615,png,before_scroll,ticks,fa/2/91,46105
+g615,png,before_scroll,ticks,f8/16/0,42170
+g615,png,before_scroll,ticks,f8/23/0,26755
+g615,png,before_scroll,ticks,fb/0/0,14325
+g615,png,before_scroll,ticks,fa/9/250,11609
+g615,png,scroll1,sample,memcpy,559
+g615,png,scroll1,sample,memset,553
+g615,png,scroll1,sample,"<trames_vulkan::transport::Packet>::transfer_dma::<<main::session::gpu::Board>::dma_offset, <main::session::gpu::Board as trames_vulkan::transport::guest::Channel>::exchange_dma::{closure#0}>",453
+g615,png,scroll1,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,265
+g615,png,scroll1,sample,<main::session::arena::Pool>::single_batch,191
+g615,png,scroll1,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,141
+g615,png,scroll1,sample,<main::session::arena::Pool>::slab_batch,114
+g615,png,scroll1,sample,<trames_vfs::Vfs>::filesystem_capacity::<trames_shared::sync::guest::RwLockReadGuard<trames_vfs::Filesystem>>,96
+g615,png,scroll1,sample,<main::session::arena::Arena>::alloc_cached,72
+g615,png,scroll1,sample,[unknown],60
+g615,png,scroll1,call,fa/9/250,9146
+g615,png,scroll1,call,f8/0/0,8093
+g615,png,scroll1,call,fa/13/0,2422
+g615,png,scroll1,call,fa/2/90,1579
+g615,png,scroll1,call,fa/9/33,1572
+g615,png,scroll1,call,fa/7/3,923
+g615,png,scroll1,call,fa/7/4,921
+g615,png,scroll1,call,fa/2/51,897
+g615,png,scroll1,call,fb/0/0,750
+g615,png,scroll1,call,fa/2+dma/120,358
+g615,png,scroll1,ticks,fa/12+dma/0,18958324
+g615,png,scroll1,ticks,fa/2+dma/120,7395065
+g615,png,scroll1,ticks,fa/13/0,2475551
+g615,png,scroll1,ticks,fa/2/91,1506462
+g615,png,scroll1,ticks,fa/9/250,733585
+g615,png,scroll1,ticks,fb/0/0,599735
+g615,png,scroll1,ticks,f8/5/0,472377
+g615,png,scroll1,ticks,f8/0/0,251482
+g615,png,scroll1,ticks,f8/21/0,215412
+g615,png,scroll1,ticks,fa/2/90,195882
+g615,png,scroll2,sample,memset,634
+g615,png,scroll2,sample,"<trames_vulkan::transport::Packet>::transfer_dma::<<main::session::gpu::Board>::dma_offset, <main::session::gpu::Board as trames_vulkan::transport::guest::Channel>::exchange_dma::{closure#0}>",475
+g615,png,scroll2,sample,memcpy,356
+g615,png,scroll2,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,277
+g615,png,scroll2,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,162
+g615,png,scroll2,sample,<main::session::arena::Pool>::single_batch,132
+g615,png,scroll2,sample,<[u8]>::rotate_left,63
+g615,png,scroll2,sample,[unknown],61
+g615,png,scroll2,sample,<trames_memory::parallel::page::RawGuard>::read_into,57
+g615,png,scroll2,sample,"trames_session::syscall_dispatch::execute_user::<main::cpu::User, trames_memory::user_abi::X86_64UserMemory<trames_memory::task::TaskMemory>>",50
+g615,png,scroll2,call,fa/9/250,9925
+g615,png,scroll2,call,f8/0/0,6725
+g615,png,scroll2,call,fa/13/0,2630
+g615,png,scroll2,call,fa/2/90,2124
+g615,png,scroll2,call,fa/9/33,1746
+g615,png,scroll2,call,fb/0/0,952
+g615,png,scroll2,call,fa/2/51,948
+g615,png,scroll2,call,fa/7/3,904
+g615,png,scroll2,call,fa/7/4,902
+g615,png,scroll2,call,fa/2/91,409
+g615,png,scroll2,ticks,fa/2+dma/120,8426638
+g615,png,scroll2,ticks,fa/13/0,2660245
+g615,png,scroll2,ticks,fa/2/91,1707773
+g615,png,scroll2,ticks,fa/9/250,775271
+g615,png,scroll2,ticks,f8/5/0,642989
+g615,png,scroll2,ticks,f8/21/0,642783
+g615,png,scroll2,ticks,fb/0/0,638159
+g615,png,scroll2,ticks,f8/16/0,258865
+g615,png,scroll2,ticks,fa/2/90,233234
+g615,png,scroll2,ticks,f8/0/0,219876
+g615,png,ack_gap1,sample,memset,48
+g615,png,ack_gap1,sample,memcpy,45
+g615,png,ack_gap1,sample,<main::session::arena::Pool>::single_batch,44
+g615,png,ack_gap1,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,44
+g615,png,ack_gap1,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,31
+g615,png,ack_gap1,sample,<main::session::arena::Pool>::slab_batch,20
+g615,png,ack_gap1,sample,"<trames_vulkan::transport::Packet>::transfer_dma::<<main::session::gpu::Board>::dma_offset, <main::session::gpu::Board as trames_vulkan::transport::guest::Channel>::exchange_dma::{closure#0}>",18
+g615,png,ack_gap1,sample,<main::session::arena::Arena>::alloc_cached,13
+g615,png,ack_gap1,sample,<trames_session::workers::Starter<main::cpu::User>>::runner::<<trames_session::workers::resident::Prepared<main::cpu::User>>::start::{closure#1}>::{closure#0}::{closure#1}::{closure#6},13
+g615,png,ack_gap1,sample,<trames_shared::embedding::resident::Driver>::idle::{closure#0}::{closure#0},13
+g615,png,ack_gap1,call,f8/0/0,1138
+g615,png,ack_gap1,call,fa/9/250,127
+g615,png,ack_gap1,call,fa/7/4,87
+g615,png,ack_gap1,call,fa/7/3,87
+g615,png,ack_gap1,call,fa/13/0,59
+g615,png,ack_gap1,call,fb/0/0,55
+g615,png,ack_gap1,call,fa/9/33,25
+g615,png,ack_gap1,call,f8/5/0,20
+g615,png,ack_gap1,call,f8/16/0,20
+g615,png,ack_gap1,call,f8/23/0,20
+g615,png,ack_gap1,ticks,fa/12+dma/0,18820827
+g615,png,ack_gap1,ticks,fa/2+dma/120,160271
+g615,png,ack_gap1,ticks,f8/5/0,47094
+g615,png,ack_gap1,ticks,fa/13/0,42493
+g615,png,ack_gap1,ticks,fa/6+dma/0,41320
+g615,png,ack_gap1,ticks,fb/0/0,40130
+g615,png,ack_gap1,ticks,f8/0/0,33566
+g615,png,ack_gap1,ticks,fa/12/0,31248
+g615,png,ack_gap1,ticks,f8/23/0,18649
+g615,png,ack_gap1,ticks,f8/16/0,17553
+g615,png,ack_gap2,sample,memset,21
+g615,png,ack_gap2,sample,memcpy,8
+g615,png,ack_gap2,sample,"<trames_vulkan::transport::Packet>::transfer_dma::<<main::session::gpu::Board>::dma_offset, <main::session::gpu::Board as trames_vulkan::transport::guest::Channel>::exchange_dma::{closure#0}>",4
+g615,png,ack_gap2,sample,<trames_memory::parallel::page::RawGuard>::read_into,2
+g615,png,ack_gap2,sample,"<trames_shared::intervals::index::Ordered<u64, (u64, trames_execution::memory::Permissions)>>::seek",1
+g615,png,ack_gap2,sample,"<trames_shared::state::Catalog<trames_shared::host_protocol::Registry>>::inspect::<bool, <trames_shared::host_protocol::Protocols>::wake::{closure#0}>",1
+g615,png,ack_gap2,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,1
+g615,png,ack_gap2,sample,<trames_kernel::futex::queue::Wait<trames_session::futex::Backend>>::cancel,1
+g615,png,ack_gap2,sample,__rustc::__rust_alloc,1
+g615,png,ack_gap2,sample,<trames_memory::mm::RootRead>::reached,1
+g615,png,ack_gap2,call,fa/9/250,24
+g615,png,ack_gap2,call,fb/0/0,20
+g615,png,ack_gap2,call,f8/0/0,17
+g615,png,ack_gap2,call,fa/2/90,10
+g615,png,ack_gap2,call,fa/2/51,8
+g615,png,ack_gap2,call,fa/13/0,7
+g615,png,ack_gap2,call,fa/7/4,5
+g615,png,ack_gap2,call,fa/7/3,5
+g615,png,ack_gap2,call,fa/9/33,4
+g615,png,ack_gap2,call,fa/2+dma/120,2
+g615,png,ack_gap2,ticks,fa/2+dma/120,195256
+g615,png,ack_gap2,ticks,fb/0/0,17543
+g615,png,ack_gap2,ticks,fa/13/0,14280
+g615,png,ack_gap2,ticks,fa/2/91,10704
+g615,png,ack_gap2,ticks,fa/12/0,9635
+g615,png,ack_gap2,ticks,fa/9/250,1968
+g615,png,ack_gap2,ticks,fa/2/51,1570
+g615,png,ack_gap2,ticks,fa/2/90,1539
+g615,png,ack_gap2,ticks,fa/7/4,819
+g615,png,ack_gap2,ticks,fa/7/3,462
+g615,bili,before_scroll,sample,memset,1391
+g615,bili,before_scroll,sample,memcpy,1259
+g615,bili,before_scroll,sample,"<trames_vulkan::transport::Packet>::transfer_dma::<<main::session::gpu::Board>::dma_offset, <main::session::gpu::Board as trames_vulkan::transport::guest::Channel>::exchange_dma::{closure#0}>",1043
+g615,bili,before_scroll,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,702
+g615,bili,before_scroll,sample,<main::session::arena::Pool>::single_batch,657
+g615,bili,before_scroll,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,418
+g615,bili,before_scroll,sample,<trames_vfs::Vfs>::filesystem_capacity::<trames_shared::sync::guest::RwLockReadGuard<trames_vfs::Filesystem>>,239
+g615,bili,before_scroll,sample,<main::session::arena::Arena>::alloc_cached,187
+g615,bili,before_scroll,sample,[unknown],174
+g615,bili,before_scroll,sample,<trames_session::workers::Starter<main::cpu::User>>::runner::<<trames_session::workers::resident::Prepared<main::cpu::User>>::start::{closure#1}>::{closure#0}::{closure#1}::{closure#6},167
+g615,bili,before_scroll,call,fa/9/250,21232
+g615,bili,before_scroll,call,f8/0/0,20670
+g615,bili,before_scroll,call,fa/13/0,8172
+g615,bili,before_scroll,call,fa/9/33,4427
+g615,bili,before_scroll,call,fb/0/0,3222
+g615,bili,before_scroll,call,fa/12/0,2319
+g615,bili,before_scroll,call,e4/0/0,2309
+g615,bili,before_scroll,call,fa/2/90,1951
+g615,bili,before_scroll,call,fa/7/3,1899
+g615,bili,before_scroll,call,fa/7/4,1891
+g615,bili,before_scroll,ticks,fa/2+dma/120,14940574
+g615,bili,before_scroll,ticks,fa/13/0,6176614
+g615,bili,before_scroll,ticks,fa/12+dma/0,4788419
+g615,bili,before_scroll,ticks,fa/2/91,2629782
+g615,bili,before_scroll,ticks,fa/9/250,2337344
+g615,bili,before_scroll,ticks,fb/0/0,1808959
+g615,bili,before_scroll,ticks,f8/5/0,1311919
+g615,bili,before_scroll,ticks,fa/12/0,1184965
+g615,bili,before_scroll,ticks,f8/21/0,1161530
+g615,bili,before_scroll,ticks,f8/0/0,648400
+g615,bili,scroll1,sample,"<trames_vulkan::transport::Packet>::transfer_dma::<<main::session::gpu::Board>::dma_offset, <main::session::gpu::Board as trames_vulkan::transport::guest::Channel>::exchange_dma::{closure#0}>",666
+g615,bili,scroll1,sample,memset,639
+g615,bili,scroll1,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,423
+g615,bili,scroll1,sample,memcpy,273
+g615,bili,scroll1,sample,<main::session::arena::Pool>::single_batch,269
+g615,bili,scroll1,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,204
+g615,bili,scroll1,sample,<trames_vfs::Vfs>::filesystem_capacity::<trames_shared::sync::guest::RwLockReadGuard<trames_vfs::Filesystem>>,140
+g615,bili,scroll1,sample,<trames_session::workers::Starter<main::cpu::User>>::runner::<<trames_session::workers::resident::Prepared<main::cpu::User>>::start::{closure#1}>::{closure#0}::{closure#1}::{closure#6},111
+g615,bili,scroll1,sample,<main::session::arena::Arena>::alloc_cached,103
+g615,bili,scroll1,sample,[unknown],85
+g615,bili,scroll1,call,fa/9/250,22892
+g615,bili,scroll1,call,fa/13/0,10210
+g615,bili,scroll1,call,f8/0/0,8478
+g615,bili,scroll1,call,fa/9/33,2384
+g615,bili,scroll1,call,fb/0/0,1405
+g615,bili,scroll1,call,fa/12/0,995
+g615,bili,scroll1,call,fa/2/90,969
+g615,bili,scroll1,call,fa/7/3,922
+g615,bili,scroll1,call,fa/7/4,917
+g615,bili,scroll1,call,fa/2/51,877
+g615,bili,scroll1,ticks,fa/2+dma/120,7028901
+g615,bili,scroll1,ticks,fa/13/0,5556101
+g615,bili,scroll1,ticks,fa/9/250,2272373
+g615,bili,scroll1,ticks,fa/2/91,1185287
+g615,bili,scroll1,ticks,f8/5/0,761693
+g615,bili,scroll1,ticks,fb/0/0,698747
+g615,bili,scroll1,ticks,fa/12/0,609385
+g615,bili,scroll1,ticks,fa/12+dma/0,542969
+g615,bili,scroll1,ticks,f8/21/0,525813
+g615,bili,scroll1,ticks,f8/16/0,317303
+g615,bili,scroll2,sample,memset,632
+g615,bili,scroll2,sample,"<trames_vulkan::transport::Packet>::transfer_dma::<<main::session::gpu::Board>::dma_offset, <main::session::gpu::Board as trames_vulkan::transport::guest::Channel>::exchange_dma::{closure#0}>",569
+g615,bili,scroll2,sample,memcpy,394
+g615,bili,scroll2,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,366
+g615,bili,scroll2,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,204
+g615,bili,scroll2,sample,[unknown],95
+g615,bili,scroll2,sample,<trames_session::workers::Starter<main::cpu::User>>::runner::<<trames_session::workers::resident::Prepared<main::cpu::User>>::start::{closure#1}>::{closure#0}::{closure#1}::{closure#6},94
+g615,bili,scroll2,sample,<main::session::arena::Pool>::single_batch,92
+g615,bili,scroll2,sample,<main::session::arena::Arena>::alloc_cached,81
+g615,bili,scroll2,sample,"trames_session::syscall_dispatch::execute_user::<main::cpu::User, trames_memory::user_abi::X86_64UserMemory<trames_memory::task::TaskMemory>>",78
+g615,bili,scroll2,call,fa/9/250,18457
+g615,bili,scroll2,call,f8/0/0,9245
+g615,bili,scroll2,call,fa/13/0,7621
+g615,bili,scroll2,call,fa/9/33,1714
+g615,bili,scroll2,call,fb/0/0,1273
+g615,bili,scroll2,call,fa/7/4,934
+g615,bili,scroll2,call,fa/7/3,933
+g615,bili,scroll2,call,fa/12/0,865
+g615,bili,scroll2,call,fa/2/51,814
+g615,bili,scroll2,call,fa/2/90,709
+g615,bili,scroll2,ticks,fa/2+dma/120,6789436
+g615,bili,scroll2,ticks,fa/13/0,4548713
+g615,bili,scroll2,ticks,fa/9/250,1791605
+g615,bili,scroll2,ticks,fa/2/91,1173363
+g615,bili,scroll2,ticks,fa/12+dma/0,761056
+g615,bili,scroll2,ticks,fb/0/0,758531
+g615,bili,scroll2,ticks,fa/12/0,437561
+g615,bili,scroll2,ticks,f8/5/0,414675
+g615,bili,scroll2,ticks,f8/0/0,262303
+g615,bili,scroll2,ticks,fa/9/33,182135
+g615,bili,fcp,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,111
+g615,bili,fcp,sample,memcpy,106
+g615,bili,fcp,sample,memset,90
+g615,bili,fcp,sample,"<trames_vulkan::transport::Packet>::transfer_dma::<<main::session::gpu::Board>::dma_offset, <main::session::gpu::Board as trames_vulkan::transport::guest::Channel>::exchange_dma::{closure#0}>",77
+g615,bili,fcp,sample,<main::session::arena::Pool>::single_batch,65
+g615,bili,fcp,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,52
+g615,bili,fcp,sample,<trames_vfs::Vfs>::filesystem_capacity::<trames_shared::sync::guest::RwLockReadGuard<trames_vfs::Filesystem>>,30
+g615,bili,fcp,sample,<main::session::disk::Board as trames_vfs::storage::provider::device::Channel>::submit,27
+g615,bili,fcp,sample,[unknown],21
+g615,bili,fcp,sample,<main::session::arena::Pool>::slab_batch,20
+g615,bili,fcp,call,f8/0/0,4629
+g615,bili,fcp,call,fa/9/250,2031
+g615,bili,fcp,call,fa/13/0,568
+g615,bili,fcp,call,fa/9/33,380
+g615,bili,fcp,call,e4/0/0,375
+g615,bili,fcp,call,fa/12/0,209
+g615,bili,fcp,call,fa/7/3,188
+g615,bili,fcp,call,fa/7/4,184
+g615,bili,fcp,call,fb/0/0,161
+g615,bili,fcp,call,fa/2/60,137
+g615,bili,fcp,ticks,fa/2+dma/120,1284067
+g615,bili,fcp,ticks,fa/13/0,511420
+g615,bili,fcp,ticks,fa/2/91,286902
+g615,bili,fcp,ticks,fa/9/250,253843
+g615,bili,fcp,ticks,f8/21/0,214279
+g615,bili,fcp,ticks,f8/0/0,159269
+g615,bili,fcp,ticks,f8/5/0,145994
+g615,bili,fcp,ticks,fb/0/0,106809
+g615,bili,fcp,ticks,fa/12/0,78826
+g615,bili,fcp,ticks,f8/16/0,63725
+g615,bili,fcp_to_30s,sample,memset,1300
+g615,bili,fcp_to_30s,sample,memcpy,1152
+g615,bili,fcp_to_30s,sample,"<trames_vulkan::transport::Packet>::transfer_dma::<<main::session::gpu::Board>::dma_offset, <main::session::gpu::Board as trames_vulkan::transport::guest::Channel>::exchange_dma::{closure#0}>",965
+g615,bili,fcp_to_30s,sample,<main::session::arena::Pool>::single_batch,592
+g615,bili,fcp_to_30s,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,591
+g615,bili,fcp_to_30s,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,366
+g615,bili,fcp_to_30s,sample,<trames_vfs::Vfs>::filesystem_capacity::<trames_shared::sync::guest::RwLockReadGuard<trames_vfs::Filesystem>>,209
+g615,bili,fcp_to_30s,sample,<main::session::arena::Arena>::alloc_cached,168
+g615,bili,fcp_to_30s,sample,<trames_session::workers::Starter<main::cpu::User>>::runner::<<trames_session::workers::resident::Prepared<main::cpu::User>>::start::{closure#1}>::{closure#0}::{closure#1}::{closure#6},156
+g615,bili,fcp_to_30s,sample,[unknown],153
+g615,bili,fcp_to_30s,call,fa/9/250,19187
+g615,bili,fcp_to_30s,call,f8/0/0,16031
+g615,bili,fcp_to_30s,call,fa/13/0,7595
+g615,bili,fcp_to_30s,call,fa/9/33,4041
+g615,bili,fcp_to_30s,call,fb/0/0,3056
+g615,bili,fcp_to_30s,call,fa/12/0,2110
+g615,bili,fcp_to_30s,call,e4/0/0,1934
+g615,bili,fcp_to_30s,call,fa/2/90,1844
+g615,bili,fcp_to_30s,call,fa/7/3,1711
+g615,bili,fcp_to_30s,call,fa/7/4,1706
+g615,bili,fcp_to_30s,ticks,fa/2+dma/120,13621555
+g615,bili,fcp_to_30s,ticks,fa/13/0,5656998
+g615,bili,fcp_to_30s,ticks,fa/12+dma/0,4788419
+g615,bili,fcp_to_30s,ticks,fa/2/91,2342880
+g615,bili,fcp_to_30s,ticks,fa/9/250,2082289
+g615,bili,fcp_to_30s,ticks,fb/0/0,1699427
+g615,bili,fcp_to_30s,ticks,f8/5/0,1165925
+g615,bili,fcp_to_30s,ticks,fa/12/0,1106139
+g615,bili,fcp_to_30s,ticks,f8/21/0,947251
+g615,bili,fcp_to_30s,ticks,f8/16/0,505538
+g615,bili,after_exit_before_ps,sample,<trames_vfs::storage::journal::Image>::encode,2421
+g615,bili,after_exit_before_ps,sample,memcpy,1286
+g615,bili,after_exit_before_ps,sample,<main::session::arena::Pool>::slab_batch,1264
+g615,bili,after_exit_before_ps,sample,memcmp,430
+g615,bili,after_exit_before_ps,sample,<trames_vfs::storage::journal::Image>::decode,420
+g615,bili,after_exit_before_ps,sample,"<alloc::collections::btree::map::BTreeMap<u64, trames_vfs::storage::journal::Record>>::get::<u64>",171
+g615,bili,after_exit_before_ps,sample,trames_vfs::storage::journal::path,133
+g615,bili,after_exit_before_ps,sample,"<alloc::collections::btree::map::BTreeMap<alloc::vec::Vec<u8>, u64>>::insert",120
+g615,bili,after_exit_before_ps,sample,"<alloc::collections::btree::map::BTreeMap<u64, trames_vfs::storage::journal::Record>>::get_mut::<u64>",114
+g615,bili,after_exit_before_ps,sample,"<alloc::collections::btree::map::BTreeMap<u64, trames_vfs::storage::journal::Record>>::insert",60
+g615,bili,after_exit_before_ps,call,fb/0/0,1677
+g615,bili,after_exit_before_ps,call,f8/0/0,182
+g615,bili,after_exit_before_ps,ticks,fb/0/0,1366274
+g615,bili,after_exit_before_ps,ticks,f8/0/0,11221
+g615,bili,ps,sample,<trames_vfs::storage::journal::Image>::encode,264
+g615,bili,ps,sample,<main::session::arena::Pool>::slab_batch,243
+g615,bili,ps,sample,<trames_vfs::storage::journal::Image>::decode,151
+g615,bili,ps,sample,memcmp,143
+g615,bili,ps,sample,"<alloc::collections::btree::map::BTreeMap<alloc::vec::Vec<u8>, u64>>::insert",63
+g615,bili,ps,sample,memcpy,61
+g615,bili,ps,sample,trames_vfs::storage::journal::path,61
+g615,bili,ps,sample,"<alloc::collections::btree::map::BTreeMap<u64, trames_vfs::storage::journal::Record>>::get::<u64>",52
+g615,bili,ps,sample,"<alloc::collections::btree::map::BTreeMap<u64, trames_vfs::storage::journal::Record>>::get_mut::<u64>",44
+g615,bili,ps,sample,"<alloc::collections::btree::map::BTreeMap<u64, trames_vfs::storage::journal::Record>>::insert",26
+g615,bili,ps,call,fb/0/0,133
+g615,bili,ps,call,f8/0/0,31
+g615,bili,ps,call,f8/25/0,4
+g615,bili,ps,call,f9/0/0,3
+g615,bili,ps,call,f7/0/0,1
+g615,bili,ps,ticks,fb/0/0,136170
+g615,bili,ps,ticks,f8/25/0,7377
+g615,bili,ps,ticks,f8/0/0,2346
+g615,bili,ps,ticks,f9/0/0,232
+g615,bili,ps,ticks,f7/0/0,156
+g615,bili,after_ps,sample,<main::session::arena::Pool>::slab_batch,184
+g615,bili,after_ps,sample,<trames_vfs::storage::journal::Image>::encode,153
+g615,bili,after_ps,sample,memcmp,96
+g615,bili,after_ps,sample,<trames_vfs::storage::journal::Image>::decode,93
+g615,bili,after_ps,sample,"<alloc::collections::btree::map::BTreeMap<alloc::vec::Vec<u8>, u64>>::insert",35
+g615,bili,after_ps,sample,memcpy,29
+g615,bili,after_ps,sample,"<alloc::collections::btree::map::BTreeMap<u64, trames_vfs::storage::journal::Record>>::get::<u64>",29
+g615,bili,after_ps,sample,"<alloc::collections::btree::map::BTreeMap<u64, trames_vfs::storage::journal::Record>>::get_mut::<u64>",26
+g615,bili,after_ps,sample,trames_vfs::storage::journal::path,25
+g615,bili,after_ps,sample,"<alloc::collections::btree::map::BTreeMap<u64, trames_vfs::storage::journal::Record>>::insert",20
+g615,bili,after_ps,call,f8/0/0,4358
+g615,bili,after_ps,call,fb/0/0,125
+g615,bili,after_ps,call,f9/0/0,2
+g615,bili,after_ps,ticks,f8/0/0,172149
+g615,bili,after_ps,ticks,fb/0/0,104380
+g615,bili,after_ps,ticks,f9/0/0,93
+g615,bili,ack_gap1,sample,memset,8
+g615,bili,ack_gap1,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,7
+g615,bili,ack_gap1,sample,<trames_session::workers::Starter<main::cpu::User>>::runner::<<trames_session::workers::resident::Prepared<main::cpu::User>>::start::{closure#1}>::{closure#0}::{closure#1}::{closure#6},5
+g615,bili,ack_gap1,sample,"<trames_vulkan::transport::Packet>::transfer_dma::<<main::session::gpu::Board>::dma_offset, <main::session::gpu::Board as trames_vulkan::transport::guest::Channel>::exchange_dma::{closure#0}>",5
+g615,bili,ack_gap1,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,5
+g615,bili,ack_gap1,sample,<trames_shared::embedding::resident::Driver>::idle::{closure#0}::{closure#0},3
+g615,bili,ack_gap1,sample,"<trames_shared::intervals::index::Ordered<u64, usize>>::get",3
+g615,bili,ack_gap1,sample,memcpy,3
+g615,bili,ack_gap1,sample,<trames_memory::Memory>::take_closed_resources,2
+g615,bili,ack_gap1,sample,"trames_session::syscall_dispatch::execute_user::<main::cpu::User, trames_memory::user_abi::X86_64UserMemory<trames_memory::task::TaskMemory>>",2
+g615,bili,ack_gap1,call,f8/0/0,231
+g615,bili,ack_gap1,call,fa/9/250,206
+g615,bili,ack_gap1,call,fa/13/0,135
+g615,bili,ack_gap1,call,fa/9/120,31
+g615,bili,ack_gap1,call,fa/9/33,29
+g615,bili,ack_gap1,call,fb/0/0,22
+g615,bili,ack_gap1,call,e4/0/0,14
+g615,bili,ack_gap1,call,fa/12/0,9
+g615,bili,ack_gap1,call,fa/2/51,9
+g615,bili,ack_gap1,call,fa/7/3,8
+g615,bili,ack_gap1,ticks,fa/13/0,49916
+g615,bili,ack_gap1,ticks,fa/2+dma/120,26584
+g615,bili,ack_gap1,ticks,fa/9/250,22653
+g615,bili,ack_gap1,ticks,fa/9/120,21349
+g615,bili,ack_gap1,ticks,f8/0/0,8578
+g615,bili,ack_gap1,ticks,fb/0/0,7496
+g615,bili,ack_gap1,ticks,f8/5/0,6749
+g615,bili,ack_gap1,ticks,fa/12/0,4632
+g615,bili,ack_gap1,ticks,fa/2/91,3865
+g615,bili,ack_gap1,ticks,fa/9/33,2588
+g615,bili,ack_gap2,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,7
+g615,bili,ack_gap2,sample,"<trames_shared::intervals::index::Ordered<u64, (u64, trames_execution::memory::Permissions)>>::seek",4
+g615,bili,ack_gap2,sample,<main::session::arena::Arena>::alloc_cached,4
+g615,bili,ack_gap2,sample,<main::session::arena::Pool>::single_batch,4
+g615,bili,ack_gap2,sample,memset,4
+g615,bili,ack_gap2,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,3
+g615,bili,ack_gap2,sample,memmove,3
+g615,bili,ack_gap2,sample,<trames_session::process::host::Driver<main::cpu::User>>::ready,2
+g615,bili,ack_gap2,sample,<main::session::arena::Pool>::slab_batch,2
+g615,bili,ack_gap2,sample,<trames_shared::sync::guest::ControlMutex<u32>>::lock,2
+g615,bili,ack_gap2,call,f8/0/0,214
+g615,bili,ack_gap2,call,fa/9/250,110
+g615,bili,ack_gap2,call,fa/13/0,57
+g615,bili,ack_gap2,call,e4/0/0,23
+g615,bili,ack_gap2,call,fa/9/33,8
+g615,bili,ack_gap2,call,fa/7/3,7
+g615,bili,ack_gap2,call,fa/7/4,6
+g615,bili,ack_gap2,call,fb/0/0,6
+g615,bili,ack_gap2,call,fa/2/90,5
+g615,bili,ack_gap2,call,fa/12/0,3
+g615,bili,ack_gap2,ticks,fa/2+dma/120,46715
+g615,bili,ack_gap2,ticks,fa/13/0,38956
+g615,bili,ack_gap2,ticks,fa/9/250,11909
+g615,bili,ack_gap2,ticks,fa/2/91,9379
+g615,bili,ack_gap2,ticks,f8/0/0,7228
+g615,bili,ack_gap2,ticks,f8/5/0,3364
+g615,bili,ack_gap2,ticks,fb/0/0,3358
+g615,bili,ack_gap2,ticks,f8/23/0,1198
+g615,bili,ack_gap2,ticks,fa/2/90,1103
+g615,bili,ack_gap2,ticks,fa/12/0,1003
+g615,batch,direct,sample,<main::session::arena::Pool>::single_batch,109
+g615,batch,direct,sample,<main::session::arena::Pool>::slab_batch,70
+g615,batch,direct,sample,"<trames_vulkan::transport::Packet>::transfer_dma::<<main::session::gpu::Board>::dma_offset, <main::session::gpu::Board as trames_vulkan::transport::guest::Channel>::exchange_dma::{closure#0}>",67
+g615,batch,direct,sample,memset,67
+g615,batch,direct,sample,memcpy,64
+g615,batch,direct,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,37
+g615,batch,direct,sample,<main::session::arena::Arena>::alloc_cached,13
+g615,batch,direct,sample,<trames_session::workers::Starter<main::cpu::User>>::runner::<<trames_session::workers::resident::Prepared<main::cpu::User>>::start::{closure#1}>::{closure#0}::{closure#1}::{closure#6},12
+g615,batch,direct,sample,<main::session::disk::Board as trames_vfs::storage::provider::device::Channel>::submit,12
+g615,batch,direct,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,11
+g615,batch,direct,call,f8/0/0,1413
+g615,batch,direct,call,fa/9/250,1093
+g615,batch,direct,call,fa/13/0,319
+g615,batch,direct,call,fa/9/33,253
+g615,batch,direct,call,fa/12/0,112
+g615,batch,direct,call,fa/7/4,104
+g615,batch,direct,call,fa/7/3,103
+g615,batch,direct,call,fb/0/0,82
+g615,batch,direct,call,fa/2/90,74
+g615,batch,direct,call,fa/2/63,70
+g615,batch,direct,ticks,fa/2+dma/120,1004559
+g615,batch,direct,ticks,fa/13/0,300049
+g615,batch,direct,ticks,fa/2/91,167260
+g615,batch,direct,ticks,fa/9/250,126263
+g615,batch,direct,ticks,fb/0/0,52371
+g615,batch,direct,ticks,fa/12/0,51235
+g615,batch,direct,ticks,f8/0/0,41908
+g615,batch,direct,ticks,f8/21/0,33479
+g615,batch,direct,ticks,f8/5/0,26222
+g615,batch,direct,ticks,fa/9/33,21939
+g615,batch,fetch_batch,sample,memset,58
+g615,batch,fetch_batch,sample,"<trames_vulkan::transport::Packet>::transfer_dma::<<main::session::gpu::Board>::dma_offset, <main::session::gpu::Board as trames_vulkan::transport::guest::Channel>::exchange_dma::{closure#0}>",34
+g615,batch,fetch_batch,sample,<main::session::arena::Pool>::single_batch,27
+g615,batch,fetch_batch,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,25
+g615,batch,fetch_batch,sample,memcpy,24
+g615,batch,fetch_batch,sample,"trames_session::syscall_dispatch::execute_user::<main::cpu::User, trames_memory::user_abi::X86_64UserMemory<trames_memory::task::TaskMemory>>",10
+g615,batch,fetch_batch,sample,<trames_session::workers::Starter<main::cpu::User>>::runner::<<trames_session::workers::resident::Prepared<main::cpu::User>>::start::{closure#1}>::{closure#0}::{closure#1}::{closure#6},10
+g615,batch,fetch_batch,sample,"<trames_shared::intervals::index::Ordered<u64, (u64, trames_execution::memory::Permissions)>>::seek",8
+g615,batch,fetch_batch,sample,<main::session::arena::Pool>::slab_batch,8
+g615,batch,fetch_batch,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,8
+g615,batch,fetch_batch,call,f8/0/0,382
+g615,batch,fetch_batch,call,fa/9/250,243
+g615,batch,fetch_batch,call,fa/13/0,127
+g615,batch,fetch_batch,call,fa/2/90,126
+g615,batch,fetch_batch,call,fa/7/4,73
+g615,batch,fetch_batch,call,fa/7/3,71
+g615,batch,fetch_batch,call,fa/9/33,62
+g615,batch,fetch_batch,call,fb/0/0,54
+g615,batch,fetch_batch,call,fa/2/51,33
+g615,batch,fetch_batch,call,fa/2+dma/120,28
+g615,batch,fetch_batch,ticks,fa/2+dma/120,752971
+g615,batch,fetch_batch,ticks,fa/13/0,159541
+g615,batch,fetch_batch,ticks,fa/2/91,150116
+g615,batch,fetch_batch,ticks,fb/0/0,38993
+g615,batch,fetch_batch,ticks,f8/5/0,30261
+g615,batch,fetch_batch,ticks,fa/9/250,29869
+g615,batch,fetch_batch,ticks,f8/21/0,28081
+g615,batch,fetch_batch,ticks,fa/2/90,18437
+g615,batch,fetch_batch,ticks,f8/16/0,16500
+g615,batch,fetch_batch,ticks,f8/0/0,15979
+g615,batch,blob_decode,sample,<main::session::arena::Pool>::single_batch,58
+g615,batch,blob_decode,sample,<main::session::arena::Pool>::slab_batch,17
+g615,batch,blob_decode,sample,<main::session::arena::Arena>::alloc_cached,12
+g615,batch,blob_decode,sample,memmove,9
+g615,batch,blob_decode,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,7
+g615,batch,blob_decode,sample,memset,6
+g615,batch,blob_decode,sample,"trames_session::syscall_dispatch::execute_user::<main::cpu::User, trames_memory::user_abi::X86_64UserMemory<trames_memory::task::TaskMemory>>",5
+g615,batch,blob_decode,sample,"<alloc::rcs::arc::Arc<trames_shared::intervals::index::Node<u64, trames_vfs::shared_account::Allocation>>>::clone_from_ref_in",5
+g615,batch,blob_decode,sample,memcpy,5
+g615,batch,blob_decode,sample,[unknown],5
+g615,batch,blob_decode,call,f8/0/0,279
+g615,batch,blob_decode,call,fa/7/4,12
+g615,batch,blob_decode,call,fa/7/3,11
+g615,batch,blob_decode,ticks,f8/0/0,9942
+g615,batch,blob_decode,ticks,fa/7/4,2157
+g615,batch,blob_decode,ticks,fa/7/3,1115
+g615,batch,replay1_direct,sample,<main::session::arena::Pool>::slab_batch,38
+g615,batch,replay1_direct,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,23
+g615,batch,replay1_direct,sample,[unknown],15
+g615,batch,replay1_direct,sample,<main::session::arena::Arena>::alloc_cached,13
+g615,batch,replay1_direct,sample,main::time::program_hw,10
+g615,batch,replay1_direct,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,8
+g615,batch,replay1_direct,sample,<trames_session::workers::Starter<main::cpu::User>>::runner::<<trames_session::workers::resident::Prepared<main::cpu::User>>::start::{closure#1}>::{closure#0}::{closure#1}::{closure#6},8
+g615,batch,replay1_direct,sample,<main::session::arena::Arena as core::alloc::global::GlobalAlloc>::dealloc,8
+g615,batch,replay1_direct,sample,memmove,7
+g615,batch,replay1_direct,sample,"trames_session::syscall_dispatch::execute_user::<main::cpu::User, trames_memory::user_abi::X86_64UserMemory<trames_memory::task::TaskMemory>>",6
+g615,batch,replay1_direct,call,f8/0/0,85
+g615,batch,replay1_direct,call,e4/0/0,27
+g615,batch,replay1_direct,call,f8/5/0,3
+g615,batch,replay1_direct,call,f8/16/0,3
+g615,batch,replay1_direct,call,f8/23/0,3
+g615,batch,replay1_direct,call,fa/7/3,2
+g615,batch,replay1_direct,call,fa/7/4,2
+g615,batch,replay1_direct,ticks,f8/5/0,9549
+g615,batch,replay1_direct,ticks,f8/0/0,4013
+g615,batch,replay1_direct,ticks,f8/23/0,2021
+g615,batch,replay1_direct,ticks,f8/16/0,1786
+g615,batch,replay1_direct,ticks,e4/0/0,1339
+g615,batch,replay1_direct,ticks,fa/7/4,267
+g615,batch,replay1_direct,ticks,fa/7/3,185
+g615,batch,replay1_fetch_batch,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,29
+g615,batch,replay1_fetch_batch,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,10
+g615,batch,replay1_fetch_batch,sample,memcpy,10
+g615,batch,replay1_fetch_batch,sample,<smoltcp::socket::tcp::Socket>::poll_at,8
+g615,batch,replay1_fetch_batch,sample,"trames_session::syscall_dispatch::execute_user::<main::cpu::User, trames_memory::user_abi::X86_64UserMemory<trames_memory::task::TaskMemory>>",7
+g615,batch,replay1_fetch_batch,sample,<main::session::arena::Arena>::alloc_cached,7
+g615,batch,replay1_fetch_batch,sample,<smoltcp::socket::tcp::Socket>::seq_to_transmit,7
+g615,batch,replay1_fetch_batch,sample,[unknown],6
+g615,batch,replay1_fetch_batch,sample,main::time::program_hw,6
+g615,batch,replay1_fetch_batch,sample,<main::session::disk::Board as trames_vfs::storage::provider::device::Channel>::exchange,5
+g615,batch,replay1_fetch_batch,call,f8/0/0,182
+g615,batch,replay1_fetch_batch,call,e4/0/0,21
+g615,batch,replay1_fetch_batch,call,f8/5/0,11
+g615,batch,replay1_fetch_batch,call,f8/23/0,11
+g615,batch,replay1_fetch_batch,call,f8/16/0,9
+g615,batch,replay1_fetch_batch,call,f8/21/0,2
+g615,batch,replay1_fetch_batch,call,fb/0/0,1
+g615,batch,replay1_fetch_batch,ticks,f8/21/0,51440
+g615,batch,replay1_fetch_batch,ticks,f8/5/0,36743
+g615,batch,replay1_fetch_batch,ticks,f8/16/0,21571
+g615,batch,replay1_fetch_batch,ticks,f8/23/0,10771
+g615,batch,replay1_fetch_batch,ticks,f8/0/0,9359
+g615,batch,replay1_fetch_batch,ticks,fb/0/0,1797
+g615,batch,replay1_fetch_batch,ticks,e4/0/0,783
+g615,batch,replay1_blob_decode,sample,<main::session::arena::Pool>::slab_batch,70
+g615,batch,replay1_blob_decode,sample,<main::session::arena::Arena>::alloc_cached,14
+g615,batch,replay1_blob_decode,sample,[unknown],9
+g615,batch,replay1_blob_decode,sample,<trames_shared::sync::guest::Permit as core::ops::drop::Drop>::drop,6
+g615,batch,replay1_blob_decode,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,5
+g615,batch,replay1_blob_decode,sample,"<alloc::rcs::arc::Arc<trames_shared::intervals::index::Node<usize, alloc::rcs::arc::Arc<trames_shared::storage::resident::Page>>>>::clone_from_ref_in",5
+g615,batch,replay1_blob_decode,sample,"<trames_shared::intervals::index::Ordered<u64, usize>>::get",5
+g615,batch,replay1_blob_decode,sample,memmove,5
+g615,batch,replay1_blob_decode,sample,<main::session::arena::Pool>::single_batch,5
+g615,batch,replay1_blob_decode,sample,"trames_shared::kernel_stack::task::enter::<trames_session::run_queue::Job<main::cpu::User>, (core::option::Option<trames_engine::SliceOutcome<trames_execution::syscall::X86_64Abi>>, core::option::Option<trames_session::run_queue::Return>, core::option::Option<trames_session::worker_syscalls::Exit>, core::option::Option<trames_engine::CpuFault<trames_execution::syscall::X86_64Abi>>, bool), <trames_session::run_queue::Job<main::cpu::User>>::schedule::{closure#1}, <trames_session::workers::Starter<main::cpu::User>>::runner<<trames_session::workers::resident::Prepared<main::cpu::User>>::start::{closure#1}>::{closure#0}::{closure#1}>",4
+g615,batch,replay1_blob_decode,call,f8/0/0,174
+g615,batch,replay1_blob_decode,call,e4/0/0,160
+g615,batch,replay1_blob_decode,call,f8/5/0,2
+g615,batch,replay1_blob_decode,call,f8/16/0,2
+g615,batch,replay1_blob_decode,call,f8/23/0,2
+g615,batch,replay1_blob_decode,call,f7/0/0,1
+g615,batch,replay1_blob_decode,ticks,f8/0/0,7457
+g615,batch,replay1_blob_decode,ticks,e4/0/0,6757
+g615,batch,replay1_blob_decode,ticks,f8/5/0,4889
+g615,batch,replay1_blob_decode,ticks,f8/16/0,1306
+g615,batch,replay1_blob_decode,ticks,f8/23/0,1275
+g615,batch,replay1_blob_decode,ticks,f7/0/0,38
+g615,batch,replay2_direct,sample,<main::session::arena::Pool>::slab_batch,47
+g615,batch,replay2_direct,sample,<main::session::arena::Pool>::single_batch,27
+g615,batch,replay2_direct,sample,<main::session::arena::Arena>::alloc_cached,16
+g615,batch,replay2_direct,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,15
+g615,batch,replay2_direct,sample,<trames_session::workers::Starter<main::cpu::User>>::runner::<<trames_session::workers::resident::Prepared<main::cpu::User>>::start::{closure#1}>::{closure#0}::{closure#1}::{closure#6},14
+g615,batch,replay2_direct,sample,memmove,13
+g615,batch,replay2_direct,sample,[unknown],12
+g615,batch,replay2_direct,sample,<smoltcp::socket::tcp::Socket>::seq_to_transmit,12
+g615,batch,replay2_direct,sample,<trames_shared::sync::guest::Permit as core::ops::drop::Drop>::drop,11
+g615,batch,replay2_direct,sample,memset,10
+g615,batch,replay2_direct,call,f8/0/0,568
+g615,batch,replay2_direct,call,f8/5/0,2
+g615,batch,replay2_direct,call,f8/16/0,2
+g615,batch,replay2_direct,call,f8/23/0,2
+g615,batch,replay2_direct,ticks,f8/0/0,18949
+g615,batch,replay2_direct,ticks,f8/5/0,16557
+g615,batch,replay2_direct,ticks,f8/23/0,1671
+g615,batch,replay2_direct,ticks,f8/16/0,951
+g615,batch,replay2_fetch_batch,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,36
+g615,batch,replay2_fetch_batch,sample,memset,12
+g615,batch,replay2_fetch_batch,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::poll_idle,12
+g615,batch,replay2_fetch_batch,sample,<smoltcp::socket::tcp::Socket>::poll_at,11
+g615,batch,replay2_fetch_batch,sample,<smoltcp::socket::tcp::Socket>::seq_to_transmit,10
+g615,batch,replay2_fetch_batch,sample,memcpy,8
+g615,batch,replay2_fetch_batch,sample,"trames_session::syscall_dispatch::execute_user::<main::cpu::User, trames_memory::user_abi::X86_64UserMemory<trames_memory::task::TaskMemory>>",7
+g615,batch,replay2_fetch_batch,sample,"<smoltcp::socket::tcp::Socket>::dispatch::<<smoltcp::iface::interface::Interface>::socket_egress<trames_net::virtualnet::packet::Port>::{closure#5}, <smoltcp::iface::interface::Interface>::socket_egress::EgressError>",6
+g615,batch,replay2_fetch_batch,sample,<trames_net::virtualnet::Inner>::tick::{closure#4},6
+g615,batch,replay2_fetch_batch,sample,<main::session::arena::Arena>::alloc_cached,5
+g615,batch,replay2_fetch_batch,call,f8/0/0,250
+g615,batch,replay2_fetch_batch,call,fb/0/0,1
+g615,batch,replay2_fetch_batch,call,f8/5/0,1
+g615,batch,replay2_fetch_batch,call,f8/16/0,1
+g615,batch,replay2_fetch_batch,call,f8/23/0,1
+g615,batch,replay2_fetch_batch,ticks,f8/0/0,8796
+g615,batch,replay2_fetch_batch,ticks,f8/5/0,3118
+g615,batch,replay2_fetch_batch,ticks,fb/0/0,1050
+g615,batch,replay2_fetch_batch,ticks,f8/16/0,746
+g615,batch,replay2_fetch_batch,ticks,f8/23/0,513
+g615,batch,replay2_blob_decode,sample,<main::session::arena::Pool>::slab_batch,56
+g615,batch,replay2_blob_decode,sample,<main::session::arena::Arena>::alloc_cached,13
+g615,batch,replay2_blob_decode,sample,<main::session::Events as trames_shared::embedding::resident::CpuEvents>::interrupt,6
+g615,batch,replay2_blob_decode,sample,memmove,5
+g615,batch,replay2_blob_decode,sample,<main::session::arena::Pool>::single_batch,5
+g615,batch,replay2_blob_decode,sample,<main::session::arena::Pool>::slab_batch::{closure#0},5
+g615,batch,replay2_blob_decode,sample,memcpy,4
+g615,batch,replay2_blob_decode,sample,<trames_memory::hardware_writes::HardwareWrites>::replace,4
+g615,batch,replay2_blob_decode,sample,"<alloc::rcs::arc::Arc<trames_shared::intervals::index::Node<u64, alloc::rcs::arc::Arc<trames_memory::layout::stops::Request>>>>::clone_from_ref_in",4
+g615,batch,replay2_blob_decode,sample,<main::session::arena::Arena as core::alloc::global::GlobalAlloc>::dealloc,4
+g615,batch,replay2_blob_decode,call,f8/0/0,46
+g615,batch,replay2_blob_decode,ticks,f8/0/0,1590

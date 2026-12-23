@@ -83,14 +83,14 @@ fn retired_publication_keeps_new_dirty_bits_until_the_last_borrow_returns() {
             .unwrap();
         drop(view);
     });
-    memory.commit_retired_parallel().unwrap();
+    memory.publish_retiring().unwrap();
     assert_eq!(first.bytes.lock().unwrap()[0], 7);
     assert_eq!(second.bytes.lock().unwrap()[0], 0);
-    assert!(!memory.parallel_views_quiescent());
+    assert!(!memory.tasks_idle());
     finish.send(()).unwrap();
     borrower.join().unwrap();
-    assert!(memory.parallel_views_quiescent());
-    memory.commit_parallel().unwrap();
+    assert!(memory.tasks_idle());
+    memory.publish_joined().unwrap();
     assert_eq!(second.bytes.lock().unwrap()[0], 9);
 }
 
@@ -108,14 +108,14 @@ fn fork_with_a_retained_borrow_keeps_late_parent_backing_writes() {
     let mut registry = Registry::default();
     let mut borrowed = memory.parallel_view(&mut registry).unwrap();
     borrowed.write_array(0x1000, [7]).unwrap();
-    memory.commit_retired_parallel().unwrap();
+    memory.publish_retiring().unwrap();
     assert_eq!(backing.bytes.lock().unwrap()[0], 7);
     let _child = memory.clone();
     let resumed = memory.parallel_view(&mut registry).unwrap();
     borrowed.write_array(0x1000, [9]).unwrap();
     assert_eq!(resumed.read_array::<1>(0x1000).unwrap(), [9]);
     drop((borrowed, resumed));
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(backing.bytes.lock().unwrap()[0], 9);
 }
 
@@ -126,7 +126,7 @@ fn retained_private_parent_and_child_diverge_after_fork() {
     let mut registry = Registry::default();
     let mut borrowed = memory.parallel_view(&mut registry).unwrap();
     borrowed.write_array(0x1000, 7u64.to_le_bytes()).unwrap();
-    memory.commit_retired_parallel().unwrap();
+    memory.publish_retiring().unwrap();
     let mut child = memory.clone();
     let mut resumed = memory.parallel_view(&mut registry).unwrap();
     borrowed.write_array(0x1000, 9u64.to_le_bytes()).unwrap();
@@ -136,7 +136,7 @@ fn retained_private_parent_and_child_diverge_after_fork() {
     child.write_array(0x1000, 13u64.to_le_bytes()).unwrap();
     assert_eq!(borrowed.read_u64(0x1000).unwrap(), 9);
     drop((borrowed, resumed));
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_u64(0x1000).unwrap(), 9);
     assert_eq!(memory.read_u64(0x2000).unwrap(), 11);
 }

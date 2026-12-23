@@ -20,6 +20,7 @@ mod session;
 
 const DIRECT: u64 = 0xffff_0000_0000_0000;
 global_asm!(
+    ".set boot_cpus, {count}",
     ".set kernel_simd, 0",
     ".set state_vectors, {vectors}",
     ".set state_control, {control}",
@@ -27,6 +28,7 @@ global_asm!(
     ".set register_probe, {probe}",
     include_str!("../registers.S"),
     include_str!("entry.S"),
+    count = const session::CPUS,
     vectors = const core::mem::offset_of!(trames_execution::Aarch64State, vectors),
     control = const core::mem::offset_of!(trames_execution::Aarch64State, fpcr),
     status = const core::mem::offset_of!(trames_execution::Aarch64State, fpsr),
@@ -83,6 +85,13 @@ mod time {
         // SAFETY: the board completes this ordered write before EL1 resumes.
         unsafe {
             core::arch::asm!("dsb oshst","str wzr, [{}]", "dsb osh",in(reg) super::ENDPOINT+0x110, in("x9") window, options(nostack))
+        }
+    }
+    pub fn release_ram() {
+        // SAFETY: the monitor owns this synchronous board endpoint.
+        unsafe {
+            core::arch::asm!("dsb oshst", "str wzr, [{}]", "dsb osh",
+            in(reg) super::ENDPOINT + 0x114, options(nostack))
         }
     }
     pub fn notify_disk() {
@@ -155,7 +164,9 @@ mod time {
                 UserIrq::Ipi
             }
             32 if session::devices_enabled() => {
-                arm(0);
+                if !user {
+                    arm(0);
+                }
                 session::exit_eoi();
                 gic::complete(id);
                 if user {

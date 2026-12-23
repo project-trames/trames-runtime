@@ -18,7 +18,7 @@ native-aarch64 = ["trames-memory/native-code"]
 trames-engine = { path = "../trames-engine" }
 trames-execution = { path = "../trames-execution" }
 trames-interpreter = { path = "../trames-interpreter" }
-trames-memory = { path = "../trames-memory" }
+trames-memory = { path = "../trames-memory", features = ["software-execution"] }
 
 [target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))'.dependencies]
 libc = "=0.2.190"

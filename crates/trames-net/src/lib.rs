@@ -664,6 +664,10 @@ impl Socket {
             _ => None,
         };
         let enter = || {
+            let _receiver = match &self.backend {
+                SocketBackend::Packet(socket) => Some(socket.admit_on(signal)?),
+                _ => None,
+            };
             #[cfg(target_os = "none")]
             {
                 self.with_resources(signal, control, fabric.is_some(), run)
@@ -700,8 +704,6 @@ impl Socket {
         }
         let view = ns.graph.read_on(signal)?;
         if matches!(self.backend, SocketBackend::Packet(_)) {
-            // Packet handles always belong to the admitted fabric, including
-            // mapped rings and retirement by the protocol driver.
             return Ok(run(self));
         }
         let rules = view.firewall(ns.id());
@@ -975,6 +977,18 @@ impl Socket {
             SocketBackend::Native(s) => s.poll_epoch(),
             SocketBackend::Hybrid(s) => s.poll_epoch(),
             SocketBackend::Virtual(s) => Some(s.poll_epoch()),
+        }
+    }
+    /// Capture the readiness mask and both edge counters in the same
+    /// transport turn. A native descriptor may have no software counters.
+    pub fn poll_state(&self, events: u16) -> Result<(u16, [u64; 2])> {
+        let _operation = self.operation.observe();
+        match &self.backend {
+            SocketBackend::Virtual(s) => s.poll_state(events),
+            SocketBackend::Hybrid(s) => s.poll_state(events),
+            SocketBackend::Native(s) => Ok((s.poll(events)?, s.poll_epoch().unwrap_or_default())),
+            SocketBackend::Packet(s) => Ok((s.poll(events)?, s.poll_epoch())),
+            SocketBackend::Netlink(s) => Ok((s.poll(events)?, s.poll_epoch())),
         }
     }
     /// Timer of the original packet stack without duplicating native FDs.
@@ -1501,18 +1515,6 @@ impl Socket {
     delegate!(read_recursive, local_addr() -> Result<SocketAddr>);
     delegate!(read_recursive, peer_addr() -> Result<SocketAddr>);
     delegate!(write, shutdown(how: u32) -> Result<()>);
-    pub fn packet_ring_pages(
-        &self,
-        owner: Arc<dyn Send + Sync>,
-        offset: u64,
-        len: u64,
-        shared: bool,
-    ) -> Result<Vec<Arc<dyn trames_memory::PageBacking>>> {
-        let SocketBackend::Packet(s) = &self.backend else {
-            return Err(NetError(19));
-        };
-        s.ring_pages(false, owner, offset, len, shared)
-    }
     pub fn packet_ring_source(
         &self,
         owner: Arc<dyn Send + Sync>,
@@ -1523,9 +1525,7 @@ impl Socket {
         let SocketBackend::Packet(s) = &self.backend else {
             return Err(NetError(19));
         };
-        s.ring_pages(true, owner, offset, len, shared)?
-            .pop()
-            .ok_or(NetError(22))
+        s.ring_source(owner, offset, len, shared)
     }
     pub fn packet_statistics(&self) -> Result<[u8; 8]> {
         let SocketBackend::Packet(s) = &self.backend else {

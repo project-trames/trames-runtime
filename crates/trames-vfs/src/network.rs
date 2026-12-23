@@ -326,8 +326,11 @@ impl Vfs {
             .map_err(|e| Errno(e.0))
     }
     pub fn network_devices(&self) -> Vec<trames_net::Device> {
-        let mut devices = self.network.devices();
-        if let Some(links) = self.network.links() {
+        Self::devices_for(&self.network)
+    }
+    pub(super) fn devices_for(network: &trames_net::Network) -> Vec<trames_net::Device> {
+        let mut devices = network.devices();
+        if let Some(links) = network.links() {
             for d in &mut devices {
                 if d.kind == trames_net::DeviceKind::Loopback {
                     d.stats = links[0];

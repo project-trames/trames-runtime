@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One resident arena. A grant is published once and stays mapped until
-//! shutdown. A CPU may allocate, resize or return memory from any grant.
+//! Pools and direct-map addresses stay stable. Free physical extents may
+//! shed their host backing and fault it back in under the original grant.
 //! No allocation waits for a CPU to unlock a free list. A suspended CPU
 //! can only retain the pages or slots it has already claimed.
-#[cfg(session_boot)]
+#[cfg(not(test))]
 use core::cell::UnsafeCell;
 use core::{
     alloc::{GlobalAlloc, Layout},
@@ -11,15 +11,15 @@ use core::{
     ops::Range,
     ptr::null_mut,
     sync::atomic::{
-        AtomicPtr, AtomicU16, AtomicU64, AtomicUsize,
+        AtomicIsize, AtomicPtr, AtomicU16, AtomicU64, AtomicUsize,
         Ordering::{AcqRel, Acquire, Relaxed, Release},
     },
 };
 
-// The single-CPU board runs with interrupts masked and never switches
-// execution slots inside GlobalAlloc. It can apply the same transitions
-// using plain loads and stores. Any board that can start a secondary,
-// including all concurrent unit tests, uses the shared operations.
+// Slab metadata and caches are only touched by normal execution. A
+// supervisor stack fault can interrupt even a single CPU inside the
+// allocator. Its only allocation path is a raw page claim, so page bits
+// and accounting always use indivisible updates, independently of SMP.
 #[cfg(not(test))]
 use super::PARALLEL_HEAP;
 #[cfg(test)]
@@ -49,14 +49,7 @@ fn clear_bits(word: &AtomicU64, bits: u64) -> u64 {
 
 #[inline]
 fn account(counter: &AtomicUsize, bytes: usize) -> usize {
-    let old = if PARALLEL_HEAP {
-        counter.fetch_add(bytes, Relaxed)
-    } else {
-        let old = counter.load(Relaxed);
-        counter.store(old.wrapping_add(bytes), Relaxed);
-        old
-    };
-    old.wrapping_add(bytes)
+    counter.fetch_add(bytes, Relaxed).wrapping_add(bytes)
 }
 
 const PAGE: usize = 4096;
@@ -95,14 +88,22 @@ const SLABS: [Block; BUCKETS] = {
     table
 };
 const CLASSES: usize = SLABS[0].class + 1;
-const PAGE_CLASS: usize = CLASSES;
-const CACHE_BINS: usize = CLASSES + 1;
+const FRAME_BATCH: usize = 16;
+const FRAME_CAP: usize = FRAME_BATCH * 4;
 const ACCOUNT_BATCH: isize = 64 * 1024;
 const WORD: usize = u64::BITS as usize;
 const COUNT: u16 = (PAGE / MIN * 2 - 1) as u16;
 const _: () = assert!(CLASSES <= (u16::MAX / (COUNT + 1)) as usize);
 type Slots = [AtomicU64; PAGE / MIN / WORD];
 type Available = [AtomicU64; CLASSES];
+#[path = "elastic.rs"]
+mod elastic;
+#[path = "growth.rs"]
+pub(crate) mod growth;
+#[path = "arena_index.rs"]
+mod index;
+#[path = "ram.rs"]
+pub(crate) mod ram;
 
 #[derive(Clone, Copy)]
 struct Bin {
@@ -135,67 +136,62 @@ impl Bin {
 }
 
 #[inline]
-const fn bin_cap(bytes: usize) -> u16 {
-    if bytes >= PAGE {
-        64
-    } else {
-        let n = 16384 / bytes;
-        if n < 8 {
-            8
-        } else if n > 64 {
-            64
-        } else {
-            n as u16
-        }
-    }
+fn bin_cap(bytes: usize) -> u16 {
+    (16384 / bytes).clamp(8, 64) as u16
 }
 
-#[inline]
-const fn bin_refill(block: Block) -> usize {
-    if block.bytes >= PAGE {
-        16
-    } else {
-        let half = (bin_cap(block.bytes) / 2) as usize;
-        if half > block.capacity {
-            block.capacity
-        } else if half == 0 {
-            1
-        } else {
-            half
-        }
+// A frame can be cold or have no host backing. Linking it through its
+// payload faults it in just to free it. Keep only the addresses here,
+// including on refill. The pool bitmap owns every cached frame until drain.
+struct Frames {
+    slots: [usize; FRAME_CAP],
+    count: usize,
+}
+impl Frames {
+    fn push(&mut self, addr: usize) {
+        self.slots[self.count] = addr;
+        self.count += 1;
+    }
+    fn pop(&mut self) -> Option<usize> {
+        self.count = self.count.checked_sub(1)?;
+        Some(self.slots[self.count])
     }
 }
 
 #[repr(align(128))]
 struct CpuCache {
-    bins: [Bin; CACHE_BINS],
+    bins: [Bin; CLASSES],
     requests: u64,
     releases: u64,
     used_delta: isize,
-    page_group_hint: usize,
+    frames: Frames,
 }
 impl CpuCache {
     const fn new() -> Self {
         Self {
-            bins: [Bin::EMPTY; CACHE_BINS],
+            bins: [Bin::EMPTY; CLASSES],
             requests: 0,
             releases: 0,
             used_delta: 0,
-            page_group_hint: usize::MAX,
+            frames: Frames {
+                slots: [0; FRAME_CAP],
+                count: 0,
+            },
         }
     }
 }
 
-#[cfg(session_boot)]
+#[cfg(not(test))]
 struct SyncCache(UnsafeCell<CpuCache>);
-// SAFETY: Under `session_boot`, `CACHES[cpu]` is accessed exclusively by
+// SAFETY: In the kernel, `CACHES[cpu]` is accessed exclusively by
 // `cpu == super::trames_guest_cpu()` while maskable interrupts are disabled in
 // supervisor mode, preventing both cross-CPU sharing and local reentrancy.
-#[cfg(session_boot)]
+#[cfg(not(test))]
 unsafe impl Sync for SyncCache {}
 
-#[cfg(session_boot)]
-static CACHES: [SyncCache; super::CPUS] = [const { SyncCache(UnsafeCell::new(CpuCache::new())) }; super::CPUS];
+#[cfg(not(test))]
+static CACHES: [SyncCache; super::CPUS] =
+    [const { SyncCache(UnsafeCell::new(CpuCache::new())) }; super::CPUS];
 
 const CLASS_BLOCKS: [Block; CLASSES] = {
     let mut blocks = [SLABS[0]; CLASSES];
@@ -223,10 +219,16 @@ struct Pool {
     end: usize,
     base: usize,
     pages: usize,
+    // The boot archive is returned once. Any intervening supervisor
+    // tables stay reserved for the whole board lifetime.
+    prefix: usize,
+    returned: AtomicUsize,
     groups: *mut Group,
     summary: *mut Available,
     chunk_summary: *mut Available,
     slots: *mut Slots,
+    returns: elastic::Returns,
+    advice: growth::Advice,
     reserved: AtomicUsize,
     low: AtomicUsize,
     high: AtomicUsize,
@@ -308,7 +310,8 @@ impl Pool {
             let need = size_of::<Self>()
                 + n * (PAGE + size_of::<Slots>())
                 + groups * size_of::<Group>()
-                + (chunks + top) * size_of::<Available>();
+                + (chunks + top) * size_of::<Available>()
+                + elastic::Returns::words(n) * size_of::<AtomicU64>();
             if need <= bytes {
                 lo = n;
             } else {
@@ -344,9 +347,14 @@ impl Pool {
                 null_mut()
             };
             let slots = summary.add(chunks + top).cast::<Slots>();
+            let hints = slots.add(pages).cast::<AtomicU64>();
             if !zeroed {
+                hints.write_bytes(0, elastic::Returns::words(pages));
                 groups.write_bytes(0, n);
                 summary.write_bytes(0, chunks + top);
+                // Session RAM arrives zeroed. For later non-pristine grants
+                // initialize the whole-page alias counter in the slab bytes.
+                slots.write_bytes(0, pages);
             }
             pool.write(Self {
                 next,
@@ -354,10 +362,14 @@ impl Pool {
                 end: range.end,
                 base,
                 pages,
+                prefix,
+                returned: AtomicUsize::new(0),
                 groups,
                 summary,
                 chunk_summary,
                 slots,
+                returns: elastic::Returns::new(base, prefix, pages, hints),
+                advice: growth::Advice::grant(range.start, range.end),
                 reserved: AtomicUsize::new(0),
                 low: AtomicUsize::new(prefix / WORD),
                 high: AtomicUsize::new(n - 1),
@@ -403,7 +415,7 @@ impl Pool {
                     self.clear(start, at);
                     return Err(at / WORD * WORD + conflict.trailing_zeros() as usize);
                 }
-                match replace!(word, live, live | bits, Acquire) {
+                match word.compare_exchange_weak(live, live | bits, Acquire, Relaxed) {
                     Ok(_) => break,
                     Err(new) => live = new,
                 }
@@ -417,14 +429,28 @@ impl Pool {
         while at < end {
             let stop = (at / WORD * WORD + WORD).min(end);
             let bits = mask(at, stop);
-            let old = clear_bits(&self.group(at / WORD).pages, bits);
+            let old = self.group(at / WORD).pages.fetch_and(!bits, Release);
             debug_assert_eq!(old & bits, bits);
             at = stop;
+        }
+    }
+    // Search positions, never ownership. Every CPU refills from this pool,
+    // including when another CPU drained the frames. Only a successful bit
+    // claim can take a page (elastic loans keep their bits set).
+    #[inline]
+    fn revisit(&self, lo: usize, hi: usize) {
+        if hi > self.high.load(Relaxed) {
+            self.high.fetch_max(hi, Relaxed);
+        }
+        if lo < self.low.load(Relaxed) {
+            self.low.fetch_min(lo, Relaxed);
         }
     }
     fn release(&self, start: usize, n: usize) {
         account(&self.reserved, (n * PAGE).wrapping_neg());
         self.clear(start, start + n);
+        self.revisit(start / WORD, (start + n - 1) / WORD);
+        self.returns.note(start, start + n);
         // Reuse released multi-page buffers before extending the working set.
         if n > 1 && start < self.extent.load(Relaxed) {
             if PARALLEL_HEAP {
@@ -437,7 +463,8 @@ impl Pool {
     fn single(&self, frame: bool) -> Option<usize> {
         // Take hardware frames from the opposite edge to growing objects.
         let cursor = if frame { &self.high } else { &self.low };
-        let mut group = cursor.load(Relaxed);
+        let origin = cursor.load(Relaxed);
+        let mut group = origin;
         let groups = self.pages.div_ceil(WORD);
         for _ in 0..groups {
             let word = &self.group(group).pages;
@@ -450,10 +477,10 @@ impl Pool {
                 } else {
                     free.trailing_zeros()
                 };
-                match replace!(word, live, live | (1 << slot), Acquire) {
+                match word.compare_exchange_weak(live, live | (1 << slot), Acquire, Relaxed) {
                     Ok(_) => {
-                        if cursor.load(Relaxed) != group {
-                            cursor.store(group, Relaxed);
+                        if origin != group {
+                            let _ = cursor.compare_exchange(origin, group, Relaxed, Relaxed);
                         }
                         account(&self.reserved, PAGE);
                         return Some(group * WORD + slot as usize);
@@ -482,6 +509,7 @@ impl Pool {
         let start = self
             .search(hint, last + 1, n, align)
             .or_else(|| self.search(0, hint, n, align))?;
+        self.advice.touch(self.base + start * PAGE, n * PAGE);
         self.extent.store(start + n, Relaxed);
         Some(start)
     }
@@ -519,7 +547,11 @@ impl Pool {
             return false;
         }
         if next > end {
-            self.claim(end, next).is_ok()
+            if self.claim(end, next).is_err() {
+                return false;
+            }
+            self.advice.touch(addr + old, new - old);
+            true
         } else {
             self.release(next, end - next);
             true
@@ -611,6 +643,7 @@ impl Pool {
             }
         }
         let page = self.single(false)?;
+        self.advice.touch(self.base + page * PAGE, PAGE);
         // SAFETY: exclusive page, before publication. Slot zero belongs
         // to this allocation. No previous pin survives page release.
         unsafe {
@@ -629,26 +662,11 @@ impl Pool {
         self.refresh(page, block);
         Some(self.base + page * PAGE)
     }
-    #[cfg(any(session_boot, test))]
-    fn single_batch(
-        &self,
-        want: usize,
-        cpu_hint: usize,
-        group_hint: &mut usize,
-        out: &mut Bin,
-    ) -> Option<usize> {
+    fn single_batch(&self, want: usize, out: &mut Frames) -> Option<usize> {
         let cursor = &self.high;
         let groups = self.pages.div_ceil(WORD);
-        let mut group = if *group_hint < groups {
-            *group_hint
-        } else {
-            let base = cursor.load(Relaxed);
-            if groups > 1 && cpu_hint != 0 {
-                (base + groups - ((cpu_hint * 17) % groups)) % groups
-            } else {
-                base
-            }
-        };
+        let origin = cursor.load(Relaxed);
+        let mut group = origin;
         for _ in 0..groups {
             let word = &self.group(group).pages;
             let valid = mask(0, (self.pages - group * WORD).min(WORD));
@@ -664,16 +682,15 @@ impl Pool {
                     free ^= bit;
                     got += 1;
                 }
-                match replace!(word, live, live | pick, Acquire) {
+                match word.compare_exchange_weak(live, live | pick, Acquire, Relaxed) {
                     Ok(_) => {
-                        *group_hint = if live | pick == valid {
-                            group.checked_sub(1).unwrap_or(groups - 1)
-                        } else {
-                            group
-                        };
-                        if cpu_hint == 0 && cursor.load(Relaxed) != group {
-                            cursor.store(group, Relaxed);
+                        if group != origin {
+                            let _ = cursor.compare_exchange(origin, group, Relaxed, Relaxed);
                         }
+                        self.advice.touch(
+                            self.base + (group * WORD + pick.trailing_zeros() as usize) * PAGE,
+                            PAGE,
+                        );
                         account(&self.reserved, got * PAGE);
                         let mut first = 0usize;
                         let mut bits = pick;
@@ -684,8 +701,7 @@ impl Pool {
                             if first == 0 {
                                 first = addr;
                             } else {
-                                // SAFETY: newly claimed exclusive page, PAGE-aligned.
-                                unsafe { out.push(addr as *mut u8) };
+                                out.push(addr);
                             }
                         }
                         return Some(first);
@@ -697,7 +713,6 @@ impl Pool {
         }
         None
     }
-    #[cfg(any(session_boot, test))]
     fn pin_batch(&self, page: usize, block: Block, want: usize, out: &mut Bin) -> Option<usize> {
         let state = &self.group(page / WORD).state[page % WORD];
         let mut seen = state.load(Relaxed);
@@ -768,7 +783,6 @@ impl Pool {
         }
         Some(first)
     }
-    #[cfg(any(session_boot, test))]
     fn slab_batch(
         &self,
         block: Block,
@@ -805,7 +819,11 @@ impl Pool {
         };
         if !self.chunk_summary.is_null() {
             let top_words = chunks.div_ceil(WORD);
-            let start_w = if top_words > 1 { cpu_hint % top_words } else { 0 };
+            let start_w = if top_words > 1 {
+                cpu_hint % top_words
+            } else {
+                0
+            };
             let crot = ((cpu_hint * 5) & 63) as u32;
             for step in 0..top_words {
                 let w = (start_w + step) % top_words;
@@ -829,6 +847,7 @@ impl Pool {
             }
         }
         let page = self.single(false)?;
+        self.advice.touch(self.base + page * PAGE, PAGE);
         let take = want.min(block.capacity).max(1);
         // SAFETY: exclusive page before publication. Slots 0..take belong to this batch.
         unsafe {
@@ -840,11 +859,7 @@ impl Pool {
             let mut w = 0usize;
             while rem > 0 {
                 let n = rem.min(WORD);
-                let bits = if n == WORD {
-                    u64::MAX
-                } else {
-                    (1u64 << n) - 1
-                };
+                let bits = if n == WORD { u64::MAX } else { (1u64 << n) - 1 };
                 (*slots)[w].store((*slots)[w].load(Relaxed) | bits, Relaxed);
                 rem -= n;
                 w += 1;
@@ -863,8 +878,25 @@ impl Pool {
         }
         Some(base)
     }
-    #[cfg(any(session_boot, test))]
-    fn free_slab_mask(&self, page: usize, block: Block, masks: &[u64; PAGE / MIN / WORD], cnt: u16) {
+    #[inline]
+    fn release_slab(&self, page: usize, block: Block) {
+        self.refresh(page, block);
+        if block.capacity < WORD {
+            // The first bitmap word doubles as the pin counter on a whole
+            // page. Clear the padding bits when the last slab slot goes.
+            // SAFETY: state is zero and this CPU still owns the page bit.
+            unsafe { (*self.slots.add(page))[0].store(0, Relaxed) };
+        }
+        self.release(page, 1);
+    }
+
+    fn free_slab_mask(
+        &self,
+        page: usize,
+        block: Block,
+        masks: &[u64; PAGE / MIN / WORD],
+        cnt: u16,
+    ) {
         let Block {
             class, capacity, ..
         } = block;
@@ -886,8 +918,7 @@ impl Pool {
             match replace!(state, seen, next, AcqRel) {
                 Ok(_) => {
                     if count == cnt {
-                        self.refresh(page, block);
-                        self.release(page, 1);
+                        self.release_slab(page, block);
                     } else if count as usize == capacity {
                         self.refresh(page, block);
                     }
@@ -897,11 +928,15 @@ impl Pool {
             }
         }
     }
-    #[cfg(any(session_boot, test))]
     fn release_group_mask(&self, group: usize, bits: u64, n: usize) {
         account(&self.reserved, (n * PAGE).wrapping_neg());
-        let old = clear_bits(&self.group(group).pages, bits);
+        let old = self.group(group).pages.fetch_and(!bits, Release);
         debug_assert_eq!(old & bits, bits);
+        self.revisit(group, group);
+        self.returns.note(
+            group * WORD + bits.trailing_zeros() as usize,
+            (group + 1) * WORD - bits.leading_zeros() as usize,
+        );
     }
     fn free(&self, addr: usize, block: Block) {
         let Block {
@@ -929,8 +964,7 @@ impl Pool {
             match replace!(state, seen, next, AcqRel) {
                 Ok(_) => {
                     if count == 1 {
-                        self.refresh(page, block);
-                        self.release(page, 1);
+                        self.release_slab(page, block);
                     } else if count as usize == capacity {
                         self.refresh(page, block);
                     }
@@ -942,13 +976,17 @@ impl Pool {
     }
 }
 
-#[cfg(session_boot)]
+#[cfg(not(test))]
 #[path = "scatter.rs"]
 mod scatter;
+#[cfg(not(test))]
+pub(super) use scatter::reserve_stacks;
 
 struct Arena {
+    collector: elastic::Collector,
     first: AtomicPtr<Pool>,
-    used: AtomicUsize,
+    index: index::Index,
+    used: AtomicIsize,
     peak: AtomicUsize,
     requests: AtomicU64,
     releases: AtomicU64,
@@ -956,14 +994,16 @@ struct Arena {
 impl Arena {
     const fn new() -> Self {
         Self {
+            collector: elastic::Collector::new(),
             first: AtomicPtr::new(null_mut()),
-            used: AtomicUsize::new(0),
+            index: index::Index::new(),
+            used: AtomicIsize::new(0),
             peak: AtomicUsize::new(0),
             requests: AtomicU64::new(0),
             releases: AtomicU64::new(0),
         }
     }
-    // SAFETY: the boot owner serializes donation, independently of all
+    // SAFETY: the grant owner serializes donation, independently of all
     // readers. The new grant is exclusive, and never unmapped or replaced.
     unsafe fn add(&self, range: Range<usize>) -> bool {
         unsafe { self.donate(range, false) }
@@ -982,6 +1022,11 @@ impl Arena {
         let Some(pool) = (unsafe { Pool::attach(range, first, zeroed, 0) }) else {
             return false;
         };
+        // Publish direct lookup before an allocator can return these pages.
+        // SAFETY: this is the sole donor, and overlapping grants were rejected.
+        if unsafe { self.index.insert(pool) }.is_none() {
+            return false;
+        }
         self.first.store(pool, Release);
         true
     }
@@ -989,13 +1034,14 @@ impl Arena {
     // launch bytes and a pristine tail. No writer may access the input
     // until the returned handle is dropped. The intervening table pages
     // are never accessed by the allocator.
-    #[cfg(any(session_boot, test))]
     unsafe fn boot(&self, start: usize, len: usize, tail: Range<usize>) -> Option<BootInput<'_>> {
         let bytes = tail.start.checked_sub(start)?;
         if !self.first.load(Relaxed).is_null() || !bytes.is_multiple_of(PAGE) || len > bytes {
             return None;
         }
         let pool = unsafe { Pool::attach(start..tail.end, null_mut(), true, bytes / PAGE) }?;
+        // SAFETY: exclusive boot grant, indexed before the allocator starts.
+        unsafe { self.index.insert(pool) }?;
         self.first.store(pool, Release);
         Some(BootInput {
             start,
@@ -1014,23 +1060,22 @@ impl Arena {
         })
     }
     fn find(&self, addr: usize) -> &Pool {
-        self.pools()
-            .find(|p| (p.base..p.base + p.pages * PAGE).contains(&addr))
-            .expect("outside resident grants")
+        self.index.get(addr).expect("outside resident grants")
     }
     fn usage(&self) -> (usize, usize) {
-        self.pools().fold((0, 0), |(total, reserved), p| {
+        let (total, reserved) = self.pools().fold((0, 0), |(total, reserved), p| {
             (total + p.pages * PAGE, reserved + p.reserved.load(Relaxed))
-        })
+        });
+        let lent = self.collector.withheld.load(Acquire);
+        (total.saturating_sub(lent), reserved.saturating_sub(lent))
     }
-    fn increase(&self, bytes: usize) {
-        let used = account(&self.used, bytes);
-        if used > self.peak.load(Relaxed) {
-            if PARALLEL_HEAP {
-                self.peak.fetch_max(used, Relaxed);
-            } else {
-                self.peak.store(used, Relaxed);
-            }
+    // Per-CPU batches can publish a remote release before the original
+    // allocation. Carry the signed balance through zero until both flush.
+    // The direct map and all outstanding local batches fit in isize.
+    fn adjust(&self, delta: isize) {
+        let used = (self.used.fetch_add(delta, Relaxed) + delta).max(0) as usize;
+        if delta > 0 && used > self.peak.load(Relaxed) {
+            self.peak.fetch_max(used, Relaxed);
         }
     }
     fn prepare(&self) {
@@ -1049,14 +1094,15 @@ impl Arena {
             }
         }
     }
-    #[cfg(any(session_boot, test))]
     fn flush_accounting(&self, cache: &mut CpuCache) {
         if cache.requests != 0 {
             if PARALLEL_HEAP {
                 self.requests.fetch_add(cache.requests, Relaxed);
             } else {
-                self.requests
-                    .store(self.requests.load(Relaxed).wrapping_add(cache.requests), Relaxed);
+                self.requests.store(
+                    self.requests.load(Relaxed).wrapping_add(cache.requests),
+                    Relaxed,
+                );
             }
             cache.requests = 0;
         }
@@ -1064,60 +1110,52 @@ impl Arena {
             if PARALLEL_HEAP {
                 self.releases.fetch_add(cache.releases, Relaxed);
             } else {
-                self.releases
-                    .store(self.releases.load(Relaxed).wrapping_add(cache.releases), Relaxed);
+                self.releases.store(
+                    self.releases.load(Relaxed).wrapping_add(cache.releases),
+                    Relaxed,
+                );
             }
             cache.releases = 0;
         }
         if cache.used_delta != 0 {
             let delta = cache.used_delta;
             cache.used_delta = 0;
-            if delta > 0 {
-                self.increase(delta as usize);
-            } else {
-                account(&self.used, delta as usize);
-            }
+            self.adjust(delta);
         }
     }
-    #[cfg(any(session_boot, test))]
-    fn drain_bin(&self, bin: &mut Bin, class: usize, limit: u16) {
-        let mut popped = 0u16;
-        if class == PAGE_CLASS {
-            let mut cur_pool: Option<*const Pool> = None;
-            let mut cur_group = 0usize;
-            let mut bits = 0u64;
-            let mut cnt = 0usize;
-            while popped < limit {
-                let Some(ptr) = (unsafe { bin.pop() }) else {
-                    break;
-                };
-                popped += 1;
-                let addr = ptr as usize;
-                let pool = self.find(addr);
-                let page = (addr - pool.base) / PAGE;
-                let group = page / WORD;
-                let bit = 1u64 << (page % WORD);
-                if cur_pool == Some(pool as *const Pool) && cur_group == group {
-                    bits |= bit;
-                    cnt += 1;
-                } else {
-                    if let Some(p) = cur_pool {
-                        // SAFETY: pool pointers live for the arena's lifetime.
-                        unsafe { &*p }.release_group_mask(cur_group, bits, cnt);
-                    }
-                    cur_pool = Some(pool as *const Pool);
-                    cur_group = group;
-                    bits = bit;
-                    cnt = 1;
+    fn drain_frames(&self, frames: &mut Frames, n: usize) {
+        let mut cur_pool: Option<&Pool> = None;
+        let mut cur_group = 0usize;
+        let mut bits = 0u64;
+        let mut cnt = 0usize;
+        for &addr in &frames.slots[frames.count - n..frames.count] {
+            let pool = self.find(addr);
+            let page = (addr - pool.base) / PAGE;
+            let group = page / WORD;
+            let bit = 1u64 << (page % WORD);
+            if cur_pool.is_some_and(|p| core::ptr::eq(p, pool)) && cur_group == group {
+                bits |= bit;
+                cnt += 1;
+            } else {
+                if let Some(p) = cur_pool {
+                    p.release_group_mask(cur_group, bits, cnt);
                 }
+                cur_pool = Some(pool);
+                cur_group = group;
+                bits = bit;
+                cnt = 1;
             }
-            if let Some(p) = cur_pool {
-                unsafe { &*p }.release_group_mask(cur_group, bits, cnt);
-            }
-            return;
         }
+        if let Some(p) = cur_pool {
+            p.release_group_mask(cur_group, bits, cnt);
+        }
+        frames.count -= n;
+    }
+    fn drain_bin(&self, cache: &mut CpuCache, class: usize, limit: u16) {
+        let bin = &mut cache.bins[class];
+        let mut popped = 0u16;
         let block = CLASS_BLOCKS[class];
-        let mut cur_pool: Option<*const Pool> = None;
+        let mut cur_pool: Option<&Pool> = None;
         let mut cur_page = 0usize;
         let mut masks = [0u64; PAGE / MIN / WORD];
         let mut cnt = 0u16;
@@ -1130,14 +1168,14 @@ impl Arena {
             let pool = self.find(addr);
             let page = (addr - pool.base) / PAGE;
             let slot = addr % PAGE / block.bytes;
-            if cur_pool == Some(pool as *const Pool) && cur_page == page {
+            if cur_pool.is_some_and(|p| core::ptr::eq(p, pool)) && cur_page == page {
                 masks[slot / WORD] |= 1u64 << (slot % WORD);
                 cnt += 1;
             } else {
                 if let Some(p) = cur_pool {
-                    unsafe { &*p }.free_slab_mask(cur_page, block, &masks, cnt);
+                    p.free_slab_mask(cur_page, block, &masks, cnt);
                 }
-                cur_pool = Some(pool as *const Pool);
+                cur_pool = Some(pool);
                 cur_page = page;
                 masks = [0; PAGE / MIN / WORD];
                 masks[slot / WORD] = 1u64 << (slot % WORD);
@@ -1145,20 +1183,20 @@ impl Arena {
             }
         }
         if let Some(p) = cur_pool {
-            unsafe { &*p }.free_slab_mask(cur_page, block, &masks, cnt);
+            p.free_slab_mask(cur_page, block, &masks, cnt);
         }
     }
-    #[cfg(any(session_boot, test))]
     fn drain_cache(&self, cache: &mut CpuCache) {
-        for class in 0..CACHE_BINS {
+        let n = cache.frames.count;
+        self.drain_frames(&mut cache.frames, n);
+        for class in 0..CLASSES {
             let n = cache.bins[class].count;
             if n != 0 {
-                self.drain_bin(&mut cache.bins[class], class, n);
+                self.drain_bin(cache, class, n);
             }
         }
         self.flush_accounting(cache);
     }
-    #[cfg(any(session_boot, test))]
     fn alloc_cached(&self, layout: Layout, cache: &mut CpuCache, cpu_hint: usize) -> *mut u8 {
         let block = charge(layout);
         let bytes = block.bytes;
@@ -1167,7 +1205,7 @@ impl Arena {
             if let Some(ptr) = unsafe { bin.pop() } {
                 Some(ptr as usize)
             } else {
-                let want = bin_refill(block);
+                let want = block.capacity.min(usize::from(bin_cap(bytes)) / 2);
                 let found = self
                     .pools()
                     .find_map(|pool| pool.slab_batch(block, want, cpu_hint, bin));
@@ -1181,25 +1219,18 @@ impl Arena {
                 }
             }
         } else if bytes == PAGE && layout.align() <= PAGE {
-            let bin = &mut cache.bins[PAGE_CLASS];
-            if let Some(ptr) = unsafe { bin.pop() } {
-                Some(ptr as usize)
-            } else {
-                let want = bin_refill(block);
-                let hint = &mut cache.page_group_hint;
-                let found = self
-                    .pools()
-                    .find_map(|pool| pool.single_batch(want, cpu_hint, hint, bin));
-                if found.is_some() {
-                    found
-                } else {
-                    self.drain_cache(cache);
-                    let bin = &mut cache.bins[PAGE_CLASS];
-                    let hint = &mut cache.page_group_hint;
+            cache
+                .frames
+                .pop()
+                .or_else(|| {
                     self.pools()
-                        .find_map(|pool| pool.single_batch(1, cpu_hint, hint, bin))
-                }
-            }
+                        .find_map(|pool| pool.single_batch(FRAME_BATCH, &mut cache.frames))
+                })
+                .or_else(|| {
+                    self.drain_cache(cache);
+                    self.pools()
+                        .find_map(|pool| pool.single_batch(1, &mut cache.frames))
+                })
         } else {
             let found = self.pools().find_map(|pool| {
                 pool.run(bytes / PAGE, layout.align())
@@ -1214,7 +1245,7 @@ impl Arena {
                         .map(|page| pool.base + page * PAGE)
                 })
             };
-            #[cfg(session_boot)]
+            #[cfg(not(test))]
             let found = found.or_else(|| {
                 if bytes > PAGE {
                     self.scatter(bytes, layout.align())
@@ -1232,7 +1263,6 @@ impl Arena {
         }
         addr as *mut u8
     }
-    #[cfg(any(session_boot, test))]
     fn dealloc_cached(&self, ptr: *mut u8, layout: Layout, cache: &mut CpuCache) {
         let block = charge(layout);
         let bytes = block.bytes;
@@ -1241,25 +1271,23 @@ impl Arena {
         if cache.used_delta <= -ACCOUNT_BATCH {
             self.flush_accounting(cache);
         }
-        if bytes < PAGE {
-            let bin = &mut cache.bins[block.class];
-            let cap = bin_cap(bytes);
-            if bin.count >= cap {
-                self.drain_bin(bin, block.class, cap / 2);
-            }
-            unsafe { bin.push(ptr) };
-            return;
-        }
         if bytes == PAGE && layout.align() <= PAGE {
-            let bin = &mut cache.bins[PAGE_CLASS];
-            let cap = bin_cap(PAGE);
-            if bin.count >= cap {
-                self.drain_bin(bin, PAGE_CLASS, cap / 2);
+            if cache.frames.count == FRAME_CAP {
+                self.drain_frames(&mut cache.frames, FRAME_CAP / 2);
             }
-            unsafe { bin.push(ptr) };
+            cache.frames.push(ptr as usize);
             return;
         }
-        #[cfg(session_boot)]
+        if bytes < PAGE {
+            let class = block.class;
+            let cap = bin_cap(bytes);
+            if cache.bins[class].count >= cap {
+                self.drain_bin(cache, class, cap / 2);
+            }
+            unsafe { cache.bins[class].push(ptr) };
+            return;
+        }
+        #[cfg(not(test))]
         if bytes > PAGE && scatter::contains(ptr as usize) {
             self.unmap(ptr as usize, bytes);
             return;
@@ -1270,29 +1298,28 @@ impl Arena {
 
 /// The only borrow of the launch data is tied to this non-copyable
 /// handle. Loading an ELF or importing files must produce owned state.
-#[cfg(any(session_boot, test))]
 pub(crate) struct BootInput<'a> {
     start: usize,
     len: usize,
     owner: Option<&'a Pool>,
 }
-#[cfg(any(session_boot, test))]
 impl BootInput<'_> {
     pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: the boot owner holds the complete initialized input.
         unsafe { core::slice::from_raw_parts(self.start as *const u8, self.len) }
     }
 }
-#[cfg(any(session_boot, test))]
 impl Drop for BootInput<'_> {
     fn drop(&mut self) {
         if let Some(pool) = self.owner {
-            pool.release(0, self.len.div_ceil(PAGE));
+            let pages = self.len.div_ceil(PAGE);
+            pool.returned.store(pages, Release);
+            pool.release(0, pages);
         }
     }
 }
 
-#[cfg(session_boot)]
+#[cfg(not(test))]
 pub(super) unsafe fn boot_input(
     start: usize,
     len: usize,
@@ -1314,18 +1341,28 @@ pub(super) unsafe fn boot_input(
 
 // SAFETY: all callers use the original layout, which distinguishes a
 // slab slot from a run. Ownership of the old allocation is exclusive
-// through resize. No operation waits on a host facility or another CPU.
+// through resize. Deallocation only schedules physical reclamation.
 unsafe impl GlobalAlloc for Arena {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.prepare();
-        #[cfg(session_boot)]
+        #[cfg(not(test))]
         {
             let cpu = super::trames_guest_cpu();
-            // SAFETY: exclusive per-CPU cache with interrupts masked in supervisor mode.
-            let cache = unsafe { &mut *CACHES[cpu].0.get() };
-            return self.alloc_cached(layout, cache, cpu);
+            // End the cache borrow before requesting any new physical
+            // backing. A concurrent donor never blocks a CPU on its I/O.
+            let attempt = || {
+                // SAFETY: CPU-private, supervisor interrupts masked. Stack
+                // faults use raw page claims and cannot touch this cache.
+                self.alloc_cached(layout, unsafe { &mut *CACHES[cpu].0.get() }, cpu)
+            };
+            let ptr = attempt();
+            return if ptr.is_null() && growth::shortage(layout.size()) {
+                attempt()
+            } else {
+                ptr
+            };
         }
-        #[cfg(not(session_boot))]
+        #[cfg(test)]
         {
             let block = charge(layout);
             let bytes = block.bytes;
@@ -1344,13 +1381,13 @@ unsafe impl GlobalAlloc for Arena {
                 self.requests
                     .store(self.requests.load(Relaxed).wrapping_add(1), Relaxed);
             }
-            self.increase(bytes);
+            self.adjust(bytes as isize);
             addr as *mut u8
         }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         self.prepare();
-        #[cfg(session_boot)]
+        #[cfg(not(test))]
         {
             let cpu = super::trames_guest_cpu();
             // SAFETY: exclusive per-CPU cache with interrupts masked in supervisor mode.
@@ -1358,11 +1395,11 @@ unsafe impl GlobalAlloc for Arena {
             self.dealloc_cached(ptr, layout, cache);
             return;
         }
-        #[cfg(not(session_boot))]
+        #[cfg(test)]
         {
             let block = charge(layout);
             let bytes = block.bytes;
-            account(&self.used, bytes.wrapping_neg());
+            self.adjust(-(bytes as isize));
             if PARALLEL_HEAP {
                 self.releases.fetch_add(1, Relaxed);
             } else {
@@ -1380,15 +1417,15 @@ unsafe impl GlobalAlloc for Arena {
         if old == new {
             return ptr;
         }
-        #[cfg(session_boot)]
+        #[cfg(not(test))]
         let mapped = old > PAGE && scatter::contains(ptr as usize);
-        #[cfg(not(session_boot))]
+        #[cfg(test)]
         let mapped = false;
         if mapped && new > PAGE && new <= old {
-            #[cfg(session_boot)]
+            #[cfg(not(test))]
             if new < old {
                 self.unmap(ptr as usize + new, old - new);
-                account(&self.used, new.wrapping_sub(old));
+                self.adjust(new as isize - old as isize);
             }
             return ptr;
         }
@@ -1397,11 +1434,7 @@ unsafe impl GlobalAlloc for Arena {
             && new >= PAGE
             && self.find(ptr as usize).resize(ptr as usize, old, new)
         {
-            if new > old {
-                self.increase(new - old);
-            } else if old > new {
-                account(&self.used, new.wrapping_sub(old));
-            }
+            self.adjust(new as isize - old as isize);
             return ptr;
         }
         let replacement = unsafe { self.alloc(next) };
@@ -1423,22 +1456,9 @@ static HEAP: Arena = Arena::new();
 
 #[cfg(not(test))]
 #[allow(dead_code)]
-pub unsafe fn extend(range: Range<usize>) {
-    HEAP.prepare();
-    // SAFETY: the platform serializes fresh donations.
-    assert!(unsafe { HEAP.add(range) });
-}
-#[cfg(not(test))]
-#[allow(dead_code)]
 pub fn usage() -> (usize, usize) {
     HEAP.prepare();
     HEAP.usage()
-}
-#[cfg(not(test))]
-#[allow(dead_code)]
-pub fn metadata_room() -> usize {
-    let (capacity, reserved) = usage();
-    capacity - reserved
 }
 #[cfg(not(test))]
 #[allow(dead_code)]
@@ -1446,19 +1466,6 @@ pub fn peak() -> usize {
     HEAP.peak.load(Relaxed)
 }
 
-#[cfg(not(test))]
-#[allow(dead_code)]
-pub fn report() {
-    let requests = HEAP.requests.load(Relaxed);
-    let releases = HEAP.releases.load(Relaxed);
-    if HEAP.used.load(Relaxed) != 0 || HEAP.usage().1 != 0 || requests != releases {
-        super::finish(0xbadb)
-    }
-    // SAFETY: legacy monitor's permanently mapped result page, after join.
-    unsafe {
-        (0xa000 as *mut [u64; 3]).write_volatile([requests, releases, peak() as u64]);
-    }
-}
 #[cfg(arena_probe)]
 #[path = "arena_probe.rs"]
 pub(crate) mod probe;
@@ -1466,7 +1473,24 @@ pub(crate) mod probe;
 #[path = "arena_tests.rs"]
 mod tests;
 
-#[cfg(session_boot)]
+#[cfg(not(test))]
+pub(super) fn reclaim(requested: impl Fn() -> Option<usize>, publish: impl FnOnce(usize)) {
+    if let Some(request) = requested() {
+        let target = request & !(elastic::BLOCK - 1);
+        let held = HEAP.collector.withheld.load(Acquire);
+        if target == held {
+            return;
+        }
+        // Only the owner may surrender its cache. A different CPU can still
+        // provide the entire collection pass without waiting for this one.
+        if target > held {
+            drain_local();
+        }
+    }
+    HEAP.reclaim(requested, super::return_ram, publish);
+}
+
+#[cfg(not(test))]
 pub(super) fn drain_local() {
     let cpu = super::trames_guest_cpu();
     // SAFETY: exclusive per-CPU cache with interrupts masked in supervisor mode.
@@ -1474,12 +1498,12 @@ pub(super) fn drain_local() {
     HEAP.drain_cache(cache);
 }
 
-#[cfg(session_boot)]
+#[cfg(not(test))]
 pub(super) fn direct_page(addr: usize) -> usize {
     scatter::backing(addr).unwrap_or(addr)
 }
 
-#[cfg(session_boot)]
+#[cfg(not(test))]
 pub(super) fn mapping_stats() -> [usize; 3] {
     scatter::stats()
 }
@@ -1487,7 +1511,7 @@ pub(super) fn mapping_stats() -> [usize; 3] {
 // A terminal capture uses the monitor's contiguous RAM-offset ABI. Preserve
 // direct outputs without copying. For a mapped result only, claim a physical
 // run after the Session drops its workers and keep it until board shutdown.
-#[cfg(session_boot)]
+#[cfg(not(test))]
 pub(super) fn terminal(bytes: &[u8]) -> Option<usize> {
     let address = bytes.as_ptr() as usize;
     if !scatter::contains(address) {

@@ -2,17 +2,17 @@
 //! Original mapped-file layout admission on existing execution slots.
 use super::*;
 
-/// A failed View publication can mean either a live byte borrower or an
+/// Task access may be waiting for a live byte borrower or an
 /// exclusive backing mutation. Subscribe to the actual resource before
 /// checking readiness; quiescent bytes alone cannot wake a layout waiter.
-pub(in crate::process) fn wait_view(
+pub(in crate::process) fn wait_access(
     memory: &Memory,
     signal: &Arc<trames_shared::IoSignal>,
 ) -> Vec<trames_shared::IoSubscription> {
     let layouts = memory.parallel_layout_waits();
     if layouts.is_empty() {
-        let subscription = memory.subscribe_parallel_idle(signal);
-        if memory.parallel_views_quiescent() {
+        let subscription = memory.subscribe_last_task(signal);
+        if memory.tasks_idle() {
             signal.notify();
         }
         vec![subscription]
@@ -36,6 +36,7 @@ impl<C: Cpu> Lifecycle<C> {
         epoch: &Epoch<C>,
         mut checkpoint: Checkpoint<C>,
         custody: tasks::Cohort<C>,
+        route: CheckpointRoute<'_, C>,
     ) {
         let began = Instant::now();
         for job in &mut checkpoint.jobs {
@@ -51,17 +52,17 @@ impl<C: Cpu> Lifecycle<C> {
                 if !seen.insert(p.memory.coordinator_ownership().0) {
                     continue;
                 }
-                if p.memory.parallel_views_quiescent() {
-                    p.memory.commit_parallel()?;
+                if p.memory.tasks_idle() {
+                    p.memory.publish_joined()?;
                 } else {
                     let wait = wait.get_or_insert_with(|| tasks::AdmissionWait {
-                        signal: trames_shared::IoSignal::new(0, epoch.io_target.clone()),
+                        signal: trames_shared::IoSignal::new(0, route.target()),
                         subscriptions: Vec::new(),
                     });
                     wait.subscriptions
-                        .push(p.memory.subscribe_parallel_idle(&wait.signal));
-                    p.memory.commit_retired_parallel()?;
-                    pending |= !p.memory.parallel_views_quiescent();
+                        .push(p.memory.subscribe_last_task(&wait.signal));
+                    p.memory.publish_retiring()?;
+                    pending |= !p.memory.tasks_idle();
                 }
             }
             Ok::<_, RuntimeError>(pending)
@@ -69,21 +70,20 @@ impl<C: Cpu> Lifecycle<C> {
         .unwrap_or(Err(RuntimeError::Arguments(
             "layout byte completion panicked",
         )));
-        let mut report = self.report.lock().unwrap();
-        report.time[2] += began.elapsed();
+        let elapsed = began.elapsed();
+        self.reports.record(|report| report.time[2] += elapsed);
         let pending = match result {
             Ok(pending) => pending,
             Err(error) => {
-                report.error = Some(error);
+                self.reports.fail(error);
                 epoch.fail();
                 false
             }
         };
-        drop(report);
         drop(custody);
         if pending && !epoch.control.stopped() {
             let wait = wait.expect("original byte borrower");
-            epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+            route.defer(checkpoint, wait);
         } else {
             // Keep every accepted syscall untouched. Its original closure is
             // still required before structural mutation; only bytes returned.
@@ -93,7 +93,7 @@ impl<C: Cpu> Lifecycle<C> {
     pub(super) fn admit_layouts(
         &self,
         checkpoint: &Checkpoint<C>,
-        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
+        route: &CheckpointRoute<'_, C>,
     ) -> Result<Option<tasks::AdmissionWait>, RuntimeError> {
         let mut ready = true;
         for job in &checkpoint.jobs {
@@ -108,18 +108,18 @@ impl<C: Cpu> Lifecycle<C> {
         if ready {
             Ok(None)
         } else {
-            self.wait_layout_publication(checkpoint, target)
+            self.wait_layout_publication(checkpoint, route)
         }
     }
     pub(crate) fn layouts_ready(&self) -> bool {
         self.layout_driver
             .get()
-            .is_some_and(|driver| driver.ready())
+            .is_some_and(|driver| driver.ready_hint())
     }
     pub(crate) fn layouts_deadline(&self) -> Option<trames_shared::time::Instant> {
         self.layout_driver
             .get()
-            .and_then(|driver| driver.deadline())
+            .and_then(|driver| driver.deadline_hint())
     }
     pub(crate) fn layouts_pending(&self) -> bool {
         self.layouts.pending()
@@ -133,7 +133,7 @@ impl<C: Cpu> Lifecycle<C> {
         for mut request in requests {
             if let Err(error) = join_layout(&self.tasks, Some(epoch), &mut request) {
                 self.layouts.fail(request, 5);
-                self.report.lock().unwrap().error = Some(error.into());
+                self.reports.fail(error.into());
                 epoch.fail();
                 continue;
             }
@@ -145,7 +145,7 @@ impl<C: Cpu> Lifecycle<C> {
     pub(super) fn wait_layout_publication(
         &self,
         checkpoint: &Checkpoint<C>,
-        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
+        route: &CheckpointRoute<'_, C>,
     ) -> Result<Option<tasks::AdmissionWait>, RuntimeError> {
         let mut layouts = BTreeMap::new();
         for job in &checkpoint.jobs {
@@ -157,7 +157,7 @@ impl<C: Cpu> Lifecycle<C> {
         if layouts.is_empty() {
             return Ok(None);
         }
-        let signal = trames_shared::IoSignal::new(0, target.clone());
+        let signal = trames_shared::IoSignal::new(0, route.target());
         let mut subscriptions = Vec::new();
         self.commit_layout_roots(checkpoint, &signal, &mut subscriptions)?;
         for layout in layouts.into_values() {
@@ -185,12 +185,12 @@ impl<C: Cpu> Lifecycle<C> {
             let task = job.work.task.as_ref().unwrap();
             let p = &mut *task.write();
             if committed.insert(p.memory.coordinator_ownership().0) {
-                if p.memory.parallel_views_quiescent() {
-                    p.memory.commit_parallel()?;
+                if p.memory.tasks_idle() {
+                    p.memory.publish_joined()?;
                 } else {
-                    subscriptions.push(p.memory.subscribe_parallel_idle(signal));
-                    p.memory.commit_retired_parallel()?;
-                    if p.memory.parallel_views_quiescent() {
+                    subscriptions.push(p.memory.subscribe_last_task(signal));
+                    p.memory.publish_retiring()?;
+                    if p.memory.tasks_idle() {
                         signal.notify();
                     }
                 }
@@ -210,7 +210,7 @@ pub(in crate::process) fn join_layout<C: Cpu>(
     if request.cancelled() {
         return Ok(());
     }
-    for report in request.layout().readers() {
+    for report in request.readers() {
         for (_, task) in tasks.memory(&report, epoch) {
             let _custody = match tasks::admit_on(&task, &request.signal) {
                 Ok(Some(permit)) => permit,
@@ -226,26 +226,26 @@ pub(in crate::process) fn join_layout<C: Cpu>(
             if !p.memory.has_memory_report(&report) {
                 continue;
             }
-            if p.memory.parallel_views_quiescent()
+            if p.memory.tasks_idle()
                 && epoch.is_some_and(|e| e.suspended_memory(p.memory.instruction_identity().0))
             {
                 // An owned scope can be parked on an independent image/layout
                 // wait. Original task/mm custody proves it is not executing;
                 // do not wait for that unrelated operation to release bytes.
-                p.cpu.clear_exclusive();
-                p.memory.commit_parallel()?;
+                p.cpu.clear_parked_reservation();
+                p.memory.publish_joined()?;
                 break;
             }
             if epoch.is_some_and(|e| e.request_file_layouts(&p.memory)) {
                 break;
             }
-            let subscription = p.memory.subscribe_parallel_idle(&request.signal);
-            if !p.memory.parallel_views_quiescent() {
+            let subscription = p.memory.subscribe_last_task(&request.signal);
+            if !p.memory.tasks_idle() {
                 request.retain_wait(subscription);
                 break;
             }
-            p.cpu.clear_exclusive();
-            p.memory.commit_parallel()?;
+            p.cpu.clear_parked_reservation();
+            p.memory.publish_joined()?;
             break;
         }
     }
@@ -327,7 +327,7 @@ mod tests {
             let control = Arc::new(Control::new(10000));
             let epoch = Epoch::with_events(control.clone(), k.workers.events(), false);
             epoch.bind_lifecycle(Lifecycle::capture(&k));
-            let views = k.prepare_parallel_views(&[(1, 0), (2, 0)]).unwrap();
+            let views = k.attach_cohort(&[(1, 0), (2, 0)]).unwrap();
             let mut work = Some(work);
             if mode == 2 {
                 assert!(layouts.submit(work.take().unwrap(), result.clone()).is_ok());
@@ -422,7 +422,7 @@ mod tests {
             k.processes.insert(1, root);
             let epoch = Epoch::with_events(Arc::new(Control::new(10000)), k.workers.events(), true);
             epoch.bind_lifecycle(Lifecycle::capture(&k));
-            for (id, _, view) in k.prepare_parallel_views(&[(1, 0), (2, 0)]).unwrap() {
+            for (id, _, view) in k.attach_cohort(&[(1, 0), (2, 0)]).unwrap() {
                 epoch.add(k.capture_worker(
                     id,
                     view,
@@ -436,7 +436,7 @@ mod tests {
             assert_eq!(caller.work.pid, 1);
             let a = [0x10000, PAGE_SIZE, 3, 0x11, fd as u64, 0];
             caller.work.cpu.set_x(8, 222);
-            put_args(&mut caller.work.cpu, a);
+            put_args(&mut *caller.work.cpu, a);
             epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 0 });
             let foreign = epoch.take(0).unwrap();
             assert_eq!(foreign.work.pid, 2, "mmap releases the only execution slot");
@@ -563,7 +563,7 @@ mod tests {
             k.processes.insert(1, root);
             let epoch = Epoch::with_events(Arc::new(Control::new(10000)), k.workers.events(), true);
             epoch.bind_lifecycle(Lifecycle::capture(&k));
-            for (id, _, view) in k.prepare_parallel_views(&[(1, 0), (2, 0)]).unwrap() {
+            for (id, _, view) in k.attach_cohort(&[(1, 0), (2, 0)]).unwrap() {
                 epoch.add(k.capture_worker(
                     id,
                     view,
@@ -576,7 +576,7 @@ mod tests {
             let mut caller = epoch.take(0).unwrap();
             assert_eq!(caller.work.pid, 1);
             caller.work.cpu.set_x(8, 220);
-            put_args(&mut caller.work.cpu, [17, 0, 0, 0, 0, 0]);
+            put_args(&mut *caller.work.cpu, [17, 0, 0, 0, 0, 0]);
             file.armed
                 .store(true, core::sync::atomic::Ordering::Relaxed);
             epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 0 });
@@ -666,7 +666,7 @@ mod tests {
                     .map_backed(0x10000, pages, true, Permissions::RW, false)
                     .unwrap();
                 exclusive = file.layout().unwrap().write().try_enter().ok().unwrap();
-                child.state = State::Suspend(0);
+                child.suspend_for_test();
                 family = child.family.clone();
                 group = child.signals.io.lifecycle().clone();
             }
@@ -674,7 +674,7 @@ mod tests {
             k.processes.insert(1, root);
             let epoch = Epoch::with_events(Arc::new(Control::new(10000)), k.workers.events(), true);
             epoch.bind_lifecycle(Lifecycle::capture(&k));
-            for (id, _, view) in k.prepare_parallel_views(&[(1, 0)]).unwrap() {
+            for (id, _, view) in k.attach_cohort(&[(1, 0)]).unwrap() {
                 epoch.add(k.capture_worker(
                     id,
                     view,
@@ -759,7 +759,7 @@ mod tests {
         assert!(k.layout_work.set(layouts.clone()).is_ok());
         let epoch = Epoch::with_events(Arc::new(Control::new(10000)), k.workers.events(), true);
         epoch.bind_lifecycle(Lifecycle::capture(&k));
-        for (id, _, view) in k.prepare_parallel_views(&[(1, 0), (2, 0), (3, 0)]).unwrap() {
+        for (id, _, view) in k.attach_cohort(&[(1, 0), (2, 0), (3, 0)]).unwrap() {
             epoch.add(k.capture_worker(
                 id,
                 view,
@@ -788,7 +788,7 @@ mod tests {
         );
         mapper.work.cpu.set_x(8, 222);
         put_args(
-            &mut mapper.work.cpu,
+            &mut *mapper.work.cpu,
             [0x20000, PAGE_SIZE, 3, 0x32, u64::MAX, 0],
         );
         epoch.checkpoint(mapper, SliceOutcome::Syscall { instructions: 0 });

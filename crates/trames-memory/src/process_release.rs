@@ -9,10 +9,10 @@ impl MemoryReport {
 }
 impl Memory {
     pub fn release_process_memory(&mut self) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().release_process_memory();
         }
-        if !self.parallel_views_quiescent() {
+        if !self.tasks_idle() {
             return Err(MemoryError::BackingIo(11));
         }
         let report = self.memory_report();
@@ -22,7 +22,10 @@ impl Memory {
         // Committed snapshots and read exports retain real bytes. Revoke them
         // before reporting completion; a separately accepted external pin still
         // owns its own lease, just as a Linux pinned page does.
-        drop(self.parallel_cache.take());
+        self.flush_before_edit()?;
+        self.owner.discard_projection();
+        drop(self.owner.mm.mappings.take());
+        drop(self.owner.mm.writes.take());
         let regions = self.regions();
         for (base, end, _) in regions {
             self.discard_for_reaper(base, end - base)?;

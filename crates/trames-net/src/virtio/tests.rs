@@ -70,7 +70,7 @@ fn completion_validation_and_receive_ownership() {
         assert!(!nic.has_pending());
         complete(&nic.rx, 2, 42);
         nic.receive(2, &mut out);
-        assert!(nic.closed);
+        assert!(nic.events.is_none());
         assert!(!nic.has_pending());
         assert_eq!(nic.send(None, frame), 1);
         nic.close();
@@ -93,7 +93,7 @@ fn completed_descriptors_are_not_reused_before_publication() {
         complete(&nic.tx, 0, 0);
         complete(&nic.tx, 0, 0);
         nic.flush();
-        assert!(nic.closed);
+        assert!(nic.events.is_none());
     });
 }
 #[test]
@@ -109,9 +109,9 @@ fn split_indices_roll_over_and_notification_suppression_is_respected() {
             assert!(!nic.tx.publish());
             complete(&nic.tx, 0, 0);
             nic.drain_tx();
-            assert!(!nic.closed);
+            assert!(nic.events.is_some());
         }
-        assert_eq!(nic.tx.retired, 1);
+        assert_eq!(nic.tx.retired.load(Relaxed), 1);
         assert!(!nic.has_pending());
     });
 }
@@ -122,13 +122,43 @@ fn duplicate_rx_and_overrun_stop_the_device_without_republishing_slots() {
         complete(&nic.rx, 0, 0);
         complete(&nic.rx, 0, 0);
         nic.receive(2, &mut Vec::new());
-        assert!(nic.closed);
+        assert!(nic.events.is_none());
         assert_eq!(nic.rx.published, 2);
     });
     device(2, |nic| {
         nic.rx.word(nic.rx.layout.used + 2).store(3, Release);
         nic.receive(2, &mut Vec::new());
-        assert!(nic.closed);
-        assert_eq!(nic.rx.retired, 0);
+        assert!(nic.events.is_none());
+        assert_eq!(nic.rx.retired.load(Relaxed), 0);
+    });
+}
+
+#[test]
+fn shared_irq_only_observes_outstanding_rx_or_tx() {
+    device(2, |nic| {
+        let events = nic.completions();
+        // SAFETY: device holds the DMA grant throughout this test.
+        let irq = || {
+            events
+                .upgrade()
+                .is_some_and(|active| unsafe { active.interrupt() })
+        };
+        assert!(!irq());
+        complete(&nic.rx, 0, 0);
+        assert!(irq());
+        assert_eq!(nic.rx.take(), Ok(Some((0, 0))));
+        assert!(!irq());
+        nic.tx.post(Some(&frame(1)));
+        nic.tx.publish();
+        complete(&nic.tx, 0, 0);
+        assert!(irq());
+        nic.drain_tx();
+        assert!(!irq());
+        nic.rx.retired.store(u16::MAX, Relaxed);
+        nic.rx.word(nic.rx.layout.used + 2).store(0, Release);
+        assert!(irq());
+        nic.close();
+        assert!(!irq());
+        assert!(events.upgrade().is_none());
     });
 }

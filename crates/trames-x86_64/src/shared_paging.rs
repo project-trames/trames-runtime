@@ -20,9 +20,10 @@ use std::{
         Arc,
     },
 };
+use trames_execution::memory::changes::TableRefresh;
 use trames_execution::{GuestAbi, X86_64Abi};
-use trames_memory::parallel::HardwareAdmission;
-use trames_memory::{parallel::View, Access, HardwarePageInfo, HardwareRange, HardwareStorage};
+use trames_memory::HardwareAdmission;
+use trames_memory::{Access, HardwarePageInfo, HardwareRange, HardwareStorage, RootRead};
 const PHYSICAL: u64 = 0x000f_ffff_ffff_f000;
 const NX: u64 = 1 << 63;
 const LARGE: u64 = 1 << 7;
@@ -94,7 +95,9 @@ enum Mapping<P> {
     },
 }
 struct Chunk<P> {
-    version: Option<u64>,
+    // Last joined edit affecting this installed block. Faults never clear it.
+    // It remains valid even if a later step of reconciliation fails.
+    last_edit: u64,
     directory: Arc<P>,
     mapping: Option<Mapping<P>>,
 }
@@ -220,6 +223,15 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
         }
         *synced_version = version;
         true
+    }
+    pub fn note_joined_mappings(&self, generation: u64, ranges: &[Range<u64>]) {
+        trames_memory::visit_table_edits(
+            &self.shards,
+            BLOCK_SIZE,
+            ranges,
+            |shard| &mut shard.chunks,
+            |chunk| chunk.last_edit = generation,
+        );
     }
     pub fn lock(&self, va: u64) -> ChunkGuard<'_, P> {
         let key = va >> 21;
@@ -433,10 +445,11 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
     /// expired history/COW. No bytes are populated, charged or borrowed here.
     pub fn sync_changes<E>(
         &self,
-        memory: &View,
-        changes: Option<&[Range<u64>]>,
+        memory: &RootRead<'_>,
+        refresh: &TableRefresh,
         mut alloc: impl FnMut() -> Result<P, E>,
     ) -> Result<SyncStats, MapError<E>> {
+        let changes = refresh.ranges();
         let delta = trames_execution::memory::changes::MappingChanges::new(changes);
         let mut stats = SyncStats::default();
         for (shard_index, mutex) in self.shards.iter().enumerate() {
@@ -454,8 +467,10 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                 if chunk.mapping.is_none() {
                     continue;
                 }
-                let current_version = memory.hardware_mapping_chunk_version(base);
-                if current_version.is_none() {
+                if !refresh.needs_check(chunk.last_edit) {
+                    continue;
+                }
+                if !memory.has_mapping_in(base, base + BLOCK_SIZE) {
                     let count = match chunk.mapping.as_ref().unwrap() {
                         Mapping::Large { .. } => 512,
                         Mapping::Small { count, .. } => usize::from(*count),
@@ -467,9 +482,6 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                     shard.chunks.remove(&key);
                     continue;
                 }
-                if changes.is_none() && chunk.version == current_version {
-                    continue;
-                }
                 stats.chunks += 1;
                 if let Some(Mapping::Large { owner, .. }) = &chunk.mapping {
                     if owner.is_live()
@@ -477,7 +489,6 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                             .hardware_block_range(base)
                             .is_some_and(|current| Arc::ptr_eq(owner, &current))
                     {
-                        chunk.version = current_version;
                         continue;
                     }
                     let whole = delta.covers(base, BLOCK_SIZE);
@@ -556,8 +567,6 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                     self.retire([Retired::Mapping(chunk.mapping.take().unwrap())]);
                     stats.retired += 1;
                     shard.chunks.remove(&key);
-                } else {
-                    chunk.version = current_version;
                 }
             }
         }
@@ -624,12 +633,6 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
             }
         }
     }
-    /// Only after the caller has reconciled this frozen View's other leaves.
-    pub fn set_version(&mut self, version: Option<u64>) {
-        if let Some(chunk) = self.shard.chunks.get_mut(&self.key) {
-            chunk.version = version;
-        }
-    }
     pub fn satisfies(&self, va: u64, access: Access) -> bool {
         assert_eq!(va >> 21, self.key);
         let Some(chunk) = self.shard.chunks.get(&self.key) else {
@@ -658,7 +661,7 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
             self.shard.chunks.insert(
                 self.key,
                 Chunk {
-                    version: None,
+                    last_edit: 0,
                     directory,
                     mapping: None,
                 },
@@ -912,6 +915,17 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
                 Mapping::Small { count, .. } => usize::from(*count),
             };
             entry(chunk.directory.as_ref(), (self.key & 511) as usize).swap(0, Ordering::AcqRel);
+            // A CPU can still have the old page-table pointer cached. Break
+            // each tracked file leaf atomically with collecting its final D.
+            if let Mapping::Small { pt, .. } = &mapping {
+                if let Some(writers) = self.tables.writers.file_writers() {
+                    writers.remove_file_leaves(lo..hi, |va| {
+                        let index = ((va >> 12) & 511) as usize;
+                        let old = entry(pt.as_ref(), index).swap(0, Ordering::AcqRel);
+                        trames_execution::memory::dirty::x86_dirty(old) == Some(true)
+                    });
+                }
+            }
             self.tables.retire([Retired::Mapping(mapping)]);
             self.shard.chunks.remove(&self.key);
             return Ok(count);
@@ -921,10 +935,16 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
             return Ok(0);
         };
         let mut retired = Vec::new();
+        let writers = self.tables.writers.file_writers();
         for va in (lo..hi).step_by(PAGE_SIZE as usize) {
             let index = ((va >> 12) & 511) as usize;
             if let Some(leaf) = leaves[index].take() {
-                entry(pt.as_ref(), index).swap(0, Ordering::AcqRel);
+                let old = entry(pt.as_ref(), index).swap(0, Ordering::AcqRel);
+                if let Some(writers) = &writers {
+                    if trames_execution::memory::dirty::x86_dirty(old) == Some(true) {
+                        writers.removed_dirty(va);
+                    }
+                }
                 retired.push(Retired::Leaf(leaf));
                 *count -= 1;
             }
@@ -1092,15 +1112,13 @@ mod tests {
             .map_shared_anonymous(va, PAGE_SIZE, Permissions::RW, false)
             .unwrap();
         memory.prepare_hardware().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        let mut admit = || {
-            view.with_mapping_read(|memory| {
+        let view = memory.task_memory().unwrap();
+        let admit = || {
+            view.mm().with_hosted_root(|memory| {
                 // SAFETY: single hardware actor, no live competing byte users.
                 unsafe {
-                    memory.admit_hardware_page(
+                    memory.resolve_hosted(
+                        &view.fault(),
                         va,
                         Access::Write,
                         |bytes| {
@@ -1132,11 +1150,112 @@ mod tests {
             .lock(va)
             .map_4k(va, admission, || pool.page())
             .unwrap();
-        assert_eq!(tables.writer_counts(), (1, 0));
+        // A direct writable MAP_SHARED anonymous page has a versioned
+        // SharedPage. Installing the grant starts tracking its chunk, but
+        // nothing should be published until a CPU actually sets PTE.D.
+        assert_eq!(tables.writer_counts(), (1, 1));
+        let harvest = || {
+            let mut dirty = Vec::new();
+            tables.harvest_writes(&mut |address| dirty.push(address));
+            dirty
+        };
+        let before = tables.tlb_generation();
+        assert!(harvest().is_empty());
+        assert_eq!(tables.tlb_generation(), before);
+        {
+            let guard = tables.lock(va);
+            let Some(Mapping::Small { pt, .. }) = &guard.shard.chunks[&guard.key].mapping else {
+                panic!("missing installed leaf");
+            };
+            entry(pt.as_ref(), 0).fetch_or(0x60, Ordering::Relaxed);
+        }
+        assert_eq!(harvest(), [va]);
+        assert_eq!(tables.tlb_generation(), before + 1);
+        assert!(harvest().is_empty());
         tables
             .invalidate_range(va..va + PAGE_SIZE, || pool.page())
             .unwrap();
         assert_eq!(tables.writer_counts(), (0, 0));
+        assert!(harvest().is_empty());
+    }
+
+    #[test]
+    fn live_leaf_and_directory_withdrawal_preserve_only_the_last_dirty_write() {
+        for span in [2 * PAGE_SIZE, BLOCK_SIZE] {
+            let pool = Pool::new();
+            let tables = SharedTables::<Page>::new(36).unwrap();
+            let va = BLOCK_SIZE;
+            let pages = trames_memory::SharedAnonymousPages::default();
+            let dirty = pages.first(2).unwrap();
+            let clean = pages.page(1).unwrap();
+            let mut memory = trames_memory::Memory::unprojected(1 << 26);
+            memory
+                .map_linear(
+                    va,
+                    2 * PAGE_SIZE,
+                    dirty.clone(),
+                    true,
+                    Permissions::RW,
+                    false,
+                )
+                .unwrap();
+            let view = memory.task_memory().unwrap();
+            for offset in [0, PAGE_SIZE] {
+                let at = va + offset;
+                let admission = view.mm().with_hosted_root(|root| {
+                    // SAFETY: this test owns both CPU access and the simulated PTE.
+                    unsafe {
+                        root.resolve_hosted(
+                            &view.fault(),
+                            at,
+                            Access::Write,
+                            |bytes| {
+                                let frame = Ram::new(0x1000_0000 + offset, 4096);
+                                if let Some(src) = bytes {
+                                    std::ptr::copy_nonoverlapping(
+                                        src.as_ptr(),
+                                        frame.pointer(),
+                                        src.len(),
+                                    );
+                                }
+                                Ok(frame)
+                            },
+                            |_| panic!("unexpected anonymous import"),
+                        )
+                        .unwrap()
+                    }
+                });
+                tables
+                    .lock(at)
+                    .map_4k(at, admission, || pool.page())
+                    .unwrap();
+            }
+            assert_eq!(tables.writer_counts(), (2, 1));
+            let before = (dirty.version(), clean.version());
+            {
+                let guard = tables.lock(va);
+                let Some(Mapping::Small { pt, .. }) = &guard.shard.chunks[&guard.key].mapping
+                else {
+                    panic!("missing leaf");
+                };
+                entry(pt.as_ref(), 0).fetch_or(0x60, Ordering::Relaxed);
+                entry(pt.as_ref(), 1).fetch_or(0x20, Ordering::Relaxed);
+            }
+            assert_eq!(
+                tables
+                    .invalidate_range(va..va + span, || pool.page())
+                    .unwrap(),
+                2
+            );
+            assert_eq!(tables.writer_counts(), (0, 0));
+            drop(view);
+            memory.publish_joined().unwrap();
+            assert_ne!(dirty.version(), before.0);
+            assert_eq!(clean.version(), before.1);
+            let version = dirty.version();
+            memory.publish_joined().unwrap();
+            assert_eq!(dirty.version(), version);
+        }
     }
 
     #[test]
@@ -1485,18 +1604,23 @@ mod tests {
         let mut memory = trames_memory::Memory::default();
         memory.map(BLOCK_SIZE, BLOCK_SIZE, Permissions::RW).unwrap();
         memory.prepare_hardware().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = memory.task_memory().unwrap();
         for i in 0..512u64 {
             let va = BLOCK_SIZE + i * PAGE_SIZE;
             // SAFETY: exclusive hardware-mode fixture, initialized retained RAM,
             // no native walker or concurrent byte actor exists in this test.
-            let (storage, metadata) = unsafe {
-                view.export_hardware_page(va, Access::Read, |_| {
-                    Ok(Ram::new(0x1000_0000 + i * PAGE_SIZE, 4096))
-                })
+            let trames_memory::HardwareAdmission {
+                owner: storage,
+                info: metadata,
+                ..
+            } = unsafe {
+                view.mm().hosted_root().resolve_hosted(
+                    &view.fault(),
+                    va,
+                    Access::Read,
+                    |_| Ok(Ram::new(0x1000_0000 + i * PAGE_SIZE, 4096)),
+                    |_| panic!("anonymous import"),
+                )
             }
             .unwrap();
             tables
@@ -1505,14 +1629,15 @@ mod tests {
                 .unwrap();
         }
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory
             .unmap(BLOCK_SIZE + 16 * PAGE_SIZE, 480 * PAGE_SIZE)
             .unwrap();
         memory.prepare_hardware().unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        let stats = tables.sync_changes(&view, None, || pool.page()).unwrap();
+        let view = memory.task_memory().unwrap();
+        let stats = tables
+            .sync_changes(&view.mm().hosted_root(), &TableRefresh::All, || pool.page())
+            .unwrap();
         assert_eq!(stats.examined, 32);
         assert_eq!(tables.mapped_pages(), 32);
         assert!(tables.lock(BLOCK_SIZE).satisfies(BLOCK_SIZE, Access::Read));

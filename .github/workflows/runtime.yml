@@ -22,7 +22,25 @@ jobs:
         run: python3 scripts/check-alsa-abi.py
       - run: rustup show
       - uses: ./.github/actions/cargo-cache
-      - run: python3 scripts/check-execution-boundaries.py
+      - name: Check native memory dependency reductions
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ledger=tests/abi/kernel-std/native-mm.tsv
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ ]]
+          if [[ ! "$BASE" =~ ^0+$ ]]; then
+            if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$BASE"
+            fi
+            if git cat-file -e "$BASE:$ledger" 2>/dev/null; then
+              git show "$BASE:$ledger" > "$RUNNER_TEMP/native-mm-base.tsv"
+              export TRAMES_NATIVE_MM_BASE="$RUNNER_TEMP/native-mm-base.tsv"
+            fi
+          fi
+          cargo test --locked --manifest-path tests/abi/kernel-std/Cargo.toml --target-dir target/std-audit
+          python3 scripts/check-execution-boundaries.py
       - run: |
           python3 scripts/build-guest-cli.py
           python3 scripts/build-guest-cli.py --arch amd64

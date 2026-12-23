@@ -14,13 +14,12 @@ mod cache;
 use cache::mapped;
 use epoll::operation;
 use trames_kernel::files::Errno;
+use trames_memory::{Access, ImageRanges, MemoryError, PAGE_SIZE};
 type Result<T, E = Errno> = core::result::Result<T, E>;
 mod bytes;
 #[path = "../../../../crates/trames-memory/src/parallel/mapping/domain.rs"]
 mod domain;
 mod epoll;
-#[path = "../../../../crates/trames-vfs/src/file_cache.rs"]
-mod file_cache;
 #[path = "../../../../crates/trames-vfs/src/fs_context/registry.rs"]
 mod fs_registry;
 #[path = "../../../../crates/trames-vfs/src/sysv_ipc/directory.rs"]
@@ -57,7 +56,6 @@ mod pending;
 mod perf;
 #[path = "../../../../crates/trames-vfs/src/file_data/position.rs"]
 mod position;
-mod private_store;
 #[path = "../../../../crates/trames-vfs/src/pty/registry.rs"]
 mod pty_registry;
 #[path = "../../../../crates/trames-memory/src/region_layout.rs"]
@@ -69,6 +67,7 @@ mod session;
 mod shared_account;
 mod status;
 mod stream;
+mod task_stack;
 #[path = "../../../../crates/trames-session/src/video.rs"]
 mod video;
 #[path = "../../../../crates/trames-memory/src/hardware_writes/writers.rs"]
@@ -155,6 +154,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     if !trames_kernel::hash::initialize(black_box([67; 16])) {
         return 246;
     }
+    task_stack::probe();
     arena::isolated(memory::regions);
     arena::isolated(memory::load);
     arena::isolated(memory::fork);
@@ -171,7 +171,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(fs_registry);
     arena::isolated(overlay_copies);
     arena::isolated(pty_registry);
-    arena::isolated(cache::file);
+    arena::isolated(trames_vfs::check_file_cache);
     arena::isolated(cache::shmem);
     arena::isolated(epoll::admission);
     arena::isolated(identity::publication);
@@ -188,6 +188,15 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(pending_faults);
     arena::isolated(page_publication);
     arena::isolated(retained_layout);
+    arena::isolated(trames_vfs::check_private_store);
+    arena::isolated(cgroup::check);
+    arena::isolated(retry_handover);
+    arena::isolated(driver_handover);
+    arena::isolated(page_index);
+    arena::isolated(checkpoint_requests);
+    arena::isolated(structural_admission);
+    arena::isolated(hardware_tlb);
+    arena::isolated(bytes::probe);
     match transaction().and_then(|()| stream::probe()) {
         Ok(()) if arena::UNDER_GATE.load(Relaxed) => 181,
         Ok(()) => {
@@ -540,15 +549,6 @@ fn unix_registry() {
 }
 
 fn transaction() -> Result<(), u32> {
-    private_store::check();
-    cgroup::check();
-    retry_handover();
-    driver_handover();
-    page_index();
-    checkpoint_requests();
-    structural_admission();
-    hardware_tlb();
-    bytes::probe();
     let mut value = trames_kernel::Published::new();
     let chosen = value.get_or_publish(|| {
         assert!(!PREEMPT.disabled());
@@ -1283,7 +1283,9 @@ fn tls() -> Result<(), u32> {
 
 impl trames_kernel::futex::queue::Platform for BootCpu {
     type Target = u32;
-    type TicketLock<T> = <Local as trames_kernel::sync::ShortLocks>::Gate<T>;
+    type Blocked = core::convert::Infallible;
+    // Deferred tickets cross an IoWake boundary, even in the single-CPU probe.
+    type TicketLock<T> = trames_shared::queue::Gate<T>;
     type Mutex<T> = Gate<T>;
 }
 
@@ -1488,7 +1490,7 @@ fn futex_delivery() -> Result<(), u32> {
             })?,
         );
     }
-    let selected = table.wake_regular(key, 16, 1)?;
+    let selected = table.wake_regular(key, 16, 1, core::convert::identity)?;
     let before = arena::remaining();
     let mut calls = 0;
     let (effect, unbound) = selected.dispatch(
@@ -1510,8 +1512,8 @@ fn futex_delivery() -> Result<(), u32> {
     struct Route(Arc<u32>);
     impl Driver for Route {
         type Signal = u32;
-        fn active(&self) -> Option<Arc<u32>> {
-            Some(self.0.clone())
+        fn active(&self) -> Option<&Arc<u32>> {
+            Some(&self.0)
         }
         fn owns(&self, signal: &Arc<u32>) -> bool {
             Arc::ptr_eq(&self.0, signal)
@@ -1521,25 +1523,35 @@ fn futex_delivery() -> Result<(), u32> {
         Ok::<_, u32>(())
     })?;
     let (_, rejected) = table
-        .wake_regular(key, 1, 1)?
+        .wake_regular(key, 1, 1, core::convert::identity)?
         .dispatch(|_, _| false, |_, _| unreachable!());
-    let mut inbox = Inbox::default();
+    let inbox = Inbox::default();
     inbox.bind(Route(target.clone()));
     inbox.publish(rejected);
     let mut rejected = inbox.take(Some(&target)).ok_or(183u32)?.into_tickets();
-    let permit = Arc::new(black_box(17));
-    if inbox.defer(rejected.pop().ok_or(184u32)?, permit.clone(), (), |_| false)
-        || inbox.runnable()
-        || !inbox.pending()
-    {
+    struct Notify(core::sync::atomic::AtomicUsize);
+    impl trames_shared::IoWake for Notify {
+        fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {
+            assert!(!PREEMPT.disabled());
+            self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let notify = Arc::new(Notify(Default::default()));
+    let receipt =
+        inbox.prepare(Arc::downgrade(&notify) as alloc::sync::Weak<dyn trames_shared::IoWake>);
+    let permit = trames_shared::IoSignal::new(black_box(17), receipt.target());
+    receipt.submit(rejected.pop().ok_or(184u32)?, permit.clone(), ());
+    if inbox.runnable() || !inbox.pending() {
         return Err(185);
     }
     let next = Arc::new(*target);
     inbox.bind(Route(next.clone()));
+    permit.notify();
+    permit.reset();
+    permit.notify();
     if inbox.detach(&target).is_some()
         || inbox.take(Some(&target)).is_some()
-        || !inbox.release(&permit)
-        || inbox.release(&permit)
+        || notify.0.load(core::sync::atomic::Ordering::Relaxed) != 1
     {
         return Err(186);
     }
@@ -1598,16 +1610,7 @@ fn futex_delivery() -> Result<(), u32> {
     if !table.is_empty() {
         return Err(100);
     }
-    use trames_kernel::futex::entry::legacy::{Checked, Modify, Update};
-    impl Checked for Words {
-        fn check(&self, address: u64, write: bool) -> Result<(), Failure<()>> {
-            if (address, write) == (0x4000, false) || (address, write) == (0x4004, true) {
-                Ok(())
-            } else {
-                Err(Failure::Error(14))
-            }
-        }
-    }
+    use trames_kernel::futex::entry::legacy::{Modify, Update};
     impl Modify for Words {
         fn update(&mut self, at: u64, op: Update) -> Result<u32, Failure<()>> {
             if at == 0x4004 && matches!(op, Update::Add(1)) {
@@ -1659,11 +1662,6 @@ fn futex_delivery() -> Result<(), u32> {
             Err(Failure::Error(14))
         }
     }
-    impl Checked for Owner {
-        fn check(&self, address: u64, write: bool) -> Result<(), Failure<()>> {
-            Words.check(address, write)
-        }
-    }
     impl trames_kernel::futex::queue::Words for Owner {
         type Error = Failure<()>;
         fn error(n: u32) -> Self::Error {
@@ -1691,8 +1689,8 @@ fn futex_delivery() -> Result<(), u32> {
         fn fence(&mut self, order: core::sync::atomic::Ordering) {
             core::sync::atomic::fence(order);
         }
-        fn key(&self, _: u64, _: u64) -> Result<(u64, u64, u64), u32> {
-            Err(14)
+        fn key(&self, _: u64, _: u64) -> Result<(u64, u64, u64), Self::Error> {
+            Err(Failure::Error(14))
         }
     }
     use core::time::Duration;
@@ -1848,6 +1846,7 @@ fn resource_review() -> Result<(), u32> {
     }
     let mut queue = Parked::default();
     let id = black_box(5);
+    queue.register(id);
     queue.insert(
         id,
         Resource {
@@ -2197,10 +2196,14 @@ fn restart_wait() -> Result<(), u32> {
                     ..Default::default()
                 };
                 let args = [black_box(0x1000), op, 1, 2, 3, 4];
-                let retry = Interrupted::futex(action, black_box(timed))
-                    .restart_args(|| (black_box(number), args));
-                if retry != (restart && (number != 98 || !timed)).then_some(args) {
-                    return Err(117);
+                for result in [Err(4), Err(110), Ok(0)] {
+                    let retry = Interrupted::futex(action, black_box(timed), black_box(result))
+                        .restart_args(|| (black_box(number), args));
+                    if retry
+                        != (result == Err(4) && restart && (number != 98 || !timed)).then_some(args)
+                    {
+                        return Err(117);
+                    }
                 }
             }
         }
@@ -2793,12 +2796,12 @@ fn child_copy() -> Result<(), u32> {
 fn group_exit() -> Result<(), u32> {
     use trames_kernel::{
         lifecycle::{
-            group::{Accounting, TaskGroup, Termination},
+            group::{Execution, Participant, TaskGroup, Termination},
             Task,
         },
         usage::IoUsage,
     };
-    struct Thread(u32);
+    struct Thread(u32, Execution<(), u32>);
     impl Task for Thread {
         fn tid(&self) -> u32 {
             self.0
@@ -2813,7 +2816,12 @@ fn group_exit() -> Result<(), u32> {
             false
         }
     }
-    impl Accounting for Thread {
+    impl Participant for Thread {
+        type Wait = ();
+        type Interrupt = u32;
+        fn execution(&self) -> &Execution<(), u32> {
+            &self.1
+        }
         fn cpu_time(&self) -> core::time::Duration {
             core::time::Duration::ZERO
         }
@@ -2821,16 +2829,15 @@ fn group_exit() -> Result<(), u32> {
             IoUsage::default()
         }
     }
-    let task = Arc::new(Thread(black_box(4)));
-    let mut group = TaskGroup::<Thread, (), u32>::default();
+    let task = Arc::new(Thread(black_box(4), Default::default()));
+    let mut group = TaskGroup::<Thread>::default();
     let termination = Termination::default();
-    group.enter(&task, 4);
-    group
-        .bind_interrupt(4, &Arc::downgrade(&task), 23)
-        .map_err(|_| 162u32)?;
+    group.register(&task, 4);
+    task.1.enter(None).map_err(|_| 162u32)?;
+    task.1.bind_interrupt(23).map_err(|_| 162u32)?;
     group.register(&task, 3);
     let before = arena::remaining();
-    if group.quiescent(&task) || group.interrupt_target(&task) != Some(&23) {
+    if task.1.quiescent() || task.1.interrupt_target() != Some(23) {
         return Err(163);
     }
     let (status, targets) = group.request_exit(&termination, black_box(-1));
@@ -2922,8 +2929,8 @@ fn mapping_completion() {
     let epoch = AtomicU64::new(0);
     let reader = mapping.register(&epoch);
     let idle = mapping.register(&epoch);
-    assert!(mapping.covers(&AtomicUsize::new(2)));
-    idle.park();
+    assert!(!mapping.advance_unobserved(&epoch));
+    mapping.park(&idle, &epoch);
     let owner = Arc::new(5u64);
     let weak = Arc::downgrade(&owner);
     let target = mapping.publish(&epoch, 4096..8192, alloc::vec![owner]);
@@ -2945,6 +2952,8 @@ fn mapping_completion() {
     assert!(!pending.ready());
     mapping.unregister(&idle);
     assert!(pending.ready());
+    assert!(mapping.advance_unobserved(&epoch));
+    assert_eq!(epoch.load(Relaxed), next + 1);
 }
 
 fn pending_faults() {
@@ -2973,7 +2982,7 @@ fn pending_faults() {
 fn page_publication() {
     use trames_execution::memory::dirty::DirtyPages;
     use trames_shared::{memory::SparsePages, state::Catalog};
-    use writers::{Clock, PageWriters, Replay};
+    use writers::{Clock, PageWriters, Publication, Replay};
     // A nested publisher wins the first attempt. Retrying must preserve it.
     let versions = Catalog::<u64>::default();
     versions.edit(|n| {
@@ -2989,32 +2998,40 @@ fn page_publication() {
     let a = Arc::new(Clock::default());
     let b = Arc::new(Clock::default());
     let journal = Arc::new(DirtyPages::new(128));
-    page.bind(&a, 65);
-    alias.bind(&a, 7);
-    page.bind(&b, 18);
+    assert_eq!(a.entry.load(Relaxed), 0);
+    assert!(!page.bind(&a, 65, true));
+    assert!(alias.bind(&a, 7, true));
+    assert!(!page.bind(&b, 18, true));
     a.sequence.fetch_add(3, Relaxed);
     b.sequence.fetch_add(2, Relaxed);
-    drop(a.replay.replace(Some(Arc::new(Replay {
-        stamp: 7,
-        schema: (8, 9),
+    drop(a.publication.replace(Publication {
         journal: Arc::downgrade(&journal),
-        words: alloc::vec![(1, 2)].into_boxed_slice(),
-    }))));
-    let batch = a.replay.load().unwrap();
+        replay: Some(Arc::new(Replay {
+            stamp: 7,
+            schema: (8, 9),
+            words: alloc::vec![(1, 2)].into_boxed_slice(),
+        })),
+    }));
+    let batch = a.publication.with(|p| p.replay.clone()).unwrap();
     assert_eq!((batch.stamp, batch.schema), (7, (8, 9)));
     for &(word, bits) in &batch.words {
         journal.arm_word(word, bits);
     }
     assert!(!page.pending());
-    alias.unbind(&a, 7);
+    assert!(alias.unbind(&a, 7, true));
     assert!(page.pending());
     assert_eq!(alias.revision(), 5);
+    assert!(!alias.unbind(&a, 65, true));
+    assert!(page.pending());
     drop(journal);
     assert!(!page.pending());
-    alias.unbind(&a, 65);
     a.sequence.fetch_add(10, Relaxed);
-    page.unbind(&b, 18);
+    assert!(!page.unbind(&b, 18, true));
     assert_eq!(page.revision(), 5);
+    page.enqueue();
+    alias.enqueue();
+    assert!(page.dequeue() && page.pending());
+    assert!(!alias.dequeue() && !page.pending());
 }
 
 fn retained_layout() {
@@ -3029,7 +3046,7 @@ fn retained_layout() {
             Origin::Stack,
             Origin::Vdso,
             Origin::Vvar,
-            Origin::SharedAnon(8),
+            Origin::SharedAnon(8, Some(PAGE_SIZE)),
             Origin::Other,
         ]
         .into_iter()
@@ -3060,6 +3077,11 @@ fn retained_layout() {
         );
     });
     let kept = layout.read();
+    assert!(kept.image.is_none());
+    assert!(matches!(
+        kept.futex_backing(0x4004),
+        Ok(region_layout::FutexBacking::Shmem(8, 0))
+    ));
     assert_eq!(kept.vm_sizes().stack, 4096);
     assert!(kept.origins.vvar_at(0x3001));
     let rights = [(0x7000, 0x8000, Some(Permissions::R))];
@@ -3105,17 +3127,15 @@ fn interval_index() -> Result<(), u32> {
     }
     let mut original = Ranges::default();
     original.insert(0, end);
-    let mut reader = original.clone();
+    let reader = original.clone();
     original.remove(4096, 12288);
-    let mut dirty = Ranges::default();
-    dirty.insert(4096, 12288);
-    reader.refresh(&original, &mut dirty);
     if layout.covered(0, end) != end - 4096
         || layout.count() != 3
         || layout.at(8192).is_some()
-        || reader != original
-        || !reader.contains(end - 1)
-        || reader.contains(4096)
+        || !reader.contains(4096)
+        || !original.contains(end - 1)
+        || original.contains(4096)
+        || !original.pieces(0, end).eq([(0, 4096), (12288, end)])
     {
         return Err(160);
     }

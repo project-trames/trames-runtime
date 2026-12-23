@@ -5,7 +5,6 @@ use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
-    vec::Vec,
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -14,6 +13,9 @@ pub trait IoWake: Send + Sync {
         Ok(())
     }
     fn wake_io(&self, signal: &Arc<IoSignal>);
+    /// Request a new scheduling decision on a tickless user CPU.
+    #[cfg(any(target_os = "none", test))]
+    fn interrupt_user(&self, _cpu: usize) {}
     #[cfg(feature = "hosted")]
     fn host_events(&self) -> crate::io::Result<Option<Arc<crate::HostEvents>>> {
         Ok(None)
@@ -57,24 +59,41 @@ impl DriverSlot {
         reader: Option<(&DriverKey, &IoSignal)>,
         owner: Option<&IoSignal>,
     ) -> bool {
+        self.select_with(reader, owner, || ()).is_some()
+    }
+    /// Atomically detach ready FIFOs with reader replacement. The closure
+    /// must only move list heads, never run work, subscribe or drop owners.
+    pub fn select_with<T>(
+        &self,
+        reader: Option<(&DriverKey, &IoSignal)>,
+        owner: Option<&IoSignal>,
+        detach: impl FnOnce() -> T,
+    ) -> Option<T> {
         self.0.with(|(generation, current)| {
             if let Some((key, signal)) = reader {
                 if *generation != key.0 || !core::ptr::eq(current.as_ptr(), signal) {
-                    return false;
+                    return None;
                 }
                 signal.reset();
             } else if current.strong_count() != 0 {
-                return false;
+                return None;
             } else if let Some(signal) = owner {
                 signal.reset();
             }
-            true
+            Some(detach())
         })
     }
 }
 
 pub struct IoSignal {
     pub pid: u32,
+    // A routing hint for the task's own signal only. The target queue must
+    // still match this exact Arc before withdrawing a runnable task.
+    ready_cpu: core::sync::atomic::AtomicUsize,
+    // Running and queued ownership are distinct. Only task control
+    // changes (signals, affinity) interrupt a running slice.
+    #[cfg(any(target_os = "none", test))]
+    executing: AtomicUsize,
     fired: AtomicBool,
     target: Weak<dyn IoWake>,
     exclusive: Option<Box<ExclusiveWake>>,
@@ -85,6 +104,74 @@ struct ExclusiveWake {
     ready: Box<dyn Fn() -> bool + Send + Sync>,
 }
 impl IoSignal {
+    pub fn wake_target(&self) -> &Weak<dyn IoWake> {
+        &self.target
+    }
+    pub fn publish_queue(&self, cpu: Option<usize>) {
+        self.ready_cpu
+            .store(cpu.unwrap_or(usize::MAX), Ordering::Relaxed);
+    }
+    /// The CPU is changing ownership without the epoch lock. Pair with
+    /// notify_affinity before sampling the task's effective mask again.
+    pub fn begin_rotation(&self, cpu: usize) {
+        self.ready_cpu.swap(cpu, Ordering::Acquire);
+    }
+    /// An already runnable task may still have an outstanding ordinary
+    /// notification. A change to its legal CPUs cannot coalesce with that
+    /// earlier wake. Either the rotator observes this update, or the callback
+    /// sees its CPU and waits for that queue to finish transferring ownership.
+    pub fn notify_affinity(self: &Arc<Self>) {
+        #[cfg(any(target_os = "none", test))]
+        let _ = self.interrupt_owner();
+        self.ready_cpu.fetch_or(0, Ordering::Release);
+        self.fired.store(true, Ordering::Release);
+        if let Some(target) = self.target.upgrade() {
+            target.wake_io(self);
+        }
+    }
+    // Pair with interrupt_owner across migration. A control change
+    // published before dispatch is visible to the new owner's entry check.
+    #[cfg(any(target_os = "none", test))]
+    pub fn dispatch(&self, cpu: usize) {
+        self.executing.swap(cpu, Ordering::Acquire);
+    }
+    #[cfg(any(target_os = "none", test))]
+    pub fn deschedule(&self) {
+        self.executing.swap(usize::MAX, Ordering::Acquire);
+    }
+    #[cfg(any(target_os = "none", test))]
+    fn interrupt_owner(&self) -> bool {
+        let cpu = self.executing.fetch_or(0, Ordering::Release);
+        if cpu != usize::MAX {
+            if let Some(target) = self.target.upgrade() {
+                target.interrupt_user(cpu);
+            }
+            return true;
+        }
+        false
+    }
+    pub fn notify_control(self: &Arc<Self>) {
+        // A coalesced file wake cannot stand in for an interrupt. The
+        // actual pending signal stays on the original task throughout.
+        #[cfg(any(target_os = "none", test))]
+        {
+            // The owner checks the original pending state after deschedule
+            // and before parking. Racing dispatch observes this publication.
+            // A running task cannot also belong to a sleeper bucket.
+            let fired = self.fired.swap(true, Ordering::Release);
+            if !self.interrupt_owner() && !fired {
+                if let Some(target) = self.target.upgrade() {
+                    target.wake_io(self);
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "none", test)))]
+        self.notify();
+    }
+    pub fn ready_cpu(&self) -> Option<usize> {
+        let slot = self.ready_cpu.load(Ordering::Relaxed);
+        (slot != usize::MAX).then_some(slot)
+    }
     /// A missing embedding capability differs from a failed native backend.
     #[cfg(feature = "hosted")]
     pub fn host_events(&self) -> crate::io::Result<Option<Arc<crate::HostEvents>>> {
@@ -105,6 +192,9 @@ impl IoSignal {
     pub fn new(pid: u32, target: Weak<dyn IoWake>) -> Arc<Self> {
         Arc::new(Self {
             pid,
+            ready_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
+            #[cfg(any(target_os = "none", test))]
+            executing: AtomicUsize::new(usize::MAX),
             fired: AtomicBool::new(false),
             target,
             exclusive: None,
@@ -120,6 +210,9 @@ impl IoSignal {
     ) -> Arc<Self> {
         Arc::new(Self {
             pid: parent.pid,
+            ready_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
+            #[cfg(any(target_os = "none", test))]
+            executing: AtomicUsize::new(usize::MAX),
             fired: AtomicBool::new(false),
             target: parent.target.clone(),
             exclusive: Some(Box::new(ExclusiveWake {
@@ -174,6 +267,9 @@ pub(crate) fn notify(signals: &[Arc<IoSignal>]) -> BTreeSet<u64> {
     selected
 }
 
+// Most providers have a single waiter. Complete the snapshot before the
+// first callback, including when a wake cancels a later registration.
+pub type Signals = smallvec::SmallVec<[Arc<IoSignal>; 8]>;
 pub type Listeners = BTreeMap<u64, Weak<IoSignal>>;
 
 /// Listener storage only. Queue owns the register/retry handshake and
@@ -182,7 +278,7 @@ pub trait Registry {
     type Key;
     fn insert(&self, signal: &Arc<IoSignal>, publish: impl FnOnce()) -> Self::Key;
     fn remove(&self, key: &Self::Key, disarm: impl FnOnce());
-    fn snapshot(&self) -> Vec<Arc<IoSignal>>;
+    fn snapshot(&self) -> Signals;
     #[cfg(test)]
     fn is_empty(&self) -> bool;
 }
@@ -217,7 +313,7 @@ impl<L: Lock<Listeners>> Registry for Map<L> {
         drop(listeners);
         drop(retired);
     }
-    fn snapshot(&self) -> Vec<Arc<IoSignal>> {
+    fn snapshot(&self) -> Signals {
         self.listeners
             .guard()
             .values()
@@ -320,9 +416,12 @@ impl<R: Registry> Queue<R> {
         signals.retain(|s| !Arc::ptr_eq(s, excluded));
         notify(&signals);
     }
+    pub(crate) fn observed(&self) -> bool {
+        self.armed.load(Ordering::Relaxed) != 0
+    }
     pub fn notify_locked(&self) {
         // Pipe retries and mutations already synchronize through the pipe lock.
-        if self.armed.load(Ordering::Relaxed) != 0 {
+        if self.observed() {
             self.notify();
         }
     }
@@ -344,6 +443,59 @@ mod tests {
         fn wake_io(&self, _: &Arc<IoSignal>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn snapshots_stay_inline_then_spill_without_losing_waiters() {
+        let queue = WakeQueue::<RefCell<Listeners>>::default();
+        let task = Arc::new(Task::default());
+        let target: Arc<dyn IoWake> = task.clone();
+        let signals =
+            core::array::from_fn::<_, 9, _>(|i| IoSignal::new(i as u32, Arc::downgrade(&target)));
+        let keys = signals.each_ref().map(|signal| queue.subscribe(signal));
+        assert!(queue.listeners.snapshot().spilled());
+        queue.notify_locked();
+        assert_eq!(task.0.load(Ordering::Relaxed), 9);
+        queue.unsubscribe(keys[2]);
+        assert!(!queue.listeners.snapshot().spilled());
+        for s in &signals {
+            s.reset();
+        }
+        queue.notify_locked();
+        assert_eq!(task.0.load(Ordering::Relaxed), 17);
+    }
+
+    #[test]
+    fn control_interrupt_tracks_the_running_owner_even_after_a_file_wake() {
+        struct Cpu(AtomicUsize, AtomicUsize);
+        impl IoWake for Cpu {
+            fn wake_io(&self, _: &Arc<IoSignal>) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+            fn interrupt_user(&self, cpu: usize) {
+                self.0.fetch_or(1 << cpu, Ordering::Relaxed);
+            }
+        }
+        let cpu = Arc::new(Cpu(AtomicUsize::new(0), AtomicUsize::new(0)));
+        let target: Arc<dyn IoWake> = cpu.clone();
+        let signal = IoSignal::new(2, Arc::downgrade(&target));
+        signal.dispatch(1);
+        signal.notify_control();
+        assert_eq!(cpu.1.load(Ordering::Relaxed), 0);
+        assert_eq!(cpu.0.swap(0, Ordering::Relaxed), 2);
+        signal.reset();
+        signal.notify();
+        assert_eq!(cpu.0.load(Ordering::Relaxed), 0);
+        signal.notify_control();
+        assert_eq!(cpu.0.swap(0, Ordering::Relaxed), 2);
+        signal.deschedule();
+        signal.reset();
+        signal.notify_control();
+        assert_eq!(cpu.1.load(Ordering::Relaxed), 2);
+        assert_eq!(cpu.0.load(Ordering::Relaxed), 0);
+        signal.dispatch(3);
+        signal.notify_affinity();
+        assert_eq!(cpu.0.load(Ordering::Relaxed), 8);
     }
 
     #[test]

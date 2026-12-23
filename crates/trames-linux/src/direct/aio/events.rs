@@ -38,6 +38,10 @@ impl Events {
         }
         let count = available.min(maximum as usize);
         let original = head;
+        // A reaper owns a prefix. The head remains unchanged until copyout
+        // succeeds, so submitters can publish later records concurrently.
+        state.reaping = count != 0;
+        drop(state);
         let mut records = VecDeque::with_capacity(count);
         for _ in 0..count {
             let (page, offset) = context.event(head);
@@ -46,8 +50,6 @@ impl Events {
             records.push_back(bytes);
             head = (head + 1) % context.slots;
         }
-        state.reaping = count != 0;
-        drop(state);
         Ok(Some(Self {
             context,
             head: original,

@@ -6,6 +6,8 @@ use crate::sync::try_or_wait;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 mod local;
+#[cfg(feature = "tasks")]
+pub mod queue;
 pub use local::{Local, Registration};
 #[cfg(feature = "tasks")]
 mod hosted;

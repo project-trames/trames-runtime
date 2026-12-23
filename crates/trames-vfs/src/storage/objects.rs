@@ -137,13 +137,13 @@ impl<F> Objects<F> {
         }
         Ok(())
     }
-    pub(super) fn sweep(&self, remove: impl Fn(u64) -> Result<()>) -> Result<()> {
+    pub(super) fn sweep(&self, mut remove: impl FnMut(u64) -> Result<()>) -> Result<()> {
         if !self.pending() {
             return Ok(());
         }
         self.retired.with_snapshot(|map| {
             for ino in map.keys() {
-                self.reclaim(*ino, &remove)?;
+                self.reclaim(*ino, &mut remove)?;
             }
             Ok(())
         })

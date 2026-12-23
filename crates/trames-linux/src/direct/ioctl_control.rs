@@ -42,7 +42,6 @@ pub struct IoctlControl {
     backend: Option<Backend>,
     entry_checked: bool,
     job_checked: bool,
-    job_waiting: bool,
     joined: bool,
     ethtool: Option<u64>,
     input: file_input::Bytes,
@@ -105,7 +104,6 @@ impl IoctlControl {
             backend: None,
             entry_checked: false,
             job_checked: false,
-            job_waiting: false,
             joined: false,
             ethtool: None,
             input: Default::default(),
@@ -199,15 +197,11 @@ impl IoctlControl {
         }
         Ok(true)
     }
-    pub(super) fn interruptible(&self) -> bool {
-        self.job_waiting
-    }
     fn progress(&mut self, memory: &mut impl CpuMemory) -> Step {
         let _actor = self
             .actor
             .as_ref()
             .map(trames_vfs::FileActorSnapshot::enter);
-        self.job_waiting = false;
         if self.backend.is_none() {
             match self.initialize() {
                 Ok(true) => {}
@@ -240,7 +234,6 @@ impl IoctlControl {
                                 TerminalIo::Complete(Ok(())) => self.job_checked = true,
                                 TerminalIo::Complete(Err(error)) => return Step::Reply(Err(error)),
                                 TerminalIo::Stopped => {
-                                    self.job_waiting = true;
                                     return Step::Stopped;
                                 }
                             }
@@ -549,18 +542,14 @@ impl IoctlControl {
             )),
             Step::Stopped => {
                 let args = self.args;
-                let mut attempt = source.park_resource_input(
+                source.park_resource_input(
                     file_input::Accepted::Ioctl(self),
                     29,
                     args,
                     signal,
                     subscriptions,
-                    target,
-                );
-                if let IoAttempt::Blocked(pending) = &mut attempt {
-                    pending.terminal_job = true;
-                }
-                attempt
+                    accepted::Interlock::Terminal,
+                )
             }
             Step::DxgWait => {
                 let Some(Backend::Dxg { control, .. }) = self.backend.as_mut() else {
@@ -578,7 +567,7 @@ impl IoctlControl {
                     args,
                     signal,
                     subscriptions,
-                    target,
+                    accepted::Interlock::Copy,
                 )
             }
             Step::Reply(value) => {
@@ -649,7 +638,7 @@ pub(crate) enum Solo {
     Checkpoint(file::FileCheckpoint),
 }
 impl Solo {
-    pub(crate) fn cancel(&self) {
+    pub(crate) fn cancel(self) {
         match self {
             Self::Io(wait) => wait.cancel_copies(),
             Self::Checkpoint(call) => call.cancel(),

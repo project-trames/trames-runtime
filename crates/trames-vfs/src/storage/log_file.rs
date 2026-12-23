@@ -4,21 +4,28 @@
 use super::provider::{Position, RecordIo};
 use crate::{resource_io::host_errno, Errno, Result};
 use alloc::boxed::Box;
+#[cfg(any(target_os = "none", test))]
+mod pending;
 
 pub(super) struct LogFile {
-    file: Box<dyn RecordIo>,
+    // Taken only by final release if an accepted request still owns it.
+    file: Option<Box<dyn RecordIo>>,
     end: u64,
     dirty: bool,
     failed: bool,
+    #[cfg(any(target_os = "none", test))]
+    pending: pending::Ordered,
 }
 
 impl LogFile {
     pub(super) fn new(file: Box<dyn RecordIo>) -> Self {
         Self {
-            file,
+            file: Some(file),
             end: 0,
             dirty: false,
             failed: false,
+            #[cfg(any(target_os = "none", test))]
+            pending: Default::default(),
         }
     }
     pub(super) fn positioned(&mut self, result: Position, durable: bool) -> Result<()> {
@@ -54,18 +61,41 @@ impl LogFile {
         if !self.dirty {
             return Ok(false);
         }
-        self.file.sync_all().map_err(host_errno)?;
+        #[cfg(any(target_os = "none", test))]
+        {
+            self.drain()?;
+            if !self.dirty {
+                return Ok(true);
+            }
+            if crate::resource_io::can_suspend() {
+                if let Some(queue) = self.file.as_ref().unwrap().journal_queue() {
+                    self.pending.barrier = Some(queue.sync()?);
+                    self.drain()?;
+                    return Ok(true);
+                }
+            }
+        }
+        self.file.as_ref().unwrap().sync_all().map_err(host_errno)?;
         self.dirty = false;
         Ok(true)
     }
     fn truncate(&mut self, end: u64, sync: bool) -> Result<()> {
-        let result = self.file.resize_at(end, sync);
+        let result = self.file.as_mut().unwrap().resize_at(end, sync);
         self.positioned(result, sync)
     }
     pub(super) fn clear(&mut self) -> Result<()> {
         self.usable()?;
+        #[cfg(any(target_os = "none", test))]
+        self.drain()?;
         if self.end == 0 {
             return self.flush().map(drop);
+        }
+        #[cfg(any(target_os = "none", test))]
+        if crate::resource_io::can_suspend() {
+            if let Some(queue) = self.file.as_ref().unwrap().journal_queue() {
+                self.pending.reset = Some(queue.clear()?);
+                return self.drain();
+            }
         }
         self.truncate(0, true)
     }
@@ -77,7 +107,7 @@ impl LogFile {
     ) -> Result<u64> {
         self.usable()?;
         let end = self.end.checked_add(len as u64).ok_or(Errno(75))?;
-        if let Err(error) = write(self.file.as_mut()) {
+        if let Err(error) = write(self.file.as_deref_mut().unwrap()) {
             #[cfg(test)]
             let forced = {
                 use core::sync::atomic::Ordering::Relaxed;

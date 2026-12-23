@@ -30,11 +30,13 @@ mod entropy;
 mod fcntl;
 pub use entropy::getrandom;
 mod direct;
+mod transfer;
 pub use direct::{
-    epoll_parameters, epoll_scatter, Aio, DirectSyscalls, EnterControl, FileBoundary,
-    FileCheckpoint, FileExecutor, FileOutput, FilePending, FileResult, IoAttempt, PendingIo,
-    Registration, RetainedAio, RetainedBinder, RetainedByte, RetainedMessage, RetainedSocket,
-    UringActor, UringBackground, UringEnter, UringEpoch, UringSnapshot, WaitInput,
+    epoll_parameters, epoll_scatter, Aio, DetachedIo, DirectSyscalls, EnterControl, FileBoundary,
+    FileCheckpoint, FileExecutor, FileOutput, FilePending, FileResult, IoAttempt, IoCall,
+    IoRequest, IoResources, PendingIo, Registration, RetainedAio, RetainedBinder, RetainedByte,
+    RetainedMessage, RetainedSocket, UringActor, UringBackground, UringEnter, UringEpoch,
+    UringSnapshot, WaitInput,
 };
 mod file_advice;
 mod file_calls;

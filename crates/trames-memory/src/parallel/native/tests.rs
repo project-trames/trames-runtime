@@ -114,7 +114,7 @@ fn independent_atomic_pairs_share_one_page_without_torn_reads() {
         join.join().unwrap();
     }
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     for rank in 0..4 {
         assert_eq!(memory.read_u64(0x1000 + rank * 64).unwrap(), 2000);
     }
@@ -130,7 +130,7 @@ fn a_new_coordinator_registry_rejoins_cached_fork_shared_aliases() {
     let mut view = memory.parallel_view(&mut first).unwrap();
     view.fill_with(0x1000, 4096, |b| b.fill(7)).unwrap();
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     let mut child = memory.clone();
     let mut next = Registry::default();
     let parent = memory.parallel_view(&mut next).unwrap();
@@ -179,11 +179,46 @@ fn directional_moves_code_tokens_and_fork_cow_match_owned_memory() {
         .unwrap();
     expected.copy_within(1..len + 1, 0);
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     memory.read(0x1000, &mut output).unwrap();
     assert_eq!(output, expected);
     parent.read(0x1000, &mut output).unwrap();
     assert_eq!(output, initial);
+}
+
+#[test]
+fn reordered_shared_aliases_copy_from_the_original_two_pages() {
+    let pages = crate::SharedAnonymousPages::default().mapping(2);
+    let mut memory = Memory::default();
+    memory
+        .map_backed(0x1000, pages.clone(), true, Permissions::RW, false)
+        .unwrap();
+    memory
+        .map_backed(
+            0x5000,
+            pages.into_iter().rev().collect(),
+            true,
+            Permissions::RW,
+            false,
+        )
+        .unwrap();
+    memory.write(0x1000, &[11; 4096]).unwrap();
+    memory.write(0x2000, &[22; 4096]).unwrap();
+    let mut registry = Registry::default();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    let mut copied = false;
+    let direct = view
+        .copy_native_impl(0x5000, 0x1000, 8192, true, |_, _| copied = true)
+        .unwrap();
+    assert!(direct.is_none() && !copied);
+    let transfer = view
+        .copy_with(0x5000, 0x1000, 8192, |d, s| d.copy_from_slice(s))
+        .unwrap();
+    assert_eq!(transfer.buffered_read, 8192);
+    drop(view);
+    memory.publish_joined().unwrap();
+    assert_eq!(memory.read_array::<8>(0x1000).unwrap(), [22; 8]);
+    assert_eq!(memory.read_array::<8>(0x2ff8).unwrap(), [11; 8]);
 }
 
 #[test]
@@ -192,7 +227,7 @@ fn backing_alias_moves_snapshot_source_and_pair_reads_lock_once() {
     memory
         .map_shared_anonymous(0x1000, PAGE_SIZE, Permissions::RW, false)
         .unwrap();
-    let object = memory.frames[memory.pages[&0x1000]]
+    let object = memory.owner.frames[memory.owner.pages[&0x1000]]
         .as_ref()
         .unwrap()
         .backing
@@ -250,7 +285,7 @@ fn backing_alias_moves_snapshot_source_and_pair_reads_lock_once() {
     );
     view.write(0x5000, &[17; 4096]).unwrap();
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     let view = memory.parallel_view(&mut registry).unwrap();
     assert!(view.native_writable_range(0x5000, 4096).unwrap());
     assert_eq!(
@@ -302,7 +337,7 @@ fn disjoint_native_page_guards_overlap_and_opposite_pair_orders_finish() {
     for join in joins {
         join.join().unwrap();
     }
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     let (done_tx, done_rx) = mpsc::channel();
     let mut joins = Vec::new();
     let views: Vec<_> = (0..2)

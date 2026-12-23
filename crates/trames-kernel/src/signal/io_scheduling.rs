@@ -139,7 +139,7 @@ impl IoRoutes {
         a: [u64; 6],
         memory: &mut impl CpuMemory,
     ) -> Result<(u64, Option<Arc<crate::completion::Completion>>), Errno> {
-        let input = retained::Input::read(number, a, memory)?;
+        let input = retained::Input::read(cpus, number, a, memory)?;
         let mut prepared = self.scheduling_prepared(source, cpus, number, a, input);
         if prepared
             .output
@@ -285,8 +285,12 @@ impl IoRoutes {
                 Ok(0)
             }
             123 => {
-                memory.record(a[2], &target.effective_affinity().to_le_bytes());
-                Ok(8)
+                let size = crate::placement::CpuSet::bytes(cpus);
+                target
+                    .effective_affinity()
+                    .intersection(&crate::placement::CpuSet::possible(cpus))
+                    .write_bytes(memory.reserve(a[2], size));
+                Ok(size as u64)
             }
             _ => Err(Errno(38)),
         }
@@ -341,6 +345,32 @@ mod tests {
         memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         memory
     }
+    #[test]
+    fn wide_affinity_uses_kernel_word_width_and_truncates_only_the_offline_tail() {
+        let routes = IoRoutes::default();
+        let source = task(&routes.directory, 7, 7, 0);
+        let mut m = memory();
+        let call = |n, len, at, m: &mut Memory| {
+            routes.scheduling(&source.io, 2049, n, [0, len, at, 0, 0, 0], m)
+        };
+        m.write_array(0x1000, [0; 264]).unwrap();
+        m.write_array(0x1100, [0xff; 8]).unwrap();
+        assert_eq!(call(122, 4096, 0x1000, &mut m), Ok(0));
+        assert_eq!(
+            source.io.effective_affinity(),
+            crate::placement::CpuSet::one(2048)
+        );
+        assert_eq!(call(123, 256, 0x1200, &mut m), Err(Errno(22)));
+        assert_eq!(call(123, 265, 0x1200, &mut m), Err(Errno(22)));
+        m.write_array(0x1308, [0xa5; 8]).unwrap();
+        assert_eq!(call(123, 4096, 0x1200, &mut m), Ok(264));
+        assert_eq!(m.read_array::<8>(0x1300).unwrap(), 1u64.to_le_bytes());
+        assert_eq!(m.read_array::<8>(0x1308).unwrap(), [0xa5; 8]);
+        m.write_array(0x1fff, [4]).unwrap();
+        assert_eq!(call(122, 1, 0x1fff, &mut m), Ok(0));
+        assert_eq!(source.io.effective_affinity(), 4);
+    }
+
     #[test]
     fn reset_on_fork_and_io_priority_follow_the_original_task() {
         let routes = IoRoutes::default();
@@ -518,7 +548,7 @@ mod tests {
                 child.io.scheduling.policy(),
                 child.io.scheduling.affinity()
             ),
-            (7, 3, 2)
+            (7, 3, 2.into())
         );
         child.io.scheduling.set_nice(9);
         assert_eq!(source.io.scheduling.nice(), 7);
@@ -651,7 +681,8 @@ mod tests {
                 });
             }
         });
-        assert!(matches!(peer.io.scheduling.affinity(), 1 | 2 | 4 | 8));
+        let affinity = peer.io.scheduling.affinity();
+        assert!([1u64, 2, 4, 8].iter().any(|mask| affinity == *mask));
         assert!((0..8).contains(&peer.io.scheduling.nice()));
         assert_eq!(source.io.scheduling.affinity(), 15);
     }

@@ -1,0 +1,91 @@
+--- a/crates/trames-vfs/src/storage/journal.rs
++++ b/crates/trames-vfs/src/storage/journal.rs
+@@ -963,6 +963,7 @@
+             self.join_directory(current)?;
+         }
+         let image = Image::decode(&bytes)?;
++        BN.lock().unwrap().push((1,image.sequence,bytes.clone()));
+         // A mount and a filesystem sync both present a full snapshot. Only
+         // elide publication for an unchanged private manifest. Always drain
+         // dirty bytes, directory barriers and pending orphan reclamation.
+@@ -1085,6 +1086,7 @@
+             let bytes = checkpoint.as_ref().unwrap().image.encode()?;
+             // Only prior accepted state is compacted; the current namespace
+             // mutation can still fail and roll back after an admission wait.
++            BN.lock().unwrap().push((0, checkpoint.as_ref().unwrap().image.sequence,bytes.clone()));
+             disk.commit_image(&mut checkpoint, bytes)?;
+         }
+         let mut pending = self.paths.journal()?;
+@@ -1177,3 +1179,5 @@
+         }
+     }
+ }
++
++pub(in crate::storage) static BN: std::sync::Mutex<Vec<(usize,u64,Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+--- a/crates/trames-vfs/src/storage/provider/device/mutation_tests.rs
++++ b/crates/trames-vfs/src/storage/provider/device/mutation_tests.rs
+@@ -966,3 +966,64 @@
+     assert!(board.first().is_none());
+     board.active.store(false, Relaxed);
+ }
++#[test]
++fn bn_repeated_checkpoint() {
++    for (dirty, queued) in [(0, 0), (1, 0), (4, 0), (16, 0), (64, 0), (0, 16), (16, 16)] {
++        let (dir, board, mut v, _, file) = fixture();
++        board.active.store(false, Relaxed);
++        let mut files = Vec::new();
++        for i in 0..64 {
++            let fd = v
++                .open_at(AT_FDCWD, format!("/m{i}").as_bytes(), 2 | 64, 0o600)
++                .unwrap();
++            files.push(fd);
++        }
++        v.sync().unwrap();
++        for i in 0..dirty {
++            v.pwrite(files[i], b"dirty", 0).unwrap();
++        }
++        v.mkdir_at(AT_FDCWD, b"/marker", 0o755).unwrap();
++        let disk = v.fs.borrow().disk.clone().unwrap();
++        board.active.store(true, Relaxed);
++        for i in 0..queued {
++            let scope = resource_io::Scope::enter();
++            let result = v.mkdir_at(AT_FDCWD, format!("/q{i}").as_bytes(), 0o755);
++            assert!(scope.finish().is_none());
++            result.unwrap();
++        }
++        disk.wal_records
++            .store(crate::storage::journal::CHECKPOINT_RECORDS, Relaxed);
++        crate::storage::journal::BN.lock().unwrap().clear();
++        let mut ops = Vec::new();
++        loop {
++            let scope = resource_io::Scope::enter();
++            let result = v.mkdir_at(AT_FDCWD, b"/done", 0o755);
++            let wait = scope.finish();
++            if let Some(wait) = wait {
++                assert!(matches!(result, Err(Errno(11))));
++                let op = board.first().unwrap();
++                ops.push(op);
++                assert!(ops.len() < 300);
++                board.complete(op, Ok(usize::MAX));
++                assert!(wait.wait.ready());
++            } else {
++                result.unwrap();
++                break;
++            }
++        }
++        let rec = core::mem::take(&mut *crate::storage::journal::BN.lock().unwrap());
++        let n = |what| rec.iter().filter(|(op, _, _)| *op == what).count();
++        std::println!("BN dirty={dirty} queued={queued} enc={} dec={} seq={:?} size={:?} writes={} sync={} waits={}",n(0),n(1),rec.first().map(|t|t.1),rec.first().map(|t|t.2.len()),ops.iter().filter(|&&o|o==WRITE).count(),ops.iter().filter(|&&o|o==SYNC_ONCE).count(),ops.len());
++        assert!(!rec.is_empty());
++        assert!(rec.iter().all(|r| r.1 == rec[0].1 && r.2 == rec[0].2));
++        while let Some(op) = board.first() {
++            board.complete(op, Ok(usize::MAX));
++        }
++        board.active.store(false, Relaxed);
++        v.stat_at(AT_FDCWD, b"/done").unwrap();
++        drop((file, disk, v));
++        drop(board);
++        let reopened = Vfs::open_disk(&dir.0, Default::default()).unwrap();
++        reopened.stat_at(AT_FDCWD, b"/done").unwrap();
++    }
++}

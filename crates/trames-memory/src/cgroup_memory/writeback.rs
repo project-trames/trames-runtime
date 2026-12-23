@@ -113,6 +113,9 @@ impl SyncCompletion for Done {
 }
 pub(super) struct Batch(pub Vec<Arc<PageWait>>);
 impl ResourceWait for Batch {
+    fn event_only(&self) -> bool {
+        self.0.iter().all(|wait| wait.event_only())
+    }
     fn ready(&self) -> bool {
         self.0.iter().all(|wait| wait.ready())
     }

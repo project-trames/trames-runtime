@@ -176,7 +176,12 @@ fn completed_prefix_is_published_before_later_input_wait_and_survives_fatal_copy
     );
     assert_eq!(vfs.read(event, 8).unwrap(), 1u64.to_le_bytes());
     assert_eq!(
-        value(source.drain_aio_exit(wait.aio.unwrap(), &mut memory, 1, &target)),
+        value(source.drain_aio_exit(
+            wait.detach().held.take_aio().unwrap(),
+            &mut memory,
+            1,
+            &target
+        )),
         Ok(1)
     );
     assert_eq!(memory.read_array::<4>(0x3000).unwrap(), *b"data");
@@ -282,7 +287,12 @@ fn async_fsync_finishes_while_next_iocb_input_is_missing_and_destroy_keeps_origi
     assert_eq!(context.state.lock().unwrap().tail, 1);
     assert_eq!(vfs.read(event, 8).unwrap(), 1u64.to_le_bytes());
     assert_eq!(
-        value(source.drain_aio_exit(wait.aio.unwrap(), &mut memory, 1, &target)),
+        value(source.drain_aio_exit(
+            wait.detach().held.take_aio().unwrap(),
+            &mut memory,
+            1,
+            &target
+        )),
         Ok(1)
     );
     assert_eq!(value(source.resume(destroy, &mut memory)), Ok(0));

@@ -61,6 +61,34 @@ fn contended_file_admission_wakes_without_acquiring_or_charging() {
 }
 
 #[test]
+fn escaped_single_page_is_cleared_without_rebinding_after_truncate() {
+    let budget = SharedBudget::new(2 * WINDOW);
+    let file = SharedFile::anonymous_in(budget.clone()).unwrap();
+    file.set_len(WINDOW).unwrap();
+    let page = file.map(0, WINDOW).unwrap().into_page().unwrap();
+    let alias = file.map(0, WINDOW).unwrap().into_page().unwrap();
+    assert!(Arc::ptr_eq(&page, &alias));
+    drop(alias);
+    page.write(0, b"old").unwrap();
+    assert_eq!(file.read_at(0, 3).unwrap(), b"old");
+    file.set_len(0).unwrap();
+    let mut bytes = [1; 3];
+    page.read(0, &mut bytes).unwrap();
+    assert_eq!(bytes, [0; 3]);
+    file.set_len(WINDOW).unwrap();
+    let next = file.map(0, WINDOW).unwrap().into_page().unwrap();
+    assert!(!Arc::ptr_eq(&page, &next));
+    page.write(0, b"old").unwrap();
+    next.read(0, &mut bytes).unwrap();
+    assert_eq!(bytes, [0; 3]);
+    drop(file);
+    drop(next);
+    assert_eq!(budget.available(), WINDOW);
+    drop(page);
+    assert_eq!(budget.available(), 2 * WINDOW);
+}
+
+#[test]
 fn sparse_scatter_preserves_partial_tail_and_retires_whole_pages() {
     let budget = SharedBudget::new(2 * WINDOW);
     let file = SharedFile::anonymous_in(budget.clone()).unwrap();

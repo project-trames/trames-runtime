@@ -3,6 +3,7 @@ use trames_engine::{Aarch64Cpu as Cpu, NativeCall, NativeHandler, NativeReturn, 
 use trames_memory::{parallel::View, CpuMemory, Memory, Permissions, PAGE_SIZE};
 struct Handler {
     calls: usize,
+    review: Option<usize>,
     readonly: bool,
     defer: bool,
     expect_loan: Option<bool>,
@@ -27,10 +28,66 @@ unsafe impl NativeHandler<View> for Handler {
         Some(NativeReturn {
             value: 7,
             fallback: false,
+            review: self.review == Some(self.calls),
         })
     }
 }
-pub fn check<C: Cpu>() {
+pub fn check<C: Cpu<Access = View, Options = trames_engine::ExecutionOptions>>() {
+    for review in [None, Some(33)] {
+        let mut m = Memory::default();
+        m.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        for i in 0..48u32 {
+            let bl = 0x94000000u32 | (64 - i);
+            m.write_array(0x1000 + u64::from(i) * 4, bl.to_le_bytes())
+                .unwrap();
+        }
+        m.write_array(0x10c0, 0xd4000001u32.to_le_bytes()).unwrap();
+        for (i, word) in [
+            0xd2800030u32,
+            0xf2a00030,
+            0xd2800091,
+            0xd44a8a40,
+            0xd65f03c0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            m.write_array(0x1100 + i as u64 * 4, word.to_le_bytes())
+                .unwrap();
+        }
+        m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        let mut view = m.parallel_view(&mut Default::default()).unwrap();
+        let mut cpu = C::default();
+        cpu.set_pc(0x1000);
+        cpu.set_native_calls(true);
+        cpu.set_execution_options(trames_engine::ExecutionOptions {
+            interpreter_cooperative: false,
+            ..Default::default()
+        });
+        let mut engine = C::Engine::default();
+        let mut handler = Handler {
+            calls: 0,
+            review,
+            readonly: true,
+            defer: false,
+            expect_loan: None,
+        };
+        let mut result = cpu.run_scheduled_native(&mut engine, &mut view, 1024, true, &mut handler);
+        let mut retired = 0;
+        if let Some(at) = review {
+            assert_eq!(handler.calls, at);
+            let SliceOutcome::Yield { instructions } = result else {
+                panic!("review at native return")
+            };
+            retired = instructions;
+            result = cpu.run_scheduled_native(&mut engine, &mut view, 1024, true, &mut handler);
+        }
+        assert!(
+            matches!(result, SliceOutcome::Syscall { instructions } if retired + instructions == 48 * 6 + 1),
+            "{result:?}"
+        );
+        assert_eq!(handler.calls, 48);
+    }
     for readonly in [false, true] {
         for credit in (0..=16).chain([1024, 65536]) {
             let mut memory = Memory::default();
@@ -69,6 +126,7 @@ pub fn check<C: Cpu>() {
             if credit > 1024 {
                 let mut warm = Handler {
                     calls: 0,
+                    review: None,
                     readonly,
                     defer: false,
                     expect_loan: None,
@@ -81,6 +139,7 @@ pub fn check<C: Cpu>() {
             }
             let mut handler = Handler {
                 calls: 0,
+                review: None,
                 readonly,
                 defer: false,
                 expect_loan: (credit > 1024).then_some(readonly),
@@ -111,6 +170,7 @@ pub fn check<C: Cpu>() {
                 cpu.set_pc(0x1000);
                 let mut pending = Handler {
                     calls: 0,
+                    review: None,
                     readonly,
                     defer: true,
                     expect_loan: None,

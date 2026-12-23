@@ -3,7 +3,7 @@
 //! fault. Keys and live comparisons belong to the current queue transaction.
 pub mod legacy;
 use super::{
-    queue::{Key, Platform, Selection, Table, Wait},
+    queue::{Contention, Key, Platform, Selection, Table, Wait},
     resolve_key, timespec_duration, validate_word, Timeout, WaitWord,
 };
 use crate::user_access::{Cursor, Failure};
@@ -99,6 +99,7 @@ impl<D> Call<D> {
         deadline: impl FnOnce(Timeout) -> Result<D, u32>,
     ) -> Result<Ready<P, D>, Failure<M::Fault>>
     where
+        P::Blocked: Contention<Failure<M::Fault>>,
         M: legacy::Modify + super::queue::Words<Error = Failure<<M as Access>::Fault>>,
     {
         let target = if self.is_wait() { target() } else { None };
@@ -170,7 +171,10 @@ impl<D> Call<D> {
         (vm, pid): (u64, u32),
         target: Option<Weak<P::Target>>,
         deadline: impl FnOnce(bool, Duration) -> Result<D, u32>,
-    ) -> Result<Ready<P, D>, Failure<M::Fault>> {
+    ) -> Result<Ready<P, D>, Failure<M::Fault>>
+    where
+        P::Blocked: Contention<Failure<M::Fault>>,
+    {
         let a = self.args;
         match self.number {
             449 => {
@@ -215,9 +219,12 @@ impl<D> Call<D> {
                 let key = key(memory, vm, a[0], a[3] as u32)?;
                 // A negative int wakes one, while strict zero wakes none.
                 let count = if (a[2] as i32) < 0 { 1 } else { a[2] as u32 };
-                Ok(Ready::Queue(
-                    table.wake_regular(key, count, a[1] as u32).map_err(Error)?,
-                ))
+                Ok(Ready::Queue(table.wake_regular(
+                    key,
+                    count,
+                    a[1] as u32,
+                    Error,
+                )?))
             }
             456 => {
                 if a[1] as u32 != 0 || a[0] == 0 {

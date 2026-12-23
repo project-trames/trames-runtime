@@ -30,16 +30,6 @@ impl Pool {
             allocated: Mutex::default(),
         }))
     }
-    pub fn backings(self: &Arc<Self>) -> Vec<Arc<dyn PageBacking>> {
-        (0..self.pages.len())
-            .map(|index| {
-                Arc::new(Page {
-                    pool: self.clone(),
-                    index,
-                }) as Arc<dyn PageBacking>
-            })
-            .collect()
-    }
     pub fn allocate(&self, length: usize) -> Result<usize> {
         if !self.live.load(Ordering::Relaxed) {
             return Err(Errno(3));
@@ -91,25 +81,78 @@ impl Pool {
 pub(super) fn align(value: usize) -> Result<usize> {
     value.checked_add(7).map(|v| v & !7).ok_or(Errno(22))
 }
-struct Page {
+// Only a mapping retains process lifetime. Its bytes still use the exact same
+// canonical SharedPage providers; this wrapper adds no per-byte policy.
+struct Mapping {
+    process: trames_shared::state::Slot<Option<Arc<Connection>>>,
     pool: Arc<Pool>,
+}
+impl Mapping {
+    fn close(&self) {
+        self.pool.live.store(false, Ordering::Relaxed);
+        // Physical byte snapshots may outlive the VMA. They must not postpone
+        // filp release/death notifications until a whole CPU cohort finishes.
+        let process = self.process.take();
+        drop(process);
+    }
+}
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+pub(super) fn source(process: Arc<Connection>, pool: Arc<Pool>) -> Arc<dyn PageBacking> {
+    Arc::new(Page {
+        mapping: Arc::new(Mapping {
+            process: trames_shared::state::Slot::new(Some(process)),
+            pool,
+        }),
+        index: 0,
+    })
+}
+struct Page {
+    mapping: Arc<Mapping>,
     index: usize,
 }
+impl Page {
+    fn bytes(&self) -> core::result::Result<&Arc<SharedPage>, MemoryError> {
+        self.mapping
+            .pool
+            .pages
+            .get(self.index)
+            .ok_or(MemoryError::Bus(0))
+    }
+}
 impl PageBacking for Page {
+    fn inherit_on_fork(&self) -> bool {
+        false
+    }
+    fn fixed_storage(&self) -> bool {
+        true
+    }
+    fn linear_mapping(&self) -> bool {
+        true
+    }
+    fn private_writable(&self) -> bool {
+        false
+    }
+    fn unmapped(&self) {
+        self.mapping.close();
+    }
     fn cpu_borrow_safe(&self) -> bool {
         true
     }
     fn parallel_key(&self) -> Option<(u64, u64)> {
-        Some((self.pool.identity, self.index as u64))
+        Some((self.mapping.pool.identity, self.index as u64))
     }
     fn shared_page(&self) -> Option<Arc<SharedPage>> {
-        Some(self.pool.pages[self.index].clone())
+        self.bytes().ok().cloned()
     }
     fn parallel_versioned(&self) -> bool {
         true
     }
     fn parallel_metadata_domain(&self) -> Option<(u64, u64)> {
-        Some((self.pool.identity, 0))
+        Some((self.mapping.pool.identity, 0))
     }
     fn parallel_domain_offset(&self) -> Option<u64> {
         Some(self.index as u64 * PAGE_SIZE)
@@ -117,18 +160,20 @@ impl PageBacking for Page {
     fn parallel_commit_isolated(&self) -> bool {
         true
     }
-    fn check(&self, _: u64) -> core::result::Result<(), MemoryError> {
-        Ok(())
+    fn check(&self, address: u64) -> core::result::Result<(), MemoryError> {
+        self.bytes()
+            .map(|_| ())
+            .map_err(|_| MemoryError::Bus(address))
     }
     fn read(&self, offset: usize, out: &mut [u8]) -> core::result::Result<(), MemoryError> {
-        self.pool.pages[self.index].copy_read(offset, out);
+        self.bytes()?.copy_read(offset, out);
         Ok(())
     }
     fn write(&self, _: usize, _: &[u8]) -> core::result::Result<(), MemoryError> {
         Err(MemoryError::BackingIo(1))
     }
     fn native_resident(&self) -> bool {
-        true
+        self.index < self.mapping.pool.pages.len()
     }
     fn with_read(
         &self,
@@ -136,7 +181,7 @@ impl PageBacking for Page {
         len: usize,
         f: &mut dyn FnMut(&[u8]),
     ) -> core::result::Result<bool, MemoryError> {
-        self.pool.pages[self.index].with_read(offset, len, f);
+        self.bytes()?.with_read(offset, len, f);
         Ok(true)
     }
     fn sync(&self) -> core::result::Result<(), MemoryError> {
@@ -146,7 +191,7 @@ impl PageBacking for Page {
         false
     }
     fn version(&self) -> u64 {
-        self.pool.pages[self.index].revision()
+        self.bytes().map_or(0, |p| p.revision())
     }
     fn writable(&self) -> bool {
         false
@@ -158,10 +203,9 @@ impl PageBacking for Page {
         let index = self
             .index
             .checked_add(pages as usize)
-            .filter(|i| *i < self.pool.pages.len())
             .ok_or(MemoryError::InvalidRange)?;
         Ok(Arc::new(Self {
-            pool: self.pool.clone(),
+            mapping: self.mapping.clone(),
             index,
         }))
     }

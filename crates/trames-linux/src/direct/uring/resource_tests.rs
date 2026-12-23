@@ -5,9 +5,9 @@ use crate::uring::tests::{add, cq, sqe};
 use std::sync::Mutex;
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
 
-struct Store(std::path::PathBuf);
+pub(super) struct Store(std::path::PathBuf);
 impl Store {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(std::env::temp_dir().join(format!(
             "trames-uring-origin-{}-{}",
             std::process::id(),
@@ -50,7 +50,7 @@ fn text(v: &mut Vfs, path: &[u8]) -> String {
     v.close(fd).unwrap();
     String::from_utf8(bytes).unwrap()
 }
-fn fixture(store: &Store) -> (Linux, Memory, u32, Arc<Uring>, u32) {
+pub(super) fn fixture(store: &Store) -> (Linux, Memory, u32, Arc<Uring>, u32) {
     let mut linux = Linux::new(0x100000);
     linux.vfs = Vfs::open_disk(&store.0, Default::default()).unwrap();
     linux.vfs.set_runtime_info(1, Default::default());

@@ -17,8 +17,8 @@ use trames_execution::{
     X86_64Abi, X86_64Exception, X86_64Features, X86_64RegisterFile, X86_64Registers,
     X86_64UserState,
 };
-use trames_kernel::signal::x86_64::{classify_exception, Exception};
-use trames_memory::{parallel::MappingRead, HardwareStorage, MemoryError};
+use trames_kernel::signal::x86_64::{classify_trap, return_exception, Exception};
+use trames_memory::{HardwareFault, HardwareStorage, MemoryError};
 pub const FEATURES: X86_64Features = X86_64Features;
 pub const NAMES: &str = "fpu tsc msr pae cx8 cmov mmx fxsr sse sse2 syscall nx lm";
 // Set once by the monitor, before any vCPU is started. Older monitors
@@ -30,9 +30,11 @@ fn avx() -> bool {
 pub(super) fn media_selectors(state: &X86_64UserState) -> (u64, u64) {
     (state.regs.r10, state.regs.r11)
 }
-pub(super) fn media_slot(view: &MappingRead<'_>, pc: u64) -> Result<bool, MemoryError> {
-    use trames_memory::CpuMemory;
-    trames_engine::x86_64_media_slot(pc, |at| view.fetch_u32(at))
+pub(super) fn media_slot(
+    pc: u64,
+    fetch: impl FnMut(u64) -> Result<u32, MemoryError>,
+) -> Result<bool, MemoryError> {
+    trames_engine::x86_64_media_slot(pc, fetch)
 }
 pub(super) fn initial_state(pc: u64, sp: u64) -> X86_64UserState {
     let mut state = X86_64UserState::for_exec(pc, sp);
@@ -51,9 +53,31 @@ pub(super) fn names() -> &'static str {
 }
 
 pub const POINTER_IMPORTS: bool = false;
-pub const BRANCH: u64 = 7;
+// Preset A. A dormant kernel CPU must never write a paging-structure
+// accessed bit into storage that is being retired. D is set on real stores.
+const ACCESSED: u64 = 1 << 5;
+pub const BRANCH: u64 = 7 | ACCESSED;
+pub const USER_END: u64 = 1 << 47;
+#[inline]
+pub fn descriptor_pa(word: u64, shift: u32) -> u64 {
+    // Only user 4 KiB pages and non-huge children belong to this walk.
+    // Discard NX, permissions and hardware A/D bits.
+    assert_eq!(word & 5, 5);
+    assert!(shift == 12 || word & (1 << 7) == 0);
+    word & 0x000f_ffff_ffff_f000
+}
+pub const BROADCAST_REVOKE: bool = false;
+pub(crate) fn user_read_write(leaf: u64) -> bool {
+    leaf & 7 == 7
+}
+pub(crate) fn dirty_alias(entry: &AtomicU64) {
+    // A store via the direct map does not set D on the user's PTE.
+    entry.fetch_or(1 << 6, Relaxed);
+}
 pub const HARDWARE_DIRTY: bool = true;
-pub(crate) use trames_execution::memory::dirty::take_x86_dirty as take_dirty;
+pub(crate) use trames_execution::memory::dirty::{
+    take_x86_dirty as take_dirty, x86_dirty as removed_dirty,
+};
 const BOOT: u64 = 0x2000;
 
 pub(super) fn index() -> usize {
@@ -74,22 +98,23 @@ pub fn init_root(page: &Page) {
             .copy_to_nonoverlapping(page.pointer().cast::<u64>().add(256), 256);
     }
 }
-fn activate(pa: u64) {
-    // SAFETY: PCID disabled, no global user entries. CR3 switching
-    // invalidates all user translations before we can release leases.
+pub fn activate(pa: u64, _initial: bool) {
+    // PCID disabled. No global user entries. A CR3 reload also invalidates
+    // cached non-leaf entries and acknowledges the supervisor alias epoch.
     kernel_map::switch(pa)
 }
+pub fn retain() {
+    kernel_map::synchronize();
+}
 pub fn detach() {
-    activate(BOOT)
+    kernel_map::switch(BOOT)
+}
+pub fn revoke() {
+    // The common generation protocol makes every affected CPU reload CR3.
 }
 impl Tables {
-    // detach already flushed this CPU via CR3.
-    pub(crate) fn quiesce(&self) {}
-    pub(crate) fn activate(&self) {
-        activate(self.root_address())
-    }
     pub(crate) fn leaf(pa: u64, _read: bool, writable: bool, execute: bool) -> u64 {
-        pa | 5 | ((writable as u64) << 1) | ((!execute as u64) << 63)
+        pa | 5 | ACCESSED | ((writable as u64) << 1) | ((!execute as u64) << 63)
     }
     pub(crate) unsafe fn writable(slot: *mut u64) -> bool {
         // SAFETY: the mapping reader pins this aligned descriptor.
@@ -119,19 +144,19 @@ pub(super) fn refresh(va: u64) {
 impl X86_64RegisterFile for User {
     #[inline(always)]
     fn general_registers(&self) -> &X86_64Registers {
-        &self.0.regs
+        &self.state.regs
     }
     #[inline(always)]
     fn general_registers_mut(&mut self) -> &mut X86_64Registers {
-        &mut self.0.regs
+        &mut self.state.regs
     }
     #[inline(always)]
     fn original_syscall(&self) -> u64 {
-        self.0.orig_rax
+        self.state.orig_rax
     }
     #[inline(always)]
     fn set_original_syscall(&mut self, number: u64) {
-        self.0.orig_rax = number;
+        self.state.orig_rax = number;
     }
 }
 
@@ -206,44 +231,46 @@ fn canonical(address: u64) -> bool {
 impl User {
     pub(crate) fn execute(
         &mut self,
-        view: &MappingRead<'_>,
+        task: &HardwareFault<'_>,
         space: &Space,
         timer: &mut Timer,
+        control: &impl trames_engine::SliceControl,
     ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
-        let state = &mut self.0;
-        let saved = (
-            state.trap,
-            state.error_code,
-            state.fault_address,
-            state.orig_rax,
-        );
+        let state = &mut self.state;
         if state.avx.is_some() != avx() {
-            return Ok(SliceOutcome::Fault(CpuFault::Host("incompatible AVX state".into())));
+            return Ok(SliceOutcome::Fault(CpuFault::Host(
+                "incompatible AVX state".into(),
+            )));
         }
-        if !canonical(state.regs.rip)
-            || !canonical(state.regs.rsp)
+        let protection = !canonical(state.regs.rip)
             || !user_selector(state.fs_selector)
             || !user_selector(state.gs_selector)
             || !state.fp.valid()
             || state.fs_base >= 1 << 47
-            || state.gs_base >= 1 << 47
-        {
-            return Ok(SliceOutcome::Fault(CpuFault::Exception(X86_64Exception {
-                pc: state.regs.rip,
-                vector: 13,
-                error_code: 0,
-                address: None,
-                signal: 11,
-                code: 128,
-            })));
+            || state.gs_base >= 1 << 47;
+        if protection || !canonical(state.regs.rsp) {
+            let vector = if protection { 13 } else { 12 };
+            return Ok(SliceOutcome::Fault(CpuFault::Exception(return_exception(
+                state, vector,
+            ))));
         }
         let cpu = index();
         load_tls(cpu, state);
-        let outcome = self.resume(view, space, timer, saved);
+        // TF requested by ptrace belongs to this run, not to the user
+        // checkpoint. Keep it through internal page repairs and interrupts.
+        const TF: u64 = 1 << 8;
+        let injected = self.single_step && state.regs.rflags & TF == 0;
+        if injected {
+            state.regs.rflags |= TF;
+        }
+        let outcome = self.resume(task, space, timer, control);
+        if injected {
+            self.state.regs.rflags &= !TF;
+        }
         // A segment load by the task can reset the hidden base even
         // when the selector value appears unchanged. Capture once on
         // return to Session, never for internal hardware page repairs.
-        let state = &mut self.0;
+        let state = &mut self.state;
         (state.fs_selector, state.gs_selector) = selectors();
         state.fs_base = read_base(0xc0000100);
         state.gs_base = read_base(0xc0000102);
@@ -253,21 +280,23 @@ impl User {
     }
     fn resume(
         &mut self,
-        view: &MappingRead<'_>,
+        task: &HardwareFault<'_>,
         space: &Space,
         timer: &mut Timer,
-        saved: (u64, u64, u64, u64),
+        control: &impl trames_engine::SliceControl,
     ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
-        let state = &mut self.0;
+        let state = &mut self.state;
         loop {
             let mut trap = [0; 4];
-            let ymm = state.avx.as_mut().map_or(core::ptr::null_mut(), |bank| bank.0.as_mut_ptr());
+            let ymm = state
+                .avx
+                .as_mut()
+                .map_or(core::ptr::null_mut(), |bank| bank.0.as_mut_ptr());
             // SAFETY: the aligned FXSAVE64 prefix and optional unaligned
             // YMM bank are disjoint and exclusively owned until return.
             unsafe { enter_user(&mut state.regs, state.fp.0.as_mut_ptr(), &mut trap, ymm) }
-            if trap[0] == 6 && self.1 {
-                if let Some(call) = Self::media_call(state, view)? {
-                    (state.trap, state.error_code, state.fault_address, state.orig_rax) = saved;
+            if trap[0] == 6 && self.media {
+                if let Some(call) = Self::media_call(state, task)? {
                     return Ok(call);
                 }
             }
@@ -287,7 +316,10 @@ impl User {
                     time::acknowledge();
                     session::user_device();
                     session::device_interrupt();
-                    return Ok(SliceOutcome::Yield { instructions: 0 });
+                    if timer.yield_after_irq(control, false) {
+                        return Ok(SliceOutcome::Yield { instructions: 0 });
+                    }
+                    continue;
                 }
                 65 => {
                     // A wake racing the end of HLT can arrive in user mode.
@@ -295,33 +327,36 @@ impl User {
                     session::exit_ipi_recv();
                     time::acknowledge();
                     session::user_ipi();
-                    if timer.exit_requested()
-                        || timer.tickless()
-                        || session::was_exec_kicked()
-                    {
+                    if timer.yield_after_irq(control, true) {
                         return Ok(SliceOutcome::Yield { instructions: 0 });
                     }
                     continue;
                 }
                 _ => (),
             }
-            [state.trap, state.error_code, state.fault_address, _] = trap;
-            state.orig_rax = u64::MAX;
-            match classify_exception(state, trap[3]) {
+            let reason = classify_trap(state, trap);
+            // A repaired translation resumes without modifying the saved
+            // signal/restart context. Only observable exits commit the trap.
+            let publish = |state: &mut X86_64UserState| {
+                [state.trap, state.error_code, state.fault_address, _] = trap;
+                state.orig_rax = u64::MAX;
+            };
+            match reason {
                 Some(Exception::PageFault { address, access }) => {
                     session::faulted();
-                    if address >= <X86_64Abi as trames_execution::GuestAbi>::ADDRESS_LIMIT {
-                        return Err(MemoryError::Unmapped(address));
+                    let repair =
+                        if address >= <X86_64Abi as trames_execution::GuestAbi>::ADDRESS_LIMIT {
+                            Err(MemoryError::Unmapped(address))
+                        } else {
+                            space.fault(task, address, access)
+                        };
+                    if let Err(err) = repair {
+                        publish(state);
+                        return Err(err);
                     }
-                    space.fault(view, address, access)?;
-                    (
-                        state.trap,
-                        state.error_code,
-                        state.fault_address,
-                        state.orig_rax,
-                    ) = saved;
                 }
                 Some(Exception::Signal(fault)) => {
+                    publish(state);
                     return Ok(SliceOutcome::Fault(CpuFault::Exception(X86_64Exception {
                         pc: state.regs.rip,
                         vector: state.trap as u32,
@@ -329,12 +364,13 @@ impl User {
                         address: Some(fault.address),
                         signal: fault.signal,
                         code: fault.code,
-                    })))
+                    })));
                 }
                 None => {
+                    publish(state);
                     return Ok(SliceOutcome::Fault(CpuFault::Host(alloc::format!(
                         "unexpected user trap {trap:x?}"
-                    ))))
+                    ))));
                 }
             }
         }
@@ -344,14 +380,14 @@ impl User {
 #[cfg(session_register_probe)]
 impl User {
     pub(super) fn damage_vector(&mut self) {
-        if let Some(avx) = self.0.avx.as_mut() {
+        if let Some(avx) = self.state.avx.as_mut() {
             // Upper 64 bits of YMM14 in the 256-byte YMM_Hi128 bank.
             let offset = 14 * 16 + 8;
             avx.0[offset..offset + 8].fill(0);
         } else {
             // Low half of XMM14 in the FXSAVE64 legacy region.
             let offset = 160 + 14 * 16;
-            self.0.fp.0[offset..offset + 8].fill(0);
+            self.state.fp.0[offset..offset + 8].fill(0);
         }
     }
 }

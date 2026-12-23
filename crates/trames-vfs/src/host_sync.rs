@@ -58,48 +58,71 @@ impl Wait {
             }
         }
     }
-    pub fn file(&mut self, vfs: &mut Vfs, mut outcome: FileOutcome) -> Result<FileValue> {
-        loop {
-            outcome = match outcome {
-                FileOutcome::Complete(reply) => {
-                    if reply.file_size_signal {
-                        vfs.file_size_signal.set(true);
-                    }
-                    return reply.result;
-                }
-                FileOutcome::Owner(work) => work.resume_owner(vfs),
-                FileOutcome::Layout(work) => {
-                    let layout = work.admission_layout().ok_or(Errno(95))?;
-                    work.enter_layout(self.layout(&layout)?).run()
-                }
-                FileOutcome::Waiting(work) => {
-                    if !work.ready() {
-                        // This compatibility API historically returns ordinary
-                        // would-block on pipes/sockets. Only internal resource
-                        // pressure sleeps on the original host caller.
-                        if !work.resource_pending() {
-                            return Err(Errno(11));
-                        }
-                        let wait = self.armed()?;
-                        let sources = work
-                            .wait_sources(wait.signal())
-                            .map_err(storage::host_errno)?;
-                        wait.retain(sources.subscriptions);
-                        #[cfg(not(target_os = "none"))]
-                        for (fd, writing) in sources.native {
-                            wait.watch_owned(fd, writing).map_err(storage::host_errno)?;
-                        }
-                        if let Some(deadline) = sources.deadline {
-                            wait.until(deadline);
-                        }
-                        if !work.ready() {
-                            wait.wait().map_err(storage::host_errno)?;
-                        }
-                    }
-                    work.run()
-                }
-            };
+    pub fn file(&mut self, vfs: &mut Vfs, outcome: FileOutcome) -> Result<FileValue> {
+        let (value, signal) = self.drive(outcome, |work| work.resume_owner(vfs));
+        if signal {
+            vfs.file_size_signal.set(true);
         }
+        value
+    }
+    pub fn file_data(&mut self, vfs: &Vfs, outcome: FileOutcome) -> Result<FileValue> {
+        let mut owner = None;
+        let (value, signal) = self.drive(outcome, |work| {
+            work.resume_owner(owner.get_or_insert_with(|| vfs.host_files_context()))
+        });
+        if signal {
+            vfs.file_size_signal.set(true);
+        }
+        value
+    }
+    fn drive(
+        &mut self,
+        mut outcome: FileOutcome,
+        mut owner: impl FnMut(FileWork) -> FileOutcome,
+    ) -> (Result<FileValue>, bool) {
+        let mut signal = false;
+        let result = (|| {
+            loop {
+                outcome = match outcome {
+                    FileOutcome::Complete(reply) => {
+                        signal = reply.file_size_signal;
+                        return reply.result;
+                    }
+                    FileOutcome::Owner(work) => owner(work),
+                    FileOutcome::Layout(work) => {
+                        let layout = work.admission_layout().ok_or(Errno(95))?;
+                        work.enter_layout(self.layout(&layout)?).run()
+                    }
+                    FileOutcome::Waiting(work) => {
+                        if !work.ready() {
+                            // This compatibility API historically returns ordinary
+                            // would-block on pipes/sockets. Only internal resource
+                            // pressure sleeps on the original host caller.
+                            if !work.resource_pending() {
+                                return Err(Errno(11));
+                            }
+                            let wait = self.armed()?;
+                            let sources = work
+                                .wait_sources(wait.signal())
+                                .map_err(storage::host_errno)?;
+                            wait.retain(sources.subscriptions);
+                            #[cfg(not(target_os = "none"))]
+                            for (fd, writing) in sources.native {
+                                wait.watch_owned(fd, writing).map_err(storage::host_errno)?;
+                            }
+                            if let Some(deadline) = sources.deadline {
+                                wait.until(deadline);
+                            }
+                            if !work.ready() {
+                                wait.wait().map_err(storage::host_errno)?;
+                            }
+                        }
+                        work.run()
+                    }
+                };
+            }
+        })();
+        (result, signal)
     }
 }
 

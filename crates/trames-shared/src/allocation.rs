@@ -82,6 +82,17 @@ pub trait SharedFileAccounting: core::any::Any + Send + Sync {
         length: usize,
         access: SharedFileAccess,
     ) -> io::Result<Box<dyn SharedFileCharge>>;
+    /// Keep the provider's original rollback contract by default. Providers
+    /// with uncharged ranges can defer publication without allocating a loan.
+    fn admit(
+        &self,
+        offset: usize,
+        length: usize,
+        access: SharedFileAccess,
+    ) -> io::Result<FileCharge<'_>> {
+        self.reserve(offset, length, access)
+            .map(FileCharge::Reserved)
+    }
     fn truncate(&self, length: usize);
     fn context(&self) -> Option<Arc<dyn SharedFileContext>> {
         None
@@ -99,7 +110,9 @@ pub trait SharedFileCharge: Send {
     /// New resource state uses the file's existing allocation transaction.
     /// Existing byte operations retain their original concurrent execution.
     fn changed(&self) -> bool;
-    fn commit(self: Box<Self>, used: usize) -> Arc<dyn Send + Sync>;
+    /// Commit the completed prefix. Only a real external charge needs to be
+    /// retained by a mapping after the transaction ends.
+    fn commit(self: Box<Self>, used: usize) -> ChargePin;
 }
 /// Page charges in byte-offset order. Reserving a sparse range costs time
 /// proportional to its overlapping extents, including when quota rejects it.
@@ -145,7 +158,38 @@ impl<L> Drop for SharedAllocation<L> {
 }
 
 pub type ChargePin = Option<Arc<dyn Send + Sync>>;
-pub type Admission<G> = (G, Option<Box<dyn SharedFileCharge>>);
+/// An uncovered, uncharged extent has no resource to refund. The allocation
+/// gate still protects its publication, including short writes.
+pub trait RangeCommit: Sync {
+    fn publish(&self, offset: usize, used: usize);
+}
+pub enum FileCharge<'a> {
+    Existing,
+    Uncharged(&'a dyn RangeCommit),
+    Reserved(Box<dyn SharedFileCharge>),
+}
+impl FileCharge<'_> {
+    fn changed(&self) -> bool {
+        match self {
+            Self::Existing => false,
+            Self::Uncharged(_) => true,
+            Self::Reserved(loan) => loan.changed(),
+        }
+    }
+    fn commit(self, offset: usize, used: usize) -> ChargePin {
+        match self {
+            Self::Existing => None,
+            Self::Uncharged(owner) => {
+                if used != 0 {
+                    owner.publish(offset, used);
+                }
+                None
+            }
+            Self::Reserved(loan) => loan.commit(used),
+        }
+    }
+}
+pub type Admission<'a, G> = (G, Option<FileCharge<'a>>);
 impl<L: From<Charges>> SharedAllocation<L> {
     pub fn new(budget: SharedBudget) -> Self {
         Self {
@@ -165,7 +209,7 @@ impl<L: From<Charges>> SharedAllocation<L> {
         offset: usize,
         length: usize,
         page: impl FnOnce() -> usize,
-        admit: impl FnOnce(&'a L) -> io::Result<Admission<G>>,
+        admit: impl FnOnce(&'a L) -> io::Result<Admission<'a, G>>,
         used: impl FnOnce(&T) -> usize,
         operation: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<(T, ChargePin)> {
@@ -191,7 +235,10 @@ impl<L: From<Charges>> SharedAllocation<L> {
             }
             return operation().map(|value| {
                 let count = used(&value);
-                (value, accounting.map(|charge| charge.commit(count)))
+                (
+                    value,
+                    accounting.and_then(|charge| charge.commit(offset, count)),
+                )
             });
         };
         self.budget.reserve(extra)?;
@@ -218,7 +265,10 @@ impl<L: From<Charges>> SharedAllocation<L> {
                 if bytes != extra {
                     self.budget.release(extra - bytes);
                 }
-                Ok((value, accounting.map(|charge| charge.commit(count))))
+                Ok((
+                    value,
+                    accounting.and_then(|charge| charge.commit(offset, count)),
+                ))
             }
             Err(error) => {
                 self.budget.release(extra);

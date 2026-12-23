@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One control byte orders run admission against requests. It carries no guest
-//! data; the scheduler/View handoff publishes that data at its existing locks.
+//! data except for TLB generation publication. The scheduler hands off task state.
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 pub const ORDINARY: u8 = 1;
 pub const MEMORY: u8 = 2;
@@ -9,10 +9,37 @@ pub const TLB: u8 = 4;
 #[derive(Default)]
 pub struct Requests(AtomicU8);
 impl Requests {
-    /// Returns whether the request met an admitted hardware run. A stopped CPU
-    /// keeps the bit without issuing an idle native cancellation.
+    /// Publish first, even if the same bit has already interrupted this run.
+    /// Every TLB request orders its own PTE and generation writes.
+    fn publish(&self, reason: u8) -> u8 {
+        let order = if reason & TLB != 0 {
+            core::sync::atomic::Ordering::Release
+        } else {
+            Relaxed
+        };
+        self.0.fetch_or(reason, order)
+    }
+    /// Whether the request met an admitted hardware run. A stopped CPU keeps
+    /// the bit without issuing an idle native cancellation.
     pub fn request(&self, reason: u8) -> bool {
-        self.0.fetch_or(reason, Relaxed) & RUNNING != 0
+        self.publish(reason) & RUNNING != 0
+    }
+    /// For transports which cancel a whole run, signal once per outstanding
+    /// reason. The owner consumes these bits only outside Running. A second
+    /// writer still needs to wait for its own generation on a running CPU.
+    pub fn interrupt_once<E>(
+        &self,
+        reason: u8,
+        interrupt: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let before = self.publish(reason);
+        if before & RUNNING == 0 {
+            return Ok(false);
+        }
+        if before & reason != reason {
+            interrupt()?;
+        }
+        Ok(true)
     }
     pub fn take(&self) -> u8 {
         self.0
@@ -25,9 +52,8 @@ impl Requests {
             .fetch_and(!(ORDINARY | MEMORY), core::sync::atomic::Ordering::Acquire)
             & (ORDINARY | MEMORY)
     }
-    // Unlike scheduler hints this bit publishes preceding PTE/generation writes.
     pub fn request_tlb(&self) -> bool {
-        self.0.fetch_or(TLB, core::sync::atomic::Ordering::Release) & RUNNING != 0
+        self.request(TLB)
     }
     pub fn take_tlb(&self) -> bool {
         self.0
@@ -81,6 +107,41 @@ mod tests {
         assert_eq!(r.take(), MEMORY);
         assert_eq!(r.peek(), 0);
         assert!(r.enter().is_some());
+    }
+    #[test]
+    fn repeated_interrupts_retain_every_barrier_without_recancelling_the_run() {
+        let r = Requests::default();
+        let mut kicks = 0;
+        let mut request = |why| {
+            r.interrupt_once(why, || {
+                kicks += 1;
+                Ok::<(), ()>(())
+            })
+            .unwrap()
+        };
+        assert!(!request(TLB));
+        assert!(r.enter().is_none());
+        assert!(r.take_tlb());
+        for _ in 0..2 {
+            let run = r.enter().unwrap();
+            for _ in 0..16 {
+                assert!(request(TLB));
+                assert!(request(ORDINARY));
+            }
+            assert!(request(MEMORY));
+            drop(run);
+            assert_eq!(r.take(), ORDINARY | MEMORY | TLB);
+        }
+        assert_eq!(kicks, 6);
+    }
+    #[test]
+    fn failed_native_kick_does_not_clear_a_published_barrier() {
+        let r = Requests::default();
+        let run = r.enter().unwrap();
+        assert_eq!(r.interrupt_once(TLB, || Err(7)), Err(7));
+        drop(run);
+        assert!(r.enter().is_none());
+        assert!(r.take_tlb());
     }
     #[test]
     fn running_requests_coalesce_without_losing_the_control_upgrade() {

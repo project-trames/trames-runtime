@@ -360,7 +360,15 @@ impl Vfs {
         path: &P,
         runtime: &'a RuntimeInfo,
     ) -> alloc::borrow::Cow<'a, RuntimeInfo> {
-        let ns = self.proc_namespace(path);
+        self.proc_namespace(path).runtime(runtime)
+    }
+}
+impl PidNamespace {
+    pub(super) fn runtime<'a>(
+        &self,
+        runtime: &'a RuntimeInfo,
+    ) -> alloc::borrow::Cow<'a, RuntimeInfo> {
+        let ns = self;
         if !ns.is_nested() {
             return alloc::borrow::Cow::Borrowed(runtime);
         }

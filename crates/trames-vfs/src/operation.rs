@@ -62,6 +62,9 @@ impl Drop for Permit {
     }
 }
 impl trames_shared::ResourceWait for Gate {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         Gate::ready(self)
     }

@@ -171,7 +171,7 @@ impl NativeMemory for Memory {
         .map_err(Into::into)
     }
     fn native_read_pages_enabled(&self) -> bool {
-        self.shared.is_none() && self.cpu_borrow_safe
+        self.owner.shared().is_none() && self.owner.cpu_borrow_safe
     }
     fn native_read_page(
         &self,
@@ -179,13 +179,13 @@ impl NativeMemory for Memory {
         len: usize,
     ) -> Result<Option<&[u8; PAGE_SIZE as usize]>, NativeAccessError> {
         let address = address & 0x00ffffffffffffff;
-        if self.shared.is_some() {
+        if self.owner.shared().is_some() {
             // cpu_slice lends safe shared VMs directly; a standalone access
             // cannot return a slice through a temporary RefCell guard.
             return Ok(None);
         }
         let offset = (address % PAGE_SIZE) as usize;
-        if len == 0 || len > PAGE_SIZE as usize - offset || !self.cpu_borrow_safe {
+        if len == 0 || len > PAGE_SIZE as usize - offset || !self.owner.cpu_borrow_safe {
             return Ok(None);
         }
         // Reuse the exact CPU translation, permission and backing check. A
@@ -202,7 +202,7 @@ impl NativeMemory for Memory {
         if page.bytes.shared().is_some() {
             return Ok(None);
         }
-        page.charge.note_zero_read();
+        page.charge.read_anonymous()?;
         Ok(Some(&page.bytes))
     }
     #[inline]
@@ -241,7 +241,7 @@ impl NativeMemory for Memory {
         n: usize,
         f: impl FnOnce(&[u8], &[u8]) -> T,
     ) -> Result<(T, bool, bool), NativeAccessError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return NativeMemory::with_read_pair(&*shared.borrow(), a, b, n, f);
         }
         let a = a & 0x00ffffffffffffff;
@@ -313,7 +313,7 @@ impl Memory {
     /// to retry at a page-level checkpoint. Read-only/live mappings use fallback.
     pub fn native_writable_range(&self, address: u64, len: usize) -> Result<bool, MemoryError> {
         let address = address & 0x00ffffffffffffff;
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().native_writable_range(address, len);
         }
         self.checked_pages(address, len, Access::Read, Page::native_retryable)
@@ -323,7 +323,7 @@ impl Memory {
     /// after preflight; custom/live I/O backings retain original fallback.
     pub fn native_output_range(&self, address: u64, len: usize) -> Result<bool, MemoryError> {
         let address = address & 0x00ffffffffffffff;
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().native_output_range(address, len);
         }
         self.checked_pages(address, len, Access::Write, Page::native_one_shot)
@@ -359,7 +359,7 @@ impl Memory {
         operation: impl FnOnce(&[u8]) -> T,
     ) -> Result<(T, bool), MemoryError> {
         let address = address & 0x00ffffffffffffff;
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared
                 .borrow()
                 .read_chunk::<ACQUIRE, T>(address, len, operation);
@@ -377,7 +377,7 @@ impl Memory {
             .as_ref()
             .is_none_or(|b| !b.shared && b.private_current())
         {
-            page.charge.note_zero_read();
+            page.charge.read_anonymous()?;
             let read = |bytes: &[u8]| read_ordered::<ACQUIRE, T>(bytes, operation);
             if let Some(bytes) = page.bytes.shared() {
                 return bytes
@@ -459,7 +459,7 @@ impl Memory {
         operation: impl FnOnce(&mut [u8]) -> T,
     ) -> Result<(T, bool), MemoryError> {
         let address = address & 0x00ffffffffffffff;
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared
                 .borrow_mut()
                 .write_chunk::<FULL, RELEASE, T>(address, len, operation);
@@ -477,7 +477,7 @@ impl Memory {
         let frame = self
             .frame(address & !(PAGE_SIZE - 1))
             .ok_or_else(|| self.missing_page(address, Access::Write))?;
-        let page = self.frames[frame].as_ref().expect("mapped frame");
+        let page = self.owner.frames[frame].as_ref().expect("mapped frame");
         if !page.permissions.write {
             return Err(MemoryError::Permission {
                 address,
@@ -485,10 +485,10 @@ impl Memory {
             });
         }
         page.check_backing(address)?;
-        self.prepare_mmu_write(address, len)?;
+        self.prepare_kernel_write(address, len)?;
         // Materialize MAP_PRIVATE before borrowing it. check_backing above still
         // enforces live EOF/SIGBUS even after a private copy has been made.
-        let page = self.frames[frame].as_mut().expect("checked page");
+        let page = self.owner.frames[frame].as_mut().expect("checked page");
         if let Some(b) = &mut page.backing {
             if !b.shared && !b.private_current() {
                 let mut bytes = [0; PAGE_SIZE as usize];
@@ -500,7 +500,7 @@ impl Memory {
             }
         }
         self.mark_native_write(frame);
-        let page = self.frames[frame].as_mut().expect("checked page");
+        let page = self.owner.frames[frame].as_mut().expect("checked page");
         if page.backing.as_ref().is_some_and(|b| b.shared) {
             let mut operation = Some(operation);
             let mut result = None;
@@ -544,19 +544,20 @@ impl Memory {
     }
 
     pub(crate) fn mark_native_write(&mut self, frame: usize) {
+        #[cfg(any(feature = "software-execution", test))]
         self.note_parallel_write(frame);
-        self.revision = self.revision.wrapping_add(1);
-        if self.frames[frame]
+        self.owner.revision = self.owner.revision.wrapping_add(1);
+        if self.owner.frames[frame]
             .as_ref()
             .expect("page")
             .permissions
             .execute
         {
             self.advance_code_revision();
-            self.frames[frame]
+            self.owner.frames[frame]
                 .as_mut()
                 .expect("page")
-                .instruction_revision = self.code_revision;
+                .instruction_revision = self.owner.code_revision;
         }
     }
 
@@ -568,7 +569,7 @@ impl Memory {
         mut fill: impl FnMut(&mut [u8]),
     ) -> Result<Transfer, MemoryError> {
         let address = address & 0x00ffffffffffffff;
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().fill_with(address, len, fill);
         }
         if len == 0 {
@@ -624,7 +625,7 @@ impl Memory {
     ) -> Result<Option<Transfer>, MemoryError> {
         let destination = destination & 0x00ffffffffffffff;
         let source = source & 0x00ffffffffffffff;
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().copy_native_impl(
                 destination,
                 source,
@@ -693,7 +694,7 @@ impl Memory {
                 (dst, src, count)
             };
             self.materialize_descriptors(src, count);
-            self.prepare_mmu_write(dst, count)?;
+            self.prepare_kernel_write(dst, count)?;
             let df = self
                 .frame(dst & !(PAGE_SIZE - 1))
                 .expect("checked destination");
@@ -702,7 +703,7 @@ impl Memory {
             let di = (dst % PAGE_SIZE) as usize;
             let si = (src % PAGE_SIZE) as usize;
             if df == sf {
-                let page = self.frames[df].as_mut().expect("page");
+                let page = self.owner.frames[df].as_mut().expect("page");
                 let bytes = Arc::make_mut(&mut page.bytes);
                 if let Some(shared) = bytes.shared() {
                     let mut guard = shared.lock_pair(si, di, count);
@@ -712,7 +713,7 @@ impl Memory {
                     bytes.copy_within(si..si + count, di);
                 }
             } else {
-                let (destination, source) = self.frames.pair_mut(df, sf);
+                let (destination, source) = self.owner.frames.pair_mut(df, sf);
                 let (d, s) = (
                     destination.as_mut().expect("destination"),
                     source.as_ref().expect("source"),
@@ -759,7 +760,7 @@ mod tests {
         assert_eq!(&page[8..16], &42u64.to_le_bytes());
         let original = page.as_ptr();
         assert_eq!(
-            Arc::strong_count(&memory.frames[0].as_ref().unwrap().bytes),
+            Arc::strong_count(&memory.owner.frames[0].as_ref().unwrap().bytes),
             1
         );
         assert!(memory.native_read_page(0x1ffc, 8).unwrap().is_none());
@@ -809,7 +810,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let object = m.frames[m.pages[&0x1000]]
+        let object = m.owner.frames[m.owner.pages[&0x1000]]
             .as_ref()
             .unwrap()
             .backing
@@ -853,7 +854,7 @@ mod tests {
             )
             .unwrap();
         memory.write(0x1000, b"original").unwrap();
-        let pointer = memory.frames[memory.pages[&0x1000]]
+        let pointer = memory.owner.frames[memory.owner.pages[&0x1000]]
             .as_ref()
             .unwrap()
             .bytes
@@ -922,7 +923,7 @@ mod tests {
         memory
             .map_shared_anonymous(0x1000, PAGE_SIZE, Permissions::RW, false)
             .unwrap();
-        let object = memory.frames[memory.pages[&0x1000]]
+        let object = memory.owner.frames[memory.owner.pages[&0x1000]]
             .as_ref()
             .unwrap()
             .backing
@@ -977,11 +978,11 @@ mod tests {
         assert_eq!(actual, expected);
         // The public revision includes a global backing counter that unrelated
         // parallel tests may advance. Check this address space's own writes.
-        let before = memory.revision;
+        let before = memory.owner.revision;
         assert!(memory
             .copy_with(0x1000, 0x3fff, 2, |d, s| d.copy_from_slice(s))
             .is_err());
-        assert_eq!(memory.revision, before);
+        assert_eq!(memory.owner.revision, before);
         assert!(memory.fill_with(0x1fff, 2, |bytes| bytes.fill(0)).is_err());
         assert_eq!(memory.read_array::<1>(0x1fff).unwrap(), [expected[4095]]);
     }

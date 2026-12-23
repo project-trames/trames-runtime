@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Each CPU owns a GS bank, GDT, TSS, IDT and double-fault stack.
+// Each CPU owns a GS bank, GDT, TSS, IDT and separate #DF and #PF stacks.
 // Only the monitor-supplied RDI selects a bank. Never trust user TLS.
-.set bank_size, 12288
+.set bank_size, 28672
 .set user_sp, 8
 .set tss, 16
 .set rsp0, tss + 4
@@ -10,6 +10,7 @@
 .set gdtr, gdt + 72
 .set idtr, gdtr + 10
 .set idle_irq, 224
+.set idle_sp, 232
 .section .text.boot,"ax"
 .global _start
 _start:
@@ -18,7 +19,7 @@ _start:
     movabs rax, offset high
     jmp rax
     // The monitor may grant AVX only to a kernel with the YMM handoff.
-    .org 0xff0
+.section .rodata.boot,"a"
     .quad 0x5452414d41565831
 
 .macro gate n, dpl=0, ist=0
@@ -45,8 +46,15 @@ high:
     imul rcx, rdi, bank_size
     add rbx, rcx
     mov [rbx], rdi
-    lea rax, [rbx + bank_size]
+    // Reserve the upper portion of page 0 of this permanently mapped CPU bank
+    // ([rbx + 240 .. rbx + 4096)) as the CPL0 HLT interrupt stack so local IRQ
+    // frame pushes never fault on an on-demand task stack page boundary.
+    lea rax, [rbx + 4096]
+    mov [rbx + idle_sp], rax
+    lea rax, [rbx + 12288]
     mov [rbx + tss + 36], rax
+    lea rax, [rbx + bank_size]
+    mov [rbx + tss + 44], rax
     mov word ptr [rbx + tss + 102], 104
     lea rsi, [rip + template_gdt]
     lea rdi, [rbx + gdt]
@@ -68,12 +76,13 @@ high:
     lea rdi, [rbx + 4096]
     mov word ptr [rbx + idtr], 4095
     mov [rbx + idtr + 2], rdi
-    .irp n,0,1,5,6,7,10,11,12,13,14,16,17,19,64,65,66,255
+    .irp n,0,1,5,6,7,10,11,12,13,16,17,19,64,65,66,255
         gate \n
     .endr
     gate 3,3
     gate 4,3
     gate 8,0,1
+    gate 14,0,2
     lidt [rbx + idtr]
     mov ecx, 0xc0000081
     xor eax, eax
@@ -111,8 +120,8 @@ initial_fp:
     call start_session
     ud2
 
-// Always return to the original Rust caller before a scheduling decision.
-// RSP0 points to a 16-byte aligned set of four arguments followed by the
+// Reload RSP0 from this task's kernel stack on every user entry, including
+// after migration. It points to four 16-byte aligned arguments followed by the
 // callee-saved kernel registers. No kernel pointer is held in user state.
 .global enter_user
 enter_user:
@@ -129,6 +138,9 @@ enter_user:
     push rsi
     push rdi
     mov gs:[rsp0], rsp
+    // All trap frames, including the #PF copied from IST2, must fit
+    // before changing GS or carrying live user registers.
+    mov qword ptr [rsp - 64], 0
     call resume_fp
     test rcx, rcx
     jz 1f
@@ -174,6 +186,21 @@ syscall_entry:
     jmp save_user
 vector255:
     iretq
+// Wait for local interrupts on the permanently mapped per-CPU idle stack so
+// hardware interrupt frame delivery never faults on an on-demand task stack
+// page boundary. Preserves SysV callee-saved registers; idle64/65/66 and
+// vector255 touch no GPRs so RCX safely retains the caller's RSP.
+.global idle_wait
+idle_wait:
+    mov rcx, rsp
+    mov rsp, gs:[idle_sp]
+    mov dword ptr gs:[idle_irq], 0
+    sti
+    hlt
+    cli
+    mov rsp, rcx
+    mov eax, dword ptr gs:[idle_irq]
+    ret
 idle66:
     or dword ptr gs:[idle_irq], 4
     iretq
@@ -212,11 +239,195 @@ vector\n:
     push \n
     jmp stopped
 .endr
-.irp n,10,11,12,13,14,17
+.irp n,10,11,12,13,17
 vector\n:
     push \n
     jmp stopped
 .endr
+// CR0.WP is set at boot. The user half contains only user leaves.
+// Kernel code never sets DF or enables supervisor access to a high alias.
+// A normal user #PF takes exactly the original register capture path.
+vector14:
+    test byte ptr [rsp+16], 3
+    jz copy_page_fault
+    // IST2 is for fault entry only. Return user faults to the original
+    // task's RSP0 and the same save path as the other user exceptions.
+    swapgs
+    cld
+    push rax
+    lea rax, [rsp + 8]
+    mov rsp, gs:[rsp0]
+    push qword ptr [rax + 40]
+    push qword ptr [rax + 32]
+    push qword ptr [rax + 24]
+    push qword ptr [rax + 16]
+    push qword ptr [rax + 8]
+    push qword ptr [rax]
+    mov rax, [rax - 8]
+    push 14
+    jmp save_user
+
+// Use a single user operand for scalar copies. A byte string move does
+// not guarantee a coherent futex word. Only the labelled user load or
+// store may recover from a missing translation or insufficient permission.
+.global trames_get_user
+trames_get_user:
+    // RCX remains the exact residual count on either fault path.
+    // A scalar straddling two pages must use byte-string progress.
+    mov rcx, rdx
+    lea rax, [rsi+rdx-1]
+    xor rax, rsi
+    shr rax, 12
+    jnz .Luload
+    cmp rdx, 4
+    je .Luload_dword
+    cmp rdx, 8
+    je .Luload_qword
+    cmp rdx, 2
+    je .Luload_word
+.Luload:
+    rep movsb
+    xor eax, eax
+    ret
+.Luload_dword:
+    mov eax, dword ptr [rsi]
+    mov dword ptr [rdi], eax
+    xor eax, eax
+    ret
+.Luload_qword:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    xor eax, eax
+    ret
+.Luload_word:
+    mov ax, word ptr [rsi]
+    mov word ptr [rdi], ax
+    xor eax, eax
+    ret
+.global trames_put_user
+trames_put_user:
+    // RCX remains the exact residual count on either fault path.
+    // A scalar straddling two pages must use byte-string progress.
+    mov rcx, rdx
+    lea rax, [rdi+rdx-1]
+    xor rax, rdi
+    shr rax, 12
+    jnz .Lustore
+    cmp rdx, 4
+    je .Lustore_dword_copy
+    cmp rdx, 8
+    je .Lustore_qword_copy
+    cmp rdx, 2
+    je .Lustore_word_copy
+.Lustore:
+    rep movsb
+    xor eax, eax
+    ret
+.Lustore_dword_copy:
+    mov eax, dword ptr [rsi]
+.Lustore_dword:
+    mov dword ptr [rdi], eax
+    xor eax, eax
+    ret
+.Lustore_qword_copy:
+    mov rax, qword ptr [rsi]
+.Lustore_qword:
+    mov qword ptr [rdi], rax
+    xor eax, eax
+    ret
+.Lustore_word_copy:
+    mov ax, word ptr [rsi]
+.Lustore_word:
+    mov word ptr [rdi], ax
+    xor eax, eax
+    ret
+
+copy_page_fault:
+    // Only data translation/permission faults on the exact user operand.
+    // The kernel's stack, RIP and direction are trusted only after all
+    // checks. Do not touch user FS/GS or invoke a general exception path.
+    test qword ptr [rsp], -4
+    jnz fatal
+    push rax
+    mov rax, cr2
+    test rax, rax
+    js stack_page_fault
+    add rsp, 8
+    mov r8, rax
+    shr r8, 47
+    jnz fatal
+    test byte ptr [rsp], 2
+    jnz .Lustore_check
+    cmp rax, rsi
+    jne fatal
+    lea rax, [rip + .Luload_dword]
+    cmp [rsp+8], rax
+    je .Lucopy_resume
+    lea rax, [rip + .Luload_qword]
+    cmp [rsp+8], rax
+    je .Lucopy_resume
+    lea rax, [rip + .Luload_word]
+    cmp [rsp+8], rax
+    je .Lucopy_resume
+    lea rax, [rip + .Luload]
+    jmp .Lucopy_check
+.Lustore_check:
+    cmp rax, rdi
+    jne fatal
+    lea rax, [rip + .Lustore_dword]
+    cmp [rsp+8], rax
+    je .Lucopy_resume
+    lea rax, [rip + .Lustore_qword]
+    cmp [rsp+8], rax
+    je .Lucopy_resume
+    lea rax, [rip + .Lustore_word]
+    cmp [rsp+8], rax
+    je .Lucopy_resume
+    lea rax, [rip + .Lustore]
+.Lucopy_check:
+    cmp [rsp+8], rax
+    jne fatal
+.Lucopy_resume:
+    lea rax, [rip + .Lucopy_miss]
+    mov [rsp+8], rax
+    add rsp, 8
+    iretq
+.Lucopy_miss:
+    mov rax, rcx
+    ret
+
+stack_page_fault:
+    // CPL0 not-present data access. The Rust handler accepts only a
+    // reserved interior stack leaf. Keep every interrupted register.
+    test byte ptr [rsp + 8], 1
+    jnz fatal
+    cld
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    sub rsp, 8
+    mov rdi, rax
+    call trames_stack_fault
+    test rax, rax
+    jz fatal
+    add rsp, 8
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    add rsp, 8
+    iretq
+
 stopped:
     cld
     test byte ptr [rsp+24], 3

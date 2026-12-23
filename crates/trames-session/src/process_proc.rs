@@ -54,14 +54,14 @@ impl<C: Cpu> Kernel<C> {
             let mut wait = self.proc_read_wait();
             let p = &mut *self.processes.get_mut(&pid).unwrap();
             wait.subscriptions
-                .push(p.memory.subscribe_parallel_idle(&wait.signal));
-            if !p.memory.parallel_views_quiescent() {
+                .push(p.memory.subscribe_last_task(&wait.signal));
+            if !p.memory.tasks_idle() {
                 wait.report = Some(report);
                 waiting.push(wait);
                 continue;
             }
-            p.cpu.clear_exclusive();
-            p.memory.commit_parallel()?;
+            p.cpu.clear_parked_reservation();
+            p.memory.publish_joined()?;
             assert!(p.memory.activate_proc_reads());
         }
         Ok(())
@@ -72,7 +72,6 @@ impl<C: Cpu> Kernel<C> {
         root: &Process<C>,
         host: Option<Arc<dyn Fn() -> trames_linux::HostMemoryInfo + Send + Sync>>,
     ) {
-        root.memory.renew_memory_report();
         let source = self.make_proc_source(root.signals.io_directory.clone(), host);
         root.linux.vfs.set_proc_source(source.clone());
         self.proc_source = Some(source);
@@ -128,7 +127,7 @@ impl<C: Cpu> Kernel<C> {
         {
             p.memory.memory_report();
         }
-        if crate::profile::argument(&p.cpu, 0) > u64::MAX - 4095 {
+        if crate::profile::argument(&*p.cpu, 0) > u64::MAX - 4095 {
             return;
         }
         if matches!(number, 97 | 268 | 277)
@@ -282,7 +281,7 @@ impl<C: Cpu> Process<C> {
                 None
             },
             maps,
-            affinity: self.signals.io.scheduling.affinity(),
+            affinity: self.signals.io.effective_affinity(),
             processor: self.last_cpu as u32,
             nice: self.signals.io.scheduling.nice(),
             scheduler: self.signals.io.scheduling.policy(),
@@ -736,7 +735,7 @@ mod tests {
                 for (i, value) in [17, 0, 0, 0, 0, 0].into_iter().enumerate() {
                     job.work.cpu.set_x(i, value);
                 }
-                job.checkpoint = Some(SliceOutcome::Syscall { instructions: 0 });
+                job.request_checkpoint(SliceOutcome::Syscall { instructions: 0 });
             }
             assert_eq!(checkpoint.jobs.len(), 1);
             let mut output = trames_linux::CapturedOutput::default();

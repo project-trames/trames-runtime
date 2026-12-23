@@ -39,7 +39,7 @@ impl PlainFile {
             Bytes::Disk(d) if d.backing._store.is_some() => caps
                 .map(|caps| storage::projection_caps::Staged::new(d.backing.clone(), caps))
                 .transpose()?,
-            Bytes::Tmpfs(_) => None,
+            Bytes::Memory(..) | Bytes::Tmpfs(..) => None,
             _ => return Err(Errno(95)),
         };
         let prepared = Arc::new(PreparedCaps {
@@ -61,11 +61,7 @@ impl PreparedCaps {
     pub fn lock(&self, expected: Caps) -> Result<CapabilityGuard<'_>> {
         let bytes = self.file.bytes.write()?;
         self.file.check_transaction()?;
-        let current = match &*bytes {
-            Bytes::Tmpfs(file) => file.capabilities,
-            Bytes::Disk(d) => d.capabilities,
-            _ => return Err(Errno(95)),
-        };
+        let current = bytes.capabilities();
         if let Some(staged) = &self.staged {
             if !staged.matches()? {
                 if let Some(cache) = self.file.projection_caps.get() {
@@ -93,10 +89,8 @@ impl PreparedCaps {
 impl CapabilityGuard<'_> {
     pub fn publish(&mut self) -> Result<PublishedCaps> {
         let (old, disk) = match &mut *self.bytes {
-            Bytes::Tmpfs(file) => {
-                let old = file.capabilities;
-                file.capabilities = self.prepared.caps;
-                (old, None)
+            Bytes::Memory(_, caps) | Bytes::Tmpfs(_, caps) => {
+                (core::mem::replace(caps, self.prepared.caps), None)
             }
             Bytes::Disk(d) => {
                 let old = d.capabilities;
@@ -104,14 +98,13 @@ impl CapabilityGuard<'_> {
                     d.publish_projected_caps(self.prepared.caps, self.prepared.staged.as_ref())?;
                 (old, Some(published))
             }
-            _ => return Err(Errno(95)),
         };
         Ok(PublishedCaps { old, disk })
     }
     pub fn rollback(&mut self, publication: PublishedCaps) -> Result<()> {
         match (&mut *self.bytes, publication.disk) {
-            (Bytes::Tmpfs(file), None) => {
-                file.capabilities = publication.old;
+            (Bytes::Memory(_, caps) | Bytes::Tmpfs(_, caps), None) => {
+                *caps = publication.old;
                 Ok(())
             }
             (Bytes::Disk(d), Some(published)) => d.rollback_projected_caps(published),

@@ -26,7 +26,9 @@ impl FileTarget {
 }
 impl FileWork {
     pub(super) fn run_memory_control(mut self) -> FileOutcome {
-        if self.memory_control.is_none() {
+        let mut progress = if let Some(cursor) = self.memory_control.take() {
+            Progress::Saved(cursor)
+        } else {
             let target = self.target.as_ref().unwrap();
             let (bytes, offset) = match &self.command {
                 FileCommand::Write { bytes, offset }
@@ -48,7 +50,7 @@ impl FileWork {
                 };
                 let request = cgroup::MemoryWrite::begin(
                     file.clone(),
-                    &self.paths.view.borrow().cgroup_access(),
+                    &self.context.paths().view.borrow().cgroup_access(),
                     bytes,
                     flags,
                 )?;
@@ -59,7 +61,7 @@ impl FileWork {
                 })
             })();
             match start {
-                Ok(cursor) => self.memory_control = Some(Box::new(cursor)),
+                Ok(cursor) => Progress::Local(cursor),
                 Err(Errno(11)) => return FileOutcome::Waiting(self),
                 Err(error) => {
                     return FileOutcome::Complete(Self::descriptor_result(
@@ -68,19 +70,20 @@ impl FileWork {
                     ))
                 }
             }
-        }
-        let cursor = self.memory_control.as_mut().unwrap();
+        };
+        let cursor = progress.current();
         let result = cursor
             .request
             .as_mut()
             .map_or(Ok(None), cgroup::MemoryWrite::step);
         match result {
             Ok(Some(wait)) => {
+                self.memory_control = Some(progress.park());
                 self.resource_wait = Some(wait);
                 FileOutcome::Waiting(self)
             }
             result => {
-                let cursor = self.memory_control.take().unwrap();
+                let cursor = progress.finish();
                 let result = result.map(|_| cursor.finish());
                 FileOutcome::Complete(Self::descriptor_result(result, &mut self.command))
             }

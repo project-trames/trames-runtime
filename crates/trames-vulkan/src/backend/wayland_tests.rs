@@ -357,6 +357,9 @@ fn hardware_waited_acquisition_output_fault_retires_without_retargeting() {
     drop(held);
     assert!(b.poll(&mut m, job).is_err());
     assert!(b.wayland.chains[&chain].retired);
+    assert_eq!(b.objects[&a].state.get(), 0);
+    assert_eq!(b.objects[&f].state.get(), 0);
+    assert!(!b.wayland.chains[&chain].acquired[0]);
     assert!(b.acquires.is_empty());
     assert!(b.submissions.is_empty());
 }
@@ -547,4 +550,29 @@ fn hardware_timeline_wait_all_counts_already_reached_values_and_rejects_partial_
     recv.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(b.poll(&mut m, job).unwrap(), Some(0));
     assert_eq!(invoke(&mut b, &mut m, 202, &args), Invocation::Complete(0));
+}
+
+#[test]
+#[ignore = "requires the original native MoltenVK image/fence adapter"]
+fn hardware_acquisition_page_wait_returns_image_without_signalling() {
+    let (mut b, mut m, chain) = setup();
+    let a = sem(&mut b, &mut m);
+    let f = sync(&mut b, &mut m, 48);
+    let mut args = [0; 16];
+    args[..5].copy_from_slice(&[b.device_id, chain, a, f, OUT]);
+    let request = b.prepare_acquire(&mut m, args, u64::MAX).unwrap();
+    let wait = Arc::new(trames_memory::PageWait::default());
+    assert!(matches!(
+        b.claim_image(&request, |_| Err(wait.fault(OUT))),
+        Err(Failure::Memory(MemoryError::Pending(_)))
+    ));
+    assert_eq!(b.objects[&a].state.get(), 0);
+    assert_eq!(b.objects[&f].state.get(), 0);
+    assert!(!b.wayland.chains[&chain].retired);
+    assert!(!b.wayland.chains[&chain].acquired[0]);
+    wait.finish();
+    assert!(b.acquire_image(&mut m, &request).unwrap());
+    assert!(b.wayland.chains[&chain].acquired[0]);
+    assert_eq!(b.objects[&a].state.get(), HOST_SIGNALED);
+    assert_eq!(b.objects[&f].state.get(), HOST_SIGNALED);
 }

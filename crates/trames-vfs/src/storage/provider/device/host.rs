@@ -346,6 +346,12 @@ impl Device {
                 return Ok([blocks, 0, 0]);
             }
             VISIT => return self.insert(self.scan()?),
+            CREATE_ONCE if r.handle == 0 && r.args == [0; 3] && data.is_empty() => {
+                // The exclusive store grant already pins the object. Do not
+                // install an open handle just to transfer it back for CLOSE.
+                drop(self.store.create_object(inode()?)?);
+                return Ok([0; 3]);
+            }
             CREATE => {
                 return self.insert(Handle::Object(self.store.create_object(inode()?)?, true))
             }

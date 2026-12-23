@@ -957,7 +957,7 @@ impl Connection {
         offset: u64,
         length: u64,
         writable: bool,
-    ) -> Result<Vec<Arc<dyn trames_memory::PageBacking>>> {
+    ) -> Result<Arc<dyn trames_memory::PageBacking>> {
         if offset != 0 || writable {
             return Err(Errno(1));
         }
@@ -970,22 +970,9 @@ impl Connection {
         }
         let pool = Pool::new(address, length)?;
         state.pool = Arc::downgrade(&pool);
-        let mapping = Arc::new(Mapping {
-            process: trames_shared::state::Slot::new(Some(self.clone())),
-            pool: pool.clone(),
-        });
-        // Backings retain the OFD's process resource, exactly like a file mmap;
-        // the process retains only a weak pool, so close/unmap cannot form a cycle.
-        Ok(pool
-            .backings()
-            .into_iter()
-            .map(|page| {
-                Arc::new(MappedPage {
-                    page,
-                    mapping: mapping.clone(),
-                }) as Arc<dyn trames_memory::PageBacking>
-            })
-            .collect())
+        // Only the VMA retains the connection. The process has a weak
+        // reference to the pool, so no reference cycle survives close.
+        Ok(pool::source(self.clone(), pool))
     }
     fn make_buffer(
         &self,
@@ -1464,102 +1451,5 @@ impl DirectPoll for PollConnection {
     }
     fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
         self.readiness.subscribe(signal)
-    }
-}
-// Only a mapping retains process lifetime. Its bytes still use the exact same
-// canonical SharedPage providers; this wrapper adds no per-byte policy.
-struct Mapping {
-    process: trames_shared::state::Slot<Option<Arc<Connection>>>,
-    pool: Arc<Pool>,
-}
-impl Mapping {
-    fn close(&self) {
-        self.pool.live.store(false, Ordering::Relaxed);
-        // Physical byte snapshots may outlive the VMA. They must not postpone
-        // filp release/death notifications until a whole CPU cohort finishes.
-        let process = self.process.take();
-        drop(process);
-    }
-}
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-struct MappedPage {
-    page: Arc<dyn trames_memory::PageBacking>,
-    mapping: Arc<Mapping>,
-}
-impl trames_memory::PageBacking for MappedPage {
-    fn inherit_on_fork(&self) -> bool {
-        false
-    }
-    fn cpu_borrow_safe(&self) -> bool {
-        self.page.cpu_borrow_safe()
-    }
-    fn parallel_key(&self) -> Option<(u64, u64)> {
-        self.page.parallel_key()
-    }
-    fn shared_page(&self) -> Option<Arc<trames_memory::SharedPage>> {
-        self.page.shared_page()
-    }
-    fn parallel_versioned(&self) -> bool {
-        true
-    }
-    fn parallel_metadata_domain(&self) -> Option<(u64, u64)> {
-        self.page.parallel_metadata_domain()
-    }
-    fn parallel_domain_offset(&self) -> Option<u64> {
-        self.page.parallel_domain_offset()
-    }
-    fn parallel_commit_isolated(&self) -> bool {
-        true
-    }
-    fn check(&self, a: u64) -> core::result::Result<(), trames_memory::MemoryError> {
-        self.page.check(a)
-    }
-    fn read(&self, o: usize, b: &mut [u8]) -> core::result::Result<(), trames_memory::MemoryError> {
-        self.page.read(o, b)
-    }
-    fn write(&self, o: usize, b: &[u8]) -> core::result::Result<(), trames_memory::MemoryError> {
-        self.page.write(o, b)
-    }
-    fn native_resident(&self) -> bool {
-        true
-    }
-    fn with_read(
-        &self,
-        o: usize,
-        l: usize,
-        f: &mut dyn FnMut(&[u8]),
-    ) -> core::result::Result<bool, trames_memory::MemoryError> {
-        self.page.with_read(o, l, f)
-    }
-    fn sync(&self) -> core::result::Result<(), trames_memory::MemoryError> {
-        Ok(())
-    }
-    fn sync_required(&self) -> bool {
-        false
-    }
-    fn version(&self) -> u64 {
-        self.page.version()
-    }
-    fn writable(&self) -> bool {
-        false
-    }
-    fn private_writable(&self) -> bool {
-        false
-    }
-    fn unmapped(&self) {
-        self.mapping.close();
-    }
-    fn executable(&self) -> bool {
-        false
-    }
-    fn next_page(
-        &self,
-        _: u64,
-    ) -> core::result::Result<Arc<dyn trames_memory::PageBacking>, trames_memory::MemoryError> {
-        Err(trames_memory::MemoryError::InvalidRange)
     }
 }

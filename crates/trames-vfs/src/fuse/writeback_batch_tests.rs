@@ -293,12 +293,12 @@ fn mapped_stores_after_snapshot_survive_middle_acks_and_notification_retirement(
     let bytes = vec![b'o'; 3 * PAGE_SIZE as usize];
     fill(&mut v, &file, &original, &bytes);
     let mappings = file
-        .mapping_pages(original.clone(), 0, 3 * PAGE_SIZE, true, true)
+        .mapping_source(original.clone(), 0, 3 * PAGE_SIZE, true, true)
         .unwrap();
     let (_resource, done) = full_flush(&file, &original, &executor);
     executor.resume();
     ack(c, &wire(c, &bytes));
-    mappings[1].write(0, b"new").unwrap();
+    mappings.next_page(1).unwrap().write(0, b"new").unwrap();
     file.attr.cache.invalidate(0, 3 * PAGE_SIZE);
     for index in 1..3 {
         let request = wire(c, &bytes); // Remaining wire bytes are the accepted snapshot.

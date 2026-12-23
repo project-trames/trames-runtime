@@ -1159,7 +1159,6 @@ impl Cpu {
         handler: &mut H,
     ) -> SliceOutcome {
         let mut executed = 0;
-        let mut native_calls = 0;
         // Same bounded instruction poll as the session worker, including direct
         // embeddings with an unbounded outer budget. No per-access epoch check.
         const MAPPING_POLL: u64 = 65_536;
@@ -1256,8 +1255,7 @@ impl Cpu {
                     {
                         executed += 1;
                     }
-                    native_calls += 1;
-                    if native_calls == 32 {
+                    if value.review {
                         return SliceOutcome::Yield {
                             instructions: executed,
                         };
@@ -1916,8 +1914,7 @@ mod tests {
     #[test]
     fn unbounded_cached_cpu_polls_live_unmap_with_and_without_data_loans() {
         use trames_memory::{
-            parallel::{AnonymousEdit, View},
-            Access, CpuMemory, Memory, MemoryError, Permissions,
+            parallel::View, Access, AnonymousEdit, CpuMemory, Memory, MemoryError, Permissions,
         };
         const BASE: u64 = 0x1000_0000;
         for data_tlb in [true, false] {
@@ -2201,25 +2198,25 @@ mod tests {
             let mut cpu = Cpu::new(0x1000, 0);
             let mut engine = super::super::Engine::default();
             assert!(matches!(
-                cpu.run_scheduled(&mut engine, &mut view, 0, false),
+                cpu.run_scheduled(&mut engine, &mut view, Some(0), false),
                 SliceOutcome::Yield { instructions: 0 }
             ));
             assert_eq!(cpu.pc, 0x1000);
             let retired = if forward_hole { 2 } else { 1024 };
             assert!(
-                matches!(cpu.run_scheduled(&mut engine, &mut view, 1, false), SliceOutcome::Yield { instructions } if instructions == retired)
+                matches!(cpu.run_scheduled(&mut engine, &mut view, Some(1), false), SliceOutcome::Yield { instructions } if instructions == retired)
             );
             assert_eq!(cpu.pc, 0x2000);
             cpu.pc = 0x1000;
             assert!(matches!(
-                cpu.run_scheduled(&mut engine, &mut view, 1, true),
+                cpu.run_scheduled(&mut engine, &mut view, Some(1), true),
                 SliceOutcome::Yield { instructions: 1 }
             ));
             assert_eq!(cpu.pc, if forward_hole { 0x1ffc } else { 0x1004 });
             cpu.pc = 0x1000;
             cpu.execution.interpreter_cooperative = false;
             assert!(matches!(
-                cpu.run_scheduled(&mut engine, &mut view, 1, false),
+                cpu.run_scheduled(&mut engine, &mut view, Some(1), false),
                 SliceOutcome::Yield { instructions: 1 }
             ));
         }
@@ -2978,25 +2975,25 @@ mod tests {
         let before = view.instruction_page_identity(0x1000).unwrap();
         let mut cpu = Cpu::new(0x1000, 0);
         assert!(matches!(
-            cpu.run_scheduled(&mut engine, &mut view, 4096, false),
+            cpu.run_scheduled(&mut engine, &mut view, Some(4096), false),
             SliceOutcome::Syscall { instructions: 2 }
         ));
         assert_eq!(cpu.x(0), 1);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         let mut writer = memory.parallel_view(&mut registry).unwrap();
         writer
             .write_array(0x1000, 0xd2800120u32.to_le_bytes())
             .unwrap();
         drop(writer);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         assert_ne!(view.instruction_page_identity(0x1000).unwrap(), before);
         cpu.pc = 0x1000;
         assert!(matches!(
-            cpu.run_scheduled(&mut engine, &mut view, 4096, false),
+            cpu.run_scheduled(&mut engine, &mut view, Some(4096), false),
             SliceOutcome::Syscall { instructions: 2 }
         ));
         assert_eq!(cpu.x(0), 9);

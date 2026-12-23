@@ -2,13 +2,13 @@
 //! One publication domain per amd64 page-table root. Faults hold the leaf
 //! shard before touching membership. Joined refresh drops the membership
 //! lock before examining leaves. Only a hardware-quiescent join may harvest.
-use super::{Access, SharedTables, TablePage, View};
+use super::{Access, RootRead, SharedTables, TablePage};
 use parking_lot::RwLock;
 use std::{
     ops::Range,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
-use trames_memory::{HardwareWriteFrame, HardwareWrites, MemoryError};
+use trames_memory::{HardwareWriteFrame, HardwareWrites, MemoryError, Mm};
 
 pub(super) struct Writers {
     present: AtomicBool,
@@ -30,6 +30,12 @@ impl Writers {
         writers.replace(va, token);
         self.present.store(!writers.is_empty(), Relaxed);
     }
+    pub(super) fn file_writers(&self) -> Option<parking_lot::RwLockReadGuard<'_, HardwareWrites>> {
+        self.present
+            .load(Relaxed)
+            .then(|| self.bindings.read())
+            .filter(|w| w.tracks_files())
+    }
     pub(super) fn remove(&self, range: Range<u64>) {
         if self.present.load(Relaxed) {
             let mut writers = self.bindings.write();
@@ -44,7 +50,7 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
     /// custody. Return the previous membership and the affected subset sizes.
     pub fn refresh_writes(
         &self,
-        memory: &View,
+        memory: &RootRead<'_>,
         changes: Option<&[Range<u64>]>,
     ) -> Result<(usize, usize), MemoryError> {
         if !self.writers.present.load(Relaxed) {
@@ -68,9 +74,9 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
 
     /// Maintain observable versions at CPU exits. Persistence of direct,
     /// versioned pages is deferred to the hardware dirty-bit harvest.
-    pub fn publish_writes(&self, memory: &View) -> Result<(), MemoryError> {
+    pub fn publish_writes(&self, memory: &Mm) -> Result<(), MemoryError> {
         if !self.writers.present.load(Relaxed) {
-            memory.mark_hardware_private_writes();
+            memory.mark_private_writes();
             return Ok(());
         }
         self.writers.bindings.read().publish(memory)
@@ -79,11 +85,16 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
     /// Only at the original mm's join, with no live CPU installers.
     /// Clearing D advances the same mandatory pre-entry TLB generation as
     /// revocation, including for dormant vCPUs on a later root switch.
-    pub fn harvest_writes(&self, mark: &mut dyn FnMut(u64)) {
-        if self.writers.present.load(Relaxed) {
-            let writers = self.writers.bindings.read();
-            self.harvest_dirty(writers.tracked_chunks(), mark);
+    /// Return whether the harvested grants may alias one physical page.
+    pub fn harvest_writes(&self, mark: &mut dyn FnMut(u64)) -> bool {
+        if !self.writers.present.load(Relaxed) {
+            return false;
         }
+        let writers = self.writers.bindings.read();
+        self.harvest_dirty(writers.tracked_chunks(), &mut |va| {
+            writers.record_dirty(va, mark)
+        });
+        writers.has_write_aliases()
     }
 
     /// Cold diagnostics only. Count registered publications and tracked chunks.

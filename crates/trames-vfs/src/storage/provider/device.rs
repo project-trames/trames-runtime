@@ -3,11 +3,16 @@
 //! the wire. Each successful open is owned until CLOSE or device detach.
 use super::*;
 use trames_shared::io::SeekFrom;
+mod cursor;
+#[cfg(any(target_os = "none", test))]
+pub use cursor::{Opening, Upload};
 
 #[cfg(not(target_os = "none"))]
 mod host;
 #[cfg(test)]
 mod manifest_tests;
+#[cfg(test)]
+mod mutation_tests;
 #[cfg(not(target_os = "none"))]
 pub use host::Device;
 
@@ -52,8 +57,10 @@ const STREAM_IO: u64 = 1 << 32;
 const ORDERED_SYNC: u64 = 1 << 33;
 const JOURNAL_IO: u64 = 1 << 34;
 const MANIFEST_IO: u64 = 1 << 35;
-const OPTIONAL: u64 = STREAM_IO | ORDERED_SYNC | JOURNAL_IO | MANIFEST_IO;
+const OBJECT_IO: u64 = 1 << 36;
+const OPTIONAL: u64 = STREAM_IO | ORDERED_SYNC | JOURNAL_IO | MANIFEST_IO | OBJECT_IO;
 const REPLACE_MANIFEST: u64 = 32;
+const CREATE_ONCE: u64 = 33;
 const MORE: u64 = MANIFEST_IO;
 const NOT_STARTED: u64 = MANIFEST_IO | 1;
 const REJECTED: u64 = MANIFEST_IO | 2;
@@ -136,7 +143,7 @@ fn decode(key: Encoded) -> Result<Key> {
 /// Little-endian 64-bit board ABI. Every bit pattern is representable.
 /// Following the header are exactly `length` bytes in the selected direction.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Request {
     op: u64,
     handle: u64,
@@ -188,7 +195,34 @@ pub enum Payload<'a> {
     /// Initialized request slots are overwritten by an equal-size response.
     Exchange(&'a mut [u8]),
 }
+#[cfg(any(target_os = "none", test))]
+mod submission;
+#[cfg(any(target_os = "none", test))]
+pub use submission::Submission;
+#[cfg(any(target_os = "none", test))]
+pub(crate) use submission::PAYLOAD;
 pub trait Channel: Send + Sync {
+    /// A rejected submission has no physical effect. A busy lane returns
+    /// the operation that must finish before it is available again.
+    #[cfg(any(target_os = "none", test))]
+    fn async_pages(&self) -> bool {
+        false
+    }
+    /// Mutation support is negotiated independently. A legacy monitor must
+    /// never be sent a new operation and retried on the old window.
+    #[cfg(any(target_os = "none", test))]
+    fn async_writes(&self) -> bool {
+        false
+    }
+    #[cfg(any(target_os = "none", test))]
+    fn submit(
+        &self,
+        _request: Request,
+        _input: &[u8],
+        _operation: Arc<Submission>,
+    ) -> core::result::Result<(), Arc<Submission>> {
+        unreachable!("no page channel")
+    }
     /// Negotiated transfer granularity, independent of the size of an I/O.
     fn max_payload(&self) -> usize;
     /// A successful transfer returns exactly one completion. Never retry a
@@ -205,6 +239,8 @@ pub struct Remote {
     ordered_sync: bool,
     manifest_io: bool,
     journal_io: bool,
+    #[cfg(any(target_os = "none", test))]
+    object_io: bool,
 }
 struct Lease {
     channel: Arc<dyn Channel>,
@@ -234,6 +270,8 @@ impl Remote {
             batch,
             streams,
             journal_io: flags & JOURNAL_IO != 0,
+            #[cfg(any(target_os = "none", test))]
+            object_io: flags & OBJECT_IO != 0,
             manifest_io: flags & MANIFEST_IO != 0,
             ordered_sync: !initialize && flags & ORDERED_SYNC != 0,
             channel,
@@ -411,6 +449,15 @@ impl Store for Remote {
             0
         }
     }
+    #[cfg(any(target_os = "none", test))]
+    fn page_channel(&self) -> Option<&dyn Channel> {
+        (self.batch && self.channel.async_pages()).then_some(self.channel.as_ref())
+    }
+    #[cfg(any(target_os = "none", test))]
+    fn object_channel(&self) -> Option<&dyn Channel> {
+        (self.batch && self.object_io && self.channel.async_writes())
+            .then_some(self.channel.as_ref())
+    }
     fn single(&self, inode: u64, op: Single<'_>) -> Result<usize> {
         let (code, arg, len, payload) = match op {
             Single::Read(offset, buf) => (READ_ONCE, offset, buf.len(), Payload::Read(buf)),
@@ -471,73 +518,26 @@ impl Store for Remote {
         if !self.manifest_io {
             return manifest::replace(self, bytes, objects);
         }
-        if bytes.is_empty() {
-            return Publication::NotStarted(Errno(22));
-        }
-        let mut cursor = Lease {
-            channel: self.channel.clone(),
-            id: 0,
-            journal_io: false,
-        };
-        let mut sent = 0;
-        for chunk in bytes.chunks(self.channel.max_payload()) {
-            let r = Request {
-                handle: cursor.id,
-                args: [bytes.len() as u64, sent as u64, objects as u64],
-                ..Request::new(REPLACE_MANIFEST)
-            };
-            // A completed exchange consumes its cursor unless it returns MORE.
-            // Never retry on an ambiguous transport or completion error.
-            let [tag, count, value] = match self.channel.exchange(r, Payload::Write(chunk)) {
-                Ok(reply) => reply,
-                Err(e) => return Publication::Unknown(sent, e),
-            };
-            let end = sent + chunk.len();
-            let full = count == end as u64;
-            let last = end == bytes.len();
-            let errno = || Errno(value as u32);
-            match (tag, value) {
-                (MORE, 1..) if full && !last && (cursor.id == 0 || cursor.id == value) => {
-                    cursor.id = value;
-                    sent = end;
-                    continue;
-                }
-                (NOT_STARTED, 1..=0xffff_ffff) if sent == 0 && count == 0 => {
-                    return Publication::NotStarted(errno())
-                }
-                (REJECTED, 1..=0xffff_ffff) if (sent as u64..=end as u64).contains(&count) => {
-                    cursor.id = 0;
-                    return Publication::Rejected(count as usize, errno());
-                }
-                (RENAMED, 1..=0xffff_ffff) if full && last => {
-                    cursor.id = 0;
-                    return Publication::Unsynced(errno());
-                }
-                (DURABLE, 0) if full && last => {
-                    cursor.id = 0;
-                    return Publication::Durable;
-                }
-                _ => return Publication::Unknown(sent, Errno(5)),
-            }
-        }
-        Publication::Unknown(sent, Errno(5))
+        cursor::Upload::new(self.channel.clone(), objects)
+            .progress(bytes, false)
+            .expect("direct cursor reports physical outcomes inline")
+    }
+    #[cfg(any(target_os = "none", test))]
+    fn upload(&self, objects: bool) -> Option<Upload> {
+        (self.manifest_io && self.channel.async_writes())
+            .then(|| Upload::new(self.channel.clone(), objects))
+    }
+    #[cfg(any(target_os = "none", test))]
+    fn begin_journal(&self, clear: bool) -> Result<Option<Opening>> {
+        (self.journal_io && self.channel.async_writes())
+            .then(|| Opening::begin(self.channel.clone(), clear))
+            .transpose()
     }
     fn open_journal(&self, clear: bool) -> Result<(Box<dyn RecordIo>, Position)> {
         if !self.journal_io {
             return super::open_journal(self, clear);
         }
-        let mut request = Request::key(RECORD, Key::Journal);
-        request.args = [JOURNAL_IO, clear as u64, 0];
-        let [id, tag, n] = self.call(request)?;
-        if id == 0 {
-            return Err(Errno(5));
-        }
-        let lease = Lease {
-            channel: self.channel.clone(),
-            id,
-            journal_io: true,
-        };
-        Ok((Box::new(lease), position(tag, n, clear.then_some(0), clear)))
+        self.record_journal(clear)
     }
     fn remove(&self, key: Key) -> Result<()> {
         self.call(Request::key(REMOVE, key)).map(drop)
@@ -670,7 +670,42 @@ impl Seek for Lease {
         .map_err(error)
     }
 }
+#[cfg(any(target_os = "none", test))]
+pub struct RecordQueue<'a>(&'a Lease);
+#[cfg(any(target_os = "none", test))]
+impl RecordQueue<'_> {
+    pub(crate) fn append(&self, bytes: &[u8], join: bool) -> Result<Option<Arc<Submission>>> {
+        Submission::append(self.0.channel.as_ref(), self.0.id, bytes, join)
+    }
+    pub(crate) fn clear(&self) -> Result<Arc<Submission>> {
+        let request = Request {
+            handle: self.0.id,
+            args: [0, JOURNAL_IO, 1],
+            ..Request::new(SET_LEN)
+        };
+        Submission::metadata(self.0.channel.as_ref(), request, &[])
+    }
+    pub(crate) fn sync(&self) -> Result<Arc<Submission>> {
+        let mut request = Request::new(SYNC);
+        request.handle = self.0.id;
+        Submission::metadata(self.0.channel.as_ref(), request, &[])
+    }
+}
+#[cfg(any(target_os = "none", test))]
+impl Submission {
+    pub(crate) fn cleared(&self) -> Position {
+        match self.reply() {
+            Ok([0, tag, n]) => position(tag, n, Some(0), true),
+            Ok(_) => Position::Unknown(Errno(5)),
+            Err(e) => Position::Unknown(e),
+        }
+    }
+}
 impl RecordIo for Lease {
+    #[cfg(any(target_os = "none", test))]
+    fn journal_queue(&self) -> Option<RecordQueue<'_>> {
+        (self.journal_io && self.channel.async_writes()).then_some(RecordQueue(self))
+    }
     fn resize_at(&mut self, end: u64, sync: bool) -> Position {
         if !self.journal_io {
             return super::resize_at(self, end, sync);

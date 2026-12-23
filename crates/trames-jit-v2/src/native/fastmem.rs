@@ -170,12 +170,13 @@ impl Arena {
             self.sync_calls += 1;
             self.checked_pages = 0;
         }
-        let (generation, writes) = view.hardware_view_version();
+        let generation = view.mm().hardware_generation();
+        let writes = view.fastmem_write_round();
         let now = Version {
             mm: view.instruction_identity().0,
             generation,
             writes,
-            publication: view.hardware_publication().identity(),
+            publication: view.mm().hardware_publication().identity(),
         };
         if self.version == Some(now) {
             return;
@@ -187,6 +188,7 @@ impl Arena {
             } else if old.generation != now.generation || old.publication != now.publication {
                 let granule = trames_memory::host_mapping_granule() as u64;
                 let ranges = view
+                    .mm()
                     .hardware_sync_ranges(old.generation, old.publication.0)
                     .map(|ranges| {
                         trames_execution::memory::changes::MappingChanges::aligned(
@@ -240,7 +242,7 @@ impl Arena {
         // Exactly one Arena per mm. Publish before this generation runs,
         // including resident writes that will not fault again. A stale
         // grant must fault back through admission, never run unjournaled.
-        if self.writable_granules != 0 && self.publications.publish(view).is_err() {
+        if self.writable_granules != 0 && self.publications.publish(view.mm()).is_err() {
             self.clear_resident();
         }
         self.version = Some(now);
@@ -451,7 +453,7 @@ mod tests {
         let mut memory = Memory::default();
         memory.map(page, page, Permissions::RW).unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
+        registry.use_fastmem();
         let mut arena = Arena::new().unwrap();
         for (permissions, replace, readable) in [
             (Permissions::RW, false, Some(0)),
@@ -466,7 +468,7 @@ mod tests {
                 memory.protect(page, page, permissions).unwrap();
             }
             let mut view = memory.parallel_view(&mut registry).unwrap();
-            view.enable_hardware();
+            view.enable_fastmem();
             arena.sync(&mut view);
             if !permissions.write {
                 assert_eq!(arena.writable_granules, 0);
@@ -509,18 +511,18 @@ mod tests {
             .map(base, 64 * granule, trames_memory::Permissions::RW)
             .unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
+        registry.use_fastmem();
         let mut arena = Arena::new().unwrap();
         {
             let mut view = memory.parallel_view(&mut registry).unwrap();
-            view.enable_hardware();
+            view.enable_fastmem();
             arena.sync(&mut view);
             for i in 0..64 {
                 assert!(arena.project(&mut view, base + i * granule, true));
             }
             arena.sync(&mut view);
         }
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         // Repeated overlapping changes are one interval; a disjoint page is a
         // second interval. Neither operation should inspect the other 47 pages.
         memory
@@ -539,7 +541,7 @@ mod tests {
             .unwrap();
         memory.unmap(base + 48 * granule, granule).unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        view.enable_fastmem();
         arena.sync(&mut view);
         assert_eq!(arena.checked_pages, 17);
         assert_eq!(arena.retire_ranges, 2);
@@ -602,9 +604,9 @@ mod tests {
             .map(granule, granule, trames_memory::Permissions::RW)
             .unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
+        registry.use_fastmem();
         let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        view.enable_fastmem();
         let mut arena = Arena::new().unwrap();
         arena.sync(&mut view);
         assert!(arena.project(&mut view, granule, true));

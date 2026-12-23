@@ -414,14 +414,15 @@ fn watch_filter_keeps_accepted_header_and_original_pipe_across_page_wait() {
         vfs.close(fd).unwrap();
         assert_eq!(vfs.eventfd(0, 0).unwrap(), fd);
         memory.memory.write_array(0x2ff8, [0; 8]).unwrap();
+        let registration = Arc::downgrade(&wait.signal);
         if cancel {
             wait.cancel_copies();
+            memory.read_wait.finish();
+        } else {
+            memory.read_wait.finish();
+            assert_eq!(value(source.resume(wait, &mut memory)), Ok(0));
         }
-        memory.read_wait.finish();
-        assert_eq!(
-            value(source.resume(wait, &mut memory)),
-            if cancel { Err(Errno(4)) } else { Ok(0) }
-        );
+        assert!(registration.upgrade().is_none());
         keys.clear(&vfs.key_registry(), &vfs.credentials, id as i32)
             .unwrap();
         assert_eq!(
@@ -448,14 +449,15 @@ fn fionbio_keeps_input_fragments_and_original_pipe_until_cancel_or_completion() 
         assert_eq!(vfs.eventfd(0, 0).unwrap(), fd);
         memory.memory.write_array(0x2ffe, [0; 2]).unwrap();
         assert_eq!(vfs.flags(alias).unwrap() & trames_vfs::O_NONBLOCK, 0);
+        let registration = Arc::downgrade(&wait.signal);
         if cancel {
             wait.cancel_copies();
+            memory.read_wait.finish();
+        } else {
+            memory.read_wait.finish();
+            assert_eq!(value(source.resume(wait, &mut memory)), Ok(0));
         }
-        memory.read_wait.finish();
-        assert_eq!(
-            value(source.resume(wait, &mut memory)),
-            if cancel { Err(Errno(4)) } else { Ok(0) }
-        );
+        assert!(registration.upgrade().is_none());
         assert_eq!(
             vfs.flags(alias).unwrap() & trames_vfs::O_NONBLOCK,
             if cancel { 0 } else { trames_vfs::O_NONBLOCK }
@@ -516,20 +518,19 @@ fn sync_create_cancel_and_copy_failure_release_original_hidden_slot_and_old_rece
             &mut memory,
             &wake,
         );
-        let old = wait.file_pending().unwrap();
+        assert!(wait.held.task_operand() && wait.file_pending_ref().is_none());
+        let old = Arc::downgrade(&wait.signal);
         if cancel {
             wait.cancel_copies();
             assert_eq!(probe(&mut vfs), expected);
+            memory.write_wait.finish();
         } else {
             memory.memory.unmap(0x3000, PAGE_SIZE).unwrap();
+            memory.write_wait.finish();
+            assert_eq!(value(source.resume(wait, &mut memory)), Err(Errno(14)));
         }
-        memory.write_wait.finish();
-        assert_eq!(
-            value(source.resume(wait, &mut memory)),
-            Err(Errno(if cancel { 4 } else { 14 }))
-        );
         assert_eq!(vfs.eventfd(0, 0).unwrap(), expected);
-        drop(old);
+        assert!(old.upgrade().is_none());
     }
 }
 #[test]
@@ -758,16 +759,17 @@ fn window_update_signals_original_task_once_and_stale_copy_cannot_repeat_it() {
     let a = args(fd, 0x5414, 0x2ffc);
     let wake: Arc<dyn IoWake> = Arc::new(Wake);
     let wait = start(&source, a, &mut memory, &wake);
-    let stale = wait.file_pending().unwrap();
+    assert!(wait.held.task_operand() && wait.file_pending_ref().is_none());
+    let stale = Arc::downgrade(&wait.signal);
     assert!(task.signals.lock().unwrap().is_empty());
     memory.memory.write(0x2ffc, &[0x77; 4]).unwrap();
     memory.read_wait.finish();
     assert_eq!(value(source.resume(wait, &mut memory)), Ok(0));
     assert_eq!(end.pair.terminal.borrow().window, [3; 8]);
     assert_eq!(*task.signals.lock().unwrap(), vec![28]);
-    assert_eq!(
-        value(source.start_retained_file(stale, 29, a, &mut memory, 7, &Arc::downgrade(&wake))),
-        Err(Errno(4))
+    assert!(
+        stale.upgrade().is_none(),
+        "a retired wake must not own the task operand"
     );
     assert_eq!(*task.signals.lock().unwrap(), vec![28]);
 }
@@ -855,18 +857,18 @@ fn tun_attach_happens_once_before_copyout_and_survives_copy_failure_or_cancellat
         if mode == 1 {
             memory.memory.unmap(0x3000, PAGE_SIZE).unwrap();
         }
+        let registration = Arc::downgrade(&wait.signal);
         if mode == 2 {
             wait.cancel_copies();
+            memory.write_wait.finish();
+        } else {
+            memory.write_wait.finish();
+            assert_eq!(
+                value(source.resume(wait, &mut memory)),
+                if mode == 1 { Err(Errno(14)) } else { Ok(0) }
+            );
         }
-        memory.write_wait.finish();
-        assert_eq!(
-            value(source.resume(wait, &mut memory)),
-            match mode {
-                1 => Err(Errno(14)),
-                2 => Err(Errno(4)),
-                _ => Ok(0),
-            }
-        );
+        assert!(registration.upgrade().is_none());
         assert_eq!(vfs.network_devices().len(), before + 1);
         assert_eq!(
             vfs.tun_file(fd).unwrap().unwrap().interface().unwrap().0,
@@ -1072,7 +1074,7 @@ fn binder_classification_keeps_entire_original_file_before_worker_start_and_page
         panic!("original ioctl");
     };
     let wait = blocked(call.resume(&source, &mut memory, 7, &Arc::downgrade(&wake)));
-    assert!(wait.binder.is_some());
+    assert!(wait.call.held.binder().is_some());
     memory.memory.write(0x2ffe, b"XY").unwrap();
     memory.write_wait.finish();
     assert_eq!(
@@ -1151,7 +1153,8 @@ fn bare_exit_invalidates_old_ioctl_receipts_and_releases_original_unused_slot_be
         let Some(Solo::Io(wait)) = linux.ioctl_calls.get(&7) else {
             panic!("original input wait");
         };
-        let old = wait.file_pending().unwrap();
+        assert!(wait.held.task_operand() && wait.file_pending_ref().is_none());
+        let old = Arc::downgrade(&wait.signal);
         cpu.registers[0] = 0;
         cpu.registers[8] = if group { 94 } else { 93 };
         assert_eq!(
@@ -1161,17 +1164,9 @@ fn bare_exit_invalidates_old_ioctl_receipts_and_releases_original_unused_slot_be
         assert_eq!(linux.vfs.eventfd(0, 0).unwrap(), expected);
         assert!(linux.take_ioctl_wait(7).is_none());
         page.finish();
-        let wake: Arc<dyn IoWake> = Arc::new(Wake);
-        assert_eq!(
-            value(DirectSyscalls::default().start_retained_file(
-                old,
-                29,
-                args(fd, 0xc0285700, 0x2ff0),
-                &mut memory,
-                7,
-                &Arc::downgrade(&wake)
-            )),
-            Err(Errno(4))
+        assert!(
+            old.upgrade().is_none(),
+            "a retired wake must not own the task operand"
         );
     }
 }
@@ -1482,14 +1477,15 @@ fn timerfd_restore_preserves_accepted_input_and_original_file_on_fault_reuse_or_
         assert_eq!(vfs.timerfd(1, trames_vfs::O_NONBLOCK).unwrap(), fd);
         memory.memory.write_array(0x2ffc, [0; 4]).unwrap();
         assert_eq!(vfs.read(alias, 8), Err(Errno(11)));
+        let registration = Arc::downgrade(&wait.signal);
         if cancel {
             wait.cancel_copies();
+            memory.read_wait.finish();
+        } else {
+            memory.read_wait.finish();
+            assert_eq!(value(source.resume(wait, &mut memory)), Ok(0));
         }
-        memory.read_wait.finish();
-        assert_eq!(
-            value(source.resume(wait, &mut memory)),
-            if cancel { Err(Errno(4)) } else { Ok(0) }
-        );
+        assert!(registration.upgrade().is_none());
         assert_eq!(
             vfs.read(alias, 8),
             if cancel {

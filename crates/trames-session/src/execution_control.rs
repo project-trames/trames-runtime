@@ -23,6 +23,8 @@ pub(crate) struct Control {
     phase: AtomicU8,
     wake: trames_shared::Published<alloc::sync::Arc<trames_linux::HostWake>>,
     pub(crate) budget: Budget,
+    #[cfg(all(test, trames_interpreter_conformance))]
+    pub(crate) claims: core::sync::atomic::AtomicUsize,
     terminal_budget: bool,
 }
 impl Control {
@@ -36,6 +38,8 @@ impl Control {
             phase: AtomicU8::new(RUNNING),
             wake: Default::default(),
             terminal_budget: terminal_budget && budget.precise(),
+            #[cfg(all(test, trames_interpreter_conformance))]
+            claims: Default::default(),
             budget,
         }
     }
@@ -97,6 +101,8 @@ impl Control {
         self.budget.precise()
     }
     pub(crate) fn claim(&self) -> Option<u64> {
+        #[cfg(all(test, trames_interpreter_conformance))]
+        self.claims.fetch_add(1, Ordering::Relaxed);
         if self.stopped() {
             return None;
         }

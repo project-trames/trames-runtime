@@ -62,7 +62,7 @@ impl Control {
         memory: &mut Memory,
         output: &mut CopiedOutput,
     ) -> Result<NativeProgress> {
-        if !memory.parallel_views_quiescent() {
+        if !memory.tasks_idle() {
             return Ok(NativeProgress::Authority);
         }
         let work = self.native_work.as_mut().ok_or(Errno(22))?;

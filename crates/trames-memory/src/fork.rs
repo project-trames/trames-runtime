@@ -19,7 +19,7 @@ pub(super) fn try_arc<T>(value: T) -> Result<Arc<T>, MemoryError> {
 }
 
 fn isolate(source: &Page) -> Result<Arc<PageBytes>, MemoryError> {
-    if !source.charge.resident() || source.bytes.is_zero() {
+    if !source.charge.retains_contents() || source.bytes.is_zero() {
         return try_arc(PageBytes::Zero);
     }
     #[cfg(target_os = "none")]
@@ -33,22 +33,17 @@ fn isolate(source: &Page) -> Result<Arc<PageBytes>, MemoryError> {
     }
 }
 
-// New wrappers pin the original sparse bytes to establish COW identity.
-// A rejected child must not grow the original descriptor cache, retire
-// translations or disturb entries borrowed before the transaction.
-struct SparseOwners<'a> {
-    parent: &'a Memory,
-    created: Slots<u64>,
-}
-impl Drop for SparseOwners<'_> {
-    fn drop(&mut self) {
-        if !self.created.is_empty() {
-            let mut pages = self.parent.sparse_pages.borrow_mut();
-            for base in self.created.iter() {
-                pages.remove(base);
-            }
-        }
+fn inherit_charge(
+    source: &Arc<Charge>,
+    account: &Arc<residency::Account>,
+    private: bool,
+    cow_parents: &mut Slots<Arc<Charge>>,
+) -> Result<Arc<Charge>, MemoryError> {
+    let charge = Charge::fork(account, source, private)?;
+    if charge.fork_pending() {
+        cow_parents.try_push(source.clone())?;
     }
+    Ok(charge)
 }
 
 fn inherit(
@@ -61,19 +56,20 @@ fn inherit(
     if isolate_bytes {
         page.bytes = isolate(source)?;
     }
-    page.charge = Charge::fork(
-        account,
+    page.charge = inherit_charge(
         &source.charge,
+        account,
         source
             .backing
             .as_ref()
             .is_none_or(|b| !b.shared && b.private_copy),
+        cow_parents,
     )?;
-    if page.charge.fork_pending() {
-        cow_parents.try_push(source.charge.clone())?;
-    }
     page.register_backing();
-    page.parallel_dirty = false;
+    #[cfg(any(feature = "software-execution", test))]
+    {
+        page.translation_dirty = false;
+    }
     Ok(page)
 }
 
@@ -87,13 +83,13 @@ impl Memory {
     }
     pub fn try_fork_for(&self, pid: u32) -> Result<Self, MemoryError> {
         // fork always takes a COW snapshot, including when its parent has threads.
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().try_fork_for(pid);
         }
         // Retained guarded Views require an isolated child copy, not parent
         // COW aliases. Keep the parent's unchanged snapshot/dirty journal and
         // hardware tables. Capture this once: a borrower may finish mid-copy.
-        let retained = self.has_parallel_users();
+        let retained = self.has_accessors();
         let mut view = ForkView::begin(self)?;
         let mut inherited = 0usize;
         let account = self.fork_account();
@@ -102,21 +98,23 @@ impl Memory {
         let mut cow_parents = Slots::new();
         let mut excluded = BTreeSet::new();
         let mut wiped = BTreeSet::new();
-        if !self.vma_policy.nofork.is_empty() || !self.vma_policy.wipe.is_empty() {
-            for (i, (&base, &frame)) in self.pages.iter().enumerate() {
+        let mut layout = self.owner.mm.region_layout.read().clone();
+        let policy = layout.policy.clone();
+        if !policy.nofork.is_empty() || !policy.wipe.is_empty() {
+            for (i, (&base, &frame)) in self.owner.pages.iter().enumerate() {
                 if i.is_multiple_of(BATCH) {
                     if let Some(v) = &view {
                         v.check()?;
                     }
                 }
-                if self.vma_policy.nofork.contains(base) {
+                if policy.nofork.contains(base) {
                     excluded.insert(frame);
-                } else if self.vma_policy.wipe.contains(base) {
+                } else if policy.wipe.contains(base) {
                     wiped.insert(frame);
                 }
             }
         }
-        for source in self.frames.iter() {
+        for source in self.owner.frames.iter() {
             if frames.len().is_multiple_of(BATCH) {
                 if let Some(v) = &mut view {
                     v.grow(inherited, frames.len())?;
@@ -126,12 +124,7 @@ impl Memory {
                 frames.try_push(None)?;
                 continue;
             };
-            if excluded.contains(&frames.len())
-                || source
-                    .backing
-                    .as_ref()
-                    .is_some_and(|b| !b.object.inherit_on_fork())
-            {
+            if excluded.contains(&frames.len()) || !source.inherit_on_fork() {
                 excluded.insert(frames.len());
                 frames.try_push(None)?;
                 continue;
@@ -141,10 +134,16 @@ impl Memory {
                 let mut page = source.clone();
                 page.bytes = try_arc(PageBytes::Zero)?;
                 page.charge = Charge::try_new(&account)?;
-                page.parallel_dirty = false;
+                #[cfg(any(feature = "software-execution", test))]
+                {
+                    page.translation_dirty = false;
+                }
                 page
             } else {
-                let pinned = !self.pinned.is_empty() && self.page_pinned(source);
+                let pinned = source
+                    .bytes
+                    .shared()
+                    .is_some_and(|storage| storage.pinned());
                 inherit(
                     source,
                     &account,
@@ -157,136 +156,240 @@ impl Memory {
         if let Some(v) = &mut view {
             v.grow(inherited, frames.len())?;
         }
-        let pages = if view.is_none() && excluded.is_empty() {
-            self.pages.clone()
-        } else {
-            let mut pages = BTreeMap::new();
-            for (i, (&base, &frame)) in self.pages.iter().enumerate() {
-                if i.is_multiple_of(BATCH) {
-                    if let Some(v) = &view {
-                        v.check()?;
-                    }
-                }
-                if !excluded.contains(&frame) {
-                    pages.insert(base, frame);
-                }
-            }
-            pages
-        };
         let mut free_frames = Slots::new();
-        for &slot in self.free_frames.iter() {
+        for &slot in self.owner.free_frames.iter() {
             free_frames.try_push(slot)?;
         }
-        let anonymous = self.anonymous.try_fork(&account, view.as_ref())?;
-        let mut cloned = Self {
-            execution_state: None,
-            ic_epoch: Arc::default(),
-            va_limit: self.va_limit,
-            max_map_count: self.max_map_count.clone(),
-            userfaults: None,
-            mmu: self.mmu.empty_like(),
-            pages,
+        let anonymous = self
+            .owner
+            .anonymous
+            .try_fork(&account, view.as_ref(), &mut layout)?;
+        let child = Original {
+            providers: Default::default(),
+            mm: try_arc(Mm::new(
+                identity,
+                account,
+                try_arc(trames_shared::state::SingleWriter::new(layout))?,
+                self.owner.mm.has_async_providers(),
+            ))?,
+            va_limit: self.owner.va_limit,
+            max_map_count: self.owner.max_map_count.clone(),
+            #[cfg(any(feature = "software-execution", test))]
+            mmu: self.owner.mmu.as_ref().map(|_| Box::default()),
+            pages: self.owner.pages.clone(),
             anonymous,
-            sparse_pages: RefCell::new(BTreeMap::new()),
-            parallel_anonymous_dirty: false,
-            parallel_anonymous_changes: Vec::new(),
+            edits: Default::default(),
             anonymous_retired: Vec::new(),
-            reservations: self.reservations.clone(),
+            retiring_layouts: Default::default(),
             attachments: Default::default(),
-            vma_policy: self.vma_policy.clone(),
-            locks: Default::default(),
             future_lock: None,
-            frames,
+            frames: slots::Pages::from_table(frames)?,
             free_frames,
-            translations: core::array::from_fn(|_| Cell::new(Translation::EMPTY)),
-            limit: self.limit,
-            account,
-            report_cache: RefCell::new(None),
-            region_layout: Arc::new(trames_shared::state::SingleWriter::new(
-                self.region_layout.read().clone(),
-            )),
-            image_ranges: self.image_ranges,
-            revision: self.revision,
-            code_revision: self.code_revision,
-            layout_revision: self.layout_revision,
-            identity,
-            original_identity: identity,
-            shared: None,
-            has_backings: self.has_backings,
-            private_invalidation_revision: self.private_invalidation_revision,
-            has_external_code: self.has_external_code,
-            has_async_sources: self.has_async_sources,
+            limit: self.owner.limit,
+            revision: self.owner.revision,
+            code_revision: self.owner.code_revision,
+            layout_revision: self.owner.layout_revision,
+            code_identity: identity,
+            has_backings: self.owner.has_backings,
+            private_invalidation_revision: self.owner.private_invalidation_revision,
+            has_external_code: self.owner.has_external_code,
             closed_resources: BTreeMap::new(),
             mm_close_resources: BTreeMap::new(),
             mapping_cleanup: None,
-            cpu_borrow_safe: self.cpu_borrow_safe,
-            parallel_cache: None,
-            layout_publication: None,
+            cpu_borrow_safe: self.owner.cpu_borrow_safe,
+            task_users: Default::default(),
+            #[cfg(any(feature = "software-execution", test))]
+            software_cache: None,
             layout_cold_revision: None,
+            layout_index: None,
             layout_wait: Vec::new(),
-            pinned: BTreeMap::new(),
-            next_pin_sweep: trames_shared::memory::next_weak_sweep(0),
             fork_epoch: Cell::new(0),
             fork_view: None,
-            parallel_users: Default::default(),
-            parallel_dirty: Vec::new(),
-            parallel_mappings: BTreeSet::new(),
-            reservation_changes: Default::default(),
+            #[cfg(any(feature = "software-execution", test))]
+            translation_dirty: Vec::new(),
         };
+        #[cfg(target_os = "none")]
+        let child = Box::try_new(child).map_err(|_| MemoryError::Limit)?;
+        #[cfg(not(target_os = "none"))]
+        let child = Box::new(child);
+        let mut cloned = Self::local(child);
         if !excluded.is_empty() {
-            cloned.region_layout.edit(|layout| {
-                for (&base, frame) in &self.pages {
+            let original = &mut *cloned.owner;
+            original.mm.region_layout.edit(|layout| {
+                // Exclusions include both MADV_DONTFORK and non-inheritable
+                // providers. Drop the address and its layout together.
+                for (&base, frame) in &self.owner.pages {
                     if excluded.contains(frame) {
+                        original.pages.remove(&base);
                         layout.replace(base, base + PAGE_SIZE, None);
                     }
                 }
             });
             for frame in excluded {
-                cloned.free_frames.try_push(frame)?;
+                cloned.owner.free_frames.try_push(frame)?;
             }
         }
         // A retained worker can have reached pages absent from the coordinator's
         // descriptor table. Fork them through the same COW boundary as pages.
-        let mut owners = SparseOwners {
-            parent: self,
-            created: Slots::new(),
-        };
-        for base in self.anonymous.try_populated()? {
-            if self.vma_policy.nofork.contains(base) || self.vma_policy.wipe.contains(base) {
+        // Keep parent ownership changes private to this transaction until the
+        // child and all its COW charges have been admitted.
+        let mut owners = Slots::new();
+        // Only a software projection needs an eager execution slot for
+        // each COW owner before it can run. Charge its anticipated rows
+        // without actually constructing them in the child's Linux mm.
+        let mut projected = 0;
+        for (i, base) in self
+            .owner
+            .anonymous
+            .try_populated()?
+            .into_iter()
+            .enumerate()
+        {
+            if policy.nofork.contains(base) || policy.wipe.contains(base) {
                 continue;
             }
-            if cloned.pages.len().is_multiple_of(BATCH) {
+            if i.is_multiple_of(BATCH) {
                 if let Some(v) = &mut view {
-                    v.grow(cloned.pages.len(), cloned.frames.len())?;
+                    v.grow(
+                        cloned.owner.pages.len() + projected,
+                        cloned.owner.frames.len() + projected,
+                    )?;
                 }
             }
-            let source = self.try_sparse_page(base, || owners.created.try_push(base))?;
-            let page = inherit(source, &cloned.account, retained, &mut cow_parents)?;
-            cloned.anonymous.remove(base, base + PAGE_SIZE);
-            cloned.try_insert_owned_page(base, page)?;
+            let source = &self
+                .owner
+                .anonymous
+                .containing(base)
+                .expect("populated VMA")
+                .1
+                .template;
+            if !source.page.inherit_on_fork() {
+                continue;
+            }
+            let isolate = retained
+                || (source.page.backing.is_none()
+                    && source
+                        .store
+                        .get(base)
+                        .with_anonymous(|bytes, _| bytes.pinned()));
+            if !isolate && source.page.backing.is_none() {
+                // Share the actual physical bytes. Neither mm needs a Page,
+                // a VMA hole or an execution slot for a sparse COW owner.
+                let resident = source.store.get(base);
+                let (bytes, pending) = resident.prepare_share()?;
+                let charge = inherit_charge(
+                    resident.charge(),
+                    &cloned.owner.mm.account,
+                    true,
+                    &mut cow_parents,
+                )?;
+                if let Some(parent) = pending {
+                    owners.try_push(parent)?;
+                }
+                let range = cloned
+                    .owner
+                    .anonymous
+                    .containing(base)
+                    .expect("inherited VMA")
+                    .1;
+                range.template.store.inherit(base, bytes, charge)?;
+                cloned.owner.fork_epoch.set(1);
+                projected += usize::from(cloned.owner.has_arena());
+            } else {
+                // Explicit file descriptors and isolated copies retain
+                // their original provider/immutable storage contract.
+                let owner = self.sparse_descriptor(base)?;
+                // An inherited private copy needs EOF notifications even
+                // before the child installs its first leaf. Register before
+                // sampling validity. The unpublished child has no active
+                // translations to block a concurrent layout writer.
+                if let Some(b) = owner
+                    .page
+                    .backing
+                    .as_ref()
+                    .filter(|b| b.private_copy && !cloned.owner.has_arena())
+                {
+                    let mm = &cloned.owner.mm;
+                    if let (Some(layout), Some((_, events))) =
+                        (b.object.layout(), b.object.mapping_events())
+                    {
+                        mm.file_mappings.admit(
+                            mm,
+                            &layout,
+                            events,
+                            base,
+                            b.file_offset(base),
+                            true,
+                        )?;
+                        if !b.private_current() {
+                            mm.file_mappings.forget(
+                                layout.identity(),
+                                base,
+                                base + PAGE_SIZE,
+                                b.file_offset(base),
+                                false,
+                            );
+                            continue;
+                        }
+                    }
+                }
+                let page = inherit(
+                    &owner.page,
+                    &cloned.owner.mm.account,
+                    isolate,
+                    &mut cow_parents,
+                )?;
+                if !isolate {
+                    if let Some(parent) = owner.into_pending() {
+                        owners.try_push(parent)?;
+                    }
+                }
+                if source.page.backing.is_some() && !cloned.owner.has_arena() {
+                    let range = cloned
+                        .owner
+                        .anonymous
+                        .containing(base)
+                        .expect("inherited file VMA")
+                        .1;
+                    range.template.store.inherit_file(base, page)?;
+                    cloned.owner.fork_epoch.set(1);
+                } else {
+                    cloned.owner.anonymous.remove(base, base + PAGE_SIZE);
+                    cloned.try_insert_owned_page(base, page)?;
+                }
+            }
         }
         if let Some(v) = &mut view {
-            v.grow(cloned.pages.len(), cloned.frames.len())?;
+            v.grow(
+                cloned.owner.pages.len() + projected,
+                cloned.owner.frames.len() + projected,
+            )?;
         }
-        cloned.apply_fork_policy(&self.vma_policy)?;
-        cloned.attachments = self.attachments.fork(&self.vma_policy.nofork, pid);
+        cloned.apply_fork_policy(&policy)?;
+        cloned.owner.attachments = self.owner.attachments.fork(&policy.nofork, pid);
         if let Some(v) = &view {
             v.check()?;
         }
-        cloned.fork_view = view;
-        owners.created = Slots::new();
+        cloned.owner.fork_view = view;
+        for owner in owners {
+            owner.publish();
+        }
         // Commit only after every child charge succeeded. No tentative child
         // can execute while it shares a still-writable parent CPU alias.
         if !cow_parents.is_empty() {
             for charge in cow_parents {
                 charge.commit_fork();
             }
-            self.account.publish_cow();
+            self.owner.mm.account.publish_cow();
         }
-        self.invalidate_translations();
-        if !retained {
-            self.mmu.retire();
-            self.fork_epoch.set(self.fork_epoch.get().wrapping_add(1));
+        if retained {
+            self.invalidate_translations();
+        } else {
+            #[cfg(any(feature = "software-execution", test))]
+            self.retire_cpu_aliases();
+            self.owner
+                .fork_epoch
+                .set(self.owner.fork_epoch.get().wrapping_add(1));
         }
         Ok(cloned)
     }

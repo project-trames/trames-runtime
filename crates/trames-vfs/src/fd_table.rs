@@ -659,6 +659,9 @@ impl Drop for FifoOpen {
     }
 }
 impl SharedFd {
+    pub fn is_pipe(&self) -> bool {
+        self.open.pipe.is_some()
+    }
     pub fn kind(&self) -> FdKind {
         self.open.kind.clone()
     }
@@ -859,6 +862,10 @@ impl SharedFiles {
         };
         let file = SharedFd::from_slot(slot)?;
         Some(file.ready().map(|()| file))
+    }
+    /// Keep the complete description, including owner-only device controls.
+    pub fn transfer_file(&self, fd: u32) -> Result<DescriptorControl> {
+        self.observation_descriptor(fd).map(DescriptorControl)
     }
     /// Current membership, with read-only metadata admission for owner OFDs.
     pub(super) fn query_lookup(&self, fd: u32) -> Option<Result<SharedFd>> {

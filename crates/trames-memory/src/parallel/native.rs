@@ -99,7 +99,7 @@ impl View {
                 .unwrap()
                 .wrapping_add(si);
             let (df, di) = self.reached(d, n, Access::Write)?;
-            self.grant_raw_write(df, self.translations.entry(df.base).get());
+            self.grant_raw_write(df, self.operands().entry(df.base).get());
             let output = unsafe { df.bytes.mutable().unwrap().private_raw_base(true) }
                 .unwrap()
                 .wrapping_add(di);
@@ -227,7 +227,15 @@ impl View {
         // Virtual overlap is directional. A repeated backing identity at another
         // virtual address instead needs a source snapshot, preserving alias moves.
         let mut aliased = false;
-        if self.snapshot.has_aliases && !(unique_source && unique_destination) {
+        let from = source & !(PAGE_SIZE - 1);
+        let to = destination & !(PAGE_SIZE - 1);
+        let single = (source - from).max(destination - to) + len as u64 <= PAGE_SIZE;
+        if single {
+            if from != to && !(unique_source && unique_destination) {
+                aliased = self.frame(from, Access::Read)?.bytes.identity
+                    == self.frame(to, Access::Write)?.bytes.identity;
+            }
+        } else if !(unique_source && unique_destination) {
             let mut identities = trames_shared::collections::HashMap::default();
             if identities
                 .try_reserve(len / PAGE_SIZE as usize + 2)
@@ -239,16 +247,13 @@ impl View {
                     Err(MemoryError::Limit.into())
                 };
             }
-            for base in (source & !(PAGE_SIZE - 1)..source + len as u64).step_by(PAGE_SIZE as usize)
-            {
+            for base in (from..source + len as u64).step_by(PAGE_SIZE as usize) {
                 let id = self.frame(base, Access::Read)?.bytes.identity;
                 if identities.insert(id, base).is_some() {
                     aliased = true;
                 }
             }
-            for base in (destination & !(PAGE_SIZE - 1)..destination + len as u64)
-                .step_by(PAGE_SIZE as usize)
-            {
+            for base in (to..destination + len as u64).step_by(PAGE_SIZE as usize) {
                 let id = self.frame(base, Access::Write)?.bytes.identity;
                 if identities.get(&id).is_some_and(|s| *s != base) {
                     aliased = true;
@@ -679,7 +684,7 @@ impl NativeMemory for View {
                 let at = address + done as u64;
                 let n = (len - done).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
                 let (frame, offset) = self.reached(at, n, Access::Write)?;
-                self.grant_raw_write(frame, self.translations.entry(frame.base).get());
+                self.grant_raw_write(frame, self.operands().entry(frame.base).get());
                 let output = unsafe { frame.bytes.mutable().unwrap().private_raw_base(true) }
                     .unwrap()
                     .wrapping_add(offset);

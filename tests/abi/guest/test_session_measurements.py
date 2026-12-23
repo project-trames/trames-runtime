@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from session_execution import decode
+from session_handoff import handoff_counters, idle_counters, verify as verify_handoff
 from session_writes import verify_internal, verify_mm
 from session_returns import verify as verify_returns
 from session_firefox_compare import observed
@@ -19,6 +20,94 @@ from arm_session_smp import verify_cpus
 
 
 class Measurements(unittest.TestCase):
+    def test_process_clock_requires_the_requested_deadline_and_full_delivery(self):
+        def image(kind, before, target, after):
+            return b'KVM_RUN=1 exit=OUT\n' * 4 + b'CAPTURE 0 32 0\n' + struct.pack('<4Q', kind, before, target, after)
+        for kind, name in enumerate(('cpu-sleep', 'cpu-absolute', 'cpu-virtual',
+                                     'cpu-prof', 'cpu-posix', 'cpu-limit')):
+            target = 2_000_000_000 if kind == 5 else 1_030_000_001
+            report = image(kind, 1_000_000_001, target, target)
+            self.assertEqual(verify_handoff(report, name, 4, 1, product=True)['target_ns'], target)
+            for bad in (report[:-1], image(kind, 1_000_000_001, target, target - 1),
+                        image(kind + 1, 1_000_000_001, target, target)):
+                with self.assertRaises(ValueError):
+                    verify_handoff(bad, name, 4, 1, product=True)
+
+    def test_product_task_cost_matches_operation_and_work(self):
+        def image(op=5, n=256, wall=100, cpu=60):
+            return b'KVM_RUN=1 exit=OUT\nCAPTURE 0 32 0\n' + struct.pack('<4Q', op, n, wall, cpu)
+
+        self.assertEqual(verify_handoff(image(), 'pipe-wait', 1, 256, product=True),
+                         dict(operations=256, elapsed_ns=100, caller_ns=60))
+        empty = verify_handoff(image(0, 0, 0, 0), 'getpid', 1, 0, product=True)
+        self.assertEqual(empty['operations'], 0)
+        for bad in (image(4), image(n=255), image(wall=0),
+                    image().replace(b'CAPTURE 0 32', b'CAPTURE 1 32'),
+                    image().replace(b'CAPTURE 0 32', b'CAPTURE 0 24')[:-8],
+                    b'WRITES candidates=0 marked=0\n' + image()):
+            with self.assertRaises(ValueError):
+                verify_handoff(bad, 'pipe-wait', 1, 256, product=True)
+        with self.assertRaises(ValueError):
+            verify_handoff(image(), 'pipe-wait', 1, 256)
+
+    def test_handoff_never_routes_anonymous_ram_to_file_writeback(self):
+        body = struct.pack('<8Q', 512, 1234000, 562000, 510000, 256, 256, 256, 256)
+        record = (b'KVM_RUN=1 exit=OUT\n'
+                  b'ROOTS installs=516 returns=524\nMAPPINGS edits=0 kicks=0\n'
+                  b'COW local_splits=0\nWRITES candidates=0 marked=0\n'
+                  b'PUBLICATION explicit=0\nADMISSION indexes=1 drains=0 resumes=514\n'
+                  b'TLB first=1 switches=0 revoked=0 hits=515 detach=1 asid=0 '
+                  b'aliases=0 retired=0 freed=0 words=0 epochs=0\nCAPTURE 0 64 0\n' + body)
+        verify_handoff(record, 'shared', 1, 256)
+        for old, new in [(b'indexes=1', b'indexes=2'), (b'indexes=1', b'indexes=0'),
+                         (b'drains=0', b'drains=1'), (b'resumes=514', b'resumes=516'),
+                         (b'explicit=0', b'explicit=1'), (b'words=0', b'words=9'),
+                         (b'candidates=0', b'candidates=1'), (b'marked=0', b'marked=1'),
+                         (b'candidates=0 marked=0', b'candidates=1024 marked=512'),
+                         (b'revoked=0 hits=515', b'revoked=1 hits=514'),
+                         (b'detach=1', b'detach=2'), (b'freed=0', b'freed=1')]:
+            with self.assertRaises(ValueError):
+                verify_handoff(record.replace(old, new), 'shared', 1, 256)
+        with self.assertRaises(ValueError):
+            verify_handoff(record, 'shared', 1, 256, product=True)
+        records = (b'HVF reason=1\nCPU 0 entries=55 faults=4 preempt=0 idle=0\n'
+                   b'CPU 1 entries=0 faults=0 preempt=0 idle=1\nCAPTURE 0 64 0\n' + body)
+        self.assertNotIn('ram', verify_handoff(records, 'shared', 2, 256, product=True))
+        ram = b'RAM bytes=134217728 heap=108003328 reserved=57344 peak=3513152\n'
+        measured = records.replace(b'CAPTURE', ram + b'CAPTURE')
+        stats = verify_handoff(measured, 'shared', 2, 256, product=True)
+        self.assertEqual(stats['ram']['peak'], 3513152)
+        for invalid in [measured.replace(b'peak=', b'missing='), measured.replace(ram, ram * 2)]:
+            with self.assertRaises(ValueError):
+                verify_handoff(invalid, 'shared', 2, 256, product=True)
+        with self.assertRaises(ValueError):
+            verify_handoff(records, 'shared', 4, 256, product=True)
+
+    def test_handoff_owners_are_disjoint_and_observation_is_monotonic(self):
+        row = (b' mismatch=9 inline=1 running=1 retiring=2 returned=3 locked=2 '
+               b'selecting=2 unlocking=1 published=4\n')
+        header = b''.join(b'HANDOFF %d' % n + row for n in range(2))
+        self.assertEqual(handoff_counters(header, 2, 26)[1]['published'], 4)
+        handoff_counters(header, 2, 25)
+        for before, after in [(b'HANDOFF 1', b'HANDOFF 0'), (b'running=1', b'running=3'),
+                              (b'returned=3', b'returned=1'), (b'mismatch', b'other'),
+                              (b'inline=1', b'inline=0'), (b'published=4', b'published=6')]:
+            with self.assertRaises(ValueError):
+                handoff_counters(header.replace(before, after), 2, 26)
+
+    def test_idle_breakdown_covers_all_sleep_calls_and_all_cpus(self):
+        row = (b' hz=1000 executor=1 control=2 resource=0 queue=1 executor_ticks=8 '
+               b'control_ticks=4 resource_ticks=0 queue_ticks=1 ready=1 polls=3 '
+               b'poll_ticks=3 ipi=2 merged=0\n')
+        header = b''.join(b'CPU %d entries=9 faults=2 preempt=0 idle=4\nIDLE %d' % (n, n) + row
+                          for n in range(2))
+        self.assertEqual(idle_counters(header, 2)[1]['control'], 2)
+        for before, after in [(b'IDLE 1', b'IDLE 0'), (b'control=2', b'control=3'),
+                              (b'ready=1', b'ready=2'), (b'hz=1000', b'hz=0'),
+                              (b'polls=3 ', b''), (b'CPU 1', b'CPU 3')]:
+            with self.assertRaises(ValueError):
+                idle_counters(header.replace(before, after), 2)
+
     def test_session_io_rejects_undeclared_ports_and_hypercalls(self):
         from check import check_session_io
         for port in ('0xf4', '0xf7', '0xf8', '0xf9', '0xfa'):
@@ -307,6 +396,84 @@ class Measurements(unittest.TestCase):
             decode('scalar 0 64000000 1100')
         with self.assertRaises(ValueError):
             decode('scalar 0 64000000 1100\nscalar 0 64000000 1200')
+
+    def test_scroll_profile_joins_services_per_cpu_and_clips_concurrent_time(self):
+        from session_scroll_profile import read_services, service_window
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / 'pc'
+            calls = Path(tmp) / 'services'
+            trace.write_text("200,0,0,0,2\n100,1,0,0,1\n600,1,0,0,3\n")
+            pack = struct.Struct('<QQIIHHI').pack
+            cpu0 = pack(1000, 2000, 0, 1, 0xfa, 2, 20) + pack(3000, 4000, 0, 3, 0xfa, 2, 20)
+            cpu1 = pack(1800, 3200, 1, 2, 0xf8, 13, 0)
+            calls.write_bytes(cpu1 + cpu0)
+            events = read_services(calls, 2, trace)
+            stats = service_window(events, .15, .35)
+            self.assertEqual(stats['started'], {'fa/2/20': 1, 'f8/13/0': 1})
+            self.assertEqual(stats['by_op_ticks'], {'fa/2/20': 1000, 'f8/13/0': 1400})
+            self.assertEqual(stats['occupied_ticks'], 2400)
+            self.assertEqual(stats['union_ticks'], 2000)
+            self.assertEqual(stats['longest_ticks'], 1400)
+            for broken in (cpu0, cpu1 + cpu1, cpu1[:-1], pack(2000, 1000, 0, 1, 0, 0, 0),
+                           pack(0, 1000, 2, 1, 0, 0, 0)):
+                calls.write_bytes(broken)
+                with self.assertRaises(ValueError):
+                    read_services(calls, 2, trace)
+            calls.write_bytes(cpu0[:32])
+            self.assertEqual(len(read_services(calls, 1)), 1)
+            calls.write_bytes(pack(0, 1000, 0, 1, 0xfa, 0x8009, 250))
+            stats = service_window(read_services(calls, 1), 0, 1)
+            self.assertEqual(stats['started'], {'fa/9+dma/250': 1})
+
+    def test_scroll_profile_keeps_idle_separate_and_clips_gaps(self):
+        from session_scroll_profile import read_samples, report
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'trace.csv'
+            path.write_text('9000,0,0,0,1\n10000,0,ff00,0,2\n12000,0,0,1,3\n'
+                            '15000,0,0,0,4\n20000,0,ff00,0,5\n330000,0,0,0,6\n'
+                            '350000,0,ff00,0,7\n360000,0,0,0,8\n')
+            samples = read_samples(path, lambda pc: 'fn', 1)
+            page = dict(valid=True, hidden=False, origin=10,
+                        passes=[dict(start=10, frames=[310, 320]),
+                                dict(start=340, frames=[10])])
+            phases = report(page, samples, 1, pre_ms=1)
+            self.assertEqual(phases['pre_origin']['counts'], dict(U=1))
+            with self.assertRaises(ValueError):
+                report(page, samples, 1, pre_ms=2)
+            self.assertEqual(phases['before_scroll']['counts'], dict(K=1, I=1, U=1))
+            self.assertEqual(phases['before_scroll']['kernel_active_pct'], 50)
+            self.assertEqual(phases['scroll1']['in_long_gaps']['counts'], dict(K=1))
+            self.assertEqual(phases['scroll2']['counts'], dict(K=1))
+            with self.assertRaises(ValueError):
+                report(page, samples[:-1], 1)
+            with self.assertRaises(ValueError):
+                read_samples(path, lambda pc: 'fn', 2)
+
+    def test_batch_profile_uses_phase_relative_times_and_rejects_partial_work(self):
+        from session_scroll_profile import report
+        rows = [(i, 0, 'K', 'work', 'ff00', 0) for i in range(100, 150)]
+        page = dict(valid=True, hidden=False, origin=100, images_per_s={})
+        for i, name in enumerate(('direct', 'fetch_batch', 'blob_decode')):
+            page[name] = dict(start=10*i, completed=[[111-n, 1+n//14] for n in range(112)])
+        result = report(page, rows, 1, services=[(1180000, 1210000, 0, 0xfa, 2, 1)])
+        self.assertEqual(result['direct']['counts'], {'K': 8})
+        self.assertEqual(result['fetch_batch']['services']['union_ticks'], 0)
+        self.assertEqual(result['blob_decode']['services']['union_ticks'], 10000)
+        self.assertEqual(result['blob_decode']['first_ms'], 1)
+        self.assertEqual(result['blob_decode']['remaining_ms'], 7)
+        replay = dict(page)
+        for name in ('direct', 'fetch_batch', 'blob_decode'):
+            replay[name] = dict(page[name], start=page[name]['start'] + 30)
+        page['replays'] = [replay]
+        more = rows + [(i, 0, 'U', '', '0', 0) for i in range(150, 160)]
+        self.assertEqual(report(page, more, 1)['replay1_blob_decode']['counts'], {'U': 8})
+        replay['direct']['start'] = 27
+        with self.assertRaises(ValueError):
+            report(page, more, 1)
+        del page['replays']
+        page['blob_decode']['completed'].pop()
+        with self.assertRaises(ValueError):
+            report(page, rows, 1)
 
     def test_sample_clock_and_symbol_boundaries(self):
         result = dict(burst=dict(host_clock_us=[[20000, 10, 20020], [1, 10, 40000]],

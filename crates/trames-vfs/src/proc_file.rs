@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Accepted proc files retain original PID/mm resources, never a Files table.
-//! Rendering uses a private control island and the same pseudo-file algorithms.
+//! Render from the opener’s namespace and a call-local observation, with the live reader for access checks.
 use super::*;
 use trames_shared::sync::Mutex;
 
@@ -16,7 +16,25 @@ pub(super) struct ProcFile {
     payload: Option<Payload>,
     readers: Mutex<Readers>,
     mapping_stream: Mutex<MappingStream>,
-    renderer: Mutex<PathQueries>,
+    renderer: Renderer,
+}
+
+// No open file table, task root, directory ownership or mutable render state.
+// Only credentials used to display ids belong to the opener.
+pub(super) struct Renderer {
+    pub(super) pid: u32,
+    pub(super) namespace: PidNamespace,
+    pub(super) credentials: Credentials,
+    pub(super) uts: UtsNamespace,
+    pub(super) network: trames_net::Network,
+    pub(super) cgroups: Arc<cgroup::Membership>,
+    pub(super) cgroup_namespace: Arc<linux_namespace::CgroupNamespace>,
+    pub(super) fs: FsHandle,
+    pub(super) boot_id: Arc<trames_shared::Published<Result<Vec<u8>>>>,
+    pub(super) video_device: Arc<core::sync::atomic::AtomicBool>,
+    pub(super) memory_pressure:
+        Arc<trames_shared::state::Slot<Option<Arc<trames_memory::MemoryPressure>>>>,
+    pub(super) live: bool,
 }
 
 // The type-erased source preserves the existing ProcFile capability boundary;
@@ -341,8 +359,7 @@ impl ProcFile {
             }
             return Ok(Vec::new());
         }
-        let renderer = self.renderer.lock().unwrap();
-        let view = renderer.view.borrow();
+        let renderer = &self.renderer;
         let path = ResolvedPath {
             directory_inode: None,
             fuse_entry: None,
@@ -362,7 +379,7 @@ impl ProcFile {
             let tids = self
                 .target
                 .as_ref()
-                .and_then(|task| task.children(view.proc_namespace(&path)))
+                .and_then(|task| task.children(&renderer.namespace))
                 .ok_or(Errno(3))?;
             let mut text = String::new();
             for tid in tids {
@@ -373,11 +390,11 @@ impl ProcFile {
         let mut query = ProcQuery::new(
             &self.path,
             ProcRefresh::for_path(&self.path),
-            view.proc_namespace(&path),
+            &renderer.namespace,
             if self.target.is_some() && self.path.ends_with(b"/stat") {
                 caller.pid
             } else {
-                view.pid
+                renderer.pid
             },
         );
         query.retained = self.target.as_ref();
@@ -401,8 +418,7 @@ impl ProcFile {
                 }
             }
         }
-        view.pseudo.borrow_mut().runtime = runtime;
-        match view.pseudo_content_for_reader(&path, caller)? {
+        match caller.pseudo_content_for_reader(&path, Some((renderer, &runtime)))? {
             Some((Content::File(data), _)) => data.read_at(0, data.len() as usize),
             _ => Err(Errno(3)),
         }
@@ -537,30 +553,23 @@ impl Vfs {
         } else {
             None
         };
-        // A renderer needs text/resource capabilities, not cwd/root or the
-        // opener's live Files. In particular OFD -> renderer -> Files -> OFD
-        // must never form a last-close cycle.
-        let mut view = Vfs::empty(self.fs.clone());
-        // seq_file renders IDs in the namespace of the opener. Retain it
-        // across descriptor transfer and subsequent changes to the ID maps.
-        view.credentials.user_namespace = self.credentials.user_namespace.clone();
-        view.uts = self.uts.clone();
-        view.network = self.network.clone();
-        view.root_network = self.root_network.clone();
-        view.pid = self.pid;
-        view.pid_ns = self.pid_ns.clone();
-        view.cgroups = self.cgroups.clone();
-        view.cgroup_namespace = self.cgroup_namespace.clone();
-        view.query = Some(path_queries::Authority::file_root(&view));
-        {
-            let original = self.pseudo.borrow();
-            let mut pseudo = view.pseudo.borrow_mut();
-            pseudo.enabled = true;
-            pseudo.memory_pressure = original.memory_pressure.clone();
-            pseudo.source = source.clone();
-            pseudo.boot_id = original.boot_id.clone();
-            pseudo.video_device = original.video_device.clone();
-        }
+        let renderer = {
+            let pseudo = self.pseudo.borrow();
+            Renderer {
+                pid: self.pid,
+                namespace: self.proc_namespace(path).clone(),
+                credentials: self.credentials.clone(),
+                uts: self.uts.clone(),
+                network: self.network.clone(),
+                cgroups: self.cgroups.clone(),
+                cgroup_namespace: self.cgroup_namespace.clone(),
+                fs: self.fs.clone(),
+                boot_id: pseudo.boot_id.clone(),
+                video_device: pseudo.video_device.clone(),
+                memory_pressure: pseudo.memory_pressure.clone(),
+                live: source.is_some(),
+            }
+        };
         Some(Arc::new(ProcFile {
             path: path.key.clone(),
             mount: path.mount.as_ref().map(|m| m.shared.clone()),
@@ -597,9 +606,7 @@ impl Vfs {
             payload,
             mapping_stream: Default::default(),
             readers: Default::default(),
-            renderer: Mutex::new(PathQueries {
-                view: RefCell::new(view),
-            }),
+            renderer,
         }))
     }
 }

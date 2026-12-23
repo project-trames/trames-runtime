@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use file::FileCopyout;
 use trames_shared::time::{SystemTime, UNIX_EPOCH};
 use trames_vfs::posix_mq::QueueFd;
 
@@ -17,7 +18,7 @@ pub(super) struct Request {
 
 impl Request {
     pub(super) fn import(
-        factory: &trames_vfs::DescriptorFactory,
+        queue: &mut Option<QueueFd>,
         number: u32,
         a: [u64; 6],
         memory: &impl CpuMemory,
@@ -37,7 +38,7 @@ impl Request {
                 .unwrap_or_default();
             Instant::now().checked_add(target.saturating_sub(now))
         };
-        let file = factory.mq_descriptor(a[0] as u32)?;
+        let file = queue.as_ref().expect("original message queue");
         let flags = file.flags();
         let operation = if number == 182 {
             let priority = a[3] as u32;
@@ -62,7 +63,7 @@ impl Request {
             Operation::Receive
         };
         Ok(Self {
-            file,
+            file: queue.take().unwrap(),
             deadline,
             operation,
             nonblocking: flags & 0x800 != 0,
@@ -71,19 +72,20 @@ impl Request {
     pub(super) fn nonblocking(&self) -> bool {
         self.nonblocking
     }
-    pub(super) fn attempt(&self, memory: &mut impl CpuMemory, a: [u64; 6]) -> Result<u64, Errno> {
+    pub(super) fn attempt(&self, a: [u64; 6]) -> Result<FileCopyout, Errno> {
         let result = match &self.operation {
-            Operation::Send(data, priority) => self.file.queue.send(data, *priority).map(|()| 0),
-            Operation::Receive => self.file.queue.receive(a[2]).and_then(|(priority, data)| {
+            Operation::Send(data, priority) => self
+                .file
+                .queue
+                .send(data, *priority)
+                .map(|()| FileCopyout::count(0)),
+            Operation::Receive => self.file.queue.receive(a[2]).map(|(priority, data)| {
+                let mut out = FileCopyout::count(data.len() as u64);
                 if a[3] != 0 {
-                    memory
-                        .write_array(a[3], priority.to_le_bytes())
-                        .map_err(|_| Errno(14))?;
+                    out.append_scalar(a[3], priority.to_le_bytes().to_vec());
                 }
-                if !data.is_empty() {
-                    memory.write(a[1], &data).map_err(|_| Errno(14))?;
-                }
-                Ok(data.len() as u64)
+                out.append_shared(a[1], data);
+                out
             }),
         };
         match result {
@@ -97,11 +99,10 @@ impl Request {
     }
 }
 pub(super) fn attributes(
-    factory: &trames_vfs::DescriptorFactory,
+    file: &QueueFd,
     a: [u64; 6],
-    memory: &mut impl CpuMemory,
-) -> Result<u64, Errno> {
-    let file = factory.mq_descriptor(a[0] as u32)?;
+    memory: &impl CpuMemory,
+) -> Result<FileCopyout, Errno> {
     let update = if a[1] == 0 {
         None
     } else {
@@ -109,12 +110,13 @@ pub(super) fn attributes(
         Some(u64::from_le_bytes(input[..8].try_into().unwrap()))
     };
     let old = file.attributes(update)?;
+    let mut copy = FileCopyout::count(0);
     if a[2] != 0 {
-        let mut out = [0u8; 64];
+        let mut out = vec![0u8; 64];
         for (slot, field) in out.chunks_exact_mut(8).zip(old) {
             slot.copy_from_slice(&field.to_le_bytes());
         }
-        memory.write_array(a[2], out).map_err(|_| Errno(14))?;
+        copy.append(a[2], out);
     }
-    Ok(0)
+    Ok(copy)
 }

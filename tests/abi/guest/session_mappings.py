@@ -68,6 +68,8 @@ def main():
                       help='measure first stores across process and shared-mm lifetimes')
     test.add_argument('--proc-retire', action='store_true',
                       help='read smaps_rollup while shared-mm tasks retire')
+    test.add_argument('--userfault', action='store_true',
+                      help='check user-mode faults, copy, wake, zero, unregister and close')
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument('--monitor', type=Path)
     output.add_argument('--image', type=Path)
@@ -85,6 +87,8 @@ def main():
             name = 'session_elf'
         if args.proc_retire:
             name = 'session_proc_retire'
+        if args.userfault:
+            name = 'session_userfault'
         probe, = build_probes(folder, amd64, (name,))
         image = args.image or folder / 'maps.ram'
         memory = None if name == 'session_mappings' else 128 << 20
@@ -100,7 +104,7 @@ def main():
                 return
             result = check(args.monitor.resolve(), image, (b'', b'', 0))
             print(result)
-            if args.pressure or args.fork_pressure or args.executable or args.proc_retire:
+            if name != 'session_mappings':
                 return
             # A full refill on each of 32 edits would cost 32 * 512 faults.
             # Allow migration on four CPUs and cold COW, but reject that loop.

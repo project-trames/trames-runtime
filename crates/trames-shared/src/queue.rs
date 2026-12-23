@@ -5,6 +5,8 @@
 use crate::Lock;
 use alloc::sync::{Arc, Weak};
 
+mod completions;
+pub use completions::{Completed, Completions, Receipt};
 mod backlog;
 pub use backlog::Backlog;
 mod records;

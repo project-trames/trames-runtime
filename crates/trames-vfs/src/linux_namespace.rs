@@ -593,6 +593,7 @@ impl Vfs {
         });
         Ok(())
     }
+    #[cfg(test)]
     pub(super) fn cgroup_view_path(&self, path: &[u8]) -> Vec<u8> {
         relative_cgroup_path(&self.cgroup_namespace.path, path)
     }

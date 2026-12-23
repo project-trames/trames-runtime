@@ -15,6 +15,29 @@
 } } while (0)
 
 #include "extent.h"
+typedef HRESULT (WINAPI *whv_advise_gpa_range_fn)(
+    WHV_PARTITION_HANDLE, const WHV_MEMORY_RANGE_ENTRY *, UINT32,
+    WHV_ADVISE_GPA_RANGE_CODE, const VOID *, UINT32);
+
+static int prefault_whpx_range(WHV_PARTITION_HANDLE vm, UINT64 gpa, UINT64 len) {
+    HMODULE mod = GetModuleHandleA("WinHvPlatform.dll");
+    if (!mod) return 0;
+    whv_advise_gpa_range_fn advise =
+        (whv_advise_gpa_range_fn)GetProcAddress(mod, "WHvAdviseGpaRange");
+    if (!advise) return 0;
+    WHV_MEMORY_RANGE_ENTRY range = {0};
+    range.GuestAddress = gpa;
+    range.SizeInBytes = len;
+    WHV_ADVISE_GPA_RANGE_POPULATE pop = {0};
+    pop.Flags.Prefetch = 1;
+    pop.AccessType = WHvMemoryAccessWrite;
+    return SUCCEEDED(advise(vm, &range, 1, WHvAdviseGpaRangeCodePopulate, &pop, sizeof(pop)));
+}
+
+// Offsets in a grant are dense. Never issue advice into the device hole.
+static int prepare_interval(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 end);
+static void prepare_grant(WHV_PARTITION_HANDLE vm, uint64_t *h, UINT64 start, UINT64 loaded, UINT64 end);
+
 #include "session.h"
 #ifdef SESSION_STREAM
 #include "session_stream.h"
@@ -22,6 +45,40 @@
 #ifdef SESSION_SAMPLE
 #include "session_sample.h"
 #endif
+
+static int prepare_interval(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 end) {
+    if (start < LOW_RAM && start < end) {
+        UINT64 stop = end < LOW_RAM ? end : LOW_RAM;
+        if (!prefault_whpx_range(vm, start, stop - start)) return 0;
+        start = stop;
+    }
+    return start >= end || prefault_whpx_range(vm, HIGH_IPA + (start - LOW_RAM), end - start);
+}
+
+// The arena grows slabs and large objects from the low end, frames from
+// the high end. Prepare both fronts once per physical donation. Never
+// populate the untouched middle just because address space is reserved.
+// Advice is optional and does not change the grant or zeroing contract.
+static void prepare_grant(WHV_PARTITION_HANDLE vm, uint64_t *h, UINT64 start, UINT64 loaded, UINT64 end) {
+    MEMORYSTATUSEX stats = {0};
+    stats.dwLength = sizeof stats;
+    UINT64 budget = 0;
+    if (GlobalMemoryStatusEx(&stats)) {
+        budget = stats.ullAvailPhys / 16;
+        if (budget > (end - loaded) / 3) budget = (end - loaded) / 3;
+    }
+    const UINT64 block = 2ULL << 20;
+    UINT64 low = (budget / 3) & ~(block - 1);
+    UINT64 high = (budget - low) & ~(block - 1);
+    // Publish the remaining whole blocks to the single donor before
+    // returning from RAM_GROW. Unavailable advice leaves no capability.
+    h[55] = 0;
+    if (!prepare_interval(vm, start, loaded + low) ||
+        !prepare_interval(vm, end - high, end)) return;
+    h[56] = (loaded + low + block - 1) & ~(block - 1);
+    h[57] = (end - high) & ~(block - 1);
+    if (h[56] < h[57]) h[55] = RAM_PREPARE;
+}
 
 struct processor {
     WHV_PARTITION_HANDLE vm;
@@ -35,25 +92,6 @@ struct processor {
     struct sample_buffer samples;
 #endif
 };
-
-typedef HRESULT (WINAPI *whv_advise_gpa_range_fn)(
-    WHV_PARTITION_HANDLE, const WHV_MEMORY_RANGE_ENTRY *, UINT32,
-    WHV_ADVISE_GPA_RANGE_CODE, const VOID *, UINT32);
-
-static void prefault_whpx_range(WHV_PARTITION_HANDLE vm, UINT64 gpa, UINT64 len) {
-    HMODULE mod = GetModuleHandleA("WinHvPlatform.dll");
-    if (!mod) return;
-    whv_advise_gpa_range_fn advise =
-        (whv_advise_gpa_range_fn)GetProcAddress(mod, "WHvAdviseGpaRange");
-    if (!advise) return;
-    WHV_MEMORY_RANGE_ENTRY range = {0};
-    range.GuestAddress = gpa;
-    range.SizeInBytes = len;
-    WHV_ADVISE_GPA_RANGE_POPULATE pop = {0};
-    pop.Flags.Prefetch = 1;
-    pop.AccessType = WHvMemoryAccessWrite;
-    (void)advise(vm, &range, 1, WHvAdviseGpaRangeCodePopulate, &pop, sizeof(pop));
-}
 
 static int create_cpu(WHV_PARTITION_HANDLE vm, UINT32 index, int avx) {
     CHECK(WHvCreateVirtualProcessor(vm, index, 0));
@@ -129,13 +167,16 @@ static DWORD WINAPI execute(void *arg) {
         int disk = session && io->PortNumber == 0xf8;
         if (!disk)
 #endif
-        if (!gpu && !screen && !bell && !p->pause && io->PortNumber != (session ? 0xf7 : 0xf6)) break;
+        if (!(session && io->PortNumber == 0xfb) && !gpu && !screen && !bell && !p->pause && io->PortNumber != (session ? 0xf7 : 0xf6)) break;
         // The NIC uses OUT DX,EAX. All other devices use OUT imm8,EAX.
         if (!io->AccessInfo.IsWrite || io->AccessInfo.AccessSize != 4 ||
             io->AccessInfo.StringOp || io->AccessInfo.RepPrefix || length != (bell ? 1 : 2)) {
             p->hr = E_FAIL;
             return 1;
         }
+#ifdef SESSION_SAMPLE
+        struct service_sample *service = begin_service(&p->samples, p->index, p->entries, io->PortNumber);
+#endif
 #ifdef SESSION_STREAM
         if (bell || screen) {
             net_kick();
@@ -151,12 +192,23 @@ static DWORD WINAPI execute(void *arg) {
             if (io->Rax != 1 || !disk_submit(p->index)) { p->hr = E_FAIL; return 1; }
         } else
 #endif
-        if (p->pause ? io->PortNumber != 0xf5 || io->Rax != (0x4d355000u | p->index)
+        if (session && io->PortNumber == 0xfb) {
+            if (io->Rax != 1 || !ram_transfer(p->provider->ram, p->index)) { p->hr = E_FAIL; return 1; }
+        } else if (p->pause ? io->PortNumber != 0xf5 || io->Rax != (0x4d355000u | p->index)
                      : session ? io->Rax != 1 || !replenish(p->provider->ram, p->index)
                      : !handle_extent(p->provider, (UINT32)io->Rax)) {
             p->hr = E_FAIL;
             return 1;
         }
+#ifdef SESSION_SAMPLE
+        if (service) {
+            service->end = sample_time();
+            if (p->samples.used == SAMPLE_BLOCK && !drain_services(&p->samples)) {
+                p->hr = E_FAIL;
+                return 1;
+            }
+        }
+#endif
         if (p->pause) {
             Sleep(30);
             p->pause = 0;
@@ -264,7 +316,8 @@ int main(int argc, char **argv) {
 #endif
     size_t size = session ? session_size(image, DIRECT_LIMIT) : RAM;
     if (!size) return 2;
-    void *ram = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void *ram = VirtualAlloc(NULL, session ? ram_capacity : size, MEM_RESERVE, PAGE_READWRITE);
+    if (!ram || !VirtualAlloc(ram, size, MEM_COMMIT, PAGE_READWRITE)) return 2;
     if (!ram || (session ? !load_session(ram, image, size) :
         fread(ram, 1, RAM, image) != RAM || fgetc(image) != EOF || ferror(image))) return 2;
     fclose(image);
@@ -334,9 +387,7 @@ int main(int argc, char **argv) {
     if (session) {
         UINT64 loaded = ((const uint64_t *)((const unsigned char *)ram + 0x100000))[5];
         if (loaded > size) loaded = size;
-        UINT64 low_end = loaded < initial ? loaded : initial;
-        if (low_end) prefault_whpx_range(vm, 0, low_end);
-        if (loaded > initial) prefault_whpx_range(vm, HIGH_IPA, loaded - initial);
+        prepare_grant(vm, (uint64_t *)((unsigned char *)ram + 0x100000), 0, loaded, size);
     }
     struct processor *cpus = calloc(count, sizeof *cpus);
     HANDLE *peers = calloc(count, sizeof *peers);
@@ -370,6 +421,7 @@ int main(int argc, char **argv) {
 #ifdef SESSION_SAMPLE
     if (session && !start_sampling(vm, count)) return 2;
 #endif
+    if (session) ram_enable(ram, size, (uintptr_t)vm);
     struct stamp start = sample();
     for (UINT32 i = 1; i < count; ++i) {
         peers[i] = CreateThread(NULL, 0, execute, &cpus[i], 0, NULL);
@@ -413,10 +465,10 @@ int main(int argc, char **argv) {
     if (stream_active()) net_close();
 #endif
 #ifdef SESSION_SAMPLE
-    if (sampler.file) {
-        for (UINT32 i = 0; i < count; i++) dump_samples(&cpus[i].samples, i);
-        if (ferror(sampler.file) || fclose(sampler.file)) return 2;
-    }
+    for (UINT32 i = 0; i < count; i++)
+        if (!dump_samples(&cpus[i].samples, i)) return 2;
+    if (sampler.file && fclose(sampler.file)) return 2;
+    if (sampler.services && fclose(sampler.services)) return 2;
 #endif
     free(peers);
     free(cpus);
@@ -487,7 +539,7 @@ int main(int argc, char **argv) {
         CHECK(WHvDeleteVirtualProcessor(vm, i));
     }
     CHECK(WHvDeletePartition(vm));
-    int status = session ? capture_session(ram, size, result, end.wall-start.wall) : 0;
+    int status = session ? capture_session(ram, ram_bound(), result, end.wall-start.wall) : 0;
     VirtualFree(ram, 0, MEM_RELEASE);
     if (session) return status;
     if ((result >> 8) == 0x4d3500) return (int)(result & 255);

@@ -377,7 +377,7 @@ fn file_copy_keeps_imported_input_across_output_layout_changes_and_fd_reuse() {
         target(&v, output),
         FileCommand::Copy {
             input: target(&v, source),
-            transfer: Box::new(FileCopy::new(Ok(Some(0)), Ok(Some(0)), 2 * PAGE_SIZE, true)),
+            transfer: FileCopy::new(Some(0), Some(0), 2 * PAGE_SIZE, true),
         },
     );
     let FileOutcome::Layout(work) = work.run() else {
@@ -389,7 +389,7 @@ fn file_copy_keeps_imported_input_across_output_layout_changes_and_fd_reuse() {
     v.close(output).unwrap();
     let reused = v.open_at(AT_FDCWD, b"/source", 2, 0).unwrap();
     assert_eq!(reused, source);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert!(
         matches!(value(work.exclusive()), Ok(FileValue::Transfer { count, from, to: Some(to) }) if count == 2 * PAGE_SIZE && from == count && to == count)
     );
@@ -494,7 +494,7 @@ fn same_inode_forward_copy_repeats_only_at_eof_and_preserves_offsets() {
         let count = storage::MAX_TRANSFER as u64 + 17;
         let command = FileCommand::Copy {
             input: target(&v, fd),
-            transfer: Box::new(FileCopy::new(Ok(Some(2)), Ok(None), count, false)),
+            transfer: FileCopy::new(Some(2), None, count, false),
         };
         let work = FileWork::from_vfs(&v, target(&v, fd), command);
         assert!(
@@ -508,8 +508,19 @@ fn same_inode_forward_copy_repeats_only_at_eof_and_preserves_offsets() {
             .zip(b"cde".iter().cycle())
             .all(|(a, b)| a == b));
         v.set_file_size_limit(count + 9);
-        let tail = FileCopy::new(Ok(Some(count + 2)), Ok(None), 64, false);
-        assert_eq!(tail.copy_prepared(&mut v, fd, fd, count + 2, None), Ok(4));
+        let tail = FileCopy::new(Some(count + 2), None, 64, false);
+        let work = FileWork::from_vfs(
+            &v,
+            target(&v, fd),
+            FileCommand::Copy {
+                input: target(&v, fd),
+                transfer: tail,
+            },
+        );
+        assert!(matches!(
+            v.transfer_work(work),
+            Ok(FileValue::Transfer { count: 4, .. })
+        ));
         assert_eq!(v.seek(fd, 0, 1), Ok(count + 9));
     }
 }
@@ -537,7 +548,7 @@ fn file_copy_resumes_after_a_committed_chunk_and_a_layout_wait() {
         target(&v, output),
         FileCommand::Copy {
             input: target(&v, source),
-            transfer: Box::new(FileCopy::new(Ok(None), Ok(None), (block + 7) as u64, true)),
+            transfer: FileCopy::new(None, None, (block + 7) as u64, true),
         },
     );
     let FileOutcome::Layout(work) = work.run() else {
@@ -557,7 +568,7 @@ fn file_copy_resumes_after_a_committed_chunk_and_a_layout_wait() {
     .run() else {
         panic!("same-inode contender waits for original data transaction");
     };
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert!(
         matches!(value(work.exclusive()), Ok(FileValue::Transfer {count,from,to:Some(to)}) if count==(block+7) as u64 && from==count && to==count)
     );
@@ -578,7 +589,7 @@ fn limited_copy(
         target(v, out),
         FileCommand::Copy {
             input: target(v, fd),
-            transfer: Box::new(FileCopy::new(Ok(from), Ok(to), count, true)),
+            transfer: FileCopy::new(from, to, count, true),
         },
     );
     let FileOutcome::Complete(reply) = work.run() else {

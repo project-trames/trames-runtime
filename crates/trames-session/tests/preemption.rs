@@ -10,6 +10,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use trames_kernel::placement::CpuSet;
 #[derive(Default)]
 struct Interrupt(AtomicUsize);
 impl trames_engine::ExecutionInterrupt for Interrupt {
@@ -25,8 +26,8 @@ enum ExecutionRequest {
 fn service(
     slots: &mut preemption::Slots,
     now: Instant,
-    ready: impl Iterator<Item = u64>,
-    active: u64,
+    ready: impl Iterator<Item = CpuSet>,
+    active: &CpuSet,
     maintenance: bool,
 ) -> Option<Instant> {
     let mut exits = Vec::new();
@@ -44,13 +45,20 @@ fn demand_interrupts_only_needed_eligible_expired_assignments() {
     let now = Instant::now();
     let old = now - Duration::from_secs(1);
     let tokens: [Arc<Interrupt>; 3] = std::array::from_fn(|_| Arc::default());
-    let mut slots = preemption::Slots::default();
+    let active = CpuSet::possible(tokens.len());
+    let mut slots = preemption::Slots::new(tokens.len());
     for (slot, token) in tokens.iter().enumerate() {
         slots.bind(slot, old, token.clone());
     }
-    assert!(service(&mut slots, now, std::iter::empty(), 7, false).is_none());
+    assert!(service(&mut slots, now, std::iter::empty(), &active, false).is_none());
     assert!(tokens.iter().all(|t| t.0.load(Ordering::Relaxed) == 0));
-    service(&mut slots, now, [7].into_iter(), 7, false);
+    service(
+        &mut slots,
+        now,
+        std::iter::once(active.clone()),
+        &active,
+        false,
+    );
     assert_eq!(
         tokens
             .iter()
@@ -58,7 +66,13 @@ fn demand_interrupts_only_needed_eligible_expired_assignments() {
             .sum::<usize>(),
         1
     );
-    service(&mut slots, now, [7].into_iter(), 7, false);
+    service(
+        &mut slots,
+        now,
+        std::iter::once(active.clone()),
+        &active,
+        false,
+    );
     assert_eq!(
         tokens
             .iter()
@@ -68,7 +82,13 @@ fn demand_interrupts_only_needed_eligible_expired_assignments() {
         "one inflight return covers one waiter"
     );
     assert!(slots.unbind(0).is_some());
-    service(&mut slots, now, [7].into_iter(), 7, false);
+    service(
+        &mut slots,
+        now,
+        std::iter::once(active.clone()),
+        &active,
+        false,
+    );
     assert_eq!(
         tokens
             .iter()
@@ -77,7 +97,13 @@ fn demand_interrupts_only_needed_eligible_expired_assignments() {
         1,
         "idle capacity covers the waiter"
     );
-    service(&mut slots, now, [1].into_iter(), 6, false);
+    service(
+        &mut slots,
+        now,
+        std::iter::once(CpuSet::one(0)),
+        &active.without(&CpuSet::one(0)),
+        false,
+    );
     assert_eq!(
         tokens
             .iter()
@@ -88,33 +114,67 @@ fn demand_interrupts_only_needed_eligible_expired_assignments() {
     );
 }
 #[test]
+fn only_the_eligible_high_cpu_is_interrupted() {
+    let now = Instant::now();
+    let mut slots = preemption::Slots::new(65);
+    let low = Arc::new(Interrupt::default());
+    let high = Arc::new(Interrupt::default());
+    slots.bind(0, now - Duration::from_secs(2), low.clone());
+    slots.bind(64, now - Duration::from_secs(1), high.clone());
+    let active = CpuSet::one(64).union(&CpuSet::one(0));
+    service(
+        &mut slots,
+        now,
+        std::iter::once(CpuSet::one(64)),
+        &active,
+        false,
+    );
+    assert_eq!(low.0.load(Ordering::Relaxed), 0);
+    assert_eq!(high.0.load(Ordering::Relaxed), 1);
+}
+#[test]
 fn quantum_deadline_is_demand_driven_and_maintenance_is_one_shot() {
     let now = Instant::now();
     let token = Arc::new(Interrupt::default());
-    let mut slots = preemption::Slots::default();
+    let active = CpuSet::possible(1);
+    let mut slots = preemption::Slots::new(1);
     slots.bind(0, now, token.clone());
-    let at = service(&mut slots, now, [1].into_iter(), 1, false).unwrap();
+    let at = service(
+        &mut slots,
+        now,
+        std::iter::once(active.clone()),
+        &active,
+        false,
+    )
+    .unwrap();
     assert_eq!(
         at,
         now + Duration::from_nanos(trames_kernel::scheduling::FAIR_QUANTUM_NS)
     );
     assert_eq!(token.0.load(Ordering::Relaxed), 0);
-    service(&mut slots, at, [1].into_iter(), 1, false);
+    service(
+        &mut slots,
+        at,
+        std::iter::once(active.clone()),
+        &active,
+        false,
+    );
     assert_eq!(token.0.load(Ordering::Relaxed), 1);
     assert!(slots.unbind(0).is_some());
     slots.bind(0, at, token.clone());
-    service(&mut slots, at, std::iter::empty(), 1, true);
-    service(&mut slots, at, std::iter::empty(), 1, true);
+    service(&mut slots, at, std::iter::empty(), &active, true);
+    service(&mut slots, at, std::iter::empty(), &active, true);
     assert_eq!(token.0.load(Ordering::Relaxed), 2);
 }
 #[test]
 fn armed_deadlines_coalesce_rebinds_and_idle_capacity_needs_no_owner_wake() {
     let now = Instant::now();
     let future = now + Duration::from_secs(30);
-    let mut slots = preemption::Slots::default();
+    let active = CpuSet::possible(2);
+    let mut slots = preemption::Slots::new(2);
     for _ in 0..1000 {
         slots.bind(0, now, Arc::new(Interrupt::default()));
-        let needed = slots.deadline([3].into_iter(), 3, Some(future));
+        let needed = slots.deadline(std::iter::once(active.clone()), &active, Some(future));
         assert_eq!(
             needed, None,
             "the idle eligible slot absorbs the waiter and timer"
@@ -128,14 +188,14 @@ fn armed_deadlines_coalesce_rebinds_and_idle_capacity_needs_no_owner_wake() {
     for _ in 0..1000 {
         assert!(slots.unbind(1).is_some());
         slots.bind(1, now, Arc::new(Interrupt::default()));
-        let needed = slots.deadline(std::iter::empty(), 3, Some(future));
+        let needed = slots.deadline(std::iter::empty(), &active, Some(future));
         assert_eq!(needed, Some(future));
         assert!(
             !slots.wake_if_earlier(needed),
             "unchanged future timer sends no socket wake"
         );
     }
-    let quantum = slots.deadline([3].into_iter(), 3, Some(future));
+    let quantum = slots.deadline(std::iter::once(active.clone()), &active, Some(future));
     assert!(slots.wake_if_earlier(quantum));
     assert!(
         !slots.wake_if_earlier(quantum),
@@ -176,6 +236,33 @@ mod native {
             Instant::now() >= self.until
         }
     }
+    #[test]
+    #[ignore = "requires the AArch64 Session fixtures built by session_parity.py"]
+    fn session_linux_inputs() {
+        assert!(trames_jit_v2::NATIVE_COMPILED);
+        let dir = std::path::PathBuf::from(std::env::var_os("TRAMES_SESSION_CASES").unwrap());
+        let manifest = std::fs::read_to_string(dir.join("cases.txt")).unwrap();
+        assert!(!manifest.is_empty());
+        let mut failures = Vec::new();
+        for line in manifest.lines() {
+            let (name, code) = line.split_once(' ').unwrap();
+            assert!(name.bytes().all(|c| c.is_ascii_alphanumeric()));
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            let mut runtime =
+                trames_session::Runtime::<Cpu>::load(&bytes, &[name.into()], &[]).unwrap();
+            runtime.cpu_count = 4;
+            let mut output = Output {
+                until: Instant::now() + Duration::from_secs(30),
+            };
+            let actual = runtime.run(&mut output, u64::MAX).map(|exit| exit.code);
+            println!("{name} expected {code}, got {actual:?}");
+            if actual.as_ref().ok() != Some(&code.parse::<u8>().unwrap()) {
+                failures.push(name);
+            }
+        }
+        assert!(failures.is_empty(), "failed {failures:?}");
+    }
+
     fn elf(words: &[u32]) -> Vec<u8> {
         let mut bytes = vec![0u8; 0x2000];
         bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");

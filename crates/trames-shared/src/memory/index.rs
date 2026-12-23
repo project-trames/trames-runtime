@@ -61,6 +61,27 @@ impl<T: ?Sized> RetainedIndex<T> {
             old
         }
     }
+    /// Diagnostic and RSS queries visit only reached objects. Release
+    /// membership before consulting the resource or its accounting.
+    pub fn visit(&self, mut visit: impl FnMut(&Arc<T>)) {
+        let mut next = 0u128;
+        loop {
+            let item = {
+                let store = self.0.guard();
+                #[cfg(feature = "hosted")]
+                let found = store.range(next..).next().map(|(&k, v)| (k, v));
+                #[cfg(not(feature = "hosted"))]
+                let found = store.lower(next);
+                found.map(|(k, v)| (k, v.clone()))
+            };
+            let Some((key, page)) = item else { break };
+            visit(&page);
+            let Some(cursor) = key.checked_add(1) else {
+                break;
+            };
+            next = cursor;
+        }
+    }
     pub fn clear(&self) {
         let retired = core::mem::take(&mut *self.0.guard());
         drop(retired);

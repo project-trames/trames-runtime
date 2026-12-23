@@ -49,13 +49,13 @@ impl SoloEnter {
             SoloWait::Io(wait) => wait
                 .uring_enter()
                 .map(|call| call.submitted())
-                .or_else(|| wait.file_pending()?.uring_input_submitted())
+                .or_else(|| wait.uring_input_submitted())
                 .unwrap_or(0),
             SoloWait::Checkpoint(call) => call.uring_submitted().unwrap_or(0),
         }
     }
-    fn cancel(&self) {
-        match &self.wait {
+    fn cancel(self) {
+        match self.wait {
             SoloWait::Io(wait) => wait.cancel_copies(),
             SoloWait::Checkpoint(call) => call.cancel(),
         }
@@ -313,7 +313,7 @@ impl Linux {
                 let submitted = wait
                     .uring_enter()
                     .map(|call| call.submitted())
-                    .or_else(|| wait.file_pending()?.uring_input_submitted())
+                    .or_else(|| wait.uring_input_submitted())
                     .unwrap_or(saved.unwrap_or(0));
                 (submitted, SoloWait::Io(wait))
             }
@@ -420,25 +420,17 @@ impl Linux {
         changed
     }
     pub fn cancel_uring(&mut self, memory: &mut Memory, task: u32) {
+        // The in-progress enter may hold the final reference after close.
+        let rings = self.uring_rings();
         if let Some(call) = self.uring_enters.remove(&task) {
             call.cancel();
         }
-        let owner = memory.instruction_identity().0;
-        let scope = self
-            .uring_actor
-            .get()
-            .and_then(|actor| actor.scope(owner, task))
-            .map(|scope| {
-                let revision = scope.revision();
-                (scope, revision)
-            });
-        crate::UringActor::cancel_task_rings(self.uring_rings(), owner, task);
-        if let Some(actor) = self.uring_actor.get() {
-            actor.forget_rings(task);
-        }
-        if let (Some(actor), Some((scope, revision))) = (self.uring_actor.get(), scope) {
-            actor.finish_scope(&scope, revision);
-        }
+        crate::UringActor::cancel_task_rings(
+            self.uring_actor.get().map(Arc::as_ref),
+            rings,
+            memory.instruction_identity().0,
+            task,
+        );
     }
     pub fn uring_deadline(&self) -> Option<Instant> {
         self.uring_rings()
@@ -720,7 +712,7 @@ pub(crate) mod tests {
             let view = m.parallel_view(&mut Default::default()).unwrap();
             assert_eq!(view.read_array::<4>(alias + 4).unwrap(), 1u32.to_le_bytes());
         }
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.discard(alias, PAGE_SIZE).unwrap();
         m.discard(private, PAGE_SIZE).unwrap();
         for at in [alias, private] {
@@ -737,7 +729,7 @@ pub(crate) mod tests {
                 assert!(matches!(view.write(at, &[0; 4]), Err(MemoryError::Bus(_))));
             }
         }
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.write_array(QUEUE + 4, 2u32.to_le_bytes()).unwrap();
         assert_eq!(
             child.read_array::<4>(alias + 4).unwrap(),

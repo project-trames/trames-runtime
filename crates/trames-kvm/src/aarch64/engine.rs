@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Worker-local vCPU and sparse stage-1 tables, with canonical runtime RAM.
-use super::machine::{core_register, set, system_register};
+use super::registers::{core_register, set, system_register};
 use super::space::SharedSpace;
 use crate::{
     deadline::{Deadline, Timer},
@@ -22,8 +22,7 @@ use std::{
 use trames_aarch64::shared_tables::{Map, TablePage};
 use trames_execution::{ExecutionExit, ExitReason, InstructionCount};
 use trames_memory::{
-    parallel::{HardwareAdmission, View},
-    Access, CpuMemory, HardwareStorage, HardwareWait, MemoryError,
+    Access, CpuMemory, HardwareAdmission, HardwareStorage, HardwareWait, MemoryError, TaskMemory,
 };
 
 const BLOCK: u64 = trames_memory::HARDWARE_MAPPING_CHUNK_SIZE;
@@ -220,6 +219,25 @@ impl std::ops::Deref for Executor {
         self.controls.as_ref().expect("live private CPU controls")
     }
 }
+/// Only a lower-EL abort has a fault status code in ISS[5:0]. Other
+/// exceptions (including a native call instruction) can leave FAR stale.
+fn fault_access(m: &Mailbox) -> std::result::Result<Access, super::EngineError> {
+    match ((m.syndrome >> 26) & 63, m.syndrome & 63) {
+        (0x20 | 0x24, 0..=3) => Err(MemoryError::AddressRange(m.address).into()),
+        (0x24, 0x21) => Err(MemoryError::Alignment(m.address).into()),
+        (0x20, 4..=15) => Ok(Access::Execute),
+        // Cache maintenance can report WnR for a read-only page.
+        (0x24, 4..=15) if m.syndrome & (1 << 6) != 0 && m.syndrome & (1 << 8) == 0 => {
+            Ok(Access::Write)
+        }
+        (0x24, 4..=15) => Ok(Access::Read),
+        _ => Err(super::EngineError::Trap {
+            syndrome: m.syndrome,
+            address: m.address,
+        }),
+    }
+}
+
 impl Executor {
     pub fn new() -> Result<Self> {
         let vm = Vm::shared()?;
@@ -627,13 +645,14 @@ impl Executor {
             root | (u64::from(self.asid) << 48),
         )
     }
-    fn synchronize(&mut self, memory: &View) -> std::result::Result<(), super::EngineError> {
+    fn synchronize(&mut self, memory: &TaskMemory) -> std::result::Result<(), super::EngineError> {
         let instructions = memory.instruction_identity();
         if self.instruction_identity != Some(instructions) {
             self.invalidate |= 2; // original native IC IALLUIS before user restore
             self.instruction_identity = Some(instructions);
         }
         let space = memory
+            .mm()
             .execution_state::<SharedSpace>()
             .ok_or_else(|| Error("missing prepared ARM KVM SharedSpace".into()))?;
         #[cfg(test)]
@@ -647,7 +666,7 @@ impl Executor {
                 .write_queries
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
-        space.ensure_prepared(memory)?;
+        space.ensure_prepared(memory.mm())?;
         #[cfg(test)]
         {
             self.mapping_inspections += space
@@ -671,7 +690,11 @@ impl Executor {
         {
             self.detach_space()?;
             self.select_root(space.tables.root())?;
-            self.tlb_lease = Some(space.tlb.register(self.id as usize, &self.interrupt));
+            self.tlb_lease = Some(space.tlb.register_mm(
+                memory.mm(),
+                self.id as usize,
+                &self.interrupt,
+            ));
             self.current_space = Some(space.clone());
             let generation = space.tables.generation();
             self.flush_native()?;
@@ -725,35 +748,14 @@ impl Executor {
     }
     fn fault(
         &mut self,
-        memory: &mut View,
+        memory: &mut TaskMemory,
         m: &Mailbox,
     ) -> std::result::Result<(), super::EngineError> {
-        let ec = (m.syndrome >> 26) & 63;
-        let status = m.syndrome & 63;
-        if status == 0x21 {
-            return Err(MemoryError::Alignment(m.address).into());
-        }
-        if status <= 3 {
-            return Err(MemoryError::AddressRange(m.address).into());
-        }
-        if (ec != 0x20 && ec != 0x24) || !(4..=15).contains(&status) {
-            return Err(super::EngineError::Trap {
-                syndrome: m.syndrome,
-                address: m.address,
-            });
-        }
-        let access = if ec == 0x20 {
-            Access::Execute
-        } else if m.syndrome & (1 << 6) != 0 && m.syndrome & (1 << 8) == 0 {
-            Access::Write
-        } else {
-            Access::Read
-        };
-        self.map_page(memory, m.address, access)
+        self.map_page(memory, m.address, fault_access(m)?)
     }
     fn map_page(
         &mut self,
-        memory: &mut View,
+        memory: &mut TaskMemory,
         address: u64,
         access: Access,
     ) -> std::result::Result<(), super::EngineError> {
@@ -767,9 +769,11 @@ impl Executor {
             return Err(MemoryError::AddressRange(address).into());
         }
         let va = address & !4095;
+        let mut retried = false;
         loop {
             let space = self.space().clone();
-            let mapped = memory.with_mapping_read(|memory| {
+            let task = memory.fault();
+            let mapped = task.mm().with_hosted_root(|memory| {
                 let mut chunk = space.tables.lock(va);
                 if let Some(generation) = chunk.pending() {
                     return Ok(Map::Flush(generation));
@@ -777,15 +781,14 @@ impl Executor {
                 if chunk.satisfies(va, access) {
                     return Ok(Map::Present);
                 }
-                if access != Access::Execute && memory.hardware_ranges_enabled() {
+                if access != Access::Execute && memory.mm().hardware_ranges_enabled() {
                     if let Some(range) =
                         unsafe { memory.export_hardware_range(va, || self.vm.range()) }?
                     {
                         let mapped = chunk
                             .map_2m(va & !(BLOCK - 1), range, || self.vm.control_page())
                             .map_err(|e| Error::context("ARM block admission", e))?;
-                        chunk.set_version(memory.hardware_mapping_chunk_version(va));
-                        memory.mark_hardware_private_writes();
+                        memory.mm().mark_private_writes();
                         return Ok(mapped);
                     }
                 }
@@ -794,7 +797,8 @@ impl Executor {
                     info,
                     write: token,
                 } = unsafe {
-                    memory.admit_hardware_page(
+                    memory.resolve_hosted(
+                        &task,
                         address,
                         access,
                         |bytes| self.vm.page(bytes),
@@ -810,10 +814,27 @@ impl Executor {
                 let mapped = chunk
                     .map_4k(va, owner, info, || self.vm.control_page())
                     .map_err(|e| Error::context("ARM page admission", e))?;
-                chunk.set_version(memory.hardware_mapping_chunk_version(va));
                 Ok::<_, super::EngineError>(mapped)
-            })?;
-            match mapped {
+            });
+            if let Err(super::EngineError::Memory(error)) = &mapped {
+                if !retried {
+                    // SAFETY: the current registered vCPU has stopped, with
+                    // mandatory TLB service before return to user mode.
+                    let retry = unsafe {
+                        self.tlb_lease.as_ref().unwrap().retry_private_write(
+                            &task,
+                            error,
+                            |bytes| self.vm.page(Some(bytes)),
+                        )
+                    };
+                    let retry = retry?;
+                    if retry {
+                        retried = true;
+                        continue;
+                    }
+                }
+            }
+            match mapped? {
                 Map::Flush(generation) => self.finish_mapping(generation)?,
                 Map::Installed | Map::Present => return self.service_shared().map_err(Into::into),
             }
@@ -942,14 +963,13 @@ impl Executor {
     pub fn run(
         &mut self,
         state: &mut Aarch64State,
-        memory: &mut View,
+        memory: &mut TaskMemory,
         quantum: Duration,
     ) -> std::result::Result<ExecutionExit, super::EngineError> {
         self.wait = None;
         if !self.healthy {
             return Err(Error("quarantined ARM KVM CPU".into()).into());
         }
-        memory.refresh_mappings();
         let stepping = state.nzcv & (1 << 21) != 0;
         if state.tpidr2_el0 != 0 {
             return Err(Error("SME context is not supported by KVM baseline".into()).into());
@@ -1015,7 +1035,6 @@ impl Executor {
                 && interrupt.requests.peek() == trames_execution::run_request::TLB
             {
                 self.service_shared()?;
-                memory.refresh_mappings();
                 continue;
             }
             let mailbox = match event {
@@ -1100,7 +1119,7 @@ impl Executor {
                 }?);
             }
         })();
-        self.space().publish(memory)?;
+        self.space().publish(memory.mm())?;
         // EC=0 includes the original native HLT. Retain provisionally until
         // Cpu classifies the instruction/profile; every other outcome discards
         // the guard before returning to Session. No guest instruction is changed.
@@ -1140,12 +1159,47 @@ impl Drop for Executor {
 #[cfg(test)]
 mod hardware_checkpoints {
     use super::*;
+    #[test]
+    fn only_lower_el_aborts_have_memory_fault_status() {
+        use super::super::EngineError;
+        let fault = |syndrome| {
+            fault_access(&Mailbox {
+                syndrome,
+                address: 0x1234,
+                ..Default::default()
+            })
+        };
+        for ec in 0..64 {
+            for status in 0..64 {
+                let syndrome = (ec << 26) | status;
+                match (ec, status) {
+                    (0x20 | 0x24, 0..=3) => assert!(matches!(
+                        fault(syndrome),
+                        Err(EngineError::Memory(MemoryError::AddressRange(0x1234)))
+                    )),
+                    (0x24, 0x21) => assert!(matches!(
+                        fault(syndrome),
+                        Err(EngineError::Memory(MemoryError::Alignment(0x1234)))
+                    )),
+                    (0x20, 4..=15) => assert_eq!(fault(syndrome).unwrap(), Access::Execute),
+                    (0x24, 4..=15) => {
+                        assert_eq!(fault(syndrome).unwrap(), Access::Read);
+                        assert_eq!(fault(syndrome | 64).unwrap(), Access::Write);
+                        assert_eq!(fault(syndrome | 64 | 256).unwrap(), Access::Read);
+                    }
+                    _ => assert!(matches!(
+                        fault(syndrome), Err(EngineError::Trap { syndrome: got, address: 0x1234 }) if got == syndrome
+                    )),
+                }
+            }
+        }
+    }
     trait PrepareShared {
         fn prepare_shared(&mut self) -> std::result::Result<(), MemoryError>;
     }
     impl PrepareShared for trames_memory::Memory {
         fn prepare_shared(&mut self) -> std::result::Result<(), MemoryError> {
-            SharedSpace::prepare(self, &mut trames_memory::parallel::Registry::default())
+            SharedSpace::prepare(self)
         }
     }
     struct IndividualBinding {
@@ -1178,7 +1232,7 @@ mod hardware_checkpoints {
     #[test]
     #[ignore = "requires real ARM64 KVM"]
     fn completed_mailbox_skips_only_unchanged_fp_controls() {
-        use trames_memory::{parallel::Registry, Memory, Permissions};
+        use trames_memory::{Memory, Permissions};
         let mut memory = Memory::default();
         memory.map(0x10000, 4096, Permissions::RW).unwrap();
         memory
@@ -1188,11 +1242,10 @@ mod hardware_checkpoints {
             .write_array(0x10004, 0x17ffffffu32.to_le_bytes())
             .unwrap();
         memory.protect(0x10000, 4096, Permissions::RX).unwrap();
-        let mut registry = Registry::default();
-        registry.use_hardware();
+
         memory.prepare_shared().unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let mut view = memory.task_memory().unwrap();
+
         let mut e = Executor::new().unwrap();
         let mut state = Aarch64State {
             pc: 0x10000,
@@ -1262,10 +1315,9 @@ mod hardware_checkpoints {
             .protect(0x10000, PAGE as u64, Permissions::RX)
             .unwrap();
         memory.prepare_shared().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = memory.task_memory().unwrap();
+
         for _ in 0..2 {
             let mut first = Executor::new().unwrap();
             let mut second = Executor::new().unwrap();
@@ -1300,10 +1352,9 @@ mod hardware_checkpoints {
             )
             .unwrap();
         memory.prepare_shared().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = memory.task_memory().unwrap();
+
         let mut executor = Executor::new().unwrap();
         executor.synchronize(&view).unwrap();
         let fault = |address, write| Mailbox {
@@ -1314,18 +1365,18 @@ mod hardware_checkpoints {
         executor.fault(&mut view, &fault(BASE, true)).unwrap();
         assert!(executor.space().tables.binding(BASE).unwrap().1);
         assert!(executor.individual_bindings().is_empty());
-        assert!(view.hardware_block_range(BASE).is_some());
+        assert!(view.mm().hosted_root().hardware_block_range(BASE).is_some());
         drop(view);
         let protected = BASE + 8 * PAGE as u64;
         memory
             .protect(protected, PAGE as u64, Permissions::R)
             .unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let mut view = memory.task_memory().unwrap();
+
         executor.synchronize(&view).unwrap();
         assert!(!executor.individual_bindings().contains_key(&protected));
         assert!(!executor.space().tables.binding(BASE).unwrap().1);
-        assert!(view.hardware_block_range(BASE).is_none());
+        assert!(view.mm().hosted_root().hardware_block_range(BASE).is_none());
         assert!(executor.fault(&mut view, &fault(protected, true)).is_err());
         executor.fault(&mut view, &fault(protected, false)).unwrap();
         assert!(!executor.individual_bindings()[&protected].info.writable);
@@ -1366,12 +1417,11 @@ mod hardware_checkpoints {
         // A previous fork must not disable fresh canonical extents forever.
         let older_child = parent.clone();
         parent.prepare_shared().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
+
         let mut executor = Executor::new().unwrap();
         let target = BASE + BLOCK - PAGE as u64;
-        let mut view = parent.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let mut view = parent.task_memory().unwrap();
+
         executor.synchronize(&view).unwrap();
         executor
             .fault(
@@ -1385,7 +1435,11 @@ mod hardware_checkpoints {
             .unwrap();
         assert!(executor.space().tables.binding(BASE).unwrap().1);
         assert_eq!(
-            view.hardware_block_range(BASE).unwrap().resident_bytes(),
+            view.mm()
+                .hosted_root()
+                .hardware_block_range(BASE)
+                .unwrap()
+                .resident_bytes(),
             0,
             "installing a block must not reach its pages"
         );
@@ -1407,12 +1461,12 @@ mod hardware_checkpoints {
             "the far page was written through the block"
         );
         drop(view);
-        parent.commit_parallel().unwrap();
+        parent.publish_joined().unwrap();
         assert_eq!(older_child.read_u64(target).unwrap(), 0);
         let mut child = parent.clone();
         assert_eq!(child.read_u64(target).unwrap(), 71);
-        let mut view = parent.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let mut view = parent.task_memory().unwrap();
+
         state.pc = CODE;
         state.registers[0] = 97;
         assert_eq!(
@@ -1423,7 +1477,7 @@ mod hardware_checkpoints {
             ExitReason::Syscall
         );
         drop(view);
-        parent.commit_parallel().unwrap();
+        parent.publish_joined().unwrap();
         assert_eq!(parent.read_u64(target).unwrap(), 97);
         assert_eq!(child.read_u64(target).unwrap(), 71);
         child.write_array(target, 113u64.to_le_bytes()).unwrap();
@@ -1440,10 +1494,9 @@ mod hardware_checkpoints {
             .map(BASE, COUNT as u64 * PAGE as u64, Permissions::RW)
             .unwrap();
         memory.prepare_shared().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = memory.task_memory().unwrap();
+
         let mut executor = Executor::new().unwrap();
         executor.synchronize(&view).unwrap();
         for index in 0..COUNT {
@@ -1467,8 +1520,8 @@ mod hardware_checkpoints {
         assert!(!executor.space().has_writes());
         drop(view);
         memory.protect(BASE, PAGE as u64, Permissions::R).unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = memory.task_memory().unwrap();
+
         let before = executor.write_frame_inspections;
         executor.synchronize(&view).unwrap();
         assert_eq!(executor.write_frame_inspections - before, 0);
@@ -1498,10 +1551,9 @@ mod hardware_checkpoints {
             )
             .unwrap();
         memory.prepare_shared().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = memory.task_memory().unwrap();
+
         let mut executor = Executor::new().unwrap();
         let range = executor
             .vm
@@ -1511,19 +1563,23 @@ mod hardware_checkpoints {
             range.pointer().add(PAGE).cast::<u64>().write(413);
         }
         let exported = unsafe {
-            view.export_hardware_range(BASE, || Ok(range.clone() as Arc<dyn HardwareRange>))
+            view.mm()
+                .hosted_root()
+                .export_hardware_range(BASE, || Ok(range.clone() as Arc<dyn HardwareRange>))
         }
         .unwrap();
         assert!(exported.is_some());
-        let (page, _) = unsafe {
-            view.export_hardware_page_with_mapping(
+        let page = unsafe {
+            view.mm().hosted_root().resolve_hosted(
+                &view.fault(),
                 BASE,
                 Access::Read,
                 |bytes| executor.vm.page(bytes),
                 |mapping| executor.vm.import(mapping),
             )
         }
-        .unwrap();
+        .unwrap()
+        .owner;
         struct Lease(Arc<dyn HardwareStorage>);
         impl Drop for Lease {
             fn drop(&mut self) {
@@ -1554,10 +1610,9 @@ mod hardware_checkpoints {
             .map(BASE, COUNT as u64 * PAGE as u64, Permissions::RW)
             .unwrap();
         memory.prepare_shared().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = memory.task_memory().unwrap();
+
         let mut executor = Executor::new().unwrap();
         executor.synchronize(&view).unwrap();
         for index in 0..COUNT {
@@ -1576,8 +1631,8 @@ mod hardware_checkpoints {
         assert_eq!(executor.individual_bindings().len(), COUNT);
         drop(view);
         memory.protect(BASE, PAGE as u64, Permissions::R).unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = memory.task_memory().unwrap();
+
         let before = executor.mapping_inspections;
         executor.synchronize(&view).unwrap();
         assert_eq!(executor.mapping_inspections - before, 1);
@@ -1588,8 +1643,8 @@ mod hardware_checkpoints {
         assert_eq!(executor.individual_bindings().len(), COUNT - 1);
         drop(view);
         memory.unmap(BASE + PAGE as u64, PAGE as u64).unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = memory.task_memory().unwrap();
+
         let before = executor.mapping_inspections;
         executor.synchronize(&view).unwrap();
         assert_eq!(executor.mapping_inspections - before, 1);
@@ -1609,14 +1664,11 @@ mod hardware_checkpoints {
         let mut b = Memory::default();
         b.map(BASE, PAGE as u64, Permissions::RW).unwrap();
         b.prepare_shared().unwrap();
-        let mut ar = trames_memory::parallel::Registry::default();
-        ar.use_hardware();
-        let mut br = trames_memory::parallel::Registry::default();
-        br.use_hardware();
-        let mut av = a.parallel_view(&mut ar).unwrap();
-        av.enable_hardware();
-        let mut bv = b.parallel_view(&mut br).unwrap();
-        bv.enable_hardware();
+
+        let mut av = a.task_memory().unwrap();
+
+        let bv = b.task_memory().unwrap();
+
         let mut executor = Executor::new().unwrap();
         executor.synchronize(&av).unwrap();
         for index in 0..128 {
@@ -1644,8 +1696,8 @@ mod hardware_checkpoints {
         executor.synchronize(&bv).unwrap();
         drop(av);
         a.protect(BASE, PAGE as u64, Permissions::R).unwrap();
-        let mut av = a.parallel_view(&mut ar).unwrap();
-        av.enable_hardware();
+        let av = a.task_memory().unwrap();
+
         let before = executor.mapping_inspections;
         executor.synchronize(&av).unwrap();
         assert_eq!(executor.mapping_inspections - before, 1);
@@ -1656,8 +1708,8 @@ mod hardware_checkpoints {
         a.discard(BASE + PAGE as u64, PAGE as u64).unwrap();
         a.write_array(BASE + PAGE as u64, 97u64.to_le_bytes())
             .unwrap();
-        let mut av = a.parallel_view(&mut ar).unwrap();
-        av.enable_hardware();
+        let av = a.task_memory().unwrap();
+
         executor.synchronize(&av).unwrap();
         assert!(
             !executor
@@ -1681,15 +1733,30 @@ mod hardware_checkpoints {
         b.map(BASE, COUNT as u64 * PAGE as u64, Permissions::RW)
             .unwrap();
         b.prepare_shared().unwrap();
-        let mut ar = trames_memory::parallel::Registry::default();
-        ar.use_hardware();
-        let mut br = trames_memory::parallel::Registry::default();
-        br.use_hardware();
-        let mut av = a.parallel_view(&mut ar).unwrap();
-        av.enable_hardware();
-        let mut bv = b.parallel_view(&mut br).unwrap();
-        bv.enable_hardware();
+
+        let mut av = a.task_memory().unwrap();
+
+        let mut bv = b.task_memory().unwrap();
+
         let mut executor = Executor::new().unwrap();
+        // Count and compare the complete 4 KiB working set, including
+        // pages covered by a block or backed by a split range.
+        let working_set = |executor: &Executor| {
+            let tables = &executor.space().tables;
+            assert_eq!(tables.mapped_pages(), COUNT);
+            let pages = (0..COUNT)
+                .map(|index| {
+                    let va = BASE + index as u64 * PAGE as u64;
+                    assert!(
+                        tables.lock(va).satisfies(va, Access::Read),
+                        "missing {va:#x}"
+                    );
+                    tables.binding(va).unwrap()
+                })
+                .collect::<Vec<_>>();
+            (tables.root(), pages)
+        };
+        let mut initial = Vec::new();
         for view in [&mut av, &mut bv] {
             executor.synchronize(view).unwrap();
             for index in 0..COUNT {
@@ -1704,17 +1771,18 @@ mod hardware_checkpoints {
                     )
                     .unwrap();
             }
-            assert_eq!(executor.individual_bindings().len(), COUNT);
+            initial.push(working_set(&executor));
         }
+        assert_ne!(initial[0].0, initial[1].0);
         for _ in 0..3 {
-            for view in [&mut av, &mut bv] {
+            for (view, expected) in [&mut av, &mut bv].into_iter().zip(&initial) {
                 let before = executor.mapping_inspections;
                 executor.synchronize(view).unwrap();
-                assert_eq!(
-                    executor.individual_bindings().len(),
-                    COUNT,
-                    "live root was evicted by its peer"
-                );
+                let (root, pages) = working_set(&executor);
+                assert_eq!(root, expected.0, "live root was evicted by its peer");
+                for (index, page) in pages.iter().enumerate() {
+                    assert_eq!(*page, expected.1[index], "replaced mapping at page {index}");
+                }
                 assert_eq!(executor.mapping_inspections, before);
             }
         }
@@ -1729,11 +1797,10 @@ mod hardware_checkpoints {
             .write(0x10000, &[0x01, 0x00, 0x00, 0xd4, 0xff, 0xff, 0xff, 0x17])
             .unwrap();
         memory.protect(0x10000, 4096, Permissions::RX).unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
+
         memory.prepare_shared().unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let mut view = memory.task_memory().unwrap();
+
         let mut executor = Executor::new().unwrap();
         let mut state = Aarch64State {
             pc: 0x10000,
@@ -1807,10 +1874,9 @@ mod hardware_checkpoints {
         }
         memory.protect(0x10000, 4096, Permissions::RX).unwrap();
         memory.prepare_shared().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = memory.task_memory().unwrap();
+
         let mut executor = Executor::new().unwrap();
         let mut state = Aarch64State {
             registers: std::array::from_fn(|i| 0x1000 + i as u64),
@@ -1873,8 +1939,7 @@ mod hardware_checkpoints {
             0
         );
         let mut memories = [Memory::default(), Memory::default()];
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
+
         for (i, memory) in memories.iter_mut().enumerate() {
             memory.map(0x10000, 4096, Permissions::RW).unwrap();
             // Original MOV x19,#value; LDR x18,[x20]; SVC, with distinct code/data.
@@ -1900,11 +1965,8 @@ mod hardware_checkpoints {
         let mut executors = [Executor::new().unwrap(), Executor::new().unwrap()];
         let mut views = memories
             .iter_mut()
-            .map(|m| m.parallel_view(&mut registry).unwrap())
+            .map(|m| m.task_memory().unwrap())
             .collect::<Vec<_>>();
-        for view in &mut views {
-            view.enable_hardware();
-        }
         for separate in [true, false] {
             for _ in 0..32 {
                 for i in 0..2 {
@@ -1951,10 +2013,9 @@ mod hardware_checkpoints {
         }
         memory.protect(0x10000, 4096, Permissions::RX).unwrap();
         memory.prepare_shared().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = memory.task_memory().unwrap();
+
         let mut executor = Executor::new().unwrap();
         let mut state = Aarch64State {
             pc: 0x10000,
@@ -2010,10 +2071,9 @@ mod hardware_checkpoints {
             .unwrap();
         memory.map(0x20000, PAGE as u64, Permissions::RW).unwrap();
         memory.prepare_shared().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = memory.task_memory().unwrap();
+
         let mut executor = Executor::new().unwrap();
         let mut state = Aarch64State {
             pc: 0x10000,
@@ -2029,8 +2089,8 @@ mod hardware_checkpoints {
         memory
             .protect(0x20000, PAGE as u64, Permissions::R)
             .unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let mut view = memory.task_memory().unwrap();
+
         state.pc = 0x10000;
         executor.synchronize(&view).unwrap();
         executor.start(&state).unwrap();
@@ -2073,11 +2133,10 @@ mod hardware_checkpoints {
         memory
             .protect(0x10000, 4096, trames_memory::Permissions::RX)
             .unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
+
         memory.prepare_shared().unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let mut view = memory.task_memory().unwrap();
+
         let mut executor = Executor::new().unwrap();
         let mut state = Aarch64State {
             pc: 0x10000,
@@ -2125,14 +2184,12 @@ mod hardware_checkpoints {
         original.write_array(0x20000, 1u64.to_le_bytes()).unwrap();
         let mut other = original.clone();
         other.write_array(0x20000, 2u64.to_le_bytes()).unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
+
         original.prepare_shared().unwrap();
         other.prepare_shared().unwrap();
-        let mut first = original.parallel_view(&mut registry).unwrap();
-        let mut second = other.parallel_view(&mut registry).unwrap();
-        first.enable_hardware();
-        second.enable_hardware();
+        let mut first = original.task_memory().unwrap();
+        let mut second = other.task_memory().unwrap();
+
         let mut executor = Executor::new().unwrap();
         let mut state = Aarch64State {
             pc: 0x10000,
@@ -2203,8 +2260,8 @@ mod hardware_checkpoints {
         );
         drop(first);
         original.unmap(0x20000, 4096).unwrap();
-        let mut changed = original.parallel_view(&mut registry).unwrap();
-        changed.enable_hardware();
+        let changed = original.task_memory().unwrap();
+
         executor.synchronize(&changed).unwrap();
         assert!(!executor.individual_bindings().contains_key(&0x20000));
         assert_eq!(
@@ -2228,10 +2285,9 @@ mod hardware_checkpoints {
                 .unwrap();
             memory.protect(0x10000, 4096, Permissions::RX).unwrap();
             memory.prepare_shared().unwrap();
-            let mut registry = trames_memory::parallel::Registry::default();
-            registry.use_hardware();
-            let mut view = memory.parallel_view(&mut registry).unwrap();
-            view.enable_hardware();
+
+            let mut view = memory.task_memory().unwrap();
+
             executor
                 .run(
                     &mut Aarch64State {
@@ -2253,7 +2309,7 @@ mod hardware_checkpoints {
             previous = Some(executor.individual_bindings()[&0x10000].owner.clone());
             drop(view);
             drop(memory);
-            drop(registry);
+
             assert!(
                 previous.as_ref().unwrap().upgrade().is_some(),
                 "installed root retains its exact owner"
@@ -2269,24 +2325,27 @@ mod hardware_checkpoints {
     #[test]
     #[ignore = "requires real ARM64 Linux KVM and 4KiB host pages"]
     fn sparse_table_retirement_releases_empty_subtrees() {
-        use trames_memory::{
-            parallel::{AnonymousEdit, Registry},
-            Memory, Permissions,
-        };
-        // A one-page VMA has direct descriptors and requires a join. A
-        // range-only VMA permits live edits. Populate the same three 4 KiB
+        use trames_memory::{AnonymousEdit, Memory, Permissions};
+        // Descriptor ownership, not VMA length, determines whether an
+        // edit needs a join. Exercise both forms with the same three 4 KiB
         // leaves in disjoint subtrees and verify retirement for both.
-        for (len, live) in [(PAGE as u64, false), (128 * 1024, true)] {
+        for (len, live) in [
+            (PAGE as u64, false),
+            (PAGE as u64, true),
+            (128 * 1024, true),
+        ] {
             let mut memory = Memory::default();
             let addresses = [0x1000, 0x7fff_1234_5000, 0x1234_5678_9000];
             for va in addresses {
                 memory.map(va, len, Permissions::RW).unwrap();
+                if !live {
+                    memory.write_array(va, [1]).unwrap();
+                }
             }
             memory.prepare_shared().unwrap();
-            let mut registry = Registry::default();
-            registry.use_hardware();
-            let mut view = memory.parallel_view(&mut registry).unwrap();
-            view.enable_hardware();
+
+            let mut view = memory.task_memory().unwrap();
+
             let mut executor = Executor::new().unwrap();
             executor.synchronize(&view).unwrap();
             for va in addresses {
@@ -2308,17 +2367,16 @@ mod hardware_checkpoints {
                 }
             }
             if live {
-                view.refresh_mappings();
                 executor.service_shared().unwrap();
             } else {
                 assert_eq!(space.tables.generation(), before);
                 drop(view);
-                memory.commit_parallel().unwrap();
+                memory.publish_joined().unwrap();
                 for va in addresses {
                     memory.unmap(va, PAGE as u64).unwrap();
                 }
-                view = memory.parallel_view(&mut registry).unwrap();
-                view.enable_hardware();
+                view = memory.task_memory().unwrap();
+
                 executor.synchronize(&view).unwrap();
             }
             assert!(Arc::ptr_eq(&space, executor.space()));
@@ -2367,7 +2425,7 @@ mod hardware_checkpoints {
     #[ignore = "requires real ARM64 Linux KVM and 4KiB host pages"]
     fn hardware_step_can_pause_inside_a_real_partial_el1_save() {
         let mut executor = Executor::new().unwrap();
-        use trames_memory::{parallel::Registry, Memory, Permissions};
+        use trames_memory::{Memory, Permissions};
         let mut memory = Memory::default();
         memory.map(0x10000, PAGE as u64, Permissions::RW).unwrap();
         memory
@@ -2380,10 +2438,9 @@ mod hardware_checkpoints {
             .protect(0x10000, PAGE as u64, Permissions::RX)
             .unwrap();
         memory.prepare_shared().unwrap();
-        let mut registry = Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = memory.task_memory().unwrap();
+
         executor.synchronize(&view).unwrap();
         executor
             .map_page(&mut view, 0x10000, Access::Execute)
@@ -2452,7 +2509,7 @@ mod hardware_checkpoints {
         expected.pc += 4;
         assert_eq!(state, expected);
     }
-    fn loop_memory() -> (trames_memory::Memory, trames_memory::parallel::Registry) {
+    fn loop_memory() -> trames_memory::Memory {
         let mut memory = trames_memory::Memory::new(trames_memory::ADDRESS_LIMIT as usize);
         memory
             .map(0x10000, PAGE as u64, trames_memory::Permissions::RW)
@@ -2463,9 +2520,9 @@ mod hardware_checkpoints {
         memory
             .protect(0x10000, PAGE as u64, trames_memory::Permissions::RX)
             .unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        SharedSpace::prepare(&mut memory, &mut registry).unwrap();
-        (memory, registry)
+
+        SharedSpace::prepare(&mut memory).unwrap();
+        memory
     }
     fn canaries(worker: usize) -> Aarch64State {
         Aarch64State {
@@ -2485,9 +2542,9 @@ mod hardware_checkpoints {
     #[test]
     #[ignore = "requires real Linux/aarch64 KVM; run under BOTH smccc and mmio"]
     fn pure_tlbi_preserves_all_registers_at_el0_and_each_partial_el1_position() {
-        let (mut memory, mut registry) = loop_memory();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let mut memory = loop_memory();
+        let mut view = memory.task_memory().unwrap();
+
         let mut e = Executor::new().unwrap();
         let mut state = canaries(0);
         assert_eq!(
@@ -2534,16 +2591,16 @@ mod hardware_checkpoints {
     #[ignore = "requires real Linux/aarch64 KVM; run under BOTH smccc and mmio"]
     fn twelve_native_peers_keep_the_entire_bank_through_96_live_bbm_edits() {
         use std::sync::{mpsc, Barrier};
-        use trames_memory::parallel::AnonymousEdit;
+        use trames_memory::AnonymousEdit;
         const LIVE: u64 = 0x200000;
-        let (mut memory, mut registry) = loop_memory();
+        let mut memory = loop_memory();
         memory
             .map(LIVE, BLOCK, trames_memory::Permissions::RW)
             .unwrap();
-        SharedSpace::prepare(&mut memory, &mut registry).unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        let space = view.execution_state::<SharedSpace>().unwrap();
+        SharedSpace::prepare(&mut memory).unwrap();
+        let mut view = memory.task_memory().unwrap();
+
+        let space = view.mm().execution_state::<SharedSpace>().unwrap();
         let mut controller = Executor::new().unwrap();
         controller.synchronize(&view).unwrap();
         let barrier = Arc::new(Barrier::new(13));
@@ -2653,14 +2710,14 @@ mod hardware_checkpoints {
     #[test]
     #[ignore = "requires real Linux/aarch64 KVM; run under BOTH smccc and mmio"]
     fn pooled_fd_retains_its_private_upper_controls_for_its_native_lifetime() {
-        let (mut memory, mut registry) = loop_memory();
+        let mut memory = loop_memory();
         let mut expected = None;
         for _ in 0..128 {
             let mut e = Executor::new().unwrap();
             let identity = (e.id, e.upper.root.gpa(), e._vectors.gpa(), e.mailbox.gpa());
             assert_eq!(*expected.get_or_insert(identity), identity);
-            let mut view = memory.parallel_view(&mut registry).unwrap();
-            view.enable_hardware();
+            let mut view = memory.task_memory().unwrap();
+
             let mut state = canaries(0);
             assert_eq!(
                 e.run(&mut state, &mut view, Duration::from_millis(2))
@@ -2673,16 +2730,16 @@ mod hardware_checkpoints {
     #[test]
     #[ignore = "requires real Linux/aarch64 KVM; run under BOTH smccc and mmio"]
     fn no_present_arm_leaf_means_no_native_kick_or_tlbi_generation() {
-        use trames_memory::parallel::AnonymousEdit;
+        use trames_memory::AnonymousEdit;
         const LIVE: u64 = 0x200000;
-        let (mut memory, mut registry) = loop_memory();
+        let mut memory = loop_memory();
         memory
             .map(LIVE, BLOCK, trames_memory::Permissions::RW)
             .unwrap();
-        SharedSpace::prepare(&mut memory, &mut registry).unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        let space = view.execution_state::<SharedSpace>().unwrap();
+        SharedSpace::prepare(&mut memory).unwrap();
+        let mut view = memory.task_memory().unwrap();
+
+        let space = view.mm().execution_state::<SharedSpace>().unwrap();
         let interrupt = crate::deadline::Interrupt::new().unwrap();
         let _probe = space.tlb.register(4096, &interrupt);
         let _running = interrupt.requests.enter().unwrap();
@@ -2692,13 +2749,11 @@ mod hardware_checkpoints {
             .edit_anonymous_live(LIVE, PAGE as u64, AnonymousEdit::Discard)
             .unwrap()
             .unwrap();
-        view.refresh_mappings();
         assert_eq!(view.read_array::<8>(LIVE).unwrap(), [0; 8]);
         memory
             .edit_anonymous_live(LIVE, PAGE as u64, AnonymousEdit::Unmap)
             .unwrap()
             .unwrap();
-        view.refresh_mappings();
         assert_eq!(view.read_array::<8>(LIVE), Err(MemoryError::Unmapped(LIVE)));
         assert_eq!(space.tables.generation(), generation);
         assert_eq!(
@@ -2711,14 +2766,14 @@ mod hardware_checkpoints {
     #[test]
     #[ignore = "requires real Linux/aarch64 KVM; run under BOTH smccc and mmio"]
     fn a_private_upper_fault_cannot_hit_a_populated_last_user_shard() {
-        use trames_memory::{parallel::Registry, Memory, Permissions};
+        use trames_memory::{Memory, Permissions};
         let lower = VECTOR & 0x0000_ffff_ffff_f000;
         let mut memory = Memory::default();
         memory.map(lower, PAGE as u64, Permissions::RX).unwrap();
-        let mut registry = Registry::default();
-        SharedSpace::prepare(&mut memory, &mut registry).unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        SharedSpace::prepare(&mut memory).unwrap();
+        let mut view = memory.task_memory().unwrap();
+
         let mut e = Executor::new().unwrap();
         e.synchronize(&view).unwrap();
         e.map_page(&mut view, lower, Access::Execute).unwrap();

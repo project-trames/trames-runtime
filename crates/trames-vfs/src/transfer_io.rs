@@ -3,6 +3,86 @@
 //! output. The enclosing FileWork owns request cancellation and layout admission.
 use super::*;
 
+/// The transfer owns its endpoints. Only control and daemon endpoints need a
+/// namespace. Nested operations inherit the same acceptance, not a new task.
+pub(super) enum Session<'a> {
+    Data(DataAccess<'a>),
+    Task(&'a mut Vfs),
+}
+impl Session<'_> {
+    pub fn access(&self) -> DataAccess<'_> {
+        match self {
+            Self::Data(data) => *data,
+            Self::Task(v) => v.file_access(),
+        }
+    }
+    pub fn control(&mut self) -> &mut Vfs {
+        match self {
+            Self::Task(v) => v,
+            Self::Data(_) => unreachable!("control file without its resolver"),
+        }
+    }
+    fn child(&self, target: FileTarget, command: FileCommand) -> FileWork {
+        match self {
+            Self::Data(data) => FileWork::from_data(*data, target, command),
+            Self::Task(v) => FileWork::from_vfs(v, target, command),
+        }
+    }
+    pub fn stat(&self, file: &OpenHandle) -> Result<[u8; 128]> {
+        let open = file.borrow();
+        match self {
+            Self::Task(v) => v.stat_open(&open),
+            Self::Data(data) => data.stat_file(&open)?.resolve(),
+        }
+    }
+    pub fn read(
+        &mut self,
+        file: &OpenHandle,
+        count: usize,
+        offset: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::Task(v) => match offset {
+                Some(at) => v.pread_description(file, count, at),
+                None => v.read_description(file, count),
+            },
+            Self::Data(_) => {
+                let open = file.borrow();
+                if !fd_can_read(open.flags.get()) {
+                    return Err(Errno(9));
+                }
+                match offset {
+                    Some(at) => Vfs::pread_data(&open, count, at),
+                    None => Vfs::read_data(&open, count),
+                }
+            }
+        }
+    }
+    pub fn write(
+        &mut self,
+        file: &OpenHandle,
+        bytes: &[u8],
+        offset: Option<u64>,
+        sync: Option<bool>,
+    ) -> Result<usize> {
+        match self {
+            Self::Task(v) => match sync {
+                Some(data) => v.file_write_sync_description(file, bytes, offset, data),
+                None => v.file_write_description(file, bytes, offset),
+            },
+            Self::Data(data) => data.file_write_description_inner::<false>(
+                file,
+                bytes,
+                offset,
+                sync,
+                (0, 0),
+                &mut 0,
+                None,
+            ),
+        }
+    }
+}
+
 /// A daemon that has accepted a request owns the cancellation receipt until
 /// its terminal reply. Ordinary completion drops the cursor without boxing it.
 pub(super) fn retire(request: Option<Arc<fuse::Request>>, lease: impl Send + 'static) {
@@ -24,9 +104,14 @@ pub(super) struct Io {
     reply: Option<Result<FileValue>>,
     blocked: Option<Blocked>,
     child: Option<Box<Child>>,
-    offered: usize,
-    write_offered: Option<Arc<core::sync::atomic::AtomicUsize>>,
-    write_end: Option<Arc<core::sync::atomic::AtomicU64>>,
+    write: WriteReport,
+}
+/// The parent owns these values. The child borrows them only during execution;
+/// on suspension the parent still has the exact prefix needed for cancellation.
+#[derive(Default)]
+pub(super) struct WriteReport {
+    pub offered: usize,
+    pub end: Option<u64>,
 }
 struct Child {
     step: Step,
@@ -135,6 +220,15 @@ impl Io {
             ..Default::default()
         })
     }
+    /// The accepted command may be resumed by a provider, an OFD, a daemon
+    /// reply or a layout change. A Linux errno alone is not a suspension.
+    pub(super) fn suspended(&self, session: &Session<'_>) -> bool {
+        self.child.is_some()
+            || self.blocked.is_some()
+            || self.pending()
+            || session.access().deferred()
+            || resource_io::waiting()
+    }
     pub(super) fn retained(&self) -> bool {
         self.child.is_some()
     }
@@ -213,7 +307,7 @@ impl Io {
     }
     fn run_child(
         &mut self,
-        v: &mut Vfs,
+        v: &mut Session<'_>,
         work: Option<FileWork>,
         step: Step,
         bytes: Option<&mut Vec<u8>>,
@@ -225,19 +319,13 @@ impl Io {
         } else {
             FileOutcome::Waiting(work.expect("accepted intermediate file work"))
         };
-        let exclusive = v
-            .query
-            .as_ref()
-            .is_none_or(|query| query.file_layout_exclusive);
+        let exclusive = v.access().exclusive;
+        let report = (step == Step::Write).then_some(&mut self.write);
         let outcome = match outcome {
             FileOutcome::Waiting(work) => {
-                if exclusive {
-                    work.exclusive().run()
-                } else {
-                    work.run()
-                }
+                if exclusive { work.exclusive() } else { work }.run_reporting(report)
             }
-            FileOutcome::Layout(work) if exclusive => work.exclusive().run(),
+            FileOutcome::Layout(work) if exclusive => work.exclusive().run_reporting(report),
             other => other,
         };
         if let FileOutcome::Complete(mut reply) = outcome {
@@ -245,41 +333,38 @@ impl Io {
                 *bytes = scratch;
             }
             if reply.file_size_signal {
-                v.file_size_signal.set(true);
+                v.access().file_size_signal.set(true);
             }
             return reply.result;
         }
         self.child = Some(Box::new(Child { step, outcome }));
-        v.query.as_ref().ok_or(Errno(95))?.defer()
+        v.access().defer()
     }
     /// Transfer ownership once. The parent keeps an empty Vec while this
     /// request owns its original buffer, then receives the same scratch back.
     pub(super) fn write(
         &mut self,
-        descriptor: &Descriptor,
-        v: &mut Vfs,
+        file: &OpenHandle,
+        v: &mut Session<'_>,
         bytes: &mut Vec<u8>,
         offset: Option<u64>,
         tail: Option<(u64, usize)>,
     ) -> Result<usize> {
         let work = if self.child.is_none() {
-            let original = FileTarget(SharedFd::new(descriptor.open.borrow().shared.clone()));
-            self.offered = bytes.len();
-            self.write_offered =
-                tail.map(|_| Arc::new(core::sync::atomic::AtomicUsize::new(bytes.len())));
-            let end = Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX));
-            self.write_end = Some(end.clone());
-            let mut work = FileWork::from_vfs(
-                v,
+            let original = FileTarget(SharedFd::new(file.borrow().shared.clone()));
+            self.write = WriteReport {
+                offered: bytes.len(),
+                end: None,
+            };
+            let mut work = v.child(
                 original,
                 FileCommand::Write {
                     bytes: core::mem::take(bytes),
                     offset,
                 },
-            )
-            .report_write_end(end);
+            );
             if let Some((from, count)) = tail {
-                work = work.copy_tail(from, count, self.write_offered.as_ref().unwrap().clone());
+                work = work.copy_tail(from, count);
             }
             Some(work)
         } else {
@@ -288,37 +373,40 @@ impl Io {
         let result = self
             .run_child(v, work, Step::Write, Some(bytes))
             .and_then(Self::count);
-        if let Some(offered) = &self.write_offered {
-            self.offered = offered.load(Ordering::Relaxed);
-        }
-        if let (Ok(count), Some(end)) = (&result, &self.write_end) {
-            if end.load(Ordering::Relaxed) == u64::MAX {
-                end.store(offset.unwrap_or(0) + *count as u64, Ordering::Relaxed);
-            }
+        if let Ok(count) = &result {
+            self.write
+                .end
+                .get_or_insert_with(|| offset.unwrap_or(0) + *count as u64);
         }
         result
     }
     pub(super) fn offered(&self) -> usize {
-        self.offered
+        self.write.offered
     }
     pub(super) fn write_end(&self) -> Option<u64> {
-        self.write_end
-            .as_ref()
-            .map(|end| end.load(Ordering::Relaxed))
-            .filter(|end| *end != u64::MAX)
+        self.write.end
     }
-    fn defer<T>(&mut self, v: &Vfs, pending: Option<fuse::Metadata>, step: Step) -> Result<T> {
-        let query = v.query.as_ref().ok_or(Errno(95))?;
+    fn defer<T>(
+        &mut self,
+        v: &Session<'_>,
+        pending: Option<fuse::Metadata>,
+        step: Step,
+    ) -> Result<T> {
         if let Some(pending) = pending {
+            let query = v
+                .access()
+                .task
+                .and_then(|v| v.query.as_ref())
+                .ok_or(Errno(95))?;
             self.pending = Some(step);
             query.prepare(|p| &mut p.fuse, Some(Box::new(pending)));
         }
-        query.defer()
+        v.access().defer()
     }
     pub(super) fn call(
         &mut self,
-        descriptor: &Descriptor,
-        v: &mut Vfs,
+        file: &OpenHandle,
+        v: &mut Session<'_>,
         command: FileCommand,
         step: Step,
     ) -> Result<FileValue> {
@@ -330,10 +418,10 @@ impl Io {
             return reply;
         }
         self.blocked = None;
-        let open = descriptor.open.borrow().shared.clone();
+        let open = file.borrow().shared.clone();
         let original = SharedFd::new(open.clone());
         if let Some(events::SharedControl::FuseFile(file)) = &open.control {
-            match file.operation(v, &command, &original)? {
+            match file.operation(v.control(), &command, &original)? {
                 Some(pending) => return self.defer(v, Some(pending), step),
                 None => {
                     self.blocked = Some(Blocked::Fuse(file.clone(), command));
@@ -347,7 +435,7 @@ impl Io {
             if !fd_can_write(open.flags.get()) {
                 return Err(Errno(9));
             }
-            if let Some(pending) = device.notification(v, bytes)? {
+            if let Some(pending) = device.notification(v.control(), bytes)? {
                 return self.defer(v, Some(pending), step);
             }
         }
@@ -356,43 +444,30 @@ impl Io {
             && !target.daemon_backed()
             && matches!(command, FileCommand::Read { .. })
         {
-            return self.run_child(v, Some(FileWork::from_vfs(v, target, command)), step, None);
+            let work = v.child(target, command);
+            return self.run_child(v, Some(work), step, None);
         }
         match command {
-            FileCommand::Stat => v.stat_open(&descriptor.open.borrow()).map(FileValue::Stat),
-            FileCommand::Read {
-                count,
-                offset: Some(offset),
-            } => v
-                .pread_description(descriptor, count, offset)
-                .map(FileValue::Bytes),
-            FileCommand::Read {
-                count,
-                offset: None,
-            } => v.read_description(descriptor, count).map(FileValue::Bytes),
-            FileCommand::Write {
-                bytes,
-                offset: Some(offset),
-            } => v
-                .file_write_description(descriptor, &bytes, Some(offset))
-                .map(|n| FileValue::Count(n as u64)),
-            FileCommand::Write {
-                bytes,
-                offset: None,
-            } => v
-                .write_description(descriptor, &bytes)
-                .map(|n| FileValue::Count(n as u64)),
+            FileCommand::Stat => v.stat(file).map(FileValue::Stat),
+            FileCommand::Read { count, offset } => {
+                v.read(file, count, offset).map(FileValue::Bytes)
+            }
+            FileCommand::Write { bytes, offset } => match offset {
+                Some(at) => v.write(file, &bytes, Some(at), None),
+                None => v.control().write_description(file, &bytes),
+            }
+            .map(|n| FileValue::Count(n as u64)),
             _ => unreachable!("typed intermediate transfer operation"),
         }
     }
     pub(super) fn seek(
         &mut self,
-        v: &Vfs,
-        descriptor: &Descriptor,
+        v: &Session<'_>,
+        file: &OpenHandle,
         offset: i64,
         whence: u32,
     ) -> Result<u64> {
-        let open = descriptor.open.borrow();
+        let open = file.borrow();
         if let Some(events::SharedControl::FuseFile(file)) = &open.control {
             match file.seek(&open.file_position, offset, whence)? {
                 Some(value) => {
@@ -408,7 +483,7 @@ impl Io {
                 }
             }
         } else {
-            match Vfs::seek_description(descriptor, offset, whence) {
+            match Vfs::seek_description(file, offset, whence) {
                 Err(Errno(11)) => self.wait_position(v, open.file_position.clone()),
                 result => {
                     self.blocked = None;
@@ -419,11 +494,11 @@ impl Io {
     }
     pub(super) fn wait_position<T>(
         &mut self,
-        v: &Vfs,
+        v: &Session<'_>,
         position: Arc<file_data::FilePosition>,
     ) -> Result<T> {
         self.blocked = Some(Blocked::Position(position));
-        v.query.as_ref().ok_or(Errno(11))?.defer()
+        v.access().defer()
     }
     pub(super) fn regular(file: &SharedFd) -> bool {
         file.open.is_regular_file()

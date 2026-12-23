@@ -144,7 +144,7 @@ fn shared_anonymous_waits_keep_original_event_timer_and_inotify_after_fd_reuse()
                 )
                 .unwrap(),
         );
-        assert!(wait.retained_byte.is_some());
+        assert!(wait.held.byte().is_some());
         assert_eq!(v.shared_files().close(fd, 1), Some(Ok(())));
         assert_eq!(v.eventfd(9, O_NONBLOCK).unwrap(), fd);
         match kind {
@@ -923,7 +923,7 @@ fn ppoll_checkpoint_rearms_original_set_without_reimporting_changed_guest_buffer
     );
     let original_signal = wait.signal.clone();
     let deadline = wait.deadline;
-    let accepted = wait.retained_poll.clone().unwrap();
+    let accepted = wait.call.held.poll().cloned().unwrap();
     drop(wait);
     v.close(reader).unwrap();
     let [replacement, new_writer] = v.pipe(0).unwrap();
@@ -1291,7 +1291,7 @@ fn blocking_flock_notification_and_retry_keep_original_lease_after_fd_reuse() {
     assert!(direct.invoke_file(32, args, &mut m).is_none());
     assert_eq!(v.flock(b, 6), Err(Errno(11)));
     v.flock(b, 5).unwrap();
-    let wait = pending(
+    let mut wait = pending(
         direct
             .start(32, args, &mut m, 1, &Arc::downgrade(&target), None)
             .unwrap(),
@@ -1299,18 +1299,22 @@ fn blocking_flock_notification_and_retry_keep_original_lease_after_fd_reuse() {
     assert!(!wait.signal.ready());
     // The failed EX conversion released a's SH, allowing b to convert.
     v.flock(b, 6).unwrap();
-    let request = wait.flock.as_ref().unwrap().clone();
-    let (_, retained) = v.retain_flock(a, 2).unwrap();
+    let request = wait.held.flock().unwrap().clone();
+    let task = trames_shared::kernel_stack::TaskStack::default();
+    task.prepare().unwrap();
+    task.dispatch(&mut wait, |w| ((), Some(w.suspend_task())));
+    assert!(wait.held.flock().is_none());
     v.close(a).unwrap();
     let reused = v.open_at(-100, b"/new", 0x42, 0o600).unwrap();
     assert_eq!(reused, a);
     v.flock(reused, 6).unwrap();
     v.flock(b, 8).unwrap();
     assert!(wait.signal.ready());
+    task.withdraw(&mut wait);
+    assert!(wait.held.flock().unwrap().same_owner(&request));
     assert_eq!(complete(direct.resume(wait, &mut m)), Ok(0));
     assert_eq!(v.flock(b, 6), Err(Errno(11)));
     assert_eq!(direct.fd_control_completed(), 1);
-    drop(retained);
     drop(request); // last original reference unlocks /lock.
     assert_eq!(v.flock(b, 6), Ok(()));
     files.finish();
@@ -1357,7 +1361,7 @@ fn pending_tcp_uses_original_transport_until_completion_and_releases_close() {
             )
             .unwrap(),
     );
-    assert!(wait.native_tcp.is_some());
+    assert!(wait.call.held.native_tcp().is_some());
     assert_eq!(v.close_quiescent_tcp(fd), None);
     assert!(v.socket_fd(fd).is_ok());
     // Force the old joined teardown in this component test. A same-epoch
@@ -1586,6 +1590,50 @@ fn parked_epoll_subscribes_to_a_new_interest_without_a_cohort_restart() {
     );
 }
 #[test]
+fn sleeping_reader_owns_the_original_pipe_until_rejoin_or_retirement() {
+    for cancel in [false, true] {
+        let mut v = Vfs::default();
+        let [reader, writer] = v.pipe(0).unwrap();
+        let direct = DirectSyscalls::default().with_membership(v.shared_files());
+        let target: Arc<dyn IoWake> = Arc::new(Target);
+        let mut m = memory();
+        let args = [reader as u64, 0x1100, 1, 0, 0, 0];
+        let mut wait = pending(
+            direct
+                .start(63, args, &mut m, 1, &Arc::downgrade(&target), None)
+                .unwrap(),
+        );
+        let stack = trames_shared::kernel_stack::TaskStack::default();
+        stack.prepare().unwrap();
+        stack.dispatch(&mut wait, |w| ((), Some(w.suspend_task())));
+        assert!(wait.held.byte().is_none());
+        v.close(reader).unwrap();
+        let [other, other_writer] = v.pipe(0).unwrap();
+        assert_eq!(other, reader);
+        v.write(other_writer, b"n").unwrap();
+        assert!(!wait.signal.ready());
+        v.write(writer, b"o").unwrap();
+        assert!(wait.signal.ready());
+        if cancel {
+            stack.retire();
+            assert!(wait.held.byte().is_none());
+        } else {
+            let wait = std::thread::spawn(move || {
+                stack.withdraw(&mut wait);
+                wait
+            })
+            .join()
+            .unwrap();
+            assert!(wait.held.byte().is_some());
+            assert_eq!(complete(direct.resume(wait, &mut m)), Ok(1));
+            assert_eq!(m.read_array::<1>(0x1100).unwrap(), *b"o");
+        }
+        assert_eq!(v.write(writer, b"x"), Err(Errno(32)));
+        assert_eq!(v.read(other, 1).unwrap(), b"n");
+    }
+}
+
+#[test]
 fn shared_byte_wait_and_fresh_dispatch_keep_original_ofd_after_close_and_reuse() {
     let mut vfs = Vfs::default();
     let [reader, writer] = vfs.pipe(0).unwrap();
@@ -1598,14 +1646,14 @@ fn shared_byte_wait_and_fresh_dispatch_keep_original_ofd_after_close_and_reuse()
             .start(63, args, &mut m, 1, &Arc::downgrade(&target), None)
             .unwrap(),
     );
-    assert!(wait.retained_byte.is_some());
+    assert!(wait.held.byte().is_some());
     assert!(!wait.signal.ready());
     vfs.close(reader).unwrap();
     let [replacement, replacement_writer] = vfs.pipe(0).unwrap();
     assert_eq!(replacement, reader);
     vfs.write(replacement_writer, b"n").unwrap();
     assert!(!wait.signal.ready());
-    let retained = wait.retained_byte.clone().unwrap();
+    let retained = wait.held.byte().cloned().unwrap();
     drop(wait); // checkpoint drops subscriptions, not accepted authority.
     let fresh = DirectSyscalls::default();
     let wait =
@@ -1644,10 +1692,7 @@ fn blocking_pipe_scalar_and_vector_writes_retain_progress_without_replaying_byte
                     .start_owned_byte(None, number, args, &mut memory, 1, &Arc::downgrade(&target))
                     .unwrap(),
             );
-            assert_eq!(
-                wait.retained_byte.as_ref().unwrap().partial_write(),
-                Some(65536)
-            );
+            assert_eq!(wait.held.byte().unwrap().partial_write(), Some(65536));
             if close_reader {
                 vfs.close(reader).unwrap();
                 assert_eq!(
@@ -1703,8 +1748,8 @@ fn unix_stream_resumes_the_original_vectors_and_returns_partial_progress() {
                     .unwrap(),
             );
             let count = wait
-                .retained_byte
-                .as_ref()
+                .held
+                .byte()
                 .unwrap()
                 .interrupted(&mut memory)
                 .unwrap()
@@ -1840,6 +1885,54 @@ fn parked_byte_retry_reads_live_nonblock_but_poll_ignores_status_flags() {
     );
     drop(pending(direct.resume(wait, &mut m)));
 }
+#[test]
+fn true_wait_reuses_storage_without_reusing_the_previous_edge() {
+    let mut fs = Vfs::default();
+    let [r, w] = fs.pipe(0).unwrap();
+    let direct = DirectSyscalls::new(fs.direct_descriptors());
+    let target: Arc<dyn IoWake> = Arc::new(Target);
+    let mut m = memory();
+    let start = |memory: &mut Memory| {
+        direct
+            .start(
+                63,
+                [r as u64, 0x1000, 1, 0, 0, 0],
+                memory,
+                1,
+                &Arc::downgrade(&target),
+                None,
+            )
+            .unwrap()
+    };
+    fs.write(w, b"a").unwrap();
+    assert_eq!(complete(start(&mut m)), Ok(1));
+    let first = pending(start(&mut m));
+    let address = core::ptr::from_ref(&*first);
+    let prior = first.signal.clone();
+    let first = pending(direct.resume(first, &mut m));
+    assert_eq!(core::ptr::from_ref(&*first), address);
+    fs.write(w, b"b").unwrap();
+    assert_eq!(complete(direct.resume(first, &mut m)), Ok(1));
+    let second = pending(start(&mut m));
+    let migrated = DirectSyscalls::new(fs.direct_descriptors());
+    let old_signal = second.signal.clone();
+    let call = DetachedIo::from(second).into_source(&migrated);
+    let second = pending(
+        migrated
+            .rearm(call, &mut m, 1, &Arc::downgrade(&target))
+            .unwrap(),
+    );
+    assert_eq!(core::ptr::from_ref(&*second), address);
+    old_signal.notify();
+    assert!(!Arc::ptr_eq(&prior, &second.signal));
+    prior.notify();
+    assert!(!second.signal.ready());
+    fs.write(w, b"c").unwrap();
+    assert!(second.signal.ready());
+    assert_eq!(complete(migrated.resume(second, &mut m)), Ok(1));
+    assert_eq!(m.read_array::<1>(0x1000).unwrap(), *b"c");
+}
+
 fn pending(attempt: IoAttempt) -> PendingIo {
     match attempt {
         IoAttempt::Blocked(pending) => pending,
@@ -1850,6 +1943,52 @@ fn complete(attempt: IoAttempt) -> Result<u64, Errno> {
     match attempt {
         IoAttempt::Complete(result) => result,
         _ => panic!("expected completed I/O"),
+    }
+}
+#[test]
+fn fifo_open_moves_across_targets_without_reimporting_path_or_releasing_reservation() {
+    for number in [56, 437] {
+        let mut v = Vfs::default();
+        v.mknod_at(-100, b"/original", 0o10666, 0).unwrap();
+        let d = DirectSyscalls::new(v.direct_descriptors())
+            .with_resources(v.descriptor_factory())
+            .with_paths(v.path_queries());
+        let mut m = memory();
+        m.write(0x1800, &[0; 24]).unwrap();
+        let args = if number == 56 {
+            [(-100i64) as u64, 0x1100, 0, 0, 0, 0]
+        } else {
+            [(-100i64) as u64, 0x1100, 0x1800, 24, 0, 0]
+        };
+        for cancel in [false, true] {
+            m.write(0x1100, b"/original\0").unwrap();
+            let t: Arc<dyn IoWake> = Arc::new(Target);
+            let wait = pending(
+                d.start_file_call(number, args, &mut m, 1, &Arc::downgrade(&t))
+                    .unwrap(),
+            );
+            let previous = Arc::downgrade(&wait.signal);
+            let call = IoCall::from(wait);
+            assert!(previous.upgrade().is_none());
+            m.write(0x1100, b"/missing\0").unwrap();
+            let writer = v
+                .open_at(-100, b"/original", 1 | trames_vfs::O_NONBLOCK, 0)
+                .expect("accepted FIFO reader survives notification handoff");
+            assert_eq!(writer, 4);
+            v.write(writer, b"old").unwrap();
+            if cancel {
+                drop(call);
+                assert_eq!(v.write(writer, b"gone"), Err(Errno(32)));
+            } else {
+                let next: Arc<dyn IoWake> = Arc::new(Target);
+                let reader = complete(d.rearm(call, &mut m, 1, &Arc::downgrade(&next)).unwrap())
+                    .unwrap() as u32;
+                assert_eq!(reader, 3);
+                assert_eq!(v.read(reader, 3).unwrap(), b"old");
+                v.close(reader).unwrap();
+            }
+            v.close(writer).unwrap();
+        }
     }
 }
 #[test]

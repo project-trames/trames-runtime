@@ -9,6 +9,7 @@ pub(super) struct PreparedPath {
     pub work: Option<Box<FileWork>>,
     pub capabilities: Option<Box<xattr::CapabilitiesWork>>,
     pub open: Option<file_work::PreparedOpen>,
+    pub opening: Option<Box<file_work::PendingOpen>>,
     pub fuse: Option<Box<fuse::Metadata>>,
     pub namespace: Option<Box<fuse::PendingNamespace>>,
     pub continuation: Option<Box<(PathWalk, fuse::PathOperation)>>,
@@ -23,13 +24,13 @@ pub(super) struct Authority {
     pub(super) metadata_entry: RefCell<Option<Box<ResolvedEntry>>>,
     pub(super) resource_metadata: RefCell<Option<Box<MetadataTarget>>>,
     pub(super) retained: Option<(u32, RetainedFd)>,
-    pub(super) peer: Option<(u32, SharedFd)>,
+    pub(super) peer: Option<(u32, RetainedFd)>,
     pub(super) accepted: Option<BTreeMap<u32, Option<Result<SharedFd>>>>,
     // A retained io_uring context owns the complete original resource graph.
     // This selects that graph, not a second permission or memory policy.
     pub(super) original: bool,
     pub(super) joined_owner: bool,
-    deferred: Arc<core::sync::atomic::AtomicBool>,
+    pub(super) deferred: Arc<core::sync::atomic::AtomicBool>,
     pub(super) file_layout_exclusive: bool,
     pub(super) prepared: Arc<trames_shared::state::Slot<PreparedPath>>,
     pub(super) namespace_uses: ActiveMounts,
@@ -85,46 +86,6 @@ impl Authority {
     pub(super) fn pin_mount(&self, mount: Option<&Arc<Mount>>) {
         self.namespace_uses.pin(mount);
     }
-    pub(super) fn file_root(vfs: &Vfs) -> Self {
-        Self {
-            files: vfs.shared_files(),
-            devices: vfs.device_access(),
-            namespace_io: true,
-            retained: None,
-            peer: None,
-            accepted: None,
-            original: false,
-            joined_owner: false,
-            deferred: Arc::new(core::sync::atomic::AtomicBool::new(false)),
-            file_layout_exclusive: false,
-            prepared: Default::default(),
-            namespace_uses: ActiveMounts::default(),
-            metadata_call: false,
-            metadata_entry: Default::default(),
-            resource_metadata: Default::default(),
-            topology_paths: None,
-        }
-    }
-    pub(super) fn file_projection(source: &Self) -> Self {
-        Self {
-            files: source.files.clone(),
-            devices: source.devices.clone(),
-            namespace_io: source.namespace_io,
-            retained: None,
-            peer: None,
-            accepted: None,
-            original: false,
-            joined_owner: false,
-            deferred: Arc::new(core::sync::atomic::AtomicBool::new(false)),
-            file_layout_exclusive: false,
-            prepared: Default::default(),
-            namespace_uses: ActiveMounts::default(),
-            metadata_call: false,
-            metadata_entry: Default::default(),
-            resource_metadata: Default::default(),
-            topology_paths: None,
-        }
-    }
     pub(super) fn clear_deferred(&self) {
         self.deferred.store(false, Ordering::Relaxed);
     }
@@ -139,18 +100,13 @@ impl Authority {
         Err(Errno(95)) // internal only; PathQueries returns None, not this errno
     }
     pub(super) fn descriptor(&self, fd: u32) -> Result<Descriptor> {
-        if let Some((alias, file)) = &self.retained {
-            if *alias == fd {
-                return Ok(Descriptor { ..file.0.clone() });
-            }
-        }
-        if let Some((alias, file)) = &self.peer {
-            if *alias == fd {
-                return Ok(Descriptor {
-                    open: OpenHandle::Shared(file.open.clone()),
-                    cloexec: false.into(),
-                });
-            }
+        if let Some((_, file)) = self
+            .retained
+            .iter()
+            .chain(&self.peer)
+            .find(|(alias, _)| *alias == fd)
+        {
+            return Ok(file.0.clone());
         }
         if self.original {
             return self.files.observation_descriptor(fd);
@@ -206,90 +162,71 @@ pub struct PathQueries {
 // Returned file/namespace capabilities refer to original shared resources.
 
 impl Vfs {
-    pub fn path_queries(&self) -> PathQueries {
-        let mut view = Vfs::empty(self.fs.clone());
-        view.context.share_paths(&self.context);
-        view.controlling = trames_shared::Published::from(self.controlling_state());
-        view.terminal_task = self.terminal_task.clone();
-        // Namespace topology is the original synchronized resource. Taking a
-        // static graph here would hide mounts made by another live executor.
-        view.mounts = self.mounts.clone();
-        view.mount_registry = self.mount_registry.clone();
-        view.detached_mounts = self.detached_mounts.clone();
-        view.context.paths.registry = view.mount_registry.clone();
-        view.credentials = self.credentials.clone();
-        view.namei_policy = self.namei_policy.clone();
-        view.task_limit = self.task_limit.clone();
-        view.dumpable = self.dumpable.clone();
-        view.kernel_log = self.kernel_log.clone();
-        view.binder = self.binder.clone();
-        view.bridge = self.bridge.clone();
-        view.native_services = self.native_services.clone();
-        view.uts = self.uts.clone();
-        view.network = self.network.clone();
-        view.root_network = self.root_network.clone();
-        view.ipc_namespace = self.ipc_namespace.clone();
-        view.sem_undo = self.sem_undo.clone();
-        view.pid_children = self.pid_children.clone();
-        view.cgroups = self.cgroups.clone();
-        view.pid = self.pid;
-        view.pid_ns = self.pid_ns.clone();
-        view.cgroup_namespace = self.cgroup_namespace.clone();
-        view.file_size_limit = self.file_size_limit.clone();
-        view.memory_resource_limits = self.memory_resource_limits.clone();
-        view.context.share_mask(&self.context);
-        view.lock_owner = self.lock_owner;
-        view.record_locks = self.record_locks.clone();
-        view.next_open = self.next_open.clone();
-        view.ptys = self.ptys.clone();
-        view.embedding_terminal = self.embedding_terminal.clone();
-        view.path_bindings = self.path_bindings.clone();
-        {
-            let source = self.pseudo.borrow();
-            let mut pseudo = view.pseudo.borrow_mut();
-            pseudo.enabled = source.enabled;
-            pseudo.memory_pressure = source.memory_pressure.clone();
-            pseudo.fuse_control = source.fuse_control.clone();
-            pseudo.nodes = source.nodes.clone();
-            pseudo.source = source.source.clone();
-            pseudo.publication = Some({
-                source
-                    .publication
+    pub(super) fn resolver_pseudo(&self) -> Arc<MetadataCell<pseudo::PseudoFs>> {
+        Self::project_pseudo(&self.pseudo, false)
+    }
+    fn project_pseudo(
+        publication: &Arc<MetadataCell<pseudo::PseudoFs>>,
+        live: bool,
+    ) -> Arc<MetadataCell<pseudo::PseudoFs>> {
+        let root = publication.borrow();
+        Arc::new(MetadataCell::new(pseudo::PseudoFs {
+            memory_pressure: root.memory_pressure.clone(),
+            debug_fs: root.debug_fs.clone(),
+            special_supers: root.special_supers.clone(),
+            fuse_control: root.fuse_control.clone(),
+            boot_id: root.boot_id.clone(),
+            keys: root.keys.clone(),
+            mount_policy: root.mount_policy.clone(),
+            nr_open: root.nr_open.clone(),
+            aio: root.aio.clone(),
+            map_count: root.map_count.clone(),
+            video_device: root.video_device.clone(),
+            dxg: root.dxg.clone(),
+            enabled: root.enabled,
+            runtime: if live {
+                root.runtime.clone()
+            } else {
+                Default::default()
+            },
+            source: root.source.clone(),
+            publication: Some(
+                root.publication
                     .clone()
-                    .unwrap_or_else(|| self.pseudo.clone())
-            });
-            pseudo.boot_id = source.boot_id.clone();
-            pseudo.keys = source.keys.clone();
-            pseudo.mount_policy = source.mount_policy.clone();
-            pseudo.nr_open = source.nr_open.clone();
-            pseudo.map_count = source.map_count.clone();
-            pseudo.video_device = source.video_device.clone();
-            pseudo.dxg = source.dxg.clone();
-        }
-        view.query = Some(Authority {
-            files: self
-                .query
-                .as_ref()
-                .map_or_else(|| self.shared_files(), |q| q.files.clone()),
-            retained: None,
-            peer: None,
-            accepted: None,
-            original: false,
-            joined_owner: false,
-            namespace_io: self.namespace_host_work(),
-            devices: self
-                .query
-                .as_ref()
-                .map_or_else(|| self.device_access(), |q| q.devices.clone()),
-            deferred: Arc::new(core::sync::atomic::AtomicBool::new(false)),
-            file_layout_exclusive: false,
-            prepared: Default::default(),
-            namespace_uses: ActiveMounts::default(),
-            metadata_call: false,
-            metadata_entry: Default::default(),
-            resource_metadata: Default::default(),
-            topology_paths: None,
-        });
+                    .unwrap_or_else(|| publication.clone()),
+            ),
+            nodes: root.nodes.clone(),
+        }))
+    }
+    pub fn path_queries(&self) -> PathQueries {
+        let view = self.project_resources(
+            true,
+            true,
+            Some(Authority {
+                files: self
+                    .query
+                    .as_ref()
+                    .map_or_else(|| self.shared_files(), |q| q.files.clone()),
+                retained: None,
+                peer: None,
+                accepted: None,
+                original: false,
+                joined_owner: false,
+                namespace_io: self.namespace_host_work(),
+                devices: self
+                    .query
+                    .as_ref()
+                    .map_or_else(|| self.device_access(), |q| q.devices.clone()),
+                deferred: Arc::new(core::sync::atomic::AtomicBool::new(false)),
+                file_layout_exclusive: false,
+                prepared: Default::default(),
+                namespace_uses: ActiveMounts::default(),
+                metadata_call: false,
+                metadata_entry: Default::default(),
+                resource_metadata: Default::default(),
+                topology_paths: None,
+            }),
+        );
         PathQueries {
             view: RefCell::new(view),
         }
@@ -325,27 +262,7 @@ impl Vfs {
         }
         let view = self;
         let publication = view.pseudo.borrow().publication.clone().unwrap();
-        let pseudo = {
-            let root = publication.borrow();
-            Arc::new(MetadataCell::new(pseudo::PseudoFs {
-                memory_pressure: root.memory_pressure.clone(),
-                debug_fs: root.debug_fs.clone(),
-                special_supers: root.special_supers.clone(),
-                fuse_control: root.fuse_control.clone(),
-                boot_id: root.boot_id.clone(),
-                keys: root.keys.clone(),
-                mount_policy: root.mount_policy.clone(),
-                nr_open: root.nr_open.clone(),
-                map_count: root.map_count.clone(),
-                video_device: root.video_device.clone(),
-                dxg: root.dxg.clone(),
-                enabled: root.enabled,
-                runtime: root.runtime.clone(),
-                source: root.source.clone(),
-                publication: Some(publication.clone()),
-                nodes: root.nodes.clone(),
-            }))
-        };
+        let pseudo = Self::project_pseudo(&publication, true);
         let query = view.query.as_mut().unwrap();
         let original = core::mem::replace(&mut query.original, true);
         let files = DescriptorTable::observe(query.files.clone());
@@ -480,21 +397,26 @@ impl PathQueries {
                 v.open_to::<false>(dirfd, path, how, Some(files), output)
             }
         };
-        let result = self.uring_query(operation);
-        if result.is_some() {
-            return result;
+        self.uring_path(operation)
+    }
+    /// A retained request already owns the resolved object. Only an
+    /// unaccepted resolver fallback can enter original resources again.
+    fn uring_path<T>(&self, mut operation: impl FnMut(&mut Vfs) -> Result<T>) -> Option<Result<T>> {
+        if let Some(result) = self.uring_query(&mut operation) {
+            return Some(result);
         }
+        if self
+            .view
+            .borrow()
+            .query
+            .as_ref()
+            .unwrap()
+            .prepared
+            .with(|p| {
+                p.open.is_some() || p.opening.is_some() || p.work.is_some() || p.fuse.is_some()
+            })
         {
-            let view = self.view.borrow();
-            if view
-                .query
-                .as_ref()
-                .unwrap()
-                .prepared
-                .with(|p| p.open.is_some() || p.fuse.is_some())
-            {
-                return None;
-            }
+            return None;
         }
         self.uring_original(None, operation).0
     }
@@ -533,8 +455,7 @@ impl PathQueries {
                 operation(v, dirfd)
             }
         };
-        self.uring_query(operation)
-            .or_else(|| self.uring_original(None, operation).0)
+        self.uring_path(operation)
     }
     /// Execute accepted original-resource operations in this source task's
     /// sealed resolver. Existing query admission remains in force; retaining
@@ -623,7 +544,7 @@ impl PathQueries {
             view.begin_proc_query();
             let descriptor = view.descriptor(fd)?;
             preflight()?;
-            view.getdents_description(&descriptor, count, &mut |_, _| Ok(()))
+            view.getdents_description(&descriptor.open, count, &mut |_, _| Ok(()))
         })
     }
     pub fn getdents_to(
@@ -647,7 +568,7 @@ impl PathQueries {
                 return Ok(0); // Ineligible, with no resource effects.
             }
             eligible = true;
-            Vfs::seek_description(&descriptor, offset, whence)
+            Vfs::seek_description(&descriptor.open, offset, whence)
         })?;
         (eligible || result.is_err()).then_some(result)
     }
@@ -659,7 +580,7 @@ impl PathQueries {
             .unwrap()
             .files
             .observation_descriptor(fd)?;
-        Vfs::seek_description(&descriptor, offset, whence)
+        Vfs::seek_description(&descriptor.open, offset, whence)
     }
     pub fn open_at_resolve(
         &self,
@@ -1218,7 +1139,7 @@ mod tests {
             .open_at_resolve(AT_FDCWD, b"/file", 0, 0, 0, &files)
             .unwrap()
             .unwrap();
-        let accepted = files.get(fd).unwrap().shared_file().unwrap();
+        let accepted = files.get(fd).unwrap().shared_file();
         owner.close(fd).unwrap();
         epoch.finish();
         let mut next = FileEpoch::default();

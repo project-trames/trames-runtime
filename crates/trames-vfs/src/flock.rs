@@ -17,36 +17,29 @@ pub(super) struct Owner {
 pub(super) fn validate(operation: u32) -> Result<Flock> {
     Flock::parse(operation).map_err(locks::errno)
 }
-/// An accepted shared request owns its complete original OFD. Excluded owner
-/// controls retain their separate joined lease in Process.
+/// The original OFD is the only lease. Its published owner lasts for
+/// exactly the open description's lifetime, including descriptor reuse.
 #[derive(Clone)]
 pub struct FlockRequest {
-    owner: Arc<Owner>,
+    file: SharedFd,
     operation: u32,
-    file: Option<SharedFd>,
 }
 impl FlockRequest {
-    pub(super) fn new(owner: Arc<Owner>, operation: u32) -> Self {
-        Self {
-            owner,
-            operation,
-            file: None,
-        }
+    pub(super) fn new(file: SharedFd, operation: u32) -> Result<Self> {
+        validate(operation)?;
+        file.open.flock_owner()?;
+        Ok(Self { file, operation })
     }
-    pub(super) fn with_file(mut self, file: Option<SharedFd>) -> Self {
-        self.file = file;
-        self
-    }
-    pub fn retains_file(&self) -> bool {
-        self.file.is_some()
+    fn owner(&self) -> &Arc<Owner> {
+        self.file.open.flock.get().expect("accepted flock owner")
     }
     pub fn try_lock(&self) -> Result<()> {
-        self.owner.apply(self.operation)
+        self.owner().apply(self.operation)
     }
     #[cfg(not(target_os = "none"))]
     pub fn native_wait_fd(&self) -> Option<HostFd> {
         #[cfg(all(feature = "hostfs", unix))]
-        if let Some(native) = &self.owner.native {
+        if let Some(native) = &self.owner().native {
             return native.fd().map(Into::into);
         }
         None
@@ -55,12 +48,12 @@ impl FlockRequest {
         self.operation & 4 != 0
     }
     pub fn same_owner(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.owner, &other.owner)
+        Arc::ptr_eq(self.owner(), other.owner())
     }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
-        let subscription = self.owner.whole.readiness.subscribe(signal);
+        let subscription = self.owner().whole.readiness.subscribe(signal);
         #[cfg(all(feature = "hostfs", unix))]
-        if let Some(native) = &self.owner.native {
+        if let Some(native) = &self.owner().native {
             return native.subscribe(subscription, signal);
         }
         subscription
@@ -68,11 +61,9 @@ impl FlockRequest {
 }
 impl RetainedFd {
     pub fn flock_request(&self, operation: u32) -> Result<FlockRequest> {
-        validate(operation)?;
-        let shared = Some(SharedFd::new(self.0.open.borrow().shared.clone()));
-        Ok(
-            FlockRequest::new(self.0.open.borrow().flock_owner()?.clone(), operation)
-                .with_file(shared),
+        FlockRequest::new(
+            SharedFd::new(self.0.open.borrow().shared.clone()),
+            operation,
         )
     }
 }
@@ -120,6 +111,9 @@ impl Drop for Owner {
 }
 impl SharedOpenDescription {
     fn flock_owner(&self) -> Result<&Arc<Owner>> {
+        if let Some(owner) = self.flock.get() {
+            return Ok(owner);
+        }
         if self.flags.get() & O_PATH != 0 {
             return Err(Errno(9));
         }
@@ -142,29 +136,19 @@ impl SharedOpenDescription {
             })
         }))
     }
-    pub(super) fn flock_capability(&self) -> alloc::sync::Weak<Owner> {
-        self.flock_owner().map(Arc::downgrade).unwrap_or_default()
-    }
 }
 impl DescriptorFactory {
     pub fn flock_request(&self, fd: u32, operation: u32) -> Result<FlockRequest> {
         validate(operation)?;
         let control = self.descriptor_control(fd)?;
         let file = control.filesystem_target().shared_file();
-        Ok(FlockRequest::new(file.open.flock_owner()?.clone(), operation).with_file(Some(file)))
+        FlockRequest::new(file, operation)
     }
 }
 impl Vfs {
-    pub fn retain_flock(
-        &self,
-        fd: u32,
-        operation: u32,
-    ) -> Result<(FlockRequest, Option<RetainedFd>)> {
+    pub fn retain_flock(&self, fd: u32, operation: u32) -> Result<FlockRequest> {
         validate(operation)?;
-        let file = RetainedFd(self.descriptor(fd)?);
-        let request = file.flock_request(operation)?;
-        let owner = (!request.retains_file()).then_some(file);
-        Ok((request, owner))
+        RetainedFd(self.descriptor(fd)?).flock_request(operation)
     }
     /// Cold cohort admission only: an unrelated idle waiter must not divert
     /// solo compute off the direct Memory path. No inode/object allocation.
@@ -173,12 +157,12 @@ impl Vfs {
             let open = d.open.borrow();
             open.flock
                 .get()
-                .is_some_and(|owner| Arc::ptr_eq(&owner.whole, &request.owner.whole))
+                .is_some_and(|owner| Arc::ptr_eq(&owner.whole, &request.owner().whole))
                 || open.metadata_node().is_some_and(|n| {
                     n.borrow()
                         .whole_locks
                         .get()
-                        .is_some_and(|w| Arc::ptr_eq(w, &request.owner.whole))
+                        .is_some_and(|w| Arc::ptr_eq(w, &request.owner().whole))
                 })
         })
     }
@@ -226,7 +210,7 @@ mod tests {
         let alias = v.dup(read, 0, false).unwrap();
         v.flock(read, 2 | 4).unwrap();
         assert_eq!(v.flock(write, 2 | 4), Err(Errno(11)));
-        let (accepted, _) = v.retain_flock(alias, 8).unwrap();
+        let accepted = v.retain_flock(alias, 8).unwrap();
         assert!(v.shares_flock(&accepted));
         v.close(read).unwrap();
         v.close(alias).unwrap();
@@ -241,7 +225,7 @@ mod tests {
             let alias = v.dup(socket, 0, false).unwrap();
             v.flock(socket, 2 | 4).unwrap();
             v.flock(alias, 1 | 4).unwrap();
-            let (request, _) = v.retain_flock(socket, 8).unwrap();
+            let request = v.retain_flock(socket, 8).unwrap();
             assert!(v.shares_flock(&request));
             v.close(socket).unwrap();
             v.close(alias).unwrap();

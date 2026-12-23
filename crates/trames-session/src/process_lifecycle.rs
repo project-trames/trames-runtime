@@ -2,8 +2,9 @@
 //! Structural task work on an existing executor, with original task/mm custody.
 //! This authority has no Kernel, process-table projection or resource thread.
 use super::*;
-use crate::run_queue::{Checkpoint, Epoch, Job};
-use trames_shared::sync::ControlMutex as Mutex;
+use crate::run_queue::{Checkpoint, CheckpointRoute, Epoch, Job};
+#[cfg(all(test, trames_interpreter_conformance))]
+use std::sync::Mutex;
 #[path = "process_lifecycle_completion.rs"]
 mod completion;
 #[path = "process_lifecycle_dispatch.rs"]
@@ -27,13 +28,13 @@ mod retirement;
 type Groups<C> = BTreeMap<usize, Vec<(u32, tasks::Handle<C>)>>;
 
 pub(crate) struct Lifecycle<C: Cpu> {
-    birth: birth::Birth,
+    birth: birth::Birth<C>,
     host_launches: Arc<host::Launches<C>>,
     host_driver: trames_shared::Published<host::Driver<C>>,
     dispatch: dispatch::Dispatch,
     tasks: tasks::Directory<C>,
-    registry: trames_memory::parallel::Registry,
-    report: Mutex<Report>,
+    registry: crate::profile::MemoryContext<C>,
+    reports: Reports,
     memory: Arc<crate::retired_memory::RetiredMemory>,
     memory_wake: trames_shared::Published<crate::retired_memory::Driver>,
     layouts: Arc<trames_linux::FileLayouts>,
@@ -42,7 +43,7 @@ pub(crate) struct Lifecycle<C: Cpu> {
     proc_driver: trames_shared::Published<crate::proc_views::ReadDriver>,
     exit_groups: Arc<crate::exit_groups::ExitGroups>,
     exit_wake: trames_shared::Published<MemoryWake>,
-    retiring: Mutex<Vec<retirement::Retiring<C>>>,
+    retiring: retirement::Retirements<C>,
     timers: Arc<trames_kernel::timers::Timers>,
     futexes: crate::futex::Futexes,
     futex_driver: trames_shared::Published<crate::futex::ReadyDriver>,
@@ -54,11 +55,12 @@ struct MemoryWake {
 }
 #[derive(Default)]
 struct Report {
+    next: Option<Box<Report>>,
     groups: u64,
     spaces: u64,
     time: [Duration; 7],
     waits: [u64; 8],
-    memory: trames_memory::parallel::Metrics,
+    memory: trames_memory::MemoryStats,
     error: Option<RuntimeError>,
     backend_error: Option<String>,
     workers: crate::run_queue::Stats,
@@ -66,8 +68,130 @@ struct Report {
     mapping_calls: [u64; 10],
     mapping_batch: [u64; 3],
     mapping_syscalls: u64,
-    batch_cpu: [Duration; 32],
 }
+
+/// Each simultaneous producer works on its own reusable aggregate. The gate
+/// only moves the head link. Vector growth, merging and final release are
+/// outside it. The number of aggregates follows concurrent writers, not calls.
+#[derive(Default)]
+struct Reports(trames_shared::state::Slot<Option<Box<Report>>>);
+impl Reports {
+    fn record<R>(&self, apply: impl FnOnce(&mut Report) -> R) -> R {
+        let mut report = self
+            .0
+            .with(|head| {
+                let mut first = head.take()?;
+                *head = first.next.take();
+                Some(first)
+            })
+            .unwrap_or_default();
+        let result = apply(&mut report);
+        self.0.with(|head| {
+            report.next = head.take();
+            *head = Some(report);
+        });
+        result
+    }
+    fn fail(&self, error: RuntimeError) {
+        self.record(|report| report.error = Some(error));
+    }
+    /// Terminal collection runs after the last execution slot returns.
+    fn take(&self) -> Box<Report> {
+        let mut total = self.0.take().unwrap_or_default();
+        let mut tail = total.next.take();
+        while let Some(mut entry) = tail {
+            tail = entry.next.take();
+            total.merge(*entry);
+        }
+        total
+    }
+}
+impl Report {
+    fn merge(&mut self, report: Self) {
+        self.workers.merge(report.workers);
+        debug_assert!(report.exit_groups.is_empty());
+        self.groups += report.groups;
+        self.spaces += report.spaces;
+        self.mapping_syscalls += report.mapping_syscalls;
+        for (target, value) in self.mapping_calls.iter_mut().zip(report.mapping_calls) {
+            *target += value;
+        }
+        for (target, value) in self.mapping_batch.iter_mut().zip(report.mapping_batch) {
+            *target += value;
+        }
+        for (target, value) in self.time.iter_mut().zip(report.time) {
+            *target += value;
+        }
+        for (target, value) in self.waits.iter_mut().zip(report.waits) {
+            *target += value;
+        }
+        self.memory.merge(report.memory);
+        if report.error.is_some() {
+            self.error = report.error;
+        }
+        if report.backend_error.is_some() {
+            self.backend_error = report.backend_error;
+        }
+    }
+}
+
+/// Work performed on behalf of a stopped assignment still belongs to its
+/// original thread. Only open an interval *after* acquiring custody. This is
+/// local to the executing slot and never stored on a suspended job.
+struct ExecutionTime {
+    task: Arc<trames_kernel::signal::IoTask>,
+    share: Option<Arc<trames_vfs::CpuShare>>,
+    slot: usize,
+    began: Option<Instant>,
+}
+
+impl ExecutionTime {
+    fn begin<C: Cpu>(p: &Process<C>, slot: usize) -> Self {
+        let task = p.signals.io.clone();
+        let share = task.cgroup().and_then(trames_vfs::CgroupTask::cpu_share);
+        let began = Instant::now();
+        task.proc_view.begin_accounting(began, slot);
+        Self {
+            task,
+            share,
+            slot,
+            began: Some(began),
+        }
+    }
+
+    fn finish(mut self, stats: &mut crate::run_queue::Stats) -> Duration {
+        let began = self.began.take().expect("active execution");
+        let elapsed = began.elapsed();
+        self.task.finish_accounting(began, elapsed, self.slot);
+        if let Some(share) = &self.share {
+            share.account(elapsed);
+        }
+        stats.account(self.slot, elapsed);
+        elapsed
+    }
+
+    fn syscall<C: Cpu>(self, job: &mut Job<C>, report: &mut Report) -> Duration {
+        let elapsed = self.finish(&mut job.stats);
+        if job.work.syscalls.as_ref().is_some_and(|s| s.profile) {
+            job.stats.syscall_time += elapsed;
+        }
+        report.time[3] += elapsed;
+        elapsed
+    }
+}
+
+impl Drop for ExecutionTime {
+    fn drop(&mut self) {
+        // A failing backend or caught host panic must not leave the thread
+        // or slot clock running. Do not dispatch timer callbacks on unwind.
+        if let Some(began) = self.began.take() {
+            self.task
+                .proc_view
+                .finish_accounting(began, began.elapsed(), self.slot);
+        }
+    }
+}
+
 /// Selection inspects already-accepted job metadata, never task-body locks.
 /// Mixed mapping/lifecycle requests use the same original affected resources.
 #[cfg(all(test, trames_interpreter_conformance))]
@@ -86,7 +210,7 @@ pub(crate) fn eligible<'a, C: Cpu>(
         if job.work.task.is_none() {
             return false;
         }
-        if let Some(outcome) = &job.checkpoint {
+        if let Some(outcome) = job.checkpoint() {
             requested = true;
             if job.work.syscalls.is_none() {
                 return false;
@@ -129,8 +253,8 @@ impl<C: Cpu> Lifecycle<C> {
             host_driver: Default::default(),
             dispatch: dispatch::Dispatch::capture(kernel),
             tasks: kernel.processes.directory(),
-            registry: kernel.parallel_memory.share(),
-            report: Mutex::default(),
+            registry: kernel.parallel_memory.worker(),
+            reports: Reports::default(),
             memory,
             memory_wake: Default::default(),
             layouts,
@@ -228,7 +352,7 @@ impl<C: Cpu> Lifecycle<C> {
         if let Err(error) = self.memory.pump_with_pause(|id| {
             epoch.pause_memory(id);
         }) {
-            self.report.lock().unwrap().error = Some(error.into());
+            self.reports.fail(error.into());
             epoch.fail();
         }
     }
@@ -239,16 +363,13 @@ impl<C: Cpu> Lifecycle<C> {
     }
     /// Completed source lifecycle publishes diagnostics only, never task work.
     pub(crate) fn collect_closed(&self, kernel: &mut Kernel<C>) -> Option<RuntimeError> {
-        assert!(self.retiring.lock().unwrap().is_empty());
+        assert!(!self.retirements_pending());
         let error = self.collect_report(kernel);
         error.or_else(|| kernel.backend_error.take().map(RuntimeError::Backend))
     }
     fn collect_report(&self, kernel: &mut Kernel<C>) -> Option<RuntimeError> {
-        let report = core::mem::take(&mut *self.report.lock().unwrap());
+        let report = self.reports.take();
         kernel.account_worker_stats(report.workers);
-        for group in report.exit_groups {
-            kernel.queue_exit_group(group);
-        }
         kernel.vm_checkpoint_groups += report.groups;
         kernel.vm_checkpoint_spaces += report.spaces;
         for (target, value) in kernel.vm_checkpoint_time.iter_mut().zip(report.time) {
@@ -274,11 +395,7 @@ impl<C: Cpu> Lifecycle<C> {
         {
             *target += value;
         }
-        for (target, value) in kernel.per_cpu.iter_mut().zip(report.batch_cpu) {
-            *target += value;
-            kernel.cpu_total += value;
-        }
-        kernel.parallel_memory.metrics.merge(report.memory);
+        kernel.parallel_memory.merge(report.memory);
         if report.backend_error.is_some() {
             kernel.backend_error = report.backend_error;
         }
@@ -291,64 +408,68 @@ impl<C: Cpu> Lifecycle<C> {
         slot: usize,
         engine: &mut C::Engine,
     ) {
-        let mut custody = match tasks::admit(&checkpoint.jobs, &epoch.io_target) {
+        // The last accessor can notify a writer. Neither the control
+        // queue nor a waiter bucket is locked here.
+        checkpoint.withdrawn.clear();
+        let route = epoch.checkpoint_route(&checkpoint);
+        let mut custody = match tasks::admit(&checkpoint.jobs, &route) {
             Ok(custody) => custody,
             Err(wait) => {
-                epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+                route.defer(checkpoint, wait);
                 return;
             }
         };
         for peer in &checkpoint.peers {
             let task = self.tasks.handle(&peer.pid).expect("original paused task");
-            match custody.include(&task, &epoch.io_target) {
+            match custody.include(&task, &route) {
                 Ok(true) => {}
                 Ok(false) => unreachable!("paused original task is still live"),
                 Err(wait) => {
-                    epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+                    route.defer(checkpoint, wait);
                     return;
                 }
             }
         }
         if checkpoint.layout_only {
-            self.release_layout_bytes(epoch, checkpoint, custody);
+            self.release_layout_bytes(epoch, checkpoint, custody, route);
             return;
         }
-        let groups = match self.admit_groups(&checkpoint, &mut custody, &epoch.io_target) {
+        let groups = match self.admit_groups(&checkpoint, &mut custody, &route) {
             Ok(groups) => groups,
             Err(wait) => {
-                epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+                route.defer(checkpoint, wait);
                 return;
             }
         };
-        let lifecycle_only = checkpoint.jobs.iter().any(|job| job.checkpoint.is_some())
+        let lifecycle_only = checkpoint.jobs.iter().any(|job| job.checkpoint().is_some())
             && checkpoint
                 .jobs
                 .iter()
-                .filter(|j| j.checkpoint.is_some())
+                .filter(|j| j.checkpoint().is_some())
                 .all(|j| j.structural_call().is_some_and(|call| call.task()));
         for job in &mut checkpoint.jobs {
             drop(job.work.memory.take());
             job.work.cpu.clear_exclusive();
         }
         for peer in &checkpoint.peers {
-            peer.retire_view();
+            peer.retire_access();
         }
-        if let Some(wait) = self.retire_checkpoint(epoch, &checkpoint.ids) {
-            epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+        if let Some(wait) = self.retire_checkpoint(epoch, &checkpoint.ids, &route) {
+            route.defer(checkpoint, wait);
             return;
         }
         let metadata = checkpoint.proc_reads
             || checkpoint.layouts
             || !checkpoint.mm_only
-            || checkpoint.jobs.iter().any(|job| job.checkpoint.is_some());
+            || checkpoint.jobs.iter().any(|job| job.checkpoint().is_some());
         if metadata && !lifecycle_only {
-            if let Some(wait) = self.wait_mapping_borrowers(&checkpoint, &epoch.io_target) {
-                epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+            if let Some(wait) = self.wait_mapping_borrowers(&checkpoint, &route) {
+                route.defer(checkpoint, wait);
                 return;
             }
         }
         let mut report = Report::default();
-        let mut registry = self.registry.share();
+        let mut registry = self.registry.worker();
         let wait = checkpoint
             .quiescent
             .saturating_duration_since(checkpoint.requested);
@@ -375,6 +496,7 @@ impl<C: Cpu> Lifecycle<C> {
                 engine,
                 lifecycle_only,
                 &mut pending_image,
+                &route,
             )
         }))
         .unwrap_or(Err(RuntimeError::Arguments("lifecycle worker panicked")));
@@ -385,59 +507,36 @@ impl<C: Cpu> Lifecycle<C> {
         drop(custody);
         let began = Instant::now();
         if let Some(wait) = pending_image {
-            epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+            route.defer(checkpoint, wait);
         } else {
             epoch.restore_checkpoint(checkpoint, matches!(result, Ok(true)));
         }
         report.time[5] += began.elapsed();
-        report.memory = registry.metrics;
+        report.memory = registry.statistics();
         if !matches!(result, Ok(true)) {
             report.error = result.err();
             epoch.fail();
         }
-        // Accounting is collected independently, after work has completed.
-        // No task operation or queue notification runs under this mutex.
-        let mut total = self.report.lock().unwrap();
-        total.workers.merge(report.workers);
-        total.exit_groups.extend(report.exit_groups);
-        total.groups += report.groups;
-        total.spaces += report.spaces;
-        total.mapping_syscalls += report.mapping_syscalls;
-        for (target, value) in total.mapping_calls.iter_mut().zip(report.mapping_calls) {
-            *target += value;
+        // Task state is published while the source is still a live producer.
+        // Accounting never owns a pending group notification.
+        for group in report.exit_groups.drain(..) {
+            self.exit_groups.watch(&group);
         }
-        for (target, value) in total.mapping_batch.iter_mut().zip(report.mapping_batch) {
-            *target += value;
-        }
-        for (target, value) in total.batch_cpu.iter_mut().zip(report.batch_cpu) {
-            *target += value;
-        }
-        for (target, value) in total.time.iter_mut().zip(report.time) {
-            *target += value;
-        }
-        for (target, value) in total.waits.iter_mut().zip(report.waits) {
-            *target += value;
-        }
-        total.memory.merge(report.memory);
-        if report.error.is_some() {
-            total.error = report.error;
-        }
-        if report.backend_error.is_some() {
-            total.backend_error = report.backend_error;
-        }
+        self.reports.record(|total| total.merge(report));
     }
     #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
         epoch: &Epoch<C>,
         checkpoint: &mut Checkpoint<C>,
-        registry: &mut trames_memory::parallel::Registry,
+        registry: &mut crate::profile::MemoryContext<C>,
         report: &mut Report,
         groups: &Groups<C>,
         slot: usize,
         engine: &mut C::Engine,
         lifecycle_only: bool,
         pending_image: &mut Option<tasks::AdmissionWait>,
+        route: &CheckpointRoute<'_, C>,
     ) -> Result<bool, RuntimeError> {
         // Birth and exec credential publication share policy group admission.
         // Resource contention parks before any structural effects. Image I/O
@@ -454,7 +553,7 @@ impl<C: Cpu> Lifecycle<C> {
                 .as_ref()
                 .expect("original lifecycle policy")
                 .read();
-            match task.seccomp.admit_birth(&epoch.io_target, job.work.pid) {
+            match task.seccomp.admit_birth(|| route.target(), job.work.pid) {
                 Ok(permit) => policy_permits.push(permit),
                 Err(wait) => {
                     *pending_image = Some(wait);
@@ -468,18 +567,25 @@ impl<C: Cpu> Lifecycle<C> {
         let metadata = checkpoint.proc_reads
             || checkpoint.layouts
             || !checkpoint.mm_only
-            || checkpoint.jobs.iter().any(|job| job.checkpoint.is_some());
-        for job in checkpoint.jobs.iter().filter(|_| metadata) {
+            || checkpoint.jobs.iter().any(|job| job.checkpoint().is_some());
+        // A dormant hardware waiter can become the sole fresh entrant
+        // after the last active writer returned. Publish that generation
+        // even when no structural syscall accompanies the wake.
+        for job in checkpoint
+            .jobs
+            .iter()
+            .filter(|_| metadata || !C::Access::SOFTWARE)
+        {
             let task = job.work.task.as_ref().expect("original lifecycle task");
             let p = &mut *task.write();
             if committed.insert(p.memory.coordinator_ownership().0) {
-                if p.memory.parallel_views_quiescent() {
-                    p.memory.commit_parallel()?;
+                if p.memory.tasks_idle() {
+                    p.memory.publish_joined()?;
                     if checkpoint.proc_reads {
                         assert!(p.activate_memory_controls());
                     }
                 } else {
-                    p.memory.commit_retired_parallel()?;
+                    p.memory.publish_retiring()?;
                     if checkpoint.proc_reads {
                         self.birth.request_read(&p.memory);
                     }
@@ -488,14 +594,14 @@ impl<C: Cpu> Lifecycle<C> {
         }
         report.time[2] += began.elapsed();
         self.dispatch_calls(epoch, checkpoint, report, slot)?;
-        *pending_image = self.prepare_images(epoch, checkpoint);
+        *pending_image = self.prepare_images(route, checkpoint, report, slot);
         if pending_image.is_some() {
             report.time[0] = Duration::ZERO;
             report.time[1] = Duration::ZERO;
             report.waits = [0; 8];
             return Ok(true);
         }
-        *pending_image = self.admit_layouts(checkpoint, &epoch.io_target)?;
+        *pending_image = self.admit_layouts(checkpoint, route)?;
         if pending_image.is_some() {
             checkpoint.source_retry = true;
             return Ok(true);
@@ -506,10 +612,10 @@ impl<C: Cpu> Lifecycle<C> {
         } else {
             committed.len()
         } as u64;
-        let replaced = self.replace_images(epoch, checkpoint, groups, report)?;
+        let replaced = self.replace_images(epoch, checkpoint, groups, report, slot)?;
         self.capture_created(epoch, checkpoint, replaced);
         self.native_calls(epoch, checkpoint, report, slot);
-        *pending_image = self.edit_mappings(epoch, checkpoint, registry, report, slot, engine);
+        *pending_image = self.edit_mappings(epoch, checkpoint, report, slot, engine, route);
         if let Some(wait) = pending_image {
             self.commit_layout_roots(checkpoint, &wait.signal, &mut wait.subscriptions)?;
             checkpoint.source_retry = true;
@@ -523,13 +629,13 @@ impl<C: Cpu> Lifecycle<C> {
             // A live cgroup policy update only withdraws coarse mm exports.
             // It has no accepted syscall to execute or clone to publish.
             if matches!(
-                job.checkpoint,
+                job.checkpoint(),
                 Some(SliceOutcome::Yield { instructions: 0 })
             ) {
-                job.checkpoint = None;
+                job.complete_checkpoint();
                 continue;
             }
-            let Some(_outcome) = job.checkpoint.take() else {
+            let Some(_outcome) = job.take_checkpoint() else {
                 continue;
             };
             let task = job
@@ -543,69 +649,63 @@ impl<C: Cpu> Lifecycle<C> {
                 continue;
             }
             assert!(matches!(
-                crate::structural::Call::from_cpu(&job.work.cpu),
+                crate::structural::Call::from_cpu(&*job.work.cpu),
                 Some(crate::structural::Call::Clone | crate::structural::Call::Clone3)
             ));
-            let began = Instant::now();
-            p.linux.vfs.sync_task_namespaces();
-            p.linux.vfs.set_process_context(job.work.pid);
-            p.linux.vfs.set_lock_owner(p.tgid);
-            p.cpu = core::mem::take(&mut job.work.cpu);
-            p.state = State::Ready;
-            let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
-            // The accepted BPF result already allowed this exact entry. Never
-            // reevaluate it or replay a policy action during the custody handoff.
-            job.seccomp_entry.take();
-            p.signals.finish_io();
-            match self.birth.clone_entry(
-                job.work.pid,
-                p,
-                crate::profile::number(&p.cpu),
-                args(&p.cpu),
-            ) {
-                Ok(child) => {
-                    let id = child.id;
-                    let value = child.value;
-                    let child: tasks::Handle<C> = child.process.into();
-                    let permit = child.try_admit().expect("unpublished child");
-                    self.tasks.publish(id, child);
-                    child_custody.push(permit);
-                    created.push((id, job.stats.worker));
-                    if let Some(value) = value {
-                        p.cpu.set_syscall_result(value);
+            let current = p.signals.io.clone();
+            current.kernel_stack.run(|| {
+                let execution = ExecutionTime::begin(p, slot);
+                p.linux.vfs.sync_task_namespaces();
+                p.linux.vfs.set_process_context(job.work.pid);
+                p.linux.vfs.set_lock_owner(p.tgid);
+                job.work.cpu.transfer_to(&mut p.cpu);
+                p.state = State::Ready;
+                let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
+                // The accepted BPF result already allowed this exact entry. Never
+                // reevaluate it or replay a policy action during the custody handoff.
+                job.entry.decision.take();
+                p.signals.finish_io();
+                match self.birth.clone_entry(
+                    job.work.pid,
+                    p,
+                    crate::profile::number(&*p.cpu),
+                    args(&*p.cpu),
+                ) {
+                    Ok(child) => {
+                        let id = child.id;
+                        let value = child.value;
+                        let child: tasks::Handle<C> = child.process.into();
+                        let permit = child.try_admit().expect("unpublished child");
+                        self.tasks.publish(id, child);
+                        child_custody.push(permit);
+                        created.push((id, job.stats.worker));
+                        if let Some(value) = value {
+                            p.cpu.set_syscall_result(value);
+                        }
                     }
+                    Err(error) => p.cpu.set_syscall_result(super::error(error)),
                 }
-                Err(error) => p.cpu.set_syscall_result(super::error(error)),
-            }
-            if !matches!(p.state, State::Completion(_)) {
-                job.work.trace.record(p.cpu.syscall_result());
-            }
-            if let State::Completion(release) = &p.state {
-                let wait = crate::run_queue::CompletionWait::new(release.clone());
-                let snapshot = job.work.syscalls.as_ref().expect("source clone snapshot");
-                wait.bind(
-                    &snapshot.io_signals,
-                    snapshot.io_wake.as_ref().expect("bound parent"),
-                );
-                job.waiting = Some(crate::run_queue::WaitState::Completion(wait));
-            }
-            p.signals.begin_io();
-            p.signals
-                .io
-                .proc_view
-                .waiting(!matches!(p.state, State::Ready));
-            p.memory.memory_report();
-            job.work.cpu = core::mem::take(&mut p.cpu);
-            control.finish(job.stop_hold());
-            if let Some(cgroup) = p.signals.io.cgroup() {
-                cgroup.acknowledge();
-            }
-            job.stats.syscalls += 1;
-            let elapsed = began.elapsed();
-            if job.work.syscalls.as_ref().is_some_and(|s| s.profile) {
-                job.stats.syscall_time += elapsed;
-            }
-            report.time[3] += elapsed;
+                if !matches!(
+                    p.state,
+                    State::Waiting(crate::run_queue::WaitState::Completion(_))
+                ) {
+                    job.work.trace.record(p.cpu.syscall_result());
+                }
+                p.bind_parent_wait(job);
+                p.signals.begin_io();
+                p.signals
+                    .io
+                    .proc_view
+                    .waiting(job.waiting.is_some() || !matches!(p.state, State::Ready));
+                p.memory.memory_report();
+                p.cpu.transfer_to(&mut job.work.cpu);
+                control.finish(job.stop_hold());
+                if let Some(cgroup) = p.signals.io.cgroup() {
+                    cgroup.acknowledge();
+                }
+                job.stats.syscalls += 1;
+                execution.syscall(job, report);
+            });
         }
         drop(policy_permits);
         let began = Instant::now();
@@ -613,23 +713,25 @@ impl<C: Cpu> Lifecycle<C> {
         // survives a backing-layout wait or cancellation with every child/image
         // already represented; no completed structural syscall can be replayed.
         self.capture_created(epoch, checkpoint, created);
-        let members = checkpoint.view_members();
-        let Some(mut views) = dispatch::prepare_views(
+        let members = checkpoint.access_members();
+        let Some(mut views) = dispatch::attach_tasks(
             &self.tasks,
             registry,
             &members,
             lifecycle_only || !metadata,
             &mut report.backend_error,
         ) else {
-            *pending_image = self.wait_layout_publication(checkpoint, &epoch.io_target)?;
+            *pending_image = self.wait_layout_publication(checkpoint, route)?;
             if pending_image.is_some() {
                 checkpoint.source_retry = true;
                 return Ok(true);
             }
             return Ok(false);
         };
-        self.admit_private_views(&mut views, registry);
-        checkpoint.install_views(views);
+        // A task has no register owner while dispatched. Ask each actual
+        // CPU, in exactly the order in which its mapping will be installed.
+        self.admit_software_group(&mut views, registry, checkpoint.access_capabilities());
+        checkpoint.install_access(views);
         report.time[4] += began.elapsed();
         Ok(true)
     }
@@ -661,18 +763,22 @@ impl<C: Cpu> Lifecycle<C> {
         // allocation. Keep that order in the retained scope on every retry.
         checkpoint.jobs.rotate_right(count);
     }
-    fn admit_private_views(
+    fn admit_software_group(
         &self,
-        views: &mut [(u32, usize, Box<trames_memory::parallel::View>)],
-        registry: &mut trames_memory::parallel::Registry,
+        views: &mut [(u32, usize, Box<C::Access>)],
+        registry: &mut crate::profile::MemoryContext<C>,
+        mut capabilities: impl Iterator<Item = (u32, bool)>,
     ) {
-        let mut groups =
-            BTreeMap::<u64, (usize, Vec<&mut trames_memory::parallel::View>, bool)>::new();
+        if !C::Access::SOFTWARE {
+            return;
+        }
+        let mut groups = BTreeMap::<u64, (usize, Vec<&mut C::Access>, bool)>::new();
         for (id, _, view) in views {
             let task = self.tasks.handle(id).expect("admitted task");
             let state = task.read();
             let (identity, owners) = state.memory.coordinator_ownership();
-            let raw = state.cpu.shared_raw_memory();
+            let (owner, raw) = capabilities.next().expect("view has an execution owner");
+            assert_eq!(owner, *id);
             drop(state);
             let group = groups
                 .entry(identity)
@@ -681,31 +787,14 @@ impl<C: Cpu> Lifecycle<C> {
             group.0 = owners;
             group.1.push(view.as_mut());
         }
+        assert!(capabilities.next().is_none());
         for (_, (owners, mut views, raw)) in groups {
             if owners != views.len() {
                 continue;
             }
-            // SAFETY: task permits cover every root owner and all actors
-            // are stopped. Any retained or mismatched view disqualifies
-            // the whole cohort, even for a same-storage upgrade.
-            unsafe { trames_memory::parallel::View::admit_hardware_epoch(&mut views) };
-            // SAFETY: every actual root owner is in this admitted cohort. All
-            // its CPU/service actors are paused and original task/mm permits
-            // exclude metadata access. The View API rejects external borrows,
-            // mismatched snapshots and unsafe mutable/shared frame admission.
-            if unsafe {
-                if raw {
-                    trames_memory::parallel::View::try_shared_raw_epoch(&mut views)
-                } else {
-                    trames_memory::parallel::View::try_private_epoch(&mut views)
-                }
-            } {
-                if views.len() == 1 {
-                    registry.metrics.exclusive_private_views += 1;
-                } else {
-                    registry.metrics.readonly_private_views += views.len() as u64;
-                }
-            }
+            // SAFETY: all execution and metadata owners are paused. A
+            // retained software borrower will refuse this admission.
+            unsafe { C::Access::admit_group(&mut views, raw, registry) };
         }
     }
 }
@@ -716,6 +805,100 @@ mod tests {
     use crate::workers::{Control, Event};
     use trames_cpu::Cpu;
     use trames_memory::Permissions;
+
+    #[test]
+    fn checkpoint_time_follows_the_executing_thread_slot_and_cpu_timer_once() {
+        let mut k = super::super::tests::kernel();
+        let mut p = super::super::tests::admitted_process(&k);
+        k.install_proc_source(&p, None);
+        k.publish_task(1, &p);
+        let task = p.signals.io.clone();
+        let counters = k.proc_source.as_ref().unwrap().counters.clone();
+        p.memory.write_array(0x1118, 1u64.to_le_bytes()).unwrap();
+        k.timers
+            .call(
+                103,
+                [2, 0x1100, 0, 0, 0, 0],
+                &mut p.memory,
+                Instant::now(),
+                &task,
+                &p.signals.io_directory,
+                &Default::default(),
+            )
+            .unwrap();
+        assert!(task.has_cpu_deadline());
+        // Already due by the end of the next interval, at any host speed.
+        let prior = Duration::from_micros(1);
+        task.proc_view.account(prior, 0);
+        p.cpu_time = prior;
+        k.processes.insert(1, p);
+        let epoch = Epoch::with_events(Arc::new(Control::new(10000)), k.workers.events(), true);
+        epoch.bind_lifecycle(Lifecycle::capture(&k));
+        for (id, _, view) in k.attach_cohort(&[(1, 0)]).unwrap() {
+            epoch.add(k.capture_worker(
+                id,
+                view,
+                &epoch.control,
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+            ));
+        }
+        let mut caller = epoch.take(0).unwrap();
+        for (n, a, result) in [
+            (222, [0x8000, 4096, 3, 0x32, u64::MAX, 0], 0x8000),
+            (226, [0x8001, 4096, 3, 0, 0, 0], (-22i64) as u64),
+            (220, [0x800, 0, 0, 0, 0, 0], (-22i64) as u64),
+        ] {
+            let previous = task.proc_view.elapsed();
+            caller.work.cpu.set_x(8, n);
+            put_args(&mut *caller.work.cpu, a);
+            epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 0 });
+            caller = epoch.take(0).unwrap();
+            assert_eq!(caller.work.cpu.x(0), result, "syscall {n}");
+            let elapsed = caller.stats.elapsed;
+            assert!(previous < prior + elapsed);
+            assert_eq!(task.proc_view.elapsed(), prior + elapsed);
+            assert_eq!(counters.times(1, Instant::now()), [prior + elapsed]);
+            assert_eq!(caller.stats.cpu_times[0], elapsed);
+            assert_eq!(
+                epoch.lifecycle_for_test().reports.record(|r| r.time[3]),
+                elapsed
+            );
+            if n == 222 {
+                assert_eq!(task.process().take(27).unwrap().code, 128);
+                assert!(!task.has_cpu_deadline());
+            }
+            assert!(task.process().take(27).is_none());
+        }
+        let elapsed = caller.stats.elapsed;
+        epoch.park(caller, None);
+        epoch.stop();
+        let done = epoch.drain().pop().unwrap();
+        k.adopt_worker_return(done, false);
+        assert!(epoch.collect_lifecycle(&mut k).is_none());
+        assert_eq!(k.cpu_total, elapsed);
+        assert_eq!(k.per_cpu[0], elapsed);
+        assert_eq!(
+            k.processes.handle(&1).unwrap().read().cpu_time,
+            prior + elapsed
+        );
+        assert_eq!(task.proc_view.elapsed(), prior + elapsed);
+    }
+
+    #[test]
+    fn abandoned_execution_does_not_keep_a_task_or_cpu_clock_running() {
+        let k = super::super::tests::kernel();
+        let p = super::super::tests::admitted_process(&k);
+        let counters = Arc::new(trames_vfs::ProcCounters::new(2));
+        p.signals.io.proc_view.bind_counters(&counters);
+        drop(ExecutionTime::begin(&p, 1));
+        let spent = p.signals.io.proc_view.elapsed();
+        assert_eq!(
+            counters.times(2, Instant::now() + Duration::from_secs(1)),
+            [Duration::ZERO, spent]
+        );
+    }
 
     #[test]
     fn memory_policy_checkpoint_republishes_without_a_clone_or_mutable_peer_borrow() {
@@ -729,7 +912,7 @@ mod tests {
         epoch.bind_lifecycle(Lifecycle::capture(&kernel));
         // The last controlled task left this mm. Its own directory handle
         // participates in the peer scan while coarse exports are restored.
-        for (id, _, view) in kernel.prepare_parallel_views(&[(1, 0)]).unwrap() {
+        for (id, _, view) in kernel.attach_cohort(&[(1, 0)]).unwrap() {
             epoch.add(kernel.capture_worker(
                 id,
                 view,
@@ -747,7 +930,7 @@ mod tests {
         assert_eq!(resumed.work.pid, 1);
         assert_eq!(resumed.work.cpu.pc, pc);
         assert_eq!(resumed.work.cpu.x(8), 172);
-        assert!(resumed.checkpoint.is_none());
+        assert!(resumed.checkpoint().is_none());
         assert_eq!(kernel.processes.len(), 1);
     }
 
@@ -764,7 +947,7 @@ mod tests {
         let epoch =
             Epoch::with_events(Arc::new(Control::new(10000)), kernel.workers.events(), true);
         epoch.bind_lifecycle(Lifecycle::capture(&kernel));
-        for (id, _, view) in kernel.prepare_parallel_views(&[(1, 0), (4, 0)]).unwrap() {
+        for (id, _, view) in kernel.attach_cohort(&[(1, 0), (4, 0)]).unwrap() {
             epoch.add(kernel.capture_worker(
                 id,
                 view,
@@ -780,27 +963,28 @@ mod tests {
         let foreign = epoch.take(0).unwrap();
         epoch.park(foreign, Some(crate::run_queue::WaitState::OwnerEvent));
         caller.work.cpu.set_x(8, 222);
-        put_args(&mut caller.work.cpu, [0x8000, 4096, 3, 0x32, u64::MAX, 0]);
+        put_args(&mut *caller.work.cpu, [0x8000, 4096, 3, 0x32, u64::MAX, 0]);
         let lifecycle = epoch.lifecycle_for_test();
-        let accounting = lifecycle.report.lock().unwrap();
-        epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 0 });
-        let worker_epoch = epoch.clone();
-        let worker = std::thread::spawn(move || worker_epoch.take(0));
-        epoch.await_ready_job(1);
-        // The original handler is now held at its cold accounting lock, after
-        // publishing the resumed job. Another executor must already be able
-        // to acquire that task and mm for the next additive mapping syscall.
-        let admitted = matches!(
-            tasks::admit_one(&original, 1, &epoch.io_target),
-            Ok(Some(_))
-        );
-        epoch.stop();
-        drop(accounting);
-        assert!(worker.join().unwrap().is_none());
-        assert!(
-            admitted,
-            "published mapping job still waits on completed scope custody"
-        );
+        lifecycle.reports.record(|report| {
+            report.groups += 7;
+            epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 0 });
+            let worker_epoch = epoch.clone();
+            let worker = std::thread::spawn(move || worker_epoch.take(0));
+            // An unrelated accounting owner cannot keep the completing CPU
+            // from resuming this task or retaining its independent statistics.
+            let resumed = worker.join().unwrap().expect("resumed mapping");
+            assert_eq!(resumed.work.pid, 1);
+            assert!(
+                matches!(
+                    tasks::admit_one(&original, 1, &epoch.io_target),
+                    Ok(Some(_))
+                ),
+                "published mapping job still waits on completed scope custody"
+            );
+            epoch.park(resumed, None);
+            epoch.stop();
+        });
+        assert_eq!(lifecycle.reports.take().groups, 8);
         assert_eq!(epoch.drain().len(), 2);
     }
 
@@ -853,7 +1037,7 @@ mod tests {
             let mut lifecycle = Lifecycle::capture(&k);
             lifecycle.images = Arc::new(Held(send));
             epoch.bind_lifecycle(lifecycle);
-            for (id, _, view) in k.prepare_parallel_views(&[(1, 0), (4, 0)]).unwrap() {
+            for (id, _, view) in k.attach_cohort(&[(1, 0), (4, 0)]).unwrap() {
                 epoch.add(k.capture_worker(
                     id,
                     view,
@@ -866,12 +1050,14 @@ mod tests {
             let mut caller = epoch.take(0).unwrap();
             caller.work.cpu.set_x(8, 281);
             let args = [fd as u64, 0x1000, 0x1100, 0, 0x1000, 0];
-            put_args(&mut caller.work.cpu, args);
+            put_args(&mut *caller.work.cpu, args);
             epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 0 });
             let foreign = epoch.take(0).unwrap();
             assert_eq!(foreign.work.pid, 4, "disk wait releases the same executor");
             epoch.park(foreign, Some(crate::run_queue::WaitState::OwnerEvent));
             let (request, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+            let prepared = original.read().signals.io.proc_view.elapsed();
+            assert!(prepared > Duration::ZERO);
             // No task/mm custody is retained during disk I/O. A shared-FD close
             // and guest argument overwrite cannot replace the accepted request.
             {
@@ -881,12 +1067,13 @@ mod tests {
                 assert!(p.exec_pending.as_ref().is_some_and(|r| !r.ready()));
             }
             assert!(epoch.take_checkpoint().is_none());
+            assert_eq!(original.read().signals.io.proc_view.elapsed(), prepared);
             if cancel {
                 epoch.stop();
                 let done = epoch.drain();
                 assert_eq!(done.len(), 2);
                 let caller = done.into_iter().find(|d| d.pid == 1).unwrap();
-                assert_eq!(super::super::args(&caller.cpu), args);
+                assert_eq!(super::super::args(&*caller.cpu), args);
                 k.adopt_worker_return(caller, false);
                 let mut task = k.processes.checkout(&1).unwrap();
                 k.call(
@@ -900,7 +1087,7 @@ mod tests {
                     matches!(task.state, State::Blocked(281, accepted) if accepted == args),
                     "an unfinished exec image must never resume guest instructions"
                 );
-                assert_eq!(super::super::args(&task.cpu), args);
+                assert_eq!(super::super::args(&*task.cpu), args);
                 k.processes.insert(1, task);
             }
             if mode == 2 {
@@ -934,6 +1121,12 @@ mod tests {
                 assert_eq!(caller.work.pid, 1);
                 assert_eq!(caller.work.cpu.x(0), super::super::error(Errno(8)));
                 assert_eq!(caller.stats.syscalls, 1);
+                assert!(caller.stats.elapsed > prepared);
+                assert_eq!(
+                    caller.stats.elapsed,
+                    original.read().signals.io.proc_view.elapsed()
+                );
+                assert_eq!(caller.stats.elapsed, caller.stats.cpu_times[0]);
                 epoch.park(caller, None);
                 epoch.stop();
                 assert_eq!(epoch.drain().len(), 2);
@@ -984,7 +1177,7 @@ mod tests {
                     assert_eq!(kernel.seccomp(&mut root, [1, 0, 0x1100, 0, 0, 0]), Ok(0));
                 }
                 let policy = root.seccomp.clone();
-                root.cpu = Cpu::new(0x4000, 0);
+                *root.cpu = Cpu::new(0x4000, 0);
                 root.cpu.set_x(8, 220);
                 root.cpu.set_x(0, flags);
                 kernel.publish_task(1, &root);
@@ -992,7 +1185,7 @@ mod tests {
                 let control = Arc::new(Control::new(10000));
                 let epoch = Epoch::with_events(control.clone(), kernel.workers.events(), false);
                 epoch.bind_lifecycle(Lifecycle::capture(&kernel));
-                let views = kernel.prepare_parallel_views(&[(1, 0)]).unwrap();
+                let views = kernel.attach_cohort(&[(1, 0)]).unwrap();
                 for (id, _, view) in views {
                     epoch.add(kernel.capture_worker(
                         id,
@@ -1018,7 +1211,7 @@ mod tests {
                         Some(Event::VmReady | Event::Idle) => owner_events += 1,
                         _ => panic!("source fork did not finish"),
                     }
-                    if stopped == epoch.active_slots().count_ones() {
+                    if stopped == epoch.active_slots().count() {
                         break;
                     }
                 }
@@ -1028,7 +1221,7 @@ mod tests {
                 let done = epoch.drain();
                 assert_eq!(kernel.processes.len(), children + 1);
                 assert_eq!(
-                    kernel.worker_syscalls + done.iter().map(|d| d.syscalls).sum::<u64>(),
+                    kernel.worker_syscalls + done.iter().map(|d| d.stats.syscalls).sum::<u64>(),
                     children as u64 + 2
                 );
                 assert!(done.iter().all(|done| done.thread_exit.is_some()));
@@ -1069,10 +1262,10 @@ mod tests {
                 root.memory
                     .protect(0x4000, trames_memory::PAGE_SIZE, Permissions::RX)
                     .unwrap();
-                root.cpu = Cpu::new(0x4000, 0);
+                *root.cpu = Cpu::new(0x4000, 0);
                 root.cpu.set_x(8, 222);
                 let args = [0, trames_memory::PAGE_SIZE, 3, 0x22, u64::MAX, 0];
-                put_args(&mut root.cpu, args);
+                put_args(&mut *root.cpu, args);
                 let mut foreign = super::super::tests::admitted_process(&k);
                 foreign
                     .memory
@@ -1082,7 +1275,7 @@ mod tests {
                     .memory
                     .protect(0x4000, trames_memory::PAGE_SIZE, Permissions::RX)
                     .unwrap();
-                foreign.cpu = Cpu::new(0x4000, 0);
+                *foreign.cpu = Cpu::new(0x4000, 0);
                 foreign.cpu.set_x(8, 93);
                 foreign.cpu.set_x(0, 7);
                 foreign.tgid = 4;
@@ -1098,7 +1291,7 @@ mod tests {
                     true,
                 );
                 epoch.bind_lifecycle(Lifecycle::capture(&k));
-                for (id, _, view) in k.prepare_parallel_views(&[(1, 0), (4, 0)]).unwrap() {
+                for (id, _, view) in k.attach_cohort(&[(1, 0), (4, 0)]).unwrap() {
                     epoch.add(k.capture_worker(
                         id,
                         view,
@@ -1150,10 +1343,21 @@ mod tests {
                 assert!(epoch.collect_lifecycle(&mut k).is_none());
                 assert_eq!(k.vm_local_syscalls, u64::from(!cancel));
                 assert_eq!(k.serviced_syscalls, 0);
+                // One SVC for the peer, and either the first SVC or all six
+                // instructions for the original task. Retrying task/mm
+                // admission must not retire the mmap instruction again.
+                assert_eq!(
+                    k.instructions + returned.iter().map(|d| d.stats.instructions).sum::<u64>(),
+                    if cancel { 2 } else { 7 },
+                    "hold_memory={hold_memory} cancel={cancel}"
+                );
                 if cancel {
                     assert_eq!(returned.len(), 1);
                     let result = returned.pop().unwrap();
-                    assert!(matches!(result.outcome, Some(SliceOutcome::Syscall { .. })));
+                    assert!(matches!(
+                        result.entry.outcome,
+                        Some(SliceOutcome::Syscall { .. })
+                    ));
                     assert_eq!(result.cpu.x(8), 222);
                     for (i, a) in args.into_iter().enumerate() {
                         assert_eq!(result.cpu.x(i), a);
@@ -1203,7 +1407,7 @@ mod tests {
                 true,
             );
             epoch.bind_lifecycle(Lifecycle::capture(&k));
-            for (id, _, view) in k.prepare_parallel_views(&[(1, 0), (2, 0), (9, 0)]).unwrap() {
+            for (id, _, view) in k.attach_cohort(&[(1, 0), (2, 0), (9, 0)]).unwrap() {
                 epoch.add(k.capture_worker(
                     id,
                     view,
@@ -1219,10 +1423,10 @@ mod tests {
             let mut mapper = epoch.take(0).unwrap();
             assert_eq!((fork.work.pid, mapper.work.pid), (1, 2));
             fork.work.cpu.set_x(8, 220);
-            put_args(&mut fork.work.cpu, [17, 0, 0, 0, 0, 0]);
+            put_args(&mut *fork.work.cpu, [17, 0, 0, 0, 0, 0]);
             mapper.work.cpu.set_x(8, 226);
             put_args(
-                &mut mapper.work.cpu,
+                &mut *mapper.work.cpu,
                 [0x6000, trames_memory::PAGE_SIZE, 1, 0, 0, 0],
             );
             epoch.checkpoint(fork, SliceOutcome::Syscall { instructions: 0 });
@@ -1294,7 +1498,7 @@ mod tests {
                     true,
                 );
                 epoch.bind_lifecycle(Lifecycle::capture(&kernel));
-                for (id, _, view) in kernel.prepare_parallel_views(&[(1, 0), (4, 0)]).unwrap() {
+                for (id, _, view) in kernel.attach_cohort(&[(1, 0), (4, 0)]).unwrap() {
                     epoch.add(kernel.capture_worker(
                         id,
                         view,
@@ -1307,7 +1511,7 @@ mod tests {
                 let mut caller = epoch.take(0).unwrap();
                 assert_eq!(caller.work.pid, 1);
                 caller.work.cpu.set_x(8, 220);
-                put_args(&mut caller.work.cpu, [17, 0, 0, 0, 0, 0]);
+                put_args(&mut *caller.work.cpu, [17, 0, 0, 0, 0, 0]);
                 let original = caller.work.task.as_ref().unwrap().clone();
                 let (release, released) = std::sync::mpsc::channel();
                 let (ready, held) = std::sync::mpsc::channel();

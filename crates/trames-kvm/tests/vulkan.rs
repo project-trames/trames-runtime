@@ -12,7 +12,7 @@ const OUT: u64 = 0x2000;
 const DATA: u64 = 0x401000;
 const CODE: u64 = 0xc01000;
 fn call(b: &mut Backend, m: &mut Memory, op: u64, args: &[u64]) {
-    m.commit_parallel().unwrap();
+    m.publish_joined().unwrap();
     let mut packet = [0; 128];
     for (i, value) in args.iter().enumerate() {
         packet[i * 8..i * 8 + 8].copy_from_slice(&value.to_le_bytes());

@@ -43,7 +43,7 @@ fn published_global_metadata_and_registered_uring_complete_in_the_original_cohor
         }
         root.cpu.set_x(8, 427);
         root.linux.dispatch_untraced(
-            &mut root.cpu,
+            &mut *root.cpu,
             &mut root.memory,
             &mut trames_linux::CapturedOutput::default(),
         );

@@ -71,7 +71,7 @@ fn fatal_aio_wait_releases_the_only_slot_without_requeueing_exit_or_discarding_o
         audio: None,
         gpu: None,
         pid: 1,
-        cpu,
+        cpu: cpu.into(),
         memory: Some(Box::new(
             memory.parallel_view(&mut Default::default()).unwrap(),
         )),
@@ -80,7 +80,7 @@ fn fatal_aio_wait_releases_the_only_slot_without_requeueing_exit_or_discarding_o
         syscalls: Some(snapshot),
     };
     let mut source = crate::run_queue::Job::new(source, 1, 0, None);
-    source.io = Some(wait);
+    source.io = crate::run_queue::Io::Armed(wait);
     epoch.add(source);
     epoch.add(crate::run_queue::Job::new(
         work(2, &[0xd4000001], 0, control),
@@ -97,26 +97,32 @@ fn fatal_aio_wait_releases_the_only_slot_without_requeueing_exit_or_discarding_o
     ));
     let mut done = epoch.drain();
     let source = done.remove(done.iter().position(|done| done.pid == 1).unwrap());
-    assert_eq!(done[0].instructions, 1);
-    assert_eq!(source.instructions, 0);
-    assert_eq!(source.syscalls, 0);
-    assert_eq!(source.serviced_syscalls, 0);
+    assert_eq!(done[0].stats.instructions, 1);
+    assert_eq!(source.stats.instructions, 0);
+    assert_eq!(source.stats.syscalls, 0);
+    assert_eq!(source.stats.serviced_syscalls, 0);
     assert_eq!(
-        source.resumes, 0,
+        source.stats.resumes, 0,
         "fatal exit alone cannot requeue a native wait"
     );
-    let wait = source
+    let mut wait = source
         .io
+        .into_retry()
         .expect("original request remains attached to the exiting task");
-    assert!(wait.aio.as_ref().unwrap().exit_waiting());
+    assert!(wait.held.aio().unwrap().exit_waiting());
     assert!(!original_wake.ready());
     let (work, result) = disk.0.lock().unwrap().take().unwrap();
     result.complete(work.run());
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     let direct = trames_linux::DirectSyscalls::new(vfs.direct_descriptors())
         .with_aio(aio, vfs.native_events());
     assert!(matches!(
-        direct.drain_aio_exit(wait.aio.unwrap(), &mut memory, 1, &epoch.io_target),
+        direct.drain_aio_exit(
+            wait.held.take_aio().unwrap(),
+            &mut memory,
+            1,
+            &epoch.io_target
+        ),
         trames_linux::IoAttempt::Complete(Ok(1))
     ));
     assert_eq!(memory.read_array::<4>(0x3000).unwrap(), *b"data");

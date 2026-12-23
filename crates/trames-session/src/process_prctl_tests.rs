@@ -34,7 +34,7 @@ fn name<C: Cpu>(p: &mut Process<C>, value: &[u8]) {
     }
     p.cpu.set_x(8, 167);
     p.linux.dispatch_untraced(
-        &mut p.cpu,
+        &mut *p.cpu,
         &mut p.memory,
         &mut trames_linux::CapturedOutput::default(),
     );

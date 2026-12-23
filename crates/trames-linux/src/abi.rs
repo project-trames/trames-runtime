@@ -151,17 +151,10 @@ impl Decoded {
                     .map_err(|_| Errno(14))?;
                 Ok(0)
             }
-            Self::Fcntl(mut a) => {
-                a[1] = a[1] as u32 as u64;
-                if a[1] == 4 {
-                    a[2] = open_flags(a[2] as u32) as u64;
-                }
-                let result = linux.syscall_for::<X86_64Abi>(25, a, memory, io)?;
-                Ok(if a[1] == 3 {
-                    open_flags(result as u32) as u64
-                } else {
-                    result
-                })
+            Self::Fcntl(a) => {
+                let args = fcntl_args(a);
+                let result = linux.syscall_for::<X86_64Abi>(25, args, memory, io)?;
+                Ok(fcntl_result(args[1], result))
             }
             Self::Dup2(a) => {
                 let old = a[0] as u32;
@@ -407,6 +400,22 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
 /// The permutation is its own inverse (including O_TMPFILE's directory bit).
 pub(crate) fn open_flags(flags: u32) -> u32 {
     (flags & !0x3c000) | ((flags & 0xc000) << 2) | ((flags & 0x30000) >> 2)
+}
+
+fn fcntl_args(mut args: [u64; 6]) -> [u64; 6] {
+    args[1] = u64::from(args[1] as u32);
+    if args[1] == 4 {
+        args[2] = u64::from(open_flags(args[2] as u32));
+    }
+    args
+}
+
+fn fcntl_result(command: u64, value: u64) -> u64 {
+    if command == 3 {
+        u64::from(open_flags(value as u32))
+    } else {
+        value
+    }
 }
 
 /// VFS currently exports the 128-byte ARM stat record. Serialize fields into

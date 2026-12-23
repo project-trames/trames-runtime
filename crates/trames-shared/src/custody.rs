@@ -54,6 +54,17 @@ impl<T> State<T> {
         }
     }
 }
+impl<T: Send> crate::ResourceWait for State<T> {
+    fn ready(&self) -> bool {
+        !self.value.is_locked()
+    }
+    fn event_only(&self) -> bool {
+        true
+    }
+    fn subscribe(&self, signal: &Arc<IoSignal>) -> alloc::vec::Vec<IoSubscription> {
+        alloc::vec![self.ready.subscribe(signal)]
+    }
+}
 pub struct Custody<T>(Arc<State<T>>);
 pub struct WeakCustody<T>(alloc::sync::Weak<State<T>>);
 impl<T> WeakCustody<T> {
@@ -72,6 +83,14 @@ impl<T> Custody<T> {
             value: ReentrantMutex::new(RefCell::new(value)),
             ready: Arc::default(),
         }))
+    }
+    /// Attach a separately borrowed field to the same transaction. The field
+    /// can live in a refcounted child without a second lock or wait queue.
+    pub fn member<U>(&self, value: U) -> CustodyMember<T, U> {
+        CustodyMember {
+            parent: self.clone(),
+            value: RefCell::new(value),
+        }
     }
     pub fn downgrade(&self) -> WeakCustody<T> {
         WeakCustody(Arc::downgrade(&self.0))
@@ -108,22 +127,28 @@ impl<T> Custody<T> {
         &self,
         signal: &Arc<IoSignal>,
     ) -> Result<CustodyWrite<'_, T>, IoSubscription> {
-        try_or_wait(
-            || {
-                let guard = self.0.value.try_lock()?;
-                // SAFETY: the lock pins the same cell for the returned borrow.
-                // As in borrow_mut, the RefMut is retired before the unlock.
-                let value = unsafe { &*self.0.value.data_ptr() }.try_borrow_mut().ok()?;
-                Some(CustodyWrite {
-                    value,
-                    _unlock: BorrowedUnlock {
-                        guard: Some(guard),
-                        ready: &self.0.ready,
-                    },
-                })
+        try_or_wait(|| self.try_borrow_mut(), || self.subscribe(signal))
+    }
+    pub fn try_borrow_mut(&self) -> Option<CustodyWrite<'_, T>> {
+        let guard = self.0.value.try_lock()?;
+        // SAFETY: the guard pins the cell until after RefMut drops. A
+        // recursive conflict leaves its outer owner responsible for wakeup.
+        let value = unsafe { &*self.0.value.data_ptr() }.try_borrow_mut().ok()?;
+        Some(CustodyWrite {
+            value,
+            _unlock: BorrowedUnlock {
+                guard: Some(guard),
+                ready: &self.0.ready,
             },
-            || self.subscribe(signal),
-        )
+        })
+    }
+    /// The waiter observes the same ownership and notification source as
+    /// borrow_mut_on. No reference into the data survives a failed attempt.
+    pub fn availability(&self) -> Arc<dyn crate::ResourceWait>
+    where
+        T: Send + 'static,
+    {
+        self.0.clone()
     }
     pub fn borrow_mut(&self) -> CustodyWrite<'_, T> {
         self.write_guard(self.0.value.lock())
@@ -238,27 +263,61 @@ impl<T> Drop for OwnedUnlock<T> {
     }
 }
 
-pub struct CustodyRead<'a, T> {
+/// The parent is immutable for the field's entire lifetime. Admission to
+/// the parent serializes independent executors. RefCell still detects any
+/// conflict between nested uses by that executor, independently per field.
+pub struct CustodyMember<P, T> {
+    parent: Custody<P>,
+    value: RefCell<T>,
+}
+// SAFETY: every access to value holds this exact parent's reentrant mutex.
+// Neither a guard nor a Ref can move to a different executor. Each returned
+// guard drops its borrow before it releases the parent and publishes wakes.
+unsafe impl<P: Send, T: Send> Sync for CustodyMember<P, T> {}
+impl<P, T> CustodyMember<P, T> {
+    fn enter(&self) -> BorrowedUnlock<'_, P> {
+        let state = &self.parent.0;
+        BorrowedUnlock {
+            guard: Some(state.control_lock()),
+            ready: &state.ready,
+        }
+    }
+    pub fn borrow(&self) -> CustodyRead<'_, T, P> {
+        let unlock = self.enter();
+        CustodyRead {
+            value: self.value.borrow(),
+            _unlock: unlock,
+        }
+    }
+    pub fn borrow_mut(&self) -> CustodyWrite<'_, T, P> {
+        let unlock = self.enter();
+        CustodyWrite {
+            value: self.value.borrow_mut(),
+            _unlock: unlock,
+        }
+    }
+}
+pub struct CustodyRead<'a, T, P = T> {
     value: Ref<'a, T>,
-    _unlock: BorrowedUnlock<'a, T>,
+    _unlock: BorrowedUnlock<'a, P>,
 }
-impl<T> Deref for CustodyRead<'_, T> {
+impl<T, P> Deref for CustodyRead<'_, T, P> {
     type Target = T;
     fn deref(&self) -> &T {
         &self.value
     }
 }
-pub struct CustodyWrite<'a, T> {
+pub struct CustodyWrite<'a, T, P = T> {
     value: RefMut<'a, T>,
-    _unlock: BorrowedUnlock<'a, T>,
+    _unlock: BorrowedUnlock<'a, P>,
 }
-impl<T> Deref for CustodyWrite<'_, T> {
+impl<T, P> Deref for CustodyWrite<'_, T, P> {
     type Target = T;
     fn deref(&self) -> &T {
         &self.value
     }
 }
-impl<T> DerefMut for CustodyWrite<'_, T> {
+impl<T, P> DerefMut for CustodyWrite<'_, T, P> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.value
     }

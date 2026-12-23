@@ -156,12 +156,17 @@ impl NativeCharge {
     /// Transfer an already resident granule to its original physical lease.
     /// This is not a new allocation or a migration to the current task's group.
     /// The original Charge grants exclusive admission for this transfer.
-    pub(crate) fn materialize(&self, offset: usize, resident: bool) -> Option<Arc<PhysicalCharge>> {
+    /// A resident page arrives with a unique, preallocated root lease.
+    /// Rebinding cannot allocate or fail after the first bitmap change.
+    pub(crate) fn materialize(
+        &self,
+        offset: usize,
+        mut lease: Option<Arc<PhysicalCharge>>,
+    ) -> Option<Arc<PhysicalCharge>> {
         let page = offset / PAGE_SIZE as usize;
         self.materialized[page / 64].fetch_or(1 << (page % 64), Relaxed);
-        if !resident {
-            return None;
-        }
+        let target = Arc::get_mut(lease.as_mut()?).expect("unpublished native lease");
+        target.0 = self.group.clone();
         let bytes = PAGE_SIZE as usize;
         let mut cursor = self.group.as_deref();
         while let Some(group) = cursor {
@@ -171,11 +176,6 @@ impl NativeCharge {
         if let Some(group) = &self.group {
             group.account_kind(CgroupMemoryKind::Anonymous, bytes, true);
         }
-        Some(Arc::new(PhysicalCharge(
-            self.group.clone(),
-            CgroupMemoryKind::Anonymous,
-            None,
-            AtomicBool::new(false),
-        )))
+        lease
     }
 }

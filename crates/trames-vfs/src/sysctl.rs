@@ -47,6 +47,8 @@ pub(super) enum Control {
     FuseAbort(fuse::Abort),
     Network(network::Control),
     NrOpen(DescriptorCeiling),
+    AioUsage(AioLimits),
+    AioMaximum(AioLimits),
     Epoll(Arc<epoll::quota::Limits>),
     InotifyEvents(Arc<core::sync::atomic::AtomicU32>),
     InotifyUser(Arc<user_namespace::UserNamespaceLimits>, NamespaceKind),
@@ -98,8 +100,9 @@ impl Control {
             Self::UserNamespaces(owner, ..) => {
                 owner.capable(credentials, capabilities::SYS_RESOURCE)
             }
-            Self::Pty(devpts::Setting::Count, _) => false,
-            Self::Pty(..)
+            Self::Pty(devpts::Setting::Count, _) | Self::AioUsage(_) => false,
+            Self::AioMaximum(_)
+            | Self::Pty(..)
             | Self::Pipe(..)
             | Self::KeyLimit(..)
             | Self::OverflowId(..)
@@ -184,6 +187,17 @@ impl Control {
             Self::MountMax(policy) => policy.get(),
             Self::OverflowId(group, ids) => ids.get(*group),
             Self::NrOpen(limit) => limit.get(),
+            Self::AioUsage(limits) | Self::AioMaximum(limits) => {
+                if offset != 0 {
+                    return Ok(Vec::new());
+                }
+                let n = if matches!(self, Self::AioUsage(_)) {
+                    limits.used()
+                } else {
+                    limits.maximum()
+                };
+                return Ok(slice(format!("{}\n", n).as_bytes(), offset, count));
+            }
             Self::Epoll(limit) => {
                 if offset != 0 {
                     return Ok(Vec::new());
@@ -224,6 +238,17 @@ impl Control {
                     return Err(Errno(13));
                 }
                 limits.write(*setting, bytes, offset)
+            }
+            Self::AioUsage(_) => return Err(Errno(13)),
+            Self::AioMaximum(limits) => {
+                if !self.authorized(credentials, tgid) {
+                    return Err(Errno(13));
+                }
+                let (value, n) = trames_kernel_files::sysctl::unsigned(bytes, offset, 0, u64::MAX)?;
+                if let Some(value) = value {
+                    limits.set(value);
+                }
+                Ok(n)
             }
             Self::Epoll(limit) => {
                 if !self.authorized(credentials, tgid) {
@@ -529,6 +554,10 @@ impl Vfs {
             Some(Control::MountMax(self.pseudo.borrow().mount_policy.clone()))
         } else if self.uses_pseudo(path) && path.as_ref() == epoll::quota::PATH {
             Some(Control::Epoll(self.next_open.epoll_limits.clone()))
+        } else if self.uses_pseudo(path) && path.as_ref() == b"/proc/sys/fs/aio-nr" {
+            Some(Control::AioUsage(self.aio_limits()))
+        } else if self.uses_pseudo(path) && path.as_ref() == b"/proc/sys/fs/aio-max-nr" {
+            Some(Control::AioMaximum(self.aio_limits()))
         } else if self.uses_pseudo(path) && path.as_ref() == b"/proc/sys/fs/nr_open" {
             Some(Control::NrOpen(self.descriptor_ceiling()))
         } else if self.uses_pseudo(path) && path.as_ref() == b"/proc/sys/vm/max_map_count" {
@@ -542,6 +571,43 @@ impl Vfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn aio_usage_is_live_across_open_files_and_namespaces() {
+        let mut v = Vfs::default();
+        v.set_runtime_info(1, RuntimeInfo::default());
+        let limits = v.aio_limits();
+        let usage = v.open_at(AT_FDCWD, b"/proc/sys/fs/aio-nr", 0, 0).unwrap();
+        let mut epoch = FileEpoch::default();
+        let files = epoch.capture(&v, true);
+        let max = v
+            .path_queries()
+            .open_at_resolve(AT_FDCWD, b"/proc/sys/fs/aio-max-nr", 2, 0, 0, &files)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.pread(max, 64, 0).unwrap(), b"65536\n");
+        assert_eq!(v.pread(usage, 64, 0).unwrap(), b"0\n");
+        let first = limits.reserve(64).unwrap();
+        assert_eq!(v.pread(usage, 64, 0).unwrap(), b"64\n");
+        let mut child = v.clone();
+        child.unshare_user().unwrap();
+        assert_eq!(child.pwrite(max, b"1", 0), Err(Errno(13)));
+        assert_eq!(v.pwrite(max, b"32", 0), Ok(2));
+        assert_eq!(child.aio_limits().maximum(), 32);
+        assert_eq!(child.aio_limits().used(), 64);
+        assert!(matches!(child.aio_limits().reserve(1), Err(Errno(11))));
+        drop(first);
+        let second = child.aio_limits().reserve(32).unwrap();
+        assert_eq!(v.pread(usage, 64, 0).unwrap(), b"32\n");
+        assert_eq!(v.pwrite(max, b"4294967296", 0), Ok(10));
+        assert_eq!(limits.maximum(), 1u64 << 32);
+        assert_eq!(v.pwrite(max, b"18446744073709551616", 0), Err(Errno(22)));
+        assert_eq!(v.pwrite(max, b"0", 0), Ok(1));
+        drop(second);
+        assert!(matches!(limits.reserve(1), Err(Errno(11))));
+        assert_eq!(v.pread(usage, 64, 0).unwrap(), b"0\n");
+        assert_eq!(Vfs::default().aio_limits().maximum(), 65536);
+    }
+
     #[test]
     fn overcommit_reports_fault_time_charging() {
         let mut v = Vfs::default();

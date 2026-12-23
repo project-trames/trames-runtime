@@ -4,11 +4,12 @@ use crate::{
     files::abi::Extensible,
     user_access::{Cursor, Failure, UserMemory},
 };
+use trames_shared::cpu_set::CpuSet;
 #[derive(Debug)]
 pub enum Input {
     None,
     Priority(i32),
-    Affinity([u8; 8]),
+    Affinity(CpuSet),
     Attribute(FairAttr),
     SizeError,
 }
@@ -16,9 +17,17 @@ pub enum Input {
 pub struct Import {
     cursor: Cursor,
     scalar: [u8; 8],
+    mask_bytes: usize,
+    wide: alloc::vec::Vec<u8>,
     attr: Extensible<48>,
 }
 impl Import {
+    pub fn new(cpus: usize) -> Self {
+        Self {
+            mask_bytes: CpuSet::bytes(cpus.max(1)),
+            ..Self::default()
+        }
+    }
     pub fn progress<M: UserMemory>(
         &mut self,
         number: u32,
@@ -50,12 +59,21 @@ impl Import {
             }
             121 if args[1] == 0 || (args[0] as u32 as i32) < 0 => Err(Failure::Error(22)),
             122 => {
-                let count = (args[1] as u32 as usize).min(self.scalar.len());
-                self.cursor
-                    .load_with(args[2], &mut self.scalar[..count], read)?;
-                Ok(Input::Affinity(self.scalar))
+                let count = (args[1] as u32 as usize).min(self.mask_bytes.max(8));
+                let bytes = if count <= self.scalar.len() {
+                    &mut self.scalar[..count]
+                } else {
+                    self.wide.resize(count, 0);
+                    &mut self.wide[..]
+                };
+                self.cursor.load_with(args[2], bytes, read)?;
+                Ok(Input::Affinity(CpuSet::from_bytes(bytes)))
             }
-            123 if (args[1] as u32) < 8 || args[1] as u32 & 7 != 0 => Err(Failure::Error(22)),
+            123 if (args[1] as u32 as usize) < self.mask_bytes.max(8)
+                || args[1] as u32 & 7 != 0 =>
+            {
+                Err(Failure::Error(22))
+            }
             274 => {
                 if args[1] == 0 || (args[0] as u32 as i32) < 0 || args[2] as u32 != 0 {
                     return Err(Failure::Error(22));
@@ -140,6 +158,38 @@ impl FairAttr {
 mod tests {
     use super::*;
     #[test]
+    fn wide_affinity_caps_import_at_possible_bytes_and_keeps_a_faulted_prefix() {
+        let mut op = Import::new(257);
+        let args = [0, 4096, 0x1ff0, 0, 0, 0];
+        let first = op.read(122, args, |at, bytes| {
+            if at == 0x2000 {
+                return Err(Failure::Page(at));
+            }
+            assert_eq!((at, bytes.len()), (0x1ff0, 16));
+            bytes.fill(0);
+            bytes[8] = 1;
+            Ok(())
+        });
+        assert!(matches!(first, Err(Failure::Page(0x2000))));
+        let result = op.read::<()>(122, args, |at, bytes| {
+            assert_eq!((at, bytes.len()), (0x2000, 24));
+            bytes.fill(0);
+            bytes[16] = 1;
+            Ok(())
+        });
+        assert!(matches!(result, Ok(Input::Affinity(set)) if set.list()=="64,256"));
+        for size in [0, 8, 32, 39, 41] {
+            assert!(matches!(
+                Import::new(257).read::<()>(123, [0, size, 0, 0, 0, 0], |_, _| panic!()),
+                Err(Failure::Error(22))
+            ));
+        }
+        assert!(matches!(
+            Import::new(257).read::<()>(123, [0, 40, 0, 0, 0, 0], |_, _| panic!()),
+            Ok(Input::None)
+        ));
+    }
+    #[test]
     fn page_sized_attr_resumes_inside_unknown_tail_without_reimporting_prefix() {
         let args = [0, 0x1fc0, 0, 0, 0, 0];
         let mut op = Import::default();
@@ -212,7 +262,7 @@ mod tests {
         });
         assert!(matches!(
             result,
-            Ok(Input::Affinity([5, 2, 3, 0, 0, 0, 0, 0]))
+            Ok(Input::Affinity(mask)) if mask == 0x030205
         ));
     }
 }

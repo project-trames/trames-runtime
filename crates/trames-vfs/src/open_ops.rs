@@ -112,7 +112,14 @@ impl Vfs {
             }
         };
         let result = if flags & tmpfile::BIT != 0 {
-            self.open_tmpfile::<PATH_TRUNCATE>(entry, flags, mode, publication, reservation)
+            self.open_tmpfile::<PATH_TRUNCATE>(
+                entry,
+                flags,
+                mode,
+                publication,
+                reservation,
+                Default::default(),
+            )
         } else {
             self.open_resolved::<PATH_TRUNCATE>(entry, flags, mode, publication, reservation)
         };
@@ -150,27 +157,31 @@ impl Vfs {
         publication: Option<&DirectFiles>,
         reservation: &mut Option<fd_table::ReservedFd>,
     ) -> Result<u32> {
-        self.open_reserved_phase::<PATH_TRUNCATE, false>(
+        self.open_reserved_phase::<PATH_TRUNCATE>(
             entry,
             flags,
             mode,
             publication,
             reservation,
-            0,
+            file_work::OpenPhase::New(Default::default()),
         )
     }
-    /// Only the sealed resource-open receipt resumes after successful inode,
-    /// access and Landlock checks. It still uses this original open body and
-    /// exact FD reservation, without revoking an accepted grant after a wait.
-    pub(super) fn open_reserved_phase<const PATH_TRUNCATE: bool, const ACCEPTED: bool>(
+    /// Creation has only reserved an empty inode. Resolve an intervening
+    /// create and check access before publication. Copy-up already holds
+    /// the original grant and must not reacquire it after the wait.
+    pub(super) fn open_reserved_phase<const PATH_TRUNCATE: bool>(
         &mut self,
         entry: ResolvedEntry,
         flags: u32,
         mode: u32,
         publication: Option<&DirectFiles>,
         reservation: &mut Option<fd_table::ReservedFd>,
-        accepted_denied: u64,
+        phase: file_work::OpenPhase,
     ) -> Result<u32> {
+        let accepted = match &phase {
+            file_work::OpenPhase::New(_) => None,
+            file_work::OpenPhase::CopyUp { denied, .. } => Some(*denied),
+        };
         let (mut p, target) = entry;
         let magic = match target {
             Some(ResolvedTarget::Inode(file)) => Some(file),
@@ -205,7 +216,7 @@ impl Vfs {
             }
             None => None,
         };
-        let forced_node = if let Some(file) = &magic {
+        let mut forced_node = if let Some(file) = &magic {
             // Reopen the original inode through the ordinary open algorithm.
             // The accepted resource stays alive until this fresh OFD is ready.
             p = self
@@ -361,7 +372,7 @@ impl Vfs {
                 {
                     return Err(Errno(21));
                 }
-                if !ACCEPTED {
+                if accepted.is_none() {
                     check_write(Some(&node))?;
                 }
                 let proc_regular = {
@@ -475,20 +486,41 @@ impl Vfs {
             #[cfg(not(all(feature = "hostfs", unix)))]
             let native_created = false;
             if !native_created {
-                match self.insert_entry(
-                    p.clone(),
-                    Content::File(self.empty_data_at(&p)?),
-                    0o100000 | (mode & 0o7777),
-                    true,
-                ) {
+                let file_work::OpenPhase::New(creation) = phase else {
+                    return Err(Errno(2));
+                };
+                let created = self.create_file(
+                    &p,
+                    creation,
+                    |v, data| {
+                        v.insert_node(
+                            p.clone(),
+                            Content::File(data),
+                            0o100000 | (mode & 0o7777),
+                            true,
+                            true,
+                            true,
+                        )
+                    },
+                    |creation| file_work::ResourceOpen {
+                        entry: (p.clone(), None),
+                        flags,
+                        mode,
+                        path_truncate: PATH_TRUNCATE,
+                        phase: file_work::OpenPhase::New(creation),
+                        publication: publication.cloned(),
+                        reservation: reservation.take(),
+                    },
+                );
+                match created {
                     Err(Errno(17)) if flags & 0x80 == 0 => existed = true,
-                    result => result?,
+                    result => forced_node = Some(result?),
                 }
             }
         }
         let node = forced_node.map_or_else(|| self.node(&p), Ok)?;
-        let landlock_denied = if ACCEPTED {
-            accepted_denied
+        let landlock_denied = if let Some(denied) = accepted {
+            denied
         } else if self.credentials.landlock.fs_mask() == 0 {
             0
         } else {
@@ -507,10 +539,10 @@ impl Vfs {
                 node.borrow().mode & 0o170000,
                 0o100000 | 0o040000 | 0o120000
             );
-        if !ACCEPTED && existed && flags & O_CREAT != 0 && !fuse_special {
+        if accepted.is_none() && existed && flags & O_CREAT != 0 && !fuse_special {
             self.check_sticky_create(&p, &node)?;
         }
-        if !ACCEPTED {
+        if accepted.is_none() {
             let n = node.borrow();
             self.check_device_open(&n, flags)?;
             if flags & O_NOATIME != 0 {
@@ -581,35 +613,22 @@ impl Vfs {
             let pending = scope.finish();
             if let Some(pending) = pending {
                 if let Some(query) = &self.query {
-                    let original = magic.clone().unwrap_or_else(|| ResolvedInode {
-                        node: node.clone(),
-                        label: p.key.clone(),
-                        mount: p.mount.clone(),
-                        file: None,
-                        #[cfg(all(feature = "hostfs", unix))]
-                        host_file: None,
-                        _image: None,
-                        _directory: p
-                            .mount
-                            .as_ref()
-                            .map(|mount| Arc::new(mounts::MountUse::new(mount.identity.clone()))),
-                    });
-                    let work = FileWork::resource_open(
-                        self,
-                        file_work::ResourceOpen {
-                            entry: (p.clone(), Some(ResolvedTarget::Inode(original))),
-                            flags,
-                            mode,
-                            path_truncate: PATH_TRUNCATE,
+                    let original = magic
+                        .clone()
+                        .unwrap_or_else(|| Self::original_inode(&p, &node));
+                    return file_work::ResourceOpen {
+                        entry: (p.clone(), Some(ResolvedTarget::Inode(original))),
+                        flags,
+                        mode,
+                        path_truncate: PATH_TRUNCATE,
+                        phase: file_work::OpenPhase::CopyUp {
                             denied: landlock_denied,
-                            publication: publication.cloned(),
-                            reservation: reservation.take(),
                             _access: write_access.take(),
                         },
-                        pending.wait,
-                    );
-                    query.prepare(|p| &mut p.work, Some(Box::new(work)));
-                    return query.defer();
+                        publication: publication.cloned(),
+                        reservation: reservation.take(),
+                    }
+                    .park(query, pending.wait);
                 }
                 return Err(resource_io::memory_error(pending.wait.fault(0)));
             }

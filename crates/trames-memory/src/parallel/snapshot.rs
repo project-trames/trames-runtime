@@ -8,8 +8,6 @@ pub(super) struct BackingIndex {
     /// No extra field or lookup is added to CPU frames or byte translation.
     pub(super) syncs: BTreeMap<u64, Arc<dyn PageBacking>>,
     leases: BTreeMap<u64, Arc<dyn PageBacking>>,
-    layouts: BTreeMap<u64, (Arc<layout::Layout>, usize)>,
-    layout_pages: BTreeMap<u64, u64>,
     domains: BTreeMap<u64, BackingDomain>,
     unscoped: BTreeSet<u64>,
     coupled: BTreeMap<(u8, u64), BTreeSet<u64>>,
@@ -24,9 +22,6 @@ struct BackingDomain {
     unindexed: BTreeSet<u64>,
 }
 impl BackingIndex {
-    pub(super) fn has_layouts(&self) -> bool {
-        !self.layouts.is_empty()
-    }
     pub(super) fn commit_domains(&self) -> BTreeSet<(u8, u64)> {
         // Content-change domains are not necessarily quiescence dependencies.
         // Stable retained providers permit local mapping commits independently;
@@ -49,11 +44,6 @@ impl BackingIndex {
         }
         if backing.shared && object.sync_required() {
             self.syncs.insert(base, backing.object.clone());
-        }
-        if let Some(layout) = object.layout() {
-            let identity = layout.identity();
-            self.layout_pages.insert(base, identity);
-            self.layouts.entry(identity).or_insert((layout, 0)).1 += 1;
         }
         if !object.parallel_commit_isolated() {
             let key = domain.map_or((0, physical), |(id, _)| (1, id));
@@ -86,14 +76,8 @@ impl BackingIndex {
         }
     }
     fn remove(&mut self, base: u64, domain: Option<(u64, u64)>, physical: u64) {
+        self.syncs.remove(&base);
         self.leases.remove(&base);
-        if let Some(identity) = self.layout_pages.remove(&base) {
-            let entry = self.layouts.get_mut(&identity).expect("indexed layout");
-            entry.1 -= 1;
-            if entry.1 == 0 {
-                self.layouts.remove(&identity);
-            }
-        }
         self.futex.remove(&base);
         let key = domain.map_or((0, physical), |(id, _)| (1, id));
         if let Some(pages) = self.coupled.get_mut(&key) {
@@ -118,263 +102,46 @@ impl BackingIndex {
     }
 }
 
-impl Memory {
-    /// Cold preflight before backend mapping preparation can consult providers.
-    /// The root publication remains held until this mm's quiescent commit.
-    pub fn admit_parallel_layouts(&mut self) -> bool {
-        if let Some(shared) = &self.shared {
-            return shared.borrow_mut().admit_parallel_layouts();
-        }
-        self.prepare_parallel_layouts().is_some()
-    }
-    pub(super) fn prepare_parallel_layouts(&mut self) -> Option<Option<Arc<layout::Publication>>> {
-        self.layout_wait.clear();
-        if !self.has_backings {
-            return Some(None);
-        }
-        if self.parallel_cache.is_none()
-            && self.layout_cold_revision == Some(self.revision)
-            && self
-                .layout_publication
-                .as_ref()
-                .is_none_or(|p| !p.pending())
-        {
-            return Some(self.layout_publication.clone());
-        }
-        if let Some(cache) = self
-            .parallel_cache
-            .as_ref()
-            .filter(|_| self.parallel_mappings.is_empty())
-        {
-            if let Some(publication) = &self.layout_publication {
-                if !publication.pending() {
-                    return Some(Some(publication.clone()));
-                }
-            } else if !cache.snapshot.backings.has_layouts() {
-                return Some(None);
-            }
-        }
-        // Warm checkpoints visit backing objects, not pages. A mapping edit
-        // adjusts only its changed virtual pages against the existing index.
-        // First compute layout deltas without cloning the full layout BTreeMap:
-        // anonymous-only edits and edits within already-leased files reuse the
-        // existing Publication directly.
-        let mut layouts = if let Some(cache) = &self.parallel_cache {
-            let mut deltas: BTreeMap<u64, (Option<Arc<layout::Layout>>, isize)> = BTreeMap::new();
-            for base in &self.parallel_mappings {
-                let old_id = cache.snapshot.backings.layout_pages.get(base).copied();
-                let new_layout = self
-                    .pages
-                    .get(base)
-                    .and_then(|index| self.frames[*index].as_ref())
-                    .and_then(|page| page.backing.as_ref())
-                    .and_then(|backing| backing.object.layout());
-                let new_id = new_layout.as_ref().map(|l| l.identity());
-                if old_id == new_id {
-                    continue;
-                }
-                if let Some(id) = old_id {
-                    deltas.entry(id).or_insert((None, 0)).1 -= 1;
-                }
-                if let Some(layout) = new_layout {
-                    let id = layout.identity();
-                    let entry = deltas.entry(id).or_insert((None, 0));
-                    if entry.0.is_none() {
-                        entry.0 = Some(layout);
-                    }
-                    entry.1 += 1;
-                }
-            }
-            let set_changed = deltas.iter().any(|(&id, &(_, delta))| {
-                let old_count = cache.snapshot.backings.layouts.get(&id).map_or(0, |e| e.1);
-                let new_count = old_count
-                    .checked_add_signed(delta)
-                    .expect("indexed layout count");
-                (old_count == 0) != (new_count == 0)
-            });
-            if !set_changed {
-                if let Some(publication) = &self.layout_publication {
-                    if publication.leases.len() == cache.snapshot.backings.layouts.len()
-                        && !publication.pending()
-                    {
-                        return Some(Some(publication.clone()));
-                    }
-                } else if !cache.snapshot.backings.has_layouts() {
-                    return Some(None);
-                }
-            }
-            let mut layouts = cache.snapshot.backings.layouts.clone();
-            for (id, (layout, delta)) in deltas {
-                if delta == 0 {
-                    continue;
-                }
-                if let Some(entry) = layouts.get_mut(&id) {
-                    let next = entry
-                        .1
-                        .checked_add_signed(delta)
-                        .expect("indexed old layout");
-                    if next == 0 {
-                        layouts.remove(&id);
-                    } else {
-                        entry.1 = next;
-                    }
-                } else if delta > 0 {
-                    layouts.insert(id, (layout.expect("added layout"), delta as usize));
-                }
-            }
-            layouts
-        } else {
-            let mut layouts = BTreeMap::new();
-            for page in self.frames.iter().flatten() {
-                if let Some(layout) = page.backing.as_ref().and_then(|b| b.object.layout()) {
-                    layouts.entry(layout.identity()).or_insert((layout, 0)).1 += 1;
-                }
-            }
-            layouts
-        };
-        if layouts.is_empty() {
-            self.layout_publication = None;
-            self.layout_cold_revision = Some(self.revision);
-            return Some(None);
-        }
-        let owner = self.memory_report();
-        let mut publication = layout::Publication::default();
-        for (identity, (layout, _)) in core::mem::take(&mut layouts) {
-            if layout.pending() {
-                self.layout_wait.push(layout);
-                return None;
-            }
-            let lease = self
-                .layout_publication
-                .as_ref()
-                .and_then(|old| old.leases.get(&identity))
-                .cloned()
-                .or_else(|| layout.try_read(owner.clone()));
-            let Some(lease) = lease else {
-                self.layout_wait.push(layout);
-                return None;
-            };
-            publication.leases.insert(identity, lease);
-        }
-        let publication = Arc::new(publication);
-        self.layout_publication = Some(publication.clone());
-        self.layout_cold_revision = Some(self.revision);
-        Some(Some(publication))
-    }
-    /// Present only after publication admission yielded to a backing writer.
-    /// Subscribe before retrying parallel_view, which rechecks admission.
-    pub fn parallel_layout_waits(&self) -> Vec<Arc<layout::Layout>> {
-        if let Some(shared) = &self.shared {
-            return shared.borrow().parallel_layout_waits();
-        }
-        self.layout_wait.clone()
-    }
-}
-
 #[cfg(test)]
 use trames_execution::memory::revocation::HARDWARE_HISTORY_ENTRIES;
-// Different journal entries can overlap or arrive out of address order.
-// Normalize once before sharing the delta between table and writer indexes.
-pub(super) use trames_execution::memory::changes::merge_ranges;
 
 impl Snapshot {
-    fn note_anonymous_changes(&mut self, mut ranges: Vec<core::ops::Range<u64>>) {
-        if !self.hardware || ranges.is_empty() {
-            return;
-        }
-        merge_ranges(&mut ranges);
-        let merged = ranges;
-        let before = self.hardware_generation;
-        self.hardware_generation = new_backing_identity();
-        // Allocate stamps only for explicit chunks. An unvisited anonymous
-        // chunk uses this range generation on demand. All exported hardware
-        // leaves are adopted into explicit descriptors at joined checkpoints.
-        for range in &merged {
-            let first = range.start / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-            let last = (range.end - 1) / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-            for (_, stamp) in self.hardware_chunks.range_mut(first..=last) {
-                *stamp = self.hardware_generation;
-            }
-        }
+    /// Reclaim can retire a cached frame before joined publication. Its
+    /// original slot stays in the old index until all changed addresses
+    /// have been withdrawn, but must stop resolving immediately.
+    #[inline]
+    pub(super) fn explicit(&self, base: u64) -> Option<&Frame> {
+        self.frames.get(*self.anonymous.index().pages.get(&base)?)
+    }
+    pub(super) fn entries(
+        &self,
+        range: core::ops::Range<u64>,
+    ) -> impl DoubleEndedIterator<Item = (u64, &Frame)> + '_ {
         self.anonymous
-            .note_changes(&merged, self.hardware_generation);
-        self.hardware_changes.record(before, merged);
-    }
-    fn note_hardware_changes(
-        &mut self,
-        addresses: impl Iterator<Item = u64>,
-        mut ranges: Vec<core::ops::Range<u64>>,
-    ) {
-        if !self.hardware {
-            return;
-        }
-        let mut last_chunk = None;
-        for address in addresses {
-            let chunk = address / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-            if last_chunk != Some(chunk) {
-                let start = chunk * crate::HARDWARE_MAPPING_CHUNK_SIZE;
-                if self
-                    .pages
-                    .range(start..start + crate::HARDWARE_MAPPING_CHUNK_SIZE)
-                    .next()
-                    .is_some()
-                {
-                    self.hardware_chunks.entry(chunk).or_insert(0);
-                } else {
-                    self.hardware_chunks.remove(&chunk);
-                }
-                last_chunk = Some(chunk);
-            }
-            // The page journal is ordered. Coalesce adjacent edits before
-            // mixing them with the (potentially unordered) anonymous ranges.
-            if let Some(last) = ranges.last_mut().filter(|r| r.end == address) {
-                last.end += PAGE_SIZE;
-            } else {
-                ranges.push(address..address + PAGE_SIZE);
-            }
-        }
-        self.note_anonymous_changes(ranges);
-    }
-    fn publication_membership_changed(&mut self) {
-        match self.hardware_publication.1.checked_add(1) {
-            Some(revision) => self.hardware_publication.1 = revision,
-            None => self.hardware_publication = (crate::new_backing_identity(), 0),
-        }
+            .index()
+            .pages
+            .range(range)
+            .filter_map(|(&base, &root)| self.frames.get(root).map(|frame| (base, frame)))
     }
     fn remove_frame(&mut self, base: u64) -> Option<Frame> {
-        let index = self.pages.remove(&base)?;
-        self.publication_membership_changed();
-        self.backings.syncs.remove(&base);
-        let frame = self.frames.swap_remove(index);
-        if let Some(moved) = self.frames.get(index) {
-            self.pages.insert(moved.base, index);
-            self.positions[moved.root_frame] = Some(index);
-        }
-        self.positions[frame.root_frame] = None;
-        if self.backed_pages.remove(&base) {
+        let frame = self
+            .frames
+            .remove(*self.anonymous.index().pages.get(&base)?)?;
+        if frame.has_backing {
             self.backings
                 .remove(base, frame.backing_domain, frame.bytes.identity);
-        }
-        let count = self
-            .identities
-            .get_mut(&frame.bytes.identity)
-            .expect("indexed identity");
-        self.alias_count -= usize::from(*count == 2);
-        *count -= 1;
-        if *count == 0 {
-            self.identities.remove(&frame.bytes.identity);
         }
         self.dynamic_code_pages -= usize::from(frame.dynamic_code);
         Some(frame)
     }
-    fn insert_frame(&mut self, frame: Frame, backing: Option<&Backed>, futex: Option<(u64, u64)>) {
-        self.publication_membership_changed();
-        let count = self.identities.entry(frame.bytes.identity).or_insert(0);
-        self.alias_count += usize::from(*count == 1);
-        *count += 1;
+    fn insert_frame(
+        &mut self,
+        frame: Frame,
+        backing: Option<&Backed>,
+        futex: Option<(u64, u64)>,
+    ) -> Result<(), MemoryError> {
         self.dynamic_code_pages += usize::from(frame.dynamic_code);
         if let Some(backing) = backing {
-            self.backed_pages.insert(frame.base);
             self.backings.insert(
                 frame.base,
                 frame.backing_domain,
@@ -383,84 +150,55 @@ impl Snapshot {
                 futex,
             );
         }
-        self.pages.insert(frame.base, self.frames.len());
-        self.positions[frame.root_frame] = Some(self.frames.len());
-        self.frames.push(frame);
+        self.frames.insert(frame.root_frame, frame)
     }
 }
 
 impl Memory {
-    /// Release obsolete cached byte owners without rebuilding the next View.
-    /// Retained Views/pins/fork peers keep their own legitimate storage leases.
-    /// The count is retired snapshot frames, not physical bytes or host RSS.
-    pub fn reclaim_unused(&mut self) -> usize {
-        if let Some(shared) = &self.shared {
-            return shared.borrow_mut().reclaim_unused();
-        }
-        if self.has_parallel_users() {
-            return 0;
-        }
-        if self
-            .parallel_cache
-            .as_ref()
-            .is_some_and(|cache| cache.snapshot.dirty_pages.pending())
-        {
-            return 0;
-        }
-        let generation = backing::private_invalidation_revision();
-        let mut invalidated = BTreeSet::new();
-        if self.has_backings && self.private_invalidation_revision != generation {
-            for (&base, &index) in &self.pages {
-                if self.frames[index]
-                    .as_mut()
-                    .unwrap()
-                    .refresh_private_backing()
-                {
-                    invalidated.insert(base);
-                }
-            }
-        }
-        self.private_invalidation_revision = generation;
-        if !invalidated.is_empty() {
-            self.parallel_mappings.extend(invalidated.iter().copied());
-            self.invalidate_translations();
-        }
-        self.anonymous.prune(&self.anonymous_retired);
+    pub(crate) fn reclaim_translations(&mut self, invalidated: &BTreeSet<u64>) -> usize {
         let changes = self.anonymous_index_changes();
-        let Some(cache) = &mut self.parallel_cache else {
-            self.anonymous_retired.clear();
-            return 0;
-        };
+        let original = &mut *self.owner;
+        let cache = original
+            .software_cache
+            .as_mut()
+            .expect("retained projection");
         let Some(snapshot) = Arc::get_mut(&mut cache.snapshot) else {
             return 0;
         };
         if snapshot.dirty_pages.pending() {
             return 0; // uncommitted worker effects still own their original frames
         }
-        if self.parallel_anonymous_dirty || !changes.is_empty() {
+        if original.edits.sparse || !changes.is_empty() {
             snapshot.invalidate_tlb_epoch();
-            snapshot.anonymous.refresh(&mut self.anonymous, &changes);
-            self.anonymous_retired.clear();
-            self.parallel_anonymous_dirty = false;
+            snapshot.refresh_anonymous(&mut original.anonymous, &original.mm, &changes);
+            // This software reader can still name old slots until the
+            // next join removes their frames. Never authorize that index
+            // for a fault between reclaim and the next installation.
+            let mappings = snapshot.anonymous.index();
+            let current = mappings
+                .pages
+                .shares_root(&original.pages)
+                .then(|| mappings.clone());
+            drop(original.mm.mappings.replace(current));
+            original.anonymous_retired.clear();
+            original.edits.sparse = false;
         }
-        let retired: Slots<_> = self
-            .parallel_mappings
+        let retired: Slots<_> = original
+            .edits
+            .explicit
             .iter()
             .copied()
             .filter(|base| {
-                let Some(&slot) = snapshot.pages.get(base) else {
+                let Some(previous) = snapshot.explicit(*base) else {
                     return false;
                 };
-                let previous = &snapshot.frames[slot];
                 invalidated.contains(base)
-                    || self.pages.get(base).is_none_or(|&index| {
-                        let page = self.frames[index].as_ref().unwrap();
+                    || original.pages.get(base).is_none_or(|&index| {
+                        let page = original.frames[index].as_ref().unwrap();
                         (page.backing.is_none() && page.bytes.is_zero() && !page.charge.resident())
                             || !Arc::ptr_eq(&page.charge, &previous.charge)
                             || (previous.direct && !direct_matches(page, previous))
-                            || previous.bytes.source.as_ref().is_some_and(|source| {
-                                source.generation() != previous.bytes.source_generation
-                            })
+                            || previous.bytes.source().is_some_and(|file| !file.current())
                     })
             })
             .collect();
@@ -470,12 +208,11 @@ impl Memory {
         for base in retired.iter() {
             drop(snapshot.remove_frame(*base));
         }
-        snapshot.note_hardware_changes(retired.iter().copied(), Vec::new());
+        Mm::publish_mappings(&mut original.mm, retired.iter().copied(), Vec::new());
         snapshot.refresh_mmu(retired.iter().copied());
-        snapshot.has_aliases = snapshot.alias_count != 0;
-        snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || snapshot.anonymous.executable();
+        snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || original.anonymous.executable();
         // Keep source_revision/parallel_mappings unchanged. The next normal
-        // preparation still installs new permissions/bytes/reservations once.
+        // preparation still installs new permissions and bytes once.
         retired.len()
     }
 
@@ -485,7 +222,7 @@ impl Memory {
         backing_revision: u64,
         publication: Option<Arc<layout::Publication>>,
     ) -> Option<View> {
-        let mut cache = self.parallel_cache.take().expect("checked cache");
+        let mut cache = self.owner.software_cache.take().expect("checked cache");
         // Workers release views before publishing Done. A retained external
         // view uses the immutable full-snapshot path instead. No raw pointer,
         // permission check or guest byte synchronization changes here.
@@ -493,15 +230,15 @@ impl Memory {
         snapshot.invalidate_tlb_epoch();
         registry.metrics.incremental_updates += 1;
         let anonymous_changes = self.anonymous_index_changes();
-        let mapping_changes = core::mem::take(&mut self.parallel_mappings);
+        let mapping_changes = core::mem::take(&mut self.owner.edits.explicit);
         let mut changed = mapping_changes.clone();
-        let dirty = core::mem::take(&mut self.parallel_dirty);
+        let dirty = core::mem::take(&mut self.owner.translation_dirty);
         for index in dirty {
-            if let Some(Some(position)) = snapshot.positions.get(index) {
-                changed.insert(snapshot.frames[*position].base);
+            if let Some(frame) = snapshot.frames.get(index) {
+                changed.insert(frame.base);
             }
-            if let Some(page) = self.frames[index].as_mut() {
-                page.parallel_dirty = false;
+            if let Some(page) = self.owner.frames[index].as_mut() {
+                page.translation_dirty = false;
             }
         }
         if cache.source_backing_revision != backing_revision {
@@ -515,10 +252,8 @@ impl Memory {
                     // All old members are already being replaced or removed.
                     continue;
                 };
-                let frame = &snapshot.frames[snapshot.pages[base]];
-                let page = self.frames[frame.root_frame]
-                    .as_ref()
-                    .expect("backed frame");
+                let root = snapshot.anonymous.index().pages[base];
+                let page = self.owner.frames[root].as_ref().expect("backed frame");
                 registry.metrics.backing_domain_checks += 1;
                 let mut ranges = None;
                 match page.parallel_domain() {
@@ -555,8 +290,8 @@ impl Memory {
                     continue;
                 }
                 registry.metrics.backing_page_checks += 1;
-                let frame = &snapshot.frames[snapshot.pages[&base]];
-                let page = self.frames[frame.root_frame]
+                let frame = snapshot.explicit(base).expect("indexed provider");
+                let page = self.owner.frames[frame.root_frame]
                     .as_ref()
                     .expect("backed frame");
                 let backing = page.backing.as_ref().expect("indexed backing");
@@ -569,22 +304,26 @@ impl Memory {
             }
         }
         registry.metrics.code_invalidations +=
-            u64::from(snapshot.code_revision != self.code_revision);
+            u64::from(snapshot.code_revision != self.owner.code_revision);
         registry.metrics.incremental_pages += changed.len() as u64;
         // Canonical direct bytes already include file/worker writes. Content
         // publication does not change a frame's mapping schema. Keep its slab
-        // position, alias/backing indices and hardware generation untouched.
+        // position, backing indices and hardware generation untouched.
         // Actual mapping/admission changes and executable code remain on the
         // normal replacement path; unknown providers keep full preparation.
         changed.retain(|base| {
             if mapping_changes.contains(base) {
                 return true;
             }
-            let Some(&position) = snapshot.pages.get(base) else {
+            let Some(frame) = snapshot.explicit(*base) else {
                 return true;
             };
-            let frame = &snapshot.frames[position];
-            let Some(page) = self.frames.get(frame.root_frame).and_then(Option::as_ref) else {
+            let Some(page) = self
+                .owner
+                .frames
+                .get(frame.root_frame)
+                .and_then(Option::as_ref)
+            else {
                 return true;
             };
             let stable_domain = page.backing.as_ref().is_none_or(|backing| {
@@ -614,21 +353,25 @@ impl Memory {
         // replacements, version/EOF changes retain conservative invalidation.
         let executable_changed = changed.iter().any(|base| {
             snapshot
-                .pages
-                .get(base)
-                .is_some_and(|&i| snapshot.frames[i].permissions.execute)
-                || self.pages.get(base).is_some_and(|&i| {
-                    self.frames[i]
+                .explicit(*base)
+                .is_some_and(|frame| frame.permissions.execute)
+                || self.owner.pages.get(base).is_some_and(|&i| {
+                    self.owner.frames[i]
                         .as_ref()
                         .is_some_and(|p| p.permissions.execute)
                 })
         });
-        snapshot.positions.resize(self.frames.len(), None);
-        if snapshot.dirty_pages.word_count() < self.frames.len().div_ceil(64) {
+        if snapshot.dirty_pages.word_count() < self.owner.frames.len().div_ceil(64) {
             // All worker writes have been committed. A new bitmap changes no
             // page identity or exclusive-monitor generation.
             debug_assert!(!snapshot.dirty_pages.pending());
-            snapshot.dirty_pages = Arc::new(DirtyPages::new(self.frames.len()));
+            snapshot.dirty_pages = Arc::new(snapshot.dirty_pages.resized(self.owner.frames.len()));
+            drop(
+                self.owner
+                    .mm
+                    .writes
+                    .replace(Some(snapshot.dirty_pages.clone())),
+            );
         }
         // Remove the whole changed set before adding it: munmap may have reused
         // a stable root-frame slot at a different virtual address.
@@ -639,17 +382,27 @@ impl Memory {
             .iter()
             .filter_map(|&base| snapshot.remove_frame(base))
             .collect();
-        let can_refault = registry.hardware_cow && snapshot.anonymous.report.supports_reads();
+        // Resolve the last removal against the old source before swapping roots.
+        // Reuse of a root slot at a new VA cannot change an old entry.
+        if !snapshot
+            .anonymous
+            .index()
+            .pages
+            .shares_root(&self.owner.pages)
+        {
+            snapshot.anonymous.mappings = self
+                .owner
+                .observe_mappings(Some(registry.code_epoch.clone()), false);
+        }
         let mut previous = removed.iter().peekable();
-        let mut mmu_changed = Slots::new();
-        for base in changed {
+        for &base in &changed {
             let old = previous.next_if(|frame| frame.base == base);
-            let Some(&root_frame) = self.pages.get(&base) else {
-                mmu_changed.push(base);
+            let Some(&root_frame) = self.owner.pages.get(&base) else {
                 continue;
             };
             self.prepare_shared_storage(base, root_frame, registry);
-            let page = self.frames[root_frame].as_mut().expect("mapped frame");
+            let original = &mut *self.owner;
+            let page = original.frames[root_frame].as_mut().expect("mapped frame");
             if page
                 .backing
                 .as_ref()
@@ -660,84 +413,57 @@ impl Memory {
                 return None;
             }
             let frame = prepare_frame(
-                self.identity,
+                original.code_identity,
                 page,
                 base,
                 root_frame,
                 old,
-                can_refault,
                 registry,
             )?;
-            let adoption = snapshot.hardware
-                && snapshot.anonymous.cached(base).is_some_and(|old| {
-                    old.permissions == frame.permissions
-                        && old.hardware_track_writes == frame.hardware_track_writes
-                        && old.root_frame == frame.root_frame
-                        && match (&old.hardware_write_epoch, &frame.hardware_write_epoch) {
-                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                            (None, None) => true,
-                            _ => false,
-                        }
-                        && old.code_revision == frame.code_revision
-                        && old.bytes.identity == frame.bytes.identity
-                        && old.error == frame.error
-                        && old.backing_version.load(Ordering::Relaxed)
-                            == frame.backing_version.load(Ordering::Relaxed)
-                });
-            if adoption {
-                let chunk = base / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-                let stamp = snapshot
-                    .anonymous
-                    .chunk_version(chunk)
-                    .unwrap_or(snapshot.hardware_generation);
-                snapshot.hardware_chunks.entry(chunk).or_insert(stamp);
-            } else {
-                mmu_changed.push(base);
-            }
-            snapshot.insert_frame(frame, page.backing.as_ref(), shared_futex_page_key(page));
-        }
-        if self.parallel_anonymous_dirty || !anonymous_changes.is_empty() {
-            let joined = !self.has_parallel_users();
+            // Materialization changes the address's authority to an explicit
+            // slot. An anonymous token has no slot and can never identify it,
+            // even if both mappings refer to the same physical bytes.
             snapshot
-                .anonymous
-                .refresh(&mut self.anonymous, &anonymous_changes);
-            if joined {
-                self.anonymous.prune(&self.anonymous_retired);
-                self.anonymous_retired.clear();
-            }
-            self.parallel_anonymous_dirty = false;
+                .insert_frame(frame, page.backing.as_ref(), shared_futex_page_key(page))
+                .ok()?;
         }
-        snapshot.note_hardware_changes(
-            mmu_changed.iter().copied(),
-            core::mem::take(&mut self.parallel_anonymous_changes),
+        if self.owner.edits.sparse || !anonymous_changes.is_empty() {
+            let joined = !self.has_accessors();
+            let original = &mut *self.owner;
+            snapshot.refresh_anonymous(&mut original.anonymous, &original.mm, &anonymous_changes);
+            drop(
+                original
+                    .mm
+                    .mappings
+                    .replace(Some(snapshot.anonymous.index().clone())),
+            );
+            if joined {
+                original.anonymous.prune(&original.anonymous_retired);
+                original.anonymous_retired.clear();
+            }
+            original.edits.sparse = false;
+        }
+        let original = &mut *self.owner;
+        Mm::publish_mappings(
+            &mut original.mm,
+            changed.iter().copied(),
+            core::mem::take(&mut original.edits.ranges),
         );
-        snapshot.refresh_mmu(mmu_changed);
-        snapshot.has_aliases = snapshot.alias_count != 0;
-        snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || snapshot.anonymous.executable();
-        snapshot.identity = self.identity;
-        snapshot.code_revision = self.code_revision;
-        snapshot.external_code = self.has_external_code;
-        snapshot.async_sources = self.has_async_sources;
-        snapshot.userfaults = self.userfaults.clone();
+        snapshot.refresh_mmu(changed);
+        snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || original.anonymous.executable();
+        snapshot.code_identity = original.code_identity;
+        snapshot.code_revision = original.code_revision;
+        snapshot.external_code = original.has_external_code;
         if executable_changed {
             snapshot.backing_revision = backing_revision;
         }
-        if !self.reservation_changes.is_empty() {
-            snapshot
-                .reservations
-                .edit(|r| r.refresh(&self.reservations, &mut self.reservation_changes));
-        }
-        cache.source_revision = self.revision;
+        cache.source_revision = original.revision;
         cache.source_backing_revision = backing_revision;
         if registry.metrics.incremental_updates.is_multiple_of(256) {
             registry.shared.prune();
         }
-        let view = View::new(
-            cache.snapshot.clone(),
-            publication,
-            self.vma_policy.nodes.clone(),
-        );
-        self.parallel_cache = Some(cache);
+        let view = View::new(&self.owner.mm, cache.snapshot.clone(), publication);
+        self.owner.software_cache = Some(cache);
         Some(view)
     }
 }
@@ -749,24 +475,58 @@ mod tests {
     #[test]
     fn journal_union_keeps_holes_and_merges_across_updates() {
         let mut ranges = vec![20..24, 12..16, 4..12, 6..9, 21..32, 2..2, 4..8];
-        super::merge_ranges(&mut ranges);
+        trames_execution::memory::changes::merge_ranges(&mut ranges);
         assert_eq!(ranges, [4..16, 20..32]);
     }
 
+    use trames_execution::memory::changes::TableRefresh;
+
+    #[derive(Default)]
+    struct Observer(std::sync::Mutex<(u64, Vec<core::ops::Range<u64>>)>);
+    impl crate::ExecutionState for Observer {
+        fn invalidate_instructions(&self) {}
+        fn note_joined_mappings(&self, generation: u64, ranges: &[core::ops::Range<u64>]) {
+            let mut last = self.0.lock().unwrap();
+            assert!(generation > last.0);
+            *last = (generation, ranges.to_vec());
+        }
+    }
+
     #[test]
-    fn hardware_chunk_versions_survive_journal_expiry_without_retaining_holes() {
+    fn only_the_installed_table_receives_joined_edits_and_can_skip_unchanged_blocks() {
         let mut memory = Memory::default();
+        let observer = memory
+            .get_or_init_execution_state(|| Ok(Arc::new(Observer::default())))
+            .unwrap();
         let mut registry = Registry::default();
-        registry.use_hardware();
+        registry.use_fastmem();
         memory.prepare_hardware().unwrap();
         let a = PAGE_SIZE;
         let b = 2 * crate::HARDWARE_MAPPING_CHUNK_SIZE;
         memory.map(a, PAGE_SIZE, Permissions::RW).unwrap();
         memory.map(b, PAGE_SIZE, Permissions::RW).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        let old = view.hardware_view_version().0;
-        let unchanged = view.hardware_mapping_chunk_version(a).unwrap();
-        let changed = view.hardware_mapping_chunk_version(b).unwrap();
+        let old = view.mm().hardware_generation();
+        let domain = view.mm().hardware_publication().identity().0;
+        let enabled = view.mm().hardware_ranges_enabled();
+        assert!(view
+            .mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .has_mapping_in(a, a + PAGE_SIZE));
+        assert!(view
+            .mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .has_mapping_in(b, b + PAGE_SIZE));
+        assert!(!view
+            .mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .has_mapping_in(a + PAGE_SIZE, b));
         drop(view);
         for i in 0..HARDWARE_HISTORY_ENTRIES + 8 {
             memory
@@ -783,69 +543,155 @@ mod tests {
             let view = memory.parallel_view(&mut registry).unwrap();
             if i + 1 == HARDWARE_HISTORY_ENTRIES {
                 assert_eq!(
-                    view.hardware_mapping_ranges(old).unwrap().count(),
+                    view.mm().hardware_mapping_ranges(old).unwrap().count(),
                     HARDWARE_HISTORY_ENTRIES
                 );
             }
             assert_eq!(
-                view.snapshot.hardware_changes.range_count(),
+                view.mm().recorded_ranges(),
                 (i + 1).min(HARDWARE_HISTORY_ENTRIES)
             );
             drop(view);
         }
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert!(view.hardware_mapping_ranges(old).is_none());
+        assert!(view.mm().hardware_mapping_ranges(old).is_none());
         assert!(matches!(
-            view.hardware_mapping_delta(old),
-            Err(super::HardwareMappingReset::HistoryExpired)
+            view.mm().hardware_mapping_delta(old),
+            Err(crate::HardwareMappingReset::HistoryExpired)
         ));
-        assert_eq!(view.hardware_mapping_chunk_version(a), Some(unchanged));
-        assert_ne!(view.hardware_mapping_chunk_version(b), Some(changed));
+        let current = view.mm().hardware_generation();
+        {
+            let edit = observer.0.lock().unwrap();
+            assert_eq!(edit.0, current);
+            assert_eq!(
+                edit.1.as_slice(),
+                core::slice::from_ref(&(b..b + PAGE_SIZE))
+            );
+        }
+        let refresh = view
+            .mm()
+            .hardware_table_refresh(&*observer, old, domain, enabled);
+        assert_eq!(refresh, TableRefresh::Expired { since: old });
+        assert!(refresh.needs_check(current));
+        assert!(!refresh.needs_check(old));
+        assert_eq!(
+            view.mm()
+                .hardware_table_refresh(&Observer::default(), old, domain, enabled),
+            TableRefresh::All
+        );
+        assert_eq!(
+            view.mm()
+                .hardware_table_refresh(&*observer, old, domain, !enabled),
+            TableRefresh::All
+        );
+        assert_eq!(
+            view.mm()
+                .hardware_table_refresh(&*observer, u64::MAX, domain, enabled),
+            TableRefresh::All
+        );
+        assert_eq!(
+            view.mm()
+                .hardware_table_refresh(&*observer, current, domain, enabled),
+            TableRefresh::Ranges(Vec::new())
+        );
         drop(view);
         memory.unmap(b, PAGE_SIZE).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert_eq!(view.hardware_mapping_chunk_version(b), None);
-        assert_eq!(view.snapshot.hardware_chunks.len(), 1);
+        assert!(!view
+            .mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .has_mapping_in(b, b + PAGE_SIZE));
+        assert!(view
+            .mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .has_mapping_in(a, a + PAGE_SIZE));
+        assert_eq!(
+            view.mm()
+                .hardware_table_refresh(&*observer, current, domain, enabled),
+            TableRefresh::Ranges(core::iter::once(b..b + PAGE_SIZE).collect())
+        );
         drop(view);
-        // Sparse addresses must not accumulate permanent invalidation tombstones.
-        for i in 2..82 {
-            let address = i * crate::HARDWARE_MAPPING_CHUNK_SIZE;
-            memory.map(address, PAGE_SIZE, Permissions::RW).unwrap();
-            let view = memory.parallel_view(&mut registry).unwrap();
-            let version = view.hardware_mapping_chunk_version(address).unwrap();
-            assert_ne!(version, changed);
-            assert_eq!(view.snapshot.hardware_chunks.len(), 2);
-            drop(view);
-            memory.unmap(address, PAGE_SIZE).unwrap();
-            let view = memory.parallel_view(&mut registry).unwrap();
-            assert_eq!(view.snapshot.hardware_chunks.len(), 1);
-            assert_eq!(view.hardware_mapping_chunk_version(address), None);
-            drop(view);
+        // Check both lazy hardware VMAs and explicit descriptors. Neither
+        // leaves a tombstone after unmap, even beyond journal capacity.
+        for explicit in [false, true] {
+            for i in 2..82 {
+                let address = i * crate::HARDWARE_MAPPING_CHUNK_SIZE;
+                memory.map(address, PAGE_SIZE, Permissions::RW).unwrap();
+                if explicit {
+                    memory.materialize_descriptors(address, PAGE_SIZE as usize);
+                }
+                let view = memory.parallel_view(&mut registry).unwrap();
+                assert!(view
+                    .mm()
+                    .read_root()
+                    .ok()
+                    .unwrap()
+                    .has_mapping_in(address, address + PAGE_SIZE));
+                assert!(!view.mm().read_root().ok().unwrap().has_mapping_in(
+                    address + PAGE_SIZE,
+                    address + crate::HARDWARE_MAPPING_CHUNK_SIZE
+                ));
+                assert_eq!(view.snapshot.explicit(address).is_some(), explicit);
+                assert!(view
+                    .mm()
+                    .read_root()
+                    .ok()
+                    .unwrap()
+                    .has_mapping_in(a, a + PAGE_SIZE));
+                drop(view);
+                memory.unmap(address, PAGE_SIZE).unwrap();
+                let view = memory.parallel_view(&mut registry).unwrap();
+                assert!(!view
+                    .mm()
+                    .read_root()
+                    .ok()
+                    .unwrap()
+                    .has_mapping_in(address, address + PAGE_SIZE));
+                assert!(view.snapshot.explicit(address).is_none());
+                drop(view);
+            }
         }
-        // A replacement snapshot has no shared history; even steady chunks get
-        // fresh stamps, so an executor cannot mistake it for its previous schema.
+        // Replacement has no shared history even for unchanged addresses.
         let mut replacement = Registry::default();
-        replacement.use_hardware();
+        replacement.use_fastmem();
         let view = memory.parallel_view(&mut replacement).unwrap();
-        assert_ne!(view.hardware_mapping_chunk_version(a), Some(unchanged));
+        assert_ne!(view.mm().hardware_publication().identity().0, domain);
+        assert_eq!(
+            view.mm()
+                .hardware_table_refresh(&*observer, old, domain, enabled),
+            TableRefresh::All
+        );
+        assert!(view
+            .mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .has_mapping_in(a, a + PAGE_SIZE));
         assert_eq!(memory.resident_bytes(), 0);
     }
 
     #[test]
-    fn hardware_chunk_stamps_cover_interval_overflow_and_stay_absent_in_software_views() {
+    fn joined_table_observes_an_oversized_edit_before_history_discards_it() {
         let mut memory = Memory::default();
+        let observer = memory
+            .get_or_init_execution_state(|| Ok(Arc::new(Observer::default())))
+            .unwrap();
         let mut registry = Registry::default();
         memory
             .map(PAGE_SIZE, 8194 * PAGE_SIZE, Permissions::RW)
             .unwrap();
         memory.materialize_descriptors(PAGE_SIZE, 8194 * PAGE_SIZE as usize);
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert!(view.snapshot.hardware_chunks.is_empty());
+        assert_eq!(observer.0.lock().unwrap().0, 0);
         drop(view);
-        registry.use_hardware();
+        registry.use_fastmem();
         memory.prepare_hardware().unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        let old = view.hardware_view_version().0;
+        let old = view.mm().hardware_generation();
         drop(view);
         for page in (1..8195).step_by(2) {
             memory
@@ -853,18 +699,25 @@ mod tests {
                 .unwrap();
         }
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert!(view.hardware_mapping_ranges(old).is_none());
+        assert!(view.mm().hardware_mapping_ranges(old).is_none());
         assert!(matches!(
-            view.hardware_mapping_delta(old),
-            Err(super::HardwareMappingReset::OversizedChange)
+            view.mm().hardware_mapping_delta(old),
+            Err(crate::HardwareMappingReset::OversizedChange)
         ));
-        for chunk in 0..17 {
-            assert_eq!(
-                view.hardware_mapping_chunk_version(chunk * crate::HARDWARE_MAPPING_CHUNK_SIZE),
-                Some(view.hardware_view_version().0)
-            );
+        let refresh = view.mm().hardware_table_refresh(
+            &*observer,
+            old,
+            view.mm().hardware_publication().identity().0,
+            view.mm().hardware_ranges_enabled(),
+        );
+        assert_eq!(refresh, TableRefresh::Expired { since: old });
+        let edit = observer.0.lock().unwrap();
+        assert_eq!(edit.0, view.mm().hardware_generation());
+        assert!(refresh.needs_check(edit.0));
+        assert_eq!(edit.1.len(), 4097);
+        for (page, range) in (1..8195).step_by(2).zip(&edit.1) {
+            assert_eq!(*range, page * PAGE_SIZE..(page + 1) * PAGE_SIZE);
         }
-        assert_eq!(view.snapshot.hardware_chunks.len(), 17);
         assert_eq!(memory.resident_bytes(), 0);
     }
 
@@ -874,6 +727,9 @@ mod tests {
         impl PageBacking for Backing {
             fn parallel_key(&self) -> Option<(u64, u64)> {
                 Some((987654, 0))
+            }
+            fn inherit_on_fork(&self) -> bool {
+                false
             }
             fn shared_page(&self) -> Option<Arc<SharedPage>> {
                 Some(self.0.lock().unwrap().clone())
@@ -919,6 +775,28 @@ mod tests {
         let view = m.parallel_view(&mut registry).unwrap();
         assert_eq!(view.read_array::<1>(0x1000).unwrap(), [2]);
         assert_eq!(registry.metrics.incremental_pages, 1);
+        drop(view);
+        // The provider may be excluded independently of MADV_DONTFORK.
+        m.map(0x2000, 2 * PAGE_SIZE, Permissions::RW).unwrap();
+        m.materialize_descriptors(0x2000, (2 * PAGE_SIZE) as usize);
+        m.advise_fork(0x2000, PAGE_SIZE, 10).unwrap();
+        m.write_array(0x3000, [31]).unwrap();
+        let mut child = m.try_fork().unwrap();
+        assert_eq!(child.owner.pages.len(), 1);
+        for base in [0x1000, 0x2000] {
+            assert_eq!(
+                child.read_array::<1>(base),
+                Err(MemoryError::Unmapped(base))
+            );
+            assert!(m.owner.pages.contains_key(&base));
+        }
+        assert_eq!(child.read_array::<1>(0x3000), Ok([31]));
+        let sibling = child.try_fork().unwrap();
+        assert!(child.owner.pages.shares_root(&sibling.owner.pages));
+        child.unmap(0x3000, PAGE_SIZE).unwrap();
+        assert!(child.owner.pages.is_empty());
+        assert_eq!(sibling.read_array::<1>(0x3000), Ok([31]));
+        assert_eq!(m.read_array::<1>(0x1000), Ok([2]));
     }
 
     #[test]
@@ -940,13 +818,13 @@ mod tests {
         view.write_array(0x1000, 0xd503201fu32.to_le_bytes())
             .unwrap();
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
         assert_eq!(view.fetch_u32(0x1000).unwrap(), 0xd503201f);
-        let frame = &view.snapshot.frames[view.snapshot.pages[&0x1000]];
+        let frame = view.snapshot.explicit(0x1000).unwrap();
         assert_eq!(
             frame.code_revision,
-            memory.frames[memory.pages[&0x1000]]
+            memory.owner.frames[memory.owner.pages[&0x1000]]
                 .as_ref()
                 .unwrap()
                 .instruction_revision
@@ -963,7 +841,9 @@ mod tests {
             memory
                 .map_shared_anonymous(0x10000, 64 * PAGE_SIZE, Permissions::RW, false)
                 .unwrap();
-            let object = memory.frames[memory.pages[&0x10000]]
+            // Exercise refresh of 64 existing frames, independent of mmap policy.
+            memory.materialize_descriptors(0x10000, 64 * PAGE_SIZE as usize);
+            let object = memory.owner.frames[memory.owner.pages[&0x10000]]
                 .as_ref()
                 .unwrap()
                 .backing
@@ -974,10 +854,10 @@ mod tests {
             let mut registry = Registry::default();
             if hardware {
                 memory.prepare_hardware().unwrap();
-                registry.use_hardware();
+                registry.use_fastmem();
             }
             let view = memory.parallel_view(&mut registry).unwrap();
-            let before = view.hardware_view_version();
+            let before = (view.mm().hardware_generation(), view.fastmem_write_round());
             drop(view);
             backing_changed(); // An unrelated resource wrote; these pages did not.
             let view = memory.parallel_view(&mut registry).unwrap();
@@ -986,7 +866,10 @@ mod tests {
                 "unchanged anonymous storage must not rebuild 64 native frames"
             );
             if hardware {
-                assert_eq!(view.hardware_view_version(), before);
+                assert_eq!(
+                    (view.mm().hardware_generation(), view.fastmem_write_round()),
+                    before
+                );
             }
             drop(view);
             object.write(0, &[7]).unwrap();
@@ -1000,7 +883,7 @@ mod tests {
             );
             if hardware {
                 assert_eq!(
-                    view.hardware_view_version(),
+                    (view.mm().hardware_generation(), view.fastmem_write_round()),
                     before,
                     "canonical data writes do not change physical mapping schema"
                 );
@@ -1017,7 +900,7 @@ mod tests {
         memory
             .map_shared_anonymous(0x1000, PAGE_SIZE, Permissions::RW, false)
             .unwrap();
-        let object = memory.frames[memory.pages[&0x1000]]
+        let object = memory.owner.frames[memory.owner.pages[&0x1000]]
             .as_ref()
             .unwrap()
             .backing
@@ -1033,11 +916,14 @@ mod tests {
             .unwrap();
         let mut registry = Registry::default();
         let mut view = memory.parallel_view(&mut registry).unwrap();
-        assert!(view.snapshot.has_aliases);
+        assert_eq!(
+            view.snapshot.explicit(0x1000).unwrap().bytes.identity,
+            view.snapshot.explicit(0x3000).unwrap().bytes.identity,
+        );
         view.write_array(0x1000, [42u8]).unwrap();
         assert_eq!(view.read_array::<1>(0x3000).unwrap(), [42]);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.write_array(0x5000, [88u8]).unwrap();
         object.write(0, &[99]).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
@@ -1047,7 +933,11 @@ mod tests {
         drop(view);
         memory.unmap(0x3000, PAGE_SIZE).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert!(!view.snapshot.has_aliases);
+        assert!(view.snapshot.explicit(0x3000).is_none());
+        assert_ne!(
+            view.snapshot.explicit(0x1000).unwrap().bytes.identity,
+            view.snapshot.explicit(0x5000).unwrap().bytes.identity,
+        );
         assert_eq!(view.read_array::<1>(0x5000).unwrap(), [88]);
         drop(view);
         assert_eq!(registry.metrics.full_rebuilds, 1);
@@ -1090,6 +980,187 @@ mod tests {
         assert_eq!(registry.metrics.full_rebuilds, 1);
         assert_eq!(registry.metrics.full_rebuild_pages, 0);
         assert_eq!(registry.metrics.incremental_pages, 128);
+    }
+
+    #[test]
+    fn original_slot_index_survives_reclaim_reuse_and_retained_readers() {
+        const BASE: u64 = 0x1000_0000;
+        const LEN: u64 = 512 * PAGE_SIZE;
+        const OLD: u64 = BASE + 17 * PAGE_SIZE;
+        const NEW: u64 = BASE + LEN + PAGE_SIZE;
+        for hardware in [false, true] {
+            let mut mm = Memory::default();
+            mm.map(BASE, LEN, Permissions::RW).unwrap();
+            mm.materialize_descriptors(BASE, LEN as usize);
+            assert_eq!(mm.owner.pages.len(), 512);
+            let slot = mm.owner.pages[&OLD];
+            let mut registry = Registry::default();
+            if hardware {
+                mm.prepare_hardware().unwrap();
+                registry.use_fastmem();
+            }
+            let first = mm.parallel_view(&mut registry).unwrap();
+            assert!(first
+                .snapshot
+                .anonymous
+                .index()
+                .pages
+                .shares_root(&mm.owner.pages));
+            let last = BASE + LEN - PAGE_SIZE;
+            let stable = core::ptr::from_ref(first.snapshot.explicit(last).unwrap());
+            drop(first);
+            mm.publish_joined().unwrap();
+            mm.unmap(OLD, PAGE_SIZE).unwrap();
+            assert_eq!(mm.reclaim_unused(), 0, "unmap already retired the slot");
+            {
+                let old = &mm.owner.software_cache.as_ref().unwrap().snapshot;
+                assert_eq!(old.anonymous.index().pages.get(&OLD), Some(&slot));
+                assert_eq!(stable, core::ptr::from_ref(old.explicit(last).unwrap()));
+                assert!(old.explicit(OLD).is_none());
+                assert_eq!(old.entries(BASE..BASE + LEN).count(), 511);
+                for (base, frame) in old.entries(BASE..BASE + LEN).rev() {
+                    assert_eq!(frame.base, base);
+                    assert_eq!(frame.root_frame, mm.owner.pages[&base]);
+                }
+            }
+            mm.map(NEW, PAGE_SIZE, Permissions::RW).unwrap();
+            mm.materialize_descriptors(NEW, PAGE_SIZE as usize);
+            assert_eq!(mm.owner.pages[&NEW], slot);
+            mm.write_array(NEW, [35]).unwrap();
+            let retained = mm.parallel_view(&mut registry).unwrap();
+            assert_eq!(registry.metrics.full_rebuilds, 1);
+            assert!(retained
+                .snapshot
+                .anonymous
+                .index()
+                .pages
+                .shares_root(&mm.owner.pages));
+            assert_eq!(retained.snapshot.explicit(NEW).unwrap().root_frame, slot);
+            assert!(retained.snapshot.explicit(OLD).is_none());
+            assert_eq!(retained.read_array::<1>(NEW), Ok([35]));
+            mm.unmap(NEW, PAGE_SIZE).unwrap();
+            mm.map(OLD, PAGE_SIZE, Permissions::RW).unwrap();
+            mm.materialize_descriptors(OLD, PAGE_SIZE as usize);
+            assert_eq!(mm.owner.pages[&OLD], slot);
+            mm.write_array(OLD, [71]).unwrap();
+            let current = mm.parallel_view(&mut registry).unwrap();
+            assert!(!retained
+                .snapshot
+                .anonymous
+                .index()
+                .pages
+                .shares_root(&mm.owner.pages));
+            assert!(current
+                .snapshot
+                .anonymous
+                .index()
+                .pages
+                .shares_root(&mm.owner.pages));
+            assert_eq!(current.read_array::<1>(OLD), Ok([71]));
+            assert_eq!(
+                current.read_array::<1>(NEW),
+                Err(MemoryError::Unmapped(NEW))
+            );
+            assert_eq!(retained.read_array::<1>(NEW), Ok([35]));
+            assert_eq!(
+                retained.read_array::<1>(OLD),
+                Err(MemoryError::Unmapped(OLD))
+            );
+        }
+    }
+
+    #[test]
+    fn reclaim_cannot_republish_an_explicit_slot_after_unmap() {
+        let mut m = Memory::unprojected(1 << 24);
+        let base = 1 << 35;
+        let far = base + (1 << 30);
+        m.map_shared_anonymous(base, PAGE_SIZE, Permissions::RW, false)
+            .unwrap();
+        m.materialize_descriptors(base, PAGE_SIZE as usize);
+        m.map(far, 1 << 28, Permissions::RW).unwrap();
+        let mut registry = Registry::default();
+        registry.use_fastmem();
+        drop(m.parallel_view(&mut registry).unwrap());
+        let mm = m.owner.mm.clone();
+        assert!(mm.mappings.load().unwrap().pages.get(&base).is_some());
+        m.unmap(base, PAGE_SIZE).unwrap();
+        m.unmap(far, PAGE_SIZE).unwrap();
+        m.reclaim_unused();
+        // An old software snapshot still needs its slot index to remove
+        // frames. A new install must see a hole or a withdrawn root.
+        let result = mm
+            .read_root()
+            .ok()
+            .unwrap()
+            .fault_page(base, Some(Access::Read));
+        assert!(matches!(result, Ok(None) | Err(MemoryError::InvalidRange)));
+        let mut next = m.parallel_view(&mut registry).unwrap();
+        next.enable_fastmem();
+        assert_eq!(
+            next.hardware_page_info(base),
+            Err(MemoryError::Unmapped(base))
+        );
+        assert_eq!(
+            next.hardware_page_info(far),
+            Err(MemoryError::Unmapped(far))
+        );
+        assert_eq!(
+            next.hardware_page_info(far + PAGE_SIZE)
+                .unwrap()
+                .permissions,
+            Permissions::RW
+        );
+    }
+
+    #[test]
+    fn a_recycled_explicit_slot_cannot_be_exported_through_an_old_hardware_frame() {
+        let mut m = Memory::unprojected(1 << 24);
+        let base = 1 << 35;
+        m.map_shared_anonymous(base, PAGE_SIZE, Permissions::RW, false)
+            .unwrap();
+        m.materialize_descriptors(base, PAGE_SIZE as usize);
+        let slot = m.owner.pages.get(&base).copied().unwrap();
+        let mut registry = Registry::default();
+        registry.use_fastmem();
+        let mut old = m.parallel_view(&mut registry).unwrap();
+        old.enable_fastmem();
+        m.unmap(base, PAGE_SIZE).unwrap();
+        m.map_shared_anonymous(base, PAGE_SIZE, Permissions::R, false)
+            .unwrap();
+        m.materialize_descriptors(base, PAGE_SIZE as usize);
+        assert_eq!(m.owner.pages.get(&base), Some(&slot));
+        let mut current = m.parallel_view(&mut registry).unwrap();
+        current.enable_fastmem();
+        assert_eq!(
+            current.hardware_page_info(base).unwrap().permissions,
+            Permissions::R
+        );
+        assert_eq!(old.hardware_page_info(base), Err(MemoryError::InvalidRange));
+        let mut extra = [None];
+        let result = old
+            .try_with_mapping_read(|read| {
+                // SAFETY: no running actors and the old slot must not export.
+                unsafe {
+                    assert_eq!(
+                        read.mm().hosted_root().resolve_resident_prefix(
+                            base,
+                            Access::Read,
+                            &mut extra
+                        ),
+                        0
+                    );
+                    read.admit_hardware_page(
+                        base,
+                        Access::Read,
+                        |_| unreachable!(),
+                        |_| unreachable!(),
+                    )
+                }
+            })
+            .ok()
+            .unwrap();
+        assert_eq!(result.err(), Some(MemoryError::InvalidRange));
+        assert!(extra[0].is_none());
     }
 
     #[test]

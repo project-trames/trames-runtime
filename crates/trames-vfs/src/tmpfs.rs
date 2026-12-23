@@ -6,7 +6,6 @@ use trames_memory::{CgroupMemoryKind, CgroupReservation, PAGE_SIZE};
 
 pub(super) struct SparseFile {
     pub length: u64,
-    pub(super) capabilities: Option<file_caps::FileCaps>,
     pub charge: Arc<file_accounting::FileCharge>,
     // Half-open ranges of allocated guest page numbers, including unwritten pages.
     extents: BTreeMap<u64, u64>,
@@ -17,7 +16,6 @@ impl SparseFile {
     pub fn new(quota: &Arc<file_accounting::FileQuota>) -> Result<Self> {
         Ok(Self {
             length: 0,
-            capabilities: None,
             charge: file_accounting::FileCharge::admit(quota, 0)?,
             extents: BTreeMap::new(),
             bytes: BTreeMap::new(),
@@ -68,7 +66,6 @@ impl SparseFile {
         Ok(copy)
     }
     pub fn resize(&mut self, length: u64) {
-        self.capabilities = None;
         if length <= self.length {
             let limit = length.div_ceil(PAGE_SIZE);
             let mut released: u64 = self
@@ -89,9 +86,8 @@ impl SparseFile {
             for (_, page) in self.bytes.range(limit..) {
                 page.invalidate();
             }
-            self.bytes.retain(|&index, page| {
-                index < limit || page.retained() || Arc::strong_count(page) != 1
-            });
+            self.bytes
+                .retain(|&index, page| index < limit || Arc::strong_count(page) != 1);
             for (&base, extent) in self.resident.range(..limit) {
                 extent.truncate(limit.saturating_sub(base) as usize);
             }
@@ -150,9 +146,6 @@ impl SparseFile {
                     }
                 }
             };
-            if written == 0 {
-                self.capabilities = None;
-            }
             page.bytes
                 .copy_write(within, &bytes[written..written + chunk]);
             self.length = self.length.max(end);
@@ -497,7 +490,7 @@ mod tests {
         view.write_array(PAGE_SIZE, [91]).unwrap();
         assert_eq!(view.read_array::<1>(PAGE_SIZE), Ok([91]));
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         target.set(Some(second.clone()));
         let target = v
             .shared_files()
@@ -512,7 +505,7 @@ mod tests {
             panic!("mapped shrink requests original layout admission");
         };
         let writer = work.begin_layout().unwrap();
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let admission = writer
             .try_enter()
             .ok()
@@ -527,7 +520,7 @@ mod tests {
         assert_eq!(first.current(), 0, "obsolete cached byte owner retired");
         assert_eq!(second.current(), PAGE_SIZE as usize);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
     }
     #[test]
     fn named_tmpfs_files_keep_the_default_seal_after_unlink() {
@@ -605,7 +598,7 @@ mod tests {
             Err(MemoryError::Bus(0x11005))
         );
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         v.truncate_fd(fd, 0).unwrap();
         v.truncate_fd(fd, 2 * PAGE_SIZE).unwrap();
         assert_eq!(m.read_array::<1>(0x21003), Ok([0]));

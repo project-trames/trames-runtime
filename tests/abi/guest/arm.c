@@ -142,23 +142,23 @@ static unsigned char *allocate_ram(bool dynamic) {
 }
 
 #ifdef SESSION_BOOT
-static unsigned char *allocate_session_ram(void) {
+static unsigned char *allocate_session_ram(size_t capacity) {
     const int prot = PROT_READ | PROT_WRITE;
     const int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (ram_size >= BLOCK_BYTES) {
-        unsigned char *base = mmap(NULL, ram_size + BLOCK_BYTES, prot, flags, -1, 0);
+    if (capacity >= BLOCK_BYTES) {
+        unsigned char *base = mmap(NULL, capacity + BLOCK_BYTES, prot, flags, -1, 0);
         if (base != MAP_FAILED) {
             size_t prefix = (-(uintptr_t)base) & (BLOCK_BYTES - 1);
             unsigned char *aligned = base + prefix;
             if (prefix && munmap(base, prefix)) exit(2);
-            if (munmap(aligned + ram_size, BLOCK_BYTES - prefix)) exit(2);
-            (void)madvise(aligned, ram_size, MADV_HUGEPAGE);
+            if (munmap(aligned + capacity, BLOCK_BYTES - prefix)) exit(2);
+            (void)madvise(aligned, capacity, MADV_HUGEPAGE);
             return aligned;
         }
     }
 #endif
-    return mmap(NULL, ram_size, prot, flags, -1, 0);
+    return mmap(NULL, capacity, prot, flags, -1, 0);
 }
 #endif
 
@@ -311,6 +311,7 @@ static bool launch_device(unsigned char *ram, uint64_t address) {
 #ifdef SESSION_GPU
     if (address == ENDPOINT + 0x110) return gpu_submit(0);
 #endif
+    if (address == ENDPOINT + 0x114) return ram_transfer(ram, 0);
     const size_t entropy = entropy_page(0);
 #else
     const size_t entropy = 0x132000;
@@ -446,6 +447,7 @@ static uint32_t run_primary(unsigned char *ram, uint64_t *elapsed) {
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_CPSR, 0x3c5));
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_X0, 0));
 #ifdef SESSION_BOOT
+    ram_enable(ram, ram_size, 0);
     start_peers(ram, 0, 0);
 #endif
     target = cpu;
@@ -711,6 +713,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     CALL(vm, KVM_ARM_PREFERRED_TARGET, &init);
     CALL(cpu, KVM_ARM_VCPU_INIT, &init);
 #ifdef SESSION_BOOT
+    ram_enable(ram, ram_size, (uintptr_t)vm);
     start_peers(ram, vm, CALL(kvm, KVM_GET_VCPU_MMAP_SIZE, 0));
 #ifdef KVM_PRE_FAULT_MEMORY
     if (ioctl(vm, KVM_CHECK_EXTENSION, KVM_CAP_PRE_FAULT_MEMORY) > 0) {
@@ -841,7 +844,7 @@ static int session_boot(const char *path, unsigned scenario, bool capture, unsig
     FILE *image = fopen(path, "rb");
     ram_size = session_size(image, (UINT64_C(1) << 36) - (HIGH_IPA - LOW_RAM));
     if (!ram_size || ram_size % (size_t)getpagesize()) return 2;
-    unsigned char *memory = allocate_session_ram();
+    unsigned char *memory = allocate_session_ram(ram_capacity);
     if (memory == MAP_FAILED || !read_session(memory, image, ram_size, UINT64_C(0xffff000000000000))) return 2;
     fclose(image);
     uint64_t *header = (uint64_t *)(memory + 0x100000);
@@ -865,7 +868,7 @@ static int session_boot(const char *path, unsigned scenario, bool capture, unsig
 #endif
     alarm(0);
     uint64_t *report = header + 64;
-    report_memory(header, ram_size);
+    report_memory(header, ram_bound());
     printf("Session exit=%u faults=%llu preempt=%llu idle=%llu bytes=%llu ns=%llu\n",
            code, (unsigned long long)report[0], (unsigned long long)report[1],
            (unsigned long long)report[2], (unsigned long long)header[7],
@@ -878,7 +881,7 @@ static int session_boot(const char *path, unsigned scenario, bool capture, unsig
                     (unsigned long long)report[2]);
     }
     if (report[3] != code || code > 255) return 1;
-    if (!valid_output(header, ram_size)) return 2;
+    if (!valid_output(header, ram_bound())) return 2;
     if (capture) {
         printf("CAPTURE %u %llu %llu\n", code, (unsigned long long)header[7],
                (unsigned long long)header[9]);

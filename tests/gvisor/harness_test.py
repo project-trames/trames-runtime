@@ -13,7 +13,7 @@ from inventory import inventory
 from run import digest
 from batch import case_keys, missing_cases, partition
 from chunks import Progress, xml_rows
-from run import classify, execute, guest_terminal, reuse_rows, watchdog
+from run import classify, execute, guest_binary, guest_executables, guest_terminal, guest_wrapper, reference_nofile, reuse_rows, watchdog
 
 
 class EvidenceTests(unittest.TestCase):
@@ -111,6 +111,7 @@ class EvidenceTests(unittest.TestCase):
         calls = []
         def execute_chunk(argv, stdout, stderr, *args, **kwargs):
             selected = next(arg.split('=', 1)[1].split(':') for arg in argv if arg.startswith('--gtest_filter='))
+            self.assertIn('ulimit -Sn 8192 || exit 125;', argv[argv.index('-ec') + 1])
             calls.append(selected)
             stdout.write_text('[ RUN      ] ' + selected[0] + '\n')
             stderr.write_text('')
@@ -122,13 +123,13 @@ class EvidenceTests(unittest.TestCase):
         args = argparse.Namespace(timeout=5, suite_timeouts={}, min_free_gib=0, chunk_size=50,
                                   test_on_gvisor=False, mount_fusectl=False)
         with patch('interpreter_chunks.execute', side_effect=execute_chunk):
-            rows = run(args, output, [dict(name='example', cases=['T.A', 'T.B'])], ['runner'], seed)
+            rows = run(args, output, [dict(name='example', cases=['T.A', 'T.B'])], ['runner'], seed, 8192)
         self.assertEqual(calls, [['T.A', 'T.B'], ['T.A'], ['T.B']])
         self.assertEqual([(row['case'], row['status']) for row in rows], [('T.A', 'passed'), ('T.B', 'passed')])
         self.assertTrue(all(row['code'] == 0 and row['chunk_cases'] == 1 for row in rows))
         calls.clear()
         with patch('interpreter_chunks.execute', side_effect=execute_chunk):
-            rows = run(args, output, [dict(name='socket_stress', cases=['T.A', 'T.B'])], ['runner'], seed)
+            rows = run(args, output, [dict(name='socket_stress', cases=['T.A', 'T.B'])], ['runner'], seed, 8192)
         self.assertEqual(calls, [['T.A'], ['T.B']], 'port-exhaustion cases must start isolated')
         self.assertEqual([row['status'] for row in rows], ['passed', 'passed'])
     def test_child_noise_does_not_extend_the_active_case(self):
@@ -179,6 +180,23 @@ class EvidenceTests(unittest.TestCase):
         expected={(s['name'],case) for s in suites for case in s['cases']}
         observed=[(s['name'],case) for g in groups for s in g for case in s['cases']]
         self.assertEqual(set(observed),expected);self.assertEqual(len(observed),len(expected))
+    def test_reference_nofile_is_shared_and_only_changes_the_test_shell(self):
+        self.assertEqual(reference_nofile({}), 1 << 20)
+        self.assertEqual(reference_nofile({'nofile_soft': 4096}), 4096)
+        self.assertEqual(reference_nofile({'nofile': [65536, 1048576]}), 65536)
+        for bad in ([], '1', ['1'], [False], [0], [-1]):
+            with self.assertRaises(ValueError):
+                reference_nofile({'nofile': bad})
+        for pid2 in [False, True]:
+            wrapper = guest_wrapper('pipe', pid2=pid2, nofile=32768)
+            self.assertTrue(wrapper.startswith('ulimit -Sn 32768 || exit 125; '))
+
+    def test_guest_capabilities_match_the_desktop_reference(self):
+        for suite in ('exceptions', 'ptrace', 'concurrency'):
+            wrapper = guest_wrapper(suite, pid2=True, nofile=65536)
+            self.assertIn('GVISOR_PLATFORM_SUPPORT=32BIT:FALSE,ALIGNMENT_CHECK:FALSE,'
+                          'INT3:TRUE,VSYSCALL:FALSE,MULTIPROCESS:TRUE; ', wrapper)
+
     def test_reuse_rejects_another_runtime_or_elf(self):
         plan={'suites':[{'name':'one','sha256':'elf-a','cases':['T.Pass']}],'runtime_sha256':'runtime-a','cpus':2,'fresh_store':True}
         (self.root/'plan.json').write_text(json.dumps(plan));(self.root/'results.json').write_text(json.dumps([dict(suite='one',case='T.Pass',status='passed',code=0)]))
@@ -186,6 +204,7 @@ class EvidenceTests(unittest.TestCase):
         (self.root/'logs').mkdir()
         (self.root/'logs/0.xml').write_text('<testsuite><testcase classname="T" name="Pass"/></testsuite>')
         self.assertEqual(len(reuse_rows(args,plan)),1)
+        with self.assertRaises(RuntimeError):reuse_rows(args,dict(plan,nofile_soft=2048))
         with self.assertRaises(RuntimeError):reuse_rows(args,dict(plan,runtime_sha256='runtime-b'))
         with self.assertRaises(RuntimeError):reuse_rows(args,dict(plan,suites=[{'name':'one','sha256':'elf-b','cases':['T.Pass']}]))
 
@@ -201,6 +220,29 @@ class EvidenceTests(unittest.TestCase):
         args = argparse.Namespace(reuse=self.root, reuse_completed=True)
         with self.assertRaisesRegex(RuntimeError, 'isolated_loopback_per_case'):
             reuse_rows(args, dict(previous, isolated_loopback_per_case=True))
+
+    def test_external_peers_are_imported_once_and_bound_to_the_evidence(self):
+        suites = [dict(name=name, sha256='elf', cases=['T.A'])
+                  for name in ('connect_external', 'bind_external', 'pipe_external', 'ping_socket')]
+        plan = dict(suites=suites)
+        with self.assertRaises(FileNotFoundError):
+            guest_executables(plan, self.root)
+        peer = self.root / 'peer-fixture'
+        peer.write_bytes(b'version one')
+        files = guest_executables(plan, self.root)
+        self.assertEqual(files.count(peer), 1)
+        for suite in suites:
+            self.assertIn(self.root / Path(guest_binary(suite['name'])[0]).name, files)
+        self.assertEqual(plan['peer_fixture_sha256'], digest(peer))
+        (self.root / 'plan.json').write_text(json.dumps(plan))
+        peer.write_bytes(b'version two')
+        guest_executables(plan, self.root)
+        with self.assertRaisesRegex(RuntimeError, 'peer_fixture_sha256'):
+            reuse_rows(argparse.Namespace(reuse=self.root, reuse_completed=True), plan)
+        plan['suites'] = [dict(suites[0], cases=[]), dict(name='read', cases=['T.B'])]
+        peer.unlink()
+        self.assertEqual(guest_executables(plan, self.root), [self.root / 'read_test'])
+        self.assertNotIn('peer_fixture_sha256', plan)
 
     def test_repartition_and_second_reuse_keep_the_original_xml(self):
         plan = dict(suites=[dict(name='a', sha256='a', cases=['T.A']), dict(name='memfd', sha256='m', cases=['M.Test'])],

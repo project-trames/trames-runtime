@@ -114,7 +114,7 @@ impl Frozen {
     pub fn granule(&self) -> usize {
         self.granule
     }
-    /// Entries contain root slab IDs, which survive incremental frame swaps.
+    /// Entries use the original stable mm slot IDs.
     /// A partial/mixed/IO-backed group passes None and becomes inaccessible.
     pub fn update(
         &mut self,

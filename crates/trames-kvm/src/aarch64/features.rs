@@ -84,7 +84,7 @@ pub(super) fn decode(r: Registers) -> (Features, String) {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod native {
-    use super::super::machine::system_register;
+    use super::super::registers::system_register;
     use super::*;
     use crate::{CpuCapabilities, Error, Result};
     use kvm_bindings::{

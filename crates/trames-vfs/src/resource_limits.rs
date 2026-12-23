@@ -5,6 +5,57 @@ use core::{sync::atomic::AtomicU32, sync::atomic::AtomicU64, sync::atomic::Order
 use trames_kernel_files::pid::TaskLimit as KernelTaskLimit;
 use trames_memory::regions::MemoryPolicy;
 
+/// The two fs.aio sysctls belong to the running Linux system, not to an
+/// mm, a process or an individual proc mount. Only setup/kill change usage.
+#[derive(Clone, Default)]
+pub struct AioLimits(Arc<AioCounters>);
+struct AioCounters {
+    maximum: AtomicU64,
+    used: AtomicU64,
+}
+impl Default for AioCounters {
+    fn default() -> Self {
+        Self {
+            maximum: AtomicU64::new(0x10000),
+            used: AtomicU64::new(0),
+        }
+    }
+}
+pub struct AioReservation {
+    limits: AioLimits,
+    count: u64,
+}
+impl AioLimits {
+    pub fn maximum(&self) -> u64 {
+        self.0.maximum.load(Ordering::Relaxed)
+    }
+    pub fn used(&self) -> u64 {
+        self.0.used.load(Ordering::Relaxed)
+    }
+    pub(super) fn set(&self, maximum: u64) {
+        self.0.maximum.store(maximum, Ordering::Relaxed);
+    }
+    pub fn reserve(&self, count: u32) -> Result<AioReservation, super::Errno> {
+        let count = u64::from(count);
+        self.0
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(count)
+                    .filter(|&next| next <= self.maximum())
+            })
+            .map_err(|_| super::Errno(11))?;
+        Ok(AioReservation {
+            limits: self.clone(),
+            count,
+        })
+    }
+}
+impl Drop for AioReservation {
+    fn drop(&mut self) {
+        self.limits.0.used.fetch_sub(self.count, Ordering::Relaxed);
+    }
+}
+
 /// Keep the VFS errno adapter on the same ceiling used by task admission.
 #[derive(Clone, Default)]
 pub struct TaskLimit(KernelTaskLimit);

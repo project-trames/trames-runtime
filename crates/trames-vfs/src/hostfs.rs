@@ -24,7 +24,7 @@ mod posix_acl;
 mod private_map;
 mod xattr;
 pub(super) use path::Position;
-pub(super) use private_map::pages as private_pages;
+pub(super) use private_map::source as private_source;
 pub(super) use xattr::XattrTarget;
 
 fn errno(error: trames_shared::io::Error) -> Errno {
@@ -475,6 +475,7 @@ pub(super) struct HostFile {
     state: Mutex<FileState>,
     length: AtomicU64,
     length_generation: AtomicU64,
+    mapping_events: trames_shared::ChangeSource,
 }
 impl HostFile {
     pub fn key_hint(&self) -> Vec<u8> {
@@ -627,10 +628,13 @@ impl HostFile {
         self.length.load(Ordering::Relaxed)
     }
     pub(super) fn publish_length(&self, length: u64) {
-        if self.length.load(Ordering::Relaxed) != length
-            && self.length.swap(length, Ordering::Relaxed) != length
-        {
+        if self.length.load(Ordering::Relaxed) == length {
+            return;
+        }
+        let old = self.length.swap(length, Ordering::Relaxed);
+        if old != length {
             self.length_generation.fetch_add(1, Ordering::Relaxed);
+            self.mapping_events.resized(old, length);
             trames_memory::backing_changed();
         }
     }
@@ -841,6 +845,7 @@ impl HostFs {
                     }),
                     length: AtomicU64::new(meta.st_size.max(0) as u64),
                     length_generation: AtomicU64::new(0),
+                    mapping_events: Default::default(),
                 });
                 let content = match kind {
                     0o40000 => Content::Directory,
@@ -870,8 +875,12 @@ impl HostFs {
                     }
                     _ => Content::File(storage::FileData::disk(storage::DiskObject {
                         capabilities: None,
-                        length: meta.st_size.max(0) as u64,
+                        #[cfg(test)]
+                        issued: None,
+                        #[cfg(any(target_os = "none", test))]
+                        writeback: None,
                         backing: Arc::new(storage::DiskBacking {
+                            length: (meta.st_size.max(0) as u64).into(),
                             files: trames_shared::state::Slot::new(Default::default()),
                             charge: trames_shared::Published::new(),
                             preallocated_on_load: 0,
@@ -1717,7 +1726,7 @@ mod tests {
         }
         assert_eq!(view.read_array::<1>(0x400000), Ok([7]));
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         // COW is still per page, not per change domain or alias.
         memory.write(0x17000, b"COW!").unwrap();
         assert_eq!(memory.read_array::<4>(0x400000), Ok([7; 4]));
@@ -1734,7 +1743,10 @@ mod tests {
         drop(view);
         v.truncate_fd(fd, PAGE_SIZE * 512).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert_eq!(view.read_array::<4>(0x17000), Ok(*b"COW!"));
+        // A page entirely removed by truncate loses even its private
+        // copy. Extending the same inode supplies new zeroes at that offset.
+        assert_eq!(view.read_array::<4>(0x17000), Ok([0; 4]));
+        assert_eq!(view.read_array::<4>(0x400000), Ok([0; 4]));
     }
     #[test]
     fn private_page_in_history_expiry_and_eof_gaps_refresh_conservatively() {
@@ -1768,7 +1780,9 @@ mod tests {
         drop(view);
         v.truncate_fd(fd, PAGE_SIZE * 512).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert_eq!(view.fetch_u32(0x14000), Ok(u32::from_le_bytes([9; 4])));
+        // A stale page-in from before shrink must not repopulate the hole.
+        assert_eq!(view.fetch_u32(0x14000), Ok(0));
+        assert_eq!(view.fetch_u32(0x10000), Ok(u32::from_le_bytes([9; 4])));
     }
     #[test]
     fn private_mapping_is_lazy_cow_and_does_not_shadow_native_file_io() {
@@ -1849,6 +1863,8 @@ mod tests {
             memory.read_array::<4>(0x10000),
             Err(trames_memory::MemoryError::Bus(_))
         ));
+        v.truncate_fd(fd, PAGE_SIZE).unwrap();
+        assert_eq!(memory.read_array::<4>(0x10000).unwrap(), [0; 4]);
     }
     #[test]
     fn symlinks_resolve_in_guest_and_native_ancestor_replacement_cannot_escape() {

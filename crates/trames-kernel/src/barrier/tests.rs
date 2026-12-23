@@ -107,14 +107,14 @@ fn seed_survives_early_departure_and_caller_is_excluded() {
     let request = Dispatch::<Queue>::begin();
     let pending = AtomicBool::new(false);
     let mut first = Participants::default();
-    assert!(!first.enlist(&request, 0, 0, &pending));
+    assert!(!first.enlist(&mut request.participant(0, 0), &pending));
     assert!(first.is_empty() && !pending.load(Relaxed));
-    assert!(first.enlist(&request, 1, 0, &pending));
+    assert!(first.enlist(&mut request.participant(1, 0), &pending));
     assert!(pending.load(Relaxed));
     first.retire();
     assert!(!request.0.ready());
     let mut second = Participants::default();
-    assert!(second.enlist(&request, 2, 0, &pending));
+    assert!(second.enlist(&mut request.participant(2, 0), &pending));
     let request = request.publish();
     assert_eq!(request.finish(), None);
     let wakes = Counter::default();
@@ -132,7 +132,7 @@ fn two_requests_share_an_execution_return_without_sharing_cancellation() {
     let pending = AtomicBool::new(false);
     let mut add = || {
         let d = Dispatch::<Queue>::begin();
-        assert!(peer.enlist(&d, 1, 0, &pending));
+        assert!(peer.enlist(&mut d.participant(1, 0), &pending));
         d.publish()
     };
     let a = add();
@@ -173,7 +173,7 @@ fn simultaneous_returns_publish_all_actor_writes_and_wake_once() {
     let dispatch = Dispatch::<Queue>::begin();
     let peers: [Participants<Queue>; 4] = core::array::from_fn(|i| {
         let mut peer = Participants::default();
-        assert!(peer.enlist(&dispatch, i + 1, 0, &pending));
+        assert!(peer.enlist(&mut dispatch.participant(i + 1, 0), &pending));
         peer
     });
     let request = dispatch.publish();

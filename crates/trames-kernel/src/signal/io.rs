@@ -133,6 +133,8 @@ impl Inbox {
     }
 }
 pub struct IoTask {
+    /// Follows the original thread through worker migration and exec.
+    pub kernel_stack: trames_shared::kernel_stack::TaskStack,
     pub(crate) posix_timers: trames_shared::Published<Arc<crate::timers::CpuSchedule>>,
     // Synchronous task control, including exec rebind and tracer exit.
     // A competing vCPU must observe the completed transition. No tracee
@@ -156,8 +158,12 @@ pub struct IoTask {
     pub scheduling: crate::scheduling::Attributes,
     pub inbox: Inbox,
     process: trames_shared::Published<Arc<Inbox>>,
+    pub(crate) execution: crate::task_control::Execution,
     lifecycle: trames_shared::Published<Arc<crate::task_control::Group>>,
     cgroup: trames_shared::Published<trames_vfs::CgroupTask>,
+    // Only the winner of try_exit and then its retirement job can advance
+    // this cursor. Allocate on a real conflict, never on ordinary entry.
+    pub futex_exit: trames_shared::state::Slot<Option<alloc::boxed::Box<FutexExit>>>,
     thread_addresses: trames_shared::Published<Arc<trames_execution::ThreadAddresses>>,
     pub rseq: crate::rseq::Rseq,
     parentage: trames_shared::Published<Arc<crate::task_parent::Parentage>>,
@@ -183,9 +189,17 @@ enum ThreadWait {
     Open(Arc<crate::children::Child>),
     Retired,
 }
+// Keep the original provider request alive through worker-to-retirement
+// handoff. A mapping demand can have only weak references in its provider.
+type FutexExit = (
+    crate::futex::queue::Retirement,
+    Arc<trames_memory::PageWait>,
+);
+
 impl Default for IoTask {
     fn default() -> Self {
         Self {
+            kernel_stack: Default::default(),
             posix_timers: Default::default(),
             trace: Default::default(),
             thread_wait: Default::default(),
@@ -205,8 +219,10 @@ impl Default for IoTask {
             scheduling: Default::default(),
             inbox: Default::default(),
             process: Default::default(),
+            execution: Default::default(),
             lifecycle: Default::default(),
             cgroup: Default::default(),
+            futex_exit: Default::default(),
             thread_addresses: Default::default(),
             rseq: Default::default(),
             parentage: Default::default(),
@@ -290,13 +306,16 @@ impl IoTask {
     pub fn lifecycle(&self) -> &Arc<crate::task_control::Group> {
         self.lifecycle.get_or_publish(Arc::default)
     }
-    pub fn cpuset(&self) -> u64 {
-        self.cgroup().map_or(u64::MAX, trames_vfs::CgroupTask::cpus)
+    pub fn cpuset(&self) -> Option<crate::placement::CpuSet> {
+        self.cgroup().and_then(trames_vfs::CgroupTask::cpus)
     }
-    pub fn effective_affinity(&self) -> u64 {
-        let cpus = self.cpuset();
-        let mask = self.scheduling.affinity() & cpus;
-        if mask == 0 {
+    pub fn effective_affinity(&self) -> crate::placement::CpuSet {
+        let requested = self.scheduling.affinity();
+        let Some(cpus) = self.cpuset() else {
+            return requested;
+        };
+        let mask = requested.intersection(&cpus);
+        if mask.is_empty() {
             cpus
         } else {
             mask
@@ -352,8 +371,11 @@ impl IoTask {
             & self.eligible_mask(!self.mask.load(Ordering::Relaxed))
             != 0
     }
+    pub(crate) fn wake_affinity(&self) {
+        self.wake.notify(IoSignal::notify_affinity);
+    }
     pub(crate) fn wake_control(&self) {
-        self.wake.notify(IoSignal::notify);
+        self.wake.notify(IoSignal::notify_control);
     }
     fn job_enqueue<T>(
         &self,
@@ -923,6 +945,7 @@ impl IoDirectory {
             Self::unlink(&mut groups, key, task);
         }
     }
+    #[cfg(test)]
     pub fn publish(
         &self,
         task: &Arc<IoTask>,
@@ -930,13 +953,22 @@ impl IoDirectory {
         tgid: u32,
         group: u32,
         uid: u32,
-        euid: u32,
+        suid: u32,
     ) {
+        let mut credentials = task.credentials().read().clone();
+        credentials.uid = uid;
+        credentials.suid = suid;
+        task.credentials().publish(&credentials);
+        self.publish_task(task, pid, tgid, group);
+    }
+
+    /// Directory membership only. The live task publishes the complete
+    /// credential record together with its image and other pidfd resources.
+    pub fn publish_task(&self, task: &Arc<IoTask>, pid: u32, tgid: u32, group: u32) {
         task.proc_view.bind_perf_domain(self.perf.clone());
         task.parents
             .get_or_publish(|| Arc::downgrade(&self.parents));
         task.lifecycle().register(task, pid);
-        task.credentials().publish_signal_ids(uid, euid);
         if task.pid.load(Ordering::Relaxed) == pid
             && task.tgid.load(Ordering::Relaxed) == tgid
             && task.published_group.load(Ordering::Relaxed) == group

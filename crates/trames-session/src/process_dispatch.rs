@@ -5,7 +5,7 @@ impl<C: Cpu> Kernel<C> {
     pub(super) fn capture_worker(
         &mut self,
         id: u32,
-        view: impl Into<Option<Box<trames_memory::parallel::View>>>,
+        view: impl Into<Option<Box<C::Access>>>,
         control: &Arc<crate::workers::Control>,
         file_epoch: &mut trames_vfs::FileEpoch,
         uring_epoch: &mut trames_linux::UringEpoch,
@@ -25,6 +25,55 @@ impl<C: Cpu> Kernel<C> {
             uring_epoch,
             network_epoch,
         )
+    }
+}
+
+impl<C: Cpu> Process<C> {
+    /// A vfork parent already owns a job. Hand its release to that job
+    /// immediately, using the same transfer as initial dispatch.
+    pub(super) fn bind_parent_wait(&mut self, job: &mut crate::run_queue::Job<C>) {
+        if !matches!(
+            self.state,
+            State::Waiting(crate::run_queue::WaitState::Completion(_))
+        ) {
+            return;
+        }
+        let Some(crate::run_queue::WaitState::Completion(wait)) =
+            self.take_worker_wait(job.work.pid)
+        else {
+            unreachable!("parent completion")
+        };
+        if let Some(snapshot) = &job.work.syscalls {
+            wait.bind(
+                &snapshot.io_signals,
+                snapshot.io_wake.as_ref().expect("bound parent"),
+            );
+        }
+        job.waiting = Some(crate::run_queue::WaitState::Completion(wait));
+    }
+
+    /// Move the continuation with the CPU under original task custody. While
+    /// dispatched the epoch owns admission and publishes /proc wait status.
+    /// Ready is the empty return slot, just as for a running CPU. Owner events
+    /// and resource-specific retries retain their own state on the task.
+    fn take_worker_wait(&mut self, id: u32) -> Option<crate::run_queue::WaitState> {
+        use crate::run_queue::WaitState;
+        if matches!(self.state, State::Ready) {
+            return None;
+        }
+        Some(match core::mem::replace(&mut self.state, State::Ready) {
+            State::Waiting(wait) => wait,
+            state => {
+                self.state = state;
+                if matches!(self.state, State::Blocked(..))
+                    || self.worker_io_candidate(id)
+                    || self.worker_gpu_candidate()
+                {
+                    return None;
+                }
+                WaitState::OwnerEvent
+            }
+        })
     }
 }
 
@@ -70,7 +119,7 @@ impl Dispatch {
     pub(super) fn job<C: Cpu>(
         &self,
         task: (u32, tasks::Handle<C>),
-        view: impl Into<Option<Box<trames_memory::parallel::View>>>,
+        view: impl Into<Option<Box<C::Access>>>,
         control: &Arc<crate::workers::Control>,
         file_epoch: &mut trames_vfs::FileEpoch,
         uring_epoch: &mut trames_linux::UringEpoch,
@@ -104,77 +153,7 @@ impl Dispatch {
             fixed: self.fixed,
         };
         p.signals.begin_io();
-        let source_io = p.worker_io_candidate(id);
-        let waiting = if let State::Futex { wait, deadline } = &p.state {
-            Some(crate::run_queue::WaitState::Futex {
-                wait: wait.clone(),
-                deadline: deadline.clone(),
-            })
-        } else if let State::ClockSleep(ref wait) = p.state {
-            Some(crate::run_queue::WaitState::ClockSleep(wait.clone()))
-        } else if let State::Sleep(deadline, remaining) = p.state {
-            Some(crate::run_queue::WaitState::Sleep {
-                deadline,
-                remaining,
-            })
-        } else if let State::Signal(wait) = &p.state {
-            Some(crate::run_queue::WaitState::Signal(wait.clone()))
-        } else if let State::Sigwait {
-            mask,
-            info,
-            deadline,
-        } = p.state
-        {
-            Some(crate::run_queue::WaitState::Signal(
-                crate::run_queue::SignalWait::new(trames_kernel::signal::SignalWait::Timed {
-                    mask,
-                    info,
-                    deadline,
-                }),
-            ))
-        } else if let State::Suspend(old) = p.state {
-            p.signals.wait_mask = Some(old);
-            p.signals.begin_io();
-            Some(crate::run_queue::WaitState::Signal(
-                crate::run_queue::SignalWait::new(trames_kernel::signal::SignalWait::Suspend {
-                    mask: p.signals.mask,
-                }),
-            ))
-        } else if let State::Child(wait) = &p.state {
-            Some(crate::run_queue::WaitState::Child(wait.clone()))
-        } else if let State::Delivery(wait) = &p.state {
-            Some(crate::run_queue::WaitState::Delivery(wait.clone()))
-        } else if let State::PidfdWait(request) = p.state {
-            Some(crate::run_queue::WaitState::Child(
-                crate::run_queue::ChildWait::new(request),
-            ))
-        } else if let State::Blocked(number @ (95 | 260), args) = p.state {
-            Some(crate::run_queue::WaitState::Child(
-                crate::run_queue::ChildWait::new(
-                    trames_kernel::children::Wait::prepare(id, number, args)
-                        .expect("previously accepted child wait"),
-                ),
-            ))
-        } else if let State::Barrier(wait) = &p.state {
-            Some(crate::run_queue::WaitState::Barrier(wait.clone()))
-        } else if let State::Page(wait) = &p.state {
-            Some(crate::run_queue::WaitState::page(wait.clone()))
-        } else if let State::Policy(wait) = &p.state {
-            Some(crate::run_queue::WaitState::Policy(wait.clone()))
-        } else if let State::Namespace(wait) = &p.state {
-            Some(crate::run_queue::WaitState::Namespace(wait.clone()))
-        } else if let State::Completion(release) = &p.state {
-            Some(crate::run_queue::WaitState::Completion(
-                crate::run_queue::CompletionWait::new(release.clone()),
-            ))
-        } else if !matches!(p.state, State::Ready | State::Blocked(..))
-            && !source_io
-            && !p.worker_gpu_candidate()
-        {
-            Some(crate::run_queue::WaitState::OwnerEvent)
-        } else {
-            None
-        };
+        let waiting = p.take_worker_wait(id);
         {
             let task = &mut *p;
             task.linux.vfs.set_lock_owner(task.tgid);
@@ -190,7 +169,7 @@ impl Dispatch {
             gpu,
             audio,
             pid: id,
-            cpu: core::mem::take(&mut p.cpu),
+            cpu: p.cpu.take(),
             memory: view.into(),
             control: control.clone(),
             trace: core::mem::take(&mut p.trace),
@@ -210,22 +189,14 @@ impl Dispatch {
                 children: p.children.clone(),
                 limits: Some(limits),
                 timers: Some(self.timers.clone()),
-                saved_wait_mask: core::cell::Cell::new(p.signals.wait_mask),
+                restore_on_return: core::cell::Cell::new(p.signals.wait_mask.is_some()),
                 seccomp: p.seccomp.clone(),
                 task_ids: trames_kernel::identity::TaskIds {
                     tgid: p.tgid,
                     tid: id,
                 }
                 .project(|global| p.linux.vfs.visible_pid(global)),
-                parent_id: p.linux.vfs.visible_pid(p.family.parent()) as u64,
-                credential_ids: [
-                    c.local_id(false, c.uid) as u64,
-                    c.local_id(false, c.euid) as u64,
-                    c.local_id(true, c.gid) as u64,
-                    c.local_id(true, c.egid) as u64,
-                ],
                 started: self.started,
-                processor: p.last_cpu as u32,
                 cpus: self.cpus,
                 profile: self.profile,
 
@@ -245,7 +216,7 @@ impl Dispatch {
                 direct: trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors())
                     .with_guest_shutdown(self.shutdown.clone())
                     .with_statistics(self.statistics.clone())
-                    .with_aio(p.linux.aio.clone(), p.linux.vfs.native_events())
+                    .with_task_aio(&p.linux)
                     .with_task_signal(p.signals.io.clone())
                     .with_local_identity([
                         p.tgid,
@@ -286,123 +257,40 @@ impl Dispatch {
             p.last_cpu,
             waiting,
         );
-        job.pending_cpu = p.pending_cpu.take();
-        job.pending_entry = p.pending_entry.take();
-        job.pending_accounted = job.pending_cpu.is_some();
-        if matches!(job.pending_cpu, Some(SliceOutcome::Syscall { .. })) {
-            job.seccomp_entry = p.seccomp_entry.take();
-        }
-        if let State::Gpu {
-            job: compile,
-            pc,
-            operation,
-            began,
-            retired: true,
-            instructions,
-            peer_instructions,
-        } = p.state
-        {
-            job.gpu_pending = Some(crate::gpu::Pending::adopted(crate::gpu::Compile {
-                call: crate::gpu::Call {
-                    pc,
-                    operation,
-                    args: [operation, 0, 0],
-                },
-                job: compile,
-                began,
-                peer_instructions: peer_instructions
-                    + self.instructions.saturating_sub(instructions),
-            }));
-        }
-        if let State::Blocked(number, args) = p.state {
-            if crate::structural::Call::decode(number, args).is_some() && job.pending_cpu.is_none()
-            {
-                crate::profile::restore_number(&mut job.work.cpu, number as u64);
-                for (i, value) in args.iter().enumerate() {
-                    crate::profile::restore_argument(&mut job.work.cpu, i, *value);
+        job.entry = core::mem::take(&mut p.entry);
+        // Once admitted, only the job can complete this operation. Owner
+        // events stay on the task until their own handler has consumed them.
+        match p.state {
+            State::Gpu {
+                mut compile,
+                retired: true,
+                instructions,
+            } => {
+                compile.peer_instructions += self.instructions.saturating_sub(instructions);
+                job.gpu_pending = Some(crate::gpu::Pending::adopted(compile));
+                p.state = State::Ready;
+            }
+            State::Blocked(number, args) => {
+                p.state = State::Ready;
+                if p.io.active() {
+                    // The same allocation carries the original operation across
+                    // cohorts. Only the old executor's subscriptions change.
+                    job.io = core::mem::take(&mut p.io).close();
+                } else if crate::structural::Call::decode(number, args).is_none() {
+                    job.io = Io::detached(IoCall {
+                        number,
+                        args,
+                        ..Default::default()
+                    });
+                } else if job.entry.outcome.is_none() {
+                    crate::profile::restore_number(&mut *job.work.cpu, number as u64);
+                    for (i, value) in args.into_iter().enumerate() {
+                        crate::profile::restore_argument(&mut *job.work.cpu, i, value);
+                    }
+                    job.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
                 }
-                job.pending_cpu = Some(SliceOutcome::Syscall { instructions: 0 });
-                job.pending_accounted = true;
-                job.seccomp_entry = p.seccomp_entry.take();
             }
-        }
-        let io_retry = match p.state {
-            State::Blocked(number, args)
-                if crate::structural::Call::decode(number, args).is_none()
-                    && !matches!(job.waiting, Some(crate::run_queue::WaitState::Child(_))) =>
-            {
-                Some((number, args))
-            }
-            _ => None,
-        };
-        if let Some((number, args)) = io_retry {
-            // A child wait owns its accepted request, not a second I/O
-            // retry. Existing owner-event compatibility state still uses
-            // its legacy envelope until that resource is migrated.
-            // Re-arm against the new epoch target. The owner's notification
-            // target cannot schedule a parked worker in this cohort.
-            if p.byte_wait
-                .as_ref()
-                .is_some_and(trames_linux::PendingIo::process_transfer)
-            {
-                job.io = p.byte_wait.take();
-                return job;
-            }
-            let previous = p.byte_wait.take();
-            let tcp_liveness = previous
-                .as_ref()
-                .and_then(trames_linux::PendingIo::tcp_liveness)
-                .or_else(|| p.tcp_liveness.take());
-            let retained_socket = previous
-                .as_ref()
-                .and_then(|wait| wait.retained_socket.clone())
-                .or_else(|| p.retained_socket.take());
-            let retained_file = previous
-                .as_ref()
-                .and_then(trames_linux::PendingIo::file_pending)
-                .or_else(|| p.retained_file.take());
-            let retained_message = previous
-                .as_ref()
-                .and_then(|wait| wait.message.clone())
-                .or_else(|| p.retained_message.take());
-            let retained_binder = previous
-                .as_ref()
-                .and_then(|wait| wait.binder.clone())
-                .or_else(|| p.retained_binder.take());
-            let retained_aio = previous
-                .as_ref()
-                .and_then(|wait| wait.aio.clone())
-                .or_else(|| p.retained_aio.take());
-            let retained_byte = previous
-                .and_then(|wait| wait.retained_byte)
-                .or_else(|| p.retained_byte.take());
-            job.retry = Some(crate::run_queue::IoCall {
-                binder: retained_binder,
-                aio: retained_aio,
-                message: retained_message,
-                file: retained_file,
-                file_checkpoint: p.file_checkpoint.take(),
-                uring: p.uring_wait.take(),
-                flock: if p.flock_wait.as_ref().is_some_and(|(r, _)| r.retains_file()) {
-                    // The parked owner must not delay a worker's final
-                    // close/notification until the next cohort join.
-                    p.flock_wait.take().map(|(request, _)| request)
-                } else {
-                    p.flock_wait.as_ref().map(|(request, _)| request.clone())
-                },
-                record: p.record_wait.take(),
-                retained_byte,
-                retained_socket,
-                tcp_liveness,
-                retained_poll: p.retained_poll.take(),
-                number,
-                args,
-                deadline: if matches!(number, 63..=66 | 202 | 203 | 242) {
-                    p.socket_deadline
-                } else {
-                    p.poll_deadline
-                },
-            });
+            _ => {}
         }
         job
     }
@@ -411,14 +299,14 @@ impl Dispatch {
 /// Prepare a complete quiescent cohort from original task and mapping resources.
 /// The joined caller currently supplies custody; source admission must acquire
 /// it without blocking a CPU slot before invoking this preparation path.
-pub(super) fn prepare_views<C: Cpu>(
+pub(super) fn attach_tasks<C: Cpu>(
     tasks: &tasks::Directory<C>,
-    registry: &mut trames_memory::parallel::Registry,
+    registry: &mut crate::profile::MemoryContext<C>,
     chosen: &[(u32, usize)],
     reuse_retained: bool,
     backend_error: &mut Option<String>,
-) -> Option<Vec<(u32, usize, Box<trames_memory::parallel::View>)>> {
-    // Decide a shared mm's policy before publishing its first View. A root
+) -> Option<TaskAttachments<C>> {
+    // Decide a shared mm's policy before attaching the first task. A root
     // peer must not publish coarse RW extents for a controlled peer selected
     // later in this same cohort. Normal root-only epochs do no peer-body scan.
     let controlled: alloc::collections::BTreeSet<_> = chosen
@@ -444,8 +332,7 @@ pub(super) fn prepare_views<C: Cpu>(
             controlled.then(|| p.memory.coordinator_ownership().0)
         })
         .collect();
-    let mut views: Vec<(u32, usize, Box<trames_memory::parallel::View>)> =
-        Vec::with_capacity(chosen.len());
+    let mut views: TaskAttachments<C> = Vec::with_capacity(chosen.len());
     let mut published = BTreeMap::<u64, usize>::new();
     for &(id, slot) in chosen {
         let task = tasks.handle(&id).expect("selected process");
@@ -456,7 +343,7 @@ pub(super) fn prepare_views<C: Cpu>(
             // the directory includes the current task itself.
             let controlled = controlled.contains(&identity);
             if p.memory.cgroup_controlled() != controlled {
-                if !p.memory.parallel_views_quiescent() {
+                if !p.memory.tasks_idle() {
                     return None;
                 }
                 if let Err(error) = p.memory.set_cgroup_controlled(controlled) {
@@ -465,31 +352,37 @@ pub(super) fn prepare_views<C: Cpu>(
                 }
             }
         }
-        if !p.memory.admit_parallel_layouts() {
-            return None;
-        }
         let mut view = if let Some(&index) = published.get(&identity) {
-            // Freeze one VM once per epoch. Backing checks of another VM
-            // may advance a global epoch between selected CPU preparations;
-            // they must not give this VM's peers different snapshots.
-            registry.metrics.cache_hits += 1;
+            // CLONE_VM installs the same original mm. Software engines
+            // alone may also reuse an admitted translation generation.
+            registry.reused();
             views[index].2.clone()
-        } else if reuse_retained && !p.memory.parallel_views_quiescent() {
+        } else if reuse_retained && !p.memory.tasks_idle() {
             // This is a task-lifecycle-only checkpoint. All private execution
             // actors returned; retained guarded borrows still use exactly
             // these parent bytes. Fork isolated its child, CLONE_VM introduced no parent mapping
             // change, and exec installed a different mm without editing this one.
-            let mut view = Box::new(p.memory.current_parallel_view()?);
-            C::prepare_hardware_view(&mut view);
+            let mut view = Box::new(C::Access::retained(&p.memory)?);
+            C::bind_access(&mut view);
             published.insert(identity, views.len());
             view
         } else {
-            if let Err(error) = C::prepare_hardware_memory(&mut p.memory, registry) {
+            // Hardware initialization admits the actual mm once, even
+            // for CLONE_VM cohorts. A layout conflict remains a wait.
+            if C::Access::SOFTWARE && !p.memory.admit_parallel_layouts() {
+                return None;
+            }
+            if let Err(error) = C::initialize_mm(&mut p.memory) {
+                if matches!(error, trames_memory::MemoryError::BackingIo(11))
+                    && !p.memory.parallel_layout_waits().is_empty()
+                {
+                    return None;
+                }
                 *backend_error = Some(error.to_string());
                 return None;
             }
-            let mut view = Box::new(p.memory.parallel_view(registry)?);
-            C::prepare_hardware_view(&mut view);
+            let mut view = Box::new(C::Access::attach_prepared(&mut p.memory, registry)?);
+            C::bind_access(&mut view);
             published.insert(identity, views.len());
             view
         };

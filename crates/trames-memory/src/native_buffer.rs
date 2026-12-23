@@ -34,13 +34,13 @@ impl Memory {
         address: u64,
         length: usize,
     ) -> Result<NativeBuffer, MemoryError> {
-        if let Some(root) = &self.shared {
+        if let Some(root) = self.owner.shared() {
             return root.borrow_mut().pin_native_rw(address, length);
         }
-        if !self.parallel_views_quiescent() {
+        if !self.tasks_idle() {
             return Err(MemoryError::InvalidRange);
         }
-        self.commit_parallel()?;
+        self.publish_joined()?;
         let pin = self.pin_rw(address, length)?;
         let pages: Vec<_> = pin.native_pages().collect();
         if pages.iter().any(|page| !page.file_promotable()) {
@@ -48,7 +48,8 @@ impl Memory {
         }
         // Retire existing software CPU aliases before any canonical bytes move.
         // Hardware providers must additionally retire their original GPA below.
-        self.mmu.retire();
+        #[cfg(any(feature = "software-execution", test))]
+        self.retire_cpu_aliases();
         let mut mappings = Vec::with_capacity(pages.len());
         let mut cursor = 0;
         // Bound one native promotion run, independently of the file budget.
@@ -142,10 +143,14 @@ impl Memory {
         // bindings. Ordinary loads do not acquire new counters or barriers.
         let start = (address & 0x00ff_ffff_ffff_ffff) & !(PAGE_SIZE - 1);
         for i in 0..pages.len() {
-            self.parallel_mappings.insert(start + i as u64 * PAGE_SIZE);
+            self.owner
+                .edits
+                .explicit
+                .insert(start + i as u64 * PAGE_SIZE);
         }
-        self.revision = self.revision.wrapping_add(1);
-        self.parallel_cache = None;
+        self.owner.revision = self.owner.revision.wrapping_add(1);
+        self.owner.discard_projection();
+        #[cfg(any(feature = "software-execution", test))]
         self.refresh_mapping_mmu(start, pages.len() as u64 * PAGE_SIZE);
         self.invalidate_translations();
         Ok(NativeBuffer {
@@ -195,7 +200,7 @@ mod tests {
             b"view!!!!"
         );
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let mut child = memory.clone();
         child.write(0x1ffe, b"child!!!").unwrap();
         assert_eq!(original.read(4094, 8).unwrap(), b"view!!!!");

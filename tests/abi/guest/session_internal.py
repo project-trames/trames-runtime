@@ -20,8 +20,10 @@ from session_returns import verify as verify_returns
 from session_writes import verify_monitor_returns
 
 
-def programs(directory, amd64, *, short_timeout=False):
-    names = ('session_entropy', 'session_rights', 'session_returns')
+def programs(directory, amd64, *, short_timeout=False, with_affinity=False):
+    names = ('session_entropy', 'session_rights', 'session_returns', 'session_uaccess', 'session_futex')
+    if with_affinity:
+        names += ('session_affinity',)
     for probe in build_probes(directory, amd64, names):
         yield probe.name.removeprefix('session_'), probe.read_bytes(), 0
     threads = bytearray(payload(directory, amd64, threads=True).read_bytes())
@@ -200,9 +202,11 @@ def main():
                     raise ValueError(('disk requests changed with futex count', stage))
                 print(name, config, stage, 'ok', flush=True)
             return
-        for name, user, expected in programs(directory, amd64):
+        for name, user, expected in programs(directory, amd64, with_affinity=True):
             ram = pack(options.kernel, user)
             cpus, = struct.unpack_from('<Q', ram, 0x100000 + 16 * 8)
+            if name == 'affinity' and cpus < 2:
+                continue
             image.write_bytes(ram)
             for config in ('gpu', 'display', 'tty', 'net', 'net-tty'):
                 # The returns probe writes its result to stdout, which a

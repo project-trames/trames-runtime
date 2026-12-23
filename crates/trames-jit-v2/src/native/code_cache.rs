@@ -960,9 +960,9 @@ mod tests {
         }
         memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
+        registry.use_fastmem();
         let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        view.enable_fastmem();
         let cache = Cache::default();
         let mut validation = Validation::default();
         cache

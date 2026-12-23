@@ -106,9 +106,11 @@ fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames(
     memory.set_total_limit(1 << 28).unwrap();
     let pressure = memory.memory_pressure(None);
     let backend = Arc::new(Backend::default());
-    memory.set_execution_state(backend.clone());
+    memory
+        .get_or_init_execution_state(|| Ok(backend.clone()))
+        .unwrap();
     let mut registry = crate::parallel::Registry::default();
-    registry.use_hardware();
+    registry.use_fastmem();
     let report = memory.memory_report();
     report.bind_read_waker(Arc::new(|_| {}));
     let view = memory.parallel_view(&mut registry).unwrap();
@@ -121,7 +123,7 @@ fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames(
         "retained view must block withdrawal"
     );
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert!(memory.activate_proc_reads() && wait.ready());
     assert!(backend.0.replace(Vec::new()).is_empty());
     assert_eq!(pressure.scanned_pages(), 0);
@@ -131,7 +133,7 @@ fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames(
         "no-op kept the original snapshot"
     );
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
 
     // Peers in this test binary can advance the process-wide backing
     // revision during the preceding no-op. Measure this eviction alone.
@@ -156,7 +158,7 @@ fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames(
         assert_eq!(view.read_array::<1>(BASE + n * PAGE_SIZE).unwrap(), [9]);
     }
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.resident_bytes(), 4 * PAGE_SIZE as usize);
     assert!(group.release_mappings(8 * PAGE_SIZE as usize).is_none());
     assert!(!report.has_requested_reads());
@@ -290,7 +292,7 @@ fn private_first_write_charges_the_actual_writer_in_all_shared_memory_access_pat
                     .unwrap();
                 view.write(BASE, &[3]).unwrap();
                 drop(view);
-                memory.commit_parallel().unwrap();
+                memory.publish_joined().unwrap();
             }
         }
         assert_eq!(memory.read_array::<1>(BASE).unwrap(), [3]);
@@ -365,7 +367,7 @@ fn a_first_access_private_write_accounts_for_both_cache_and_cow_storage() {
                 .unwrap();
             view.write(BASE, &[1]).unwrap();
             drop(view);
-            memory.commit_parallel().unwrap();
+            memory.publish_joined().unwrap();
         } else {
             memory.write_array(BASE, [1]).unwrap();
         }
@@ -400,7 +402,7 @@ fn eviction_hints_survive_other_groups_and_follow_moved_aliases() {
     assert_eq!(memory.read_array::<1>(moved).unwrap(), [9]);
     assert!(cache.owners.mark_reclaimed());
     cache.owners.invalidate_evicted_cache();
-    let stale = memory.frames[memory.pages[&moved]]
+    let stale = memory.owner.frames[memory.owner.pages[&moved]]
         .as_ref()
         .unwrap()
         .charge
@@ -409,7 +411,10 @@ fn eviction_hints_survive_other_groups_and_follow_moved_aliases() {
     for (i, controller) in [&unrelated, &group].into_iter().enumerate() {
         let wait = controller.release_mappings(PAGE_SIZE as usize).unwrap();
         assert!(memory.activate_proc_reads() && wait.ready());
-        let current = &memory.frames[memory.pages[&moved]].as_ref().unwrap().charge;
+        let current = &memory.owner.frames[memory.owner.pages[&moved]]
+            .as_ref()
+            .unwrap()
+            .charge;
         assert_eq!(Arc::ptr_eq(&stale, current), i == 0);
         assert_eq!(pressure.scanned_pages(), 1 + i as u64);
     }
@@ -475,54 +480,156 @@ fn one_eviction_inspects_only_its_alias_in_a_populated_address_space() {
     }
 }
 
+struct File(Arc<Vec<Arc<CachePage>>>, usize);
+impl PageBacking for File {
+    fn refault_extent(&self) -> Option<(u64, u64)> {
+        Some((self.0[0].identity, self.1 as u64 * PAGE_SIZE))
+    }
+    fn linear_mapping(&self) -> bool {
+        true
+    }
+    fn reclaimed(&self, _: &MemoryCgroup) -> bool {
+        true
+    }
+    fn mapped_residents(&self) -> Option<&MappedResidents> {
+        Some(&self.0[self.1].owners)
+    }
+    fn shared_page(&self) -> Option<Arc<SharedPage>> {
+        self.0[self.1].shared_page()
+    }
+    fn parallel_key(&self) -> Option<(u64, u64)> {
+        self.0[self.1].parallel_key()
+    }
+    fn check(&self, _: u64) -> Result<(), MemoryError> {
+        Ok(())
+    }
+    fn read(&self, off: usize, out: &mut [u8]) -> Result<(), MemoryError> {
+        self.0[self.1].read(off, out)
+    }
+    fn write(&self, off: usize, bytes: &[u8]) -> Result<(), MemoryError> {
+        self.0[self.1].write(off, bytes)
+    }
+    fn version(&self) -> u64 {
+        0
+    }
+    fn writable(&self) -> bool {
+        true
+    }
+    fn sync(&self) -> Result<(), MemoryError> {
+        Ok(())
+    }
+    fn next_page(&self, n: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
+        let i = self.1 + n as usize;
+        if i >= self.0.len() {
+            return Err(MemoryError::InvalidRange);
+        }
+        Ok(Arc::new(Self(self.0.clone(), i)))
+    }
+}
+
+#[test]
+fn sparse_budget_rebind_commits_file_links_only_after_all_charges() {
+    let p = PAGE_SIZE;
+    for shared in [false, true] {
+        let raw: Arc<Vec<_>> = Arc::new((0..8).map(|_| CachePage::new()).collect());
+        let source = Arc::new(File(raw.clone(), 2));
+        let mut mm = Memory::unprojected(1 << 24);
+        mm.map_linear(BASE, 6 * p, source, shared, Permissions::RW, false)
+            .unwrap();
+        for n in [1, 3] {
+            assert_eq!(mm.read_array::<1>(BASE + n * p), Ok([9]));
+        }
+        assert!(mm.owner.pages.is_empty());
+        let old = mm.owner.mm.account.clone();
+        assert_eq!(mm.set_total_limit(p as usize), Err(MemoryError::Limit));
+        assert!(mm.owner.pages.is_empty());
+        assert_eq!(old.resident_bytes(), (2 * p) as usize);
+        assert_eq!(raw[3].owners.resident_count(), 1);
+        raw[3].owners.invalidate_evicted_cache();
+        assert_eq!(old.resident_bytes(), p as usize);
+        assert_eq!(mm.read_array::<1>(BASE + p), Ok([9]));
+        mm.set_total_limit((2 * p) as usize).unwrap();
+        assert!(mm.owner.pages.is_empty());
+        assert_eq!(old.resident_bytes(), 0);
+        assert_eq!(mm.resident_bytes(), (2 * p) as usize);
+        for i in [3, 5] {
+            assert_eq!(raw[i].owners.resident_count(), 1);
+            raw[i].owners.invalidate_evicted_cache();
+        }
+        assert_eq!(mm.resident_bytes(), 0);
+        assert_eq!(mm.read_array::<1>(BASE + 3 * p), Ok([9]));
+        assert_eq!(raw[5].owners.resident_count(), 1);
+        mm.unmap(BASE, 6 * p).unwrap();
+        assert_eq!(mm.resident_bytes(), 0);
+        assert_eq!(raw[5].owners.resident_count(), 0);
+    }
+}
+
+#[test]
+fn sparse_remap_keeps_file_offsets_and_one_cache_link_per_alias() {
+    let n = 32;
+    let p = PAGE_SIZE;
+    let size = n * p;
+    let dest = 1 << 32;
+    for shared in [false, true] {
+        let raw: Arc<Vec<_>> = Arc::new(
+            (0..n + 8)
+                .map(|i| {
+                    let page = CachePage::new();
+                    page.write(0, &[i as u8]).unwrap();
+                    page
+                })
+                .collect(),
+        );
+        let source = || Arc::new(File(raw.clone(), 4)) as Arc<dyn PageBacking>;
+        let mut mm = Memory::unprojected(1 << 24);
+        mm.map_linear(BASE, size, source(), shared, Permissions::RW, false)
+            .unwrap();
+        assert_eq!(mm.read_array::<1>(BASE + 7 * p).unwrap(), [11]);
+        assert_eq!(mm.read_array::<1>(BASE + 9 * p).unwrap(), [13]);
+        mm.protect(BASE, size, Permissions::R).unwrap();
+        assert_eq!(mm.read_array::<1>(BASE + 9 * p).unwrap(), [13]);
+        assert_eq!(raw[13].owners.resident_count(), 1);
+        mm.map(dest, p, Permissions::RW).unwrap();
+        assert_eq!(
+            mm.remap(BASE, size, dest, size, false),
+            Err(MemoryError::Overlap(dest))
+        );
+        assert_eq!(mm.read_array::<1>(BASE + 7 * p).unwrap(), [11]);
+        mm.remap(BASE, size, dest, size, true).unwrap();
+        assert!(mm.owner.pages.is_empty());
+        mm.map(BASE, size, Permissions::RW).unwrap();
+        // No access to the moved page before eviction may be required
+        // to make the new target visible to reclaim.
+        raw[11].owners.invalidate_evicted_cache();
+        assert_eq!(mm.owner.mm.account.targets.take_addresses(), [dest + 7 * p]);
+        assert_eq!(mm.read_array::<1>(BASE + 7 * p).unwrap(), [0]);
+        assert_eq!(mm.read_array::<1>(dest + 7 * p).unwrap(), [11]);
+        assert_eq!(mm.read_array::<1>(dest + 9 * p).unwrap(), [13]);
+        assert_eq!(raw[13].owners.resident_count(), 1);
+        let alias = dest * 2;
+        mm.map_linear(alias, size, source(), shared, Permissions::R, false)
+            .unwrap();
+        assert_eq!(mm.read_array::<1>(alias + 9 * p).unwrap(), [13]);
+        assert_eq!(raw[13].owners.resident_count(), 2);
+        let third = dest * 3;
+        mm.remap(dest + 9 * p, p, third, p, false).unwrap();
+        assert_eq!(mm.read_array::<1>(third).unwrap(), [13]);
+        assert_eq!(raw[13].owners.resident_count(), 2);
+        mm.protect(third, p, Permissions::RW).unwrap();
+        mm.write_array(third, [97]).unwrap();
+        assert_eq!(
+            mm.read_array::<1>(alias + 9 * p).unwrap(),
+            if shared { [97] } else { [13] }
+        );
+        assert_eq!(raw[13].owners.resident_count(), if shared { 2 } else { 1 });
+        drop(mm);
+        assert_eq!(raw[13].owners.resident_count(), 0);
+    }
+}
+
 #[test]
 fn evicted_linear_extents_refault_with_original_offsets_and_isolate_cow() {
-    struct File(Arc<Vec<Arc<CachePage>>>, usize);
-    impl PageBacking for File {
-        fn refault_extent(&self) -> Option<(u64, u64)> {
-            Some((self.0[0].identity, self.1 as u64 * PAGE_SIZE))
-        }
-        fn linear_mapping(&self) -> bool {
-            true
-        }
-        fn reclaimed(&self, _: &MemoryCgroup) -> bool {
-            true
-        }
-        fn mapped_residents(&self) -> Option<&MappedResidents> {
-            Some(&self.0[self.1].owners)
-        }
-        fn shared_page(&self) -> Option<Arc<SharedPage>> {
-            self.0[self.1].shared_page()
-        }
-        fn parallel_key(&self) -> Option<(u64, u64)> {
-            self.0[self.1].parallel_key()
-        }
-        fn check(&self, _: u64) -> Result<(), MemoryError> {
-            Ok(())
-        }
-        fn read(&self, off: usize, out: &mut [u8]) -> Result<(), MemoryError> {
-            self.0[self.1].read(off, out)
-        }
-        fn write(&self, off: usize, bytes: &[u8]) -> Result<(), MemoryError> {
-            self.0[self.1].write(off, bytes)
-        }
-        fn version(&self) -> u64 {
-            0
-        }
-        fn writable(&self) -> bool {
-            true
-        }
-        fn sync(&self) -> Result<(), MemoryError> {
-            Ok(())
-        }
-        fn next_page(&self, n: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
-            let i = self.1 + n as usize;
-            if i >= self.0.len() {
-                return Err(MemoryError::InvalidRange);
-            }
-            Ok(Arc::new(Self(self.0.clone(), i)))
-        }
-    }
     let group = MemoryCgroup::new(None);
     let target = Arc::new(CgroupMemoryTarget::default());
     let _scope = target.scope();
@@ -535,6 +642,8 @@ fn evicted_linear_extents_refault_with_original_offsets_and_isolate_cow() {
         available: 96 << 20,
     }));
     assert!(mm
+        .owner
+        .mm
         .account
         .total
         .as_ref()
@@ -572,7 +681,7 @@ fn evicted_linear_extents_refault_with_original_offsets_and_isolate_cow() {
         );
     }
     drop(view);
-    mm.commit_parallel().unwrap();
+    mm.publish_joined().unwrap();
     mm.write_array(at(48), [237]).unwrap();
     for page in raw.iter() {
         if page.owners.mark_reclaimed() {
@@ -581,7 +690,7 @@ fn evicted_linear_extents_refault_with_original_offsets_and_isolate_cow() {
     }
     let wait = group.release_mappings(PAGE_SIZE as usize).unwrap();
     assert!(mm.activate_proc_reads() && wait.ready());
-    assert_eq!(mm.pages.len(), 1);
+    assert_eq!(mm.owner.pages.len(), 1);
     assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
     assert_eq!(mm.read_array::<1>(at(48)).unwrap(), [237]);
     let view = mm.parallel_view(&mut registry).unwrap();
@@ -589,7 +698,7 @@ fn evicted_linear_extents_refault_with_original_offsets_and_isolate_cow() {
         panic!("cold file page")
     };
     drop(view);
-    mm.commit_parallel().unwrap();
+    mm.publish_joined().unwrap();
     assert!(mm.activate_proc_reads() && miss.wait.ready());
     let mut view = mm.parallel_view(&mut registry).unwrap();
     assert_eq!(view.read_array::<1>(at(45)).unwrap(), [61]);
@@ -598,7 +707,7 @@ fn evicted_linear_extents_refault_with_original_offsets_and_isolate_cow() {
         Err(MemoryError::Permission { .. })
     ));
     drop(view);
-    mm.commit_parallel().unwrap();
+    mm.publish_joined().unwrap();
     let child = mm.try_fork().unwrap();
     for i in 0..64 {
         let value = match i {
@@ -644,6 +753,8 @@ fn physical_translation_reclaim_requires_low_watermark_and_complete_join() {
     let mut mm = mapped(&cache, true);
     mm.set_total_limit(128 << 20).unwrap();
     assert!(mm
+        .owner
+        .mm
         .account
         .total
         .as_ref()
@@ -654,9 +765,10 @@ fn physical_translation_reclaim_requires_low_watermark_and_complete_join() {
     let anon = BASE * 4;
     mm.map(anon, 128 * PAGE_SIZE, Permissions::RW).unwrap();
     let roots = Arc::new(Roots::default());
-    mm.set_execution_state(roots.clone());
+    mm.get_or_init_execution_state(|| Ok(roots.clone()))
+        .unwrap();
     let mut registry = crate::parallel::Registry::default();
-    registry.use_hardware();
+    registry.use_fastmem();
     let report = mm.memory_report();
     report.bind_read_waker(Arc::new(|_| {}));
     let mut view = mm.parallel_view(&mut registry).unwrap();
@@ -664,7 +776,7 @@ fn physical_translation_reclaim_requires_low_watermark_and_complete_join() {
         view.write_array(anon + n * PAGE_SIZE, [n as u8]).unwrap();
     }
     drop(view);
-    mm.commit_parallel().unwrap();
+    mm.publish_joined().unwrap();
     let resident = mm.resident_bytes();
     assert_eq!(resident, 128 * PAGE_SIZE as usize);
     for (available, dropped, targeted) in [(low, 0, 1), (low - 1, 1, 1), (low, 1, 2)] {
@@ -684,13 +796,14 @@ fn physical_translation_reclaim_requires_low_watermark_and_complete_join() {
         assert!(!mm.activate_proc_reads());
         assert_eq!(roots.dropped.load(Relaxed), before);
         drop(view);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         assert!(mm.activate_proc_reads() && wait.ready());
         assert_eq!(roots.dropped.load(Relaxed), dropped);
         assert_eq!(roots.targeted.load(Relaxed), targeted);
         assert_eq!(mm.resident_bytes(), resident);
         assert_eq!(
-            mm.parallel_cache
+            mm.owner
+                .software_cache
                 .as_ref()
                 .unwrap()
                 .anonymous_frame_cached(anon),

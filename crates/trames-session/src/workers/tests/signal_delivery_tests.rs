@@ -97,26 +97,35 @@ impl PageBacking for Backing {
 }
 #[test]
 fn clear_tid_retries_deferred_page_before_single_futex_wake() {
-    use crate::worker_syscalls::clear_tid;
+    use crate::worker_syscalls::exit_futexes;
     let mut memory = Memory::default();
     let page = Deferred::install(&mut memory, 0x3000);
     page.page.copy_write(0, &17u32.to_le_bytes());
     let mut registry = trames_memory::parallel::Registry::default();
     let mut view = memory.parallel_view(&mut registry).unwrap();
-    let addresses = trames_execution::ThreadAddresses::new(0x3000);
+    let addresses = Arc::new(trames_execution::ThreadAddresses::new(0x3000));
+    let task = trames_kernel::signal::IoTask::default();
+    task.bind_thread_addresses(&addresses);
     let futex = crate::futex::Authority::default();
-    let wait = clear_tid(&addresses, &futex, &mut view).unwrap();
+    let wait = exit_futexes(&task, &futex, &mut view).unwrap();
+    assert!(task.futex_exit.with(|state| state.is_some()));
+    assert!(task
+        .futex_exit
+        .with(|pending| Arc::ptr_eq(&pending.as_ref().unwrap().1, &wait)));
+    let same = exit_futexes(&task, &futex, &mut view).unwrap();
+    assert!(Arc::ptr_eq(&wait, &same));
     assert_eq!(addresses.clear_tid(), 0x3000);
     assert_eq!(futex.completed(), 0);
     assert!(!wait.ready());
     page.wait.finish();
     assert!(wait.ready());
-    assert!(clear_tid(&addresses, &futex, &mut view).is_none());
+    assert!(exit_futexes(&task, &futex, &mut view).is_none());
+    assert!(task.futex_exit.with(|state| state.is_none()));
     assert_eq!(addresses.clear_tid(), 0);
     let mut bytes = [1; 4];
     page.page.copy_read(0, &mut bytes);
     assert_eq!(bytes, [0; 4]);
-    assert!(clear_tid(&addresses, &futex, &mut view).is_none());
+    assert!(exit_futexes(&task, &futex, &mut view).is_none());
     assert_eq!(futex.completed(), 1);
 }
 
@@ -141,6 +150,75 @@ fn selected(
         )
         .unwrap();
     snapshot.io_signals.take(35, false).unwrap()
+}
+
+#[test]
+fn interrupted_sendfile_finishes_offset_before_deciding_signal_restart() {
+    for (fail, cancel) in [(false, false), (true, false), (false, true)] {
+        let snapshot = syscall_snapshot();
+        let mut memory = memory();
+        memory.write_array(0x2000, 1u64.to_le_bytes()).unwrap();
+        let mut v = trames_vfs::Vfs::default();
+        let src = v.memfd_create(b"source", 0).unwrap();
+        v.write(src, b"old").unwrap();
+        let [read, write] = v.pipe(0).unwrap();
+        v.write(write, &vec![0; 65536]).unwrap();
+        let direct = trames_linux::DirectSyscalls::default()
+            .with_membership(v.shared_files())
+            .with_paths(v.path_queries());
+        let args = [write as u64, src as u64, 0x2000, 2, 0, 0];
+        let wake: Arc<dyn trames_shared::IoWake> = Arc::new(ControlWake);
+        let Some(trames_linux::IoAttempt::Blocked(wait)) =
+            direct.start_file_call(71, args, &mut memory, 1, &Arc::downgrade(&wake))
+        else {
+            panic!("full destination")
+        };
+        let delivery = Delivery::new(
+            35,
+            selected(&snapshot, 17),
+            Action {
+                handler: 0x20000,
+                flags: 0x1000_0000,
+                ..Default::default()
+            },
+            None,
+            Some(crate::run_queue::IoCall::from(wait)),
+        );
+        let page = Deferred::install(&mut memory, 0x2000);
+        assert!(page.probe.set((Arc::downgrade(&delivery), cancel)).is_ok());
+        let signal = trames_shared::IoSignal::new(1, Arc::downgrade(&wake));
+        delivery.bind(&signal);
+        assert!(delivery.progress(&mut memory).is_none());
+        assert!(!delivery.ready());
+        v.read(read, 65536).unwrap();
+        if fail {
+            memory.unmap(0x2000, PAGE_SIZE).unwrap();
+        }
+        page.wait.finish();
+        if cancel {
+            assert!(delivery.progress(&mut memory).is_none());
+            assert_eq!(memory.read_u64(0x2000), Ok(0));
+        } else {
+            assert!(signal.ready());
+            let delivered = delivery.progress(&mut memory).unwrap();
+            assert_eq!(delivered.info.status, 17);
+            let result = delivered.completion.unwrap();
+            assert_eq!(
+                result.result,
+                Err(trames_vfs::Errno(if fail { 14 } else { 4 }))
+            );
+            assert_eq!(
+                result.restart_args(|| unreachable!()),
+                (!fail).then_some(args)
+            );
+            if !fail {
+                assert_eq!(memory.read_u64(0x2000), Ok(1));
+            }
+        }
+        assert!(delivery.progress(&mut memory).is_none());
+        v.close(write).unwrap();
+        assert!(v.read(read, 2).unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -506,7 +584,7 @@ fn process_vm_pending_remote_request_defers_handler_until_peer_wakes() {
         };
         task.syscalls = Some(snapshot);
         epoch.add(crate::run_queue::Job::new(task, 1, 0, None));
-        let job = epoch.take(0).unwrap();
+        let mut job = epoch.take(0).unwrap();
         let snapshot = job.work.syscalls.as_ref().unwrap();
         snapshot
             .io_signals
@@ -515,7 +593,8 @@ fn process_vm_pending_remote_request_defers_handler_until_peer_wakes() {
             .unwrap();
         assert_eq!(snapshot.next_io_signal().unwrap().0, 35);
         assert!(!wait.signal.ready());
-        epoch.park_io(job, wait);
+        job.io = crate::run_queue::Io::Armed(wait);
+        epoch.park_io(job);
         epoch.await_io_park(7);
         assert!(remote.activate_proc_reads());
         epoch.await_ready_job(7);
@@ -523,7 +602,9 @@ fn process_vm_pending_remote_request_defers_handler_until_peer_wakes() {
         assert_eq!(job.stop_hold(), Some(true));
         let snapshot = job.work.syscalls.as_ref().unwrap();
         assert!(matches!(
-            snapshot.direct.resume(job.io.take().unwrap(), &mut local),
+            snapshot
+                .direct
+                .resume(job.io.take_wait().unwrap(), &mut local),
             trames_linux::IoAttempt::Complete(Ok(_))
         ));
         assert_eq!(job.stop_hold(), Some(false));
@@ -556,7 +637,7 @@ fn ioctl_source_keeps_original_snapshot_and_ofd_across_cpu_return_and_new_owner_
             audio: None,
             gpu: None,
             pid: 7,
-            cpu,
+            cpu: cpu.into(),
             memory: None,
             control,
             trace: Default::default(),
@@ -571,28 +652,30 @@ fn ioctl_source_keeps_original_snapshot_and_ofd_across_cpu_return_and_new_owner_
         &mut memory,
         Some(&epoch),
         0,
-        false,
         SliceOutcome::Syscall { instructions: 0 },
     );
     assert!(matches!(
         step.outcome,
         Some(SliceOutcome::Yield { instructions: 0 })
     ));
-    job.waiting = step.parked;
-    job.io = step.io;
-    assert!(job.io.is_some());
+
+    assert!(job.io.active());
     assert_eq!(job.stop_hold(), Some(true));
     assert_eq!(job.work.cpu.x(0), fd as u64);
     let done = job.finish(None, 0);
-    let io = done.io.expect("original ioctl must survive the CPU return");
-    let file = io.file.expect("original ioctl copy receipt");
+    let io = done
+        .io
+        .into_retry()
+        .expect("original ioctl must survive the CPU return");
+    assert!(io.held.task_operand() && io.held.file().is_none());
+    assert_eq!(io.number, 29);
     vfs.close(fd).unwrap();
     assert_eq!(vfs.eventfd(99, 0).unwrap(), fd);
     assert_eq!(vfs.write(writer, b"more"), Ok(4));
     let owner = trames_linux::DirectSyscalls::default();
     let wake: Arc<dyn trames_shared::IoWake> = Arc::new(ControlWake);
-    let trames_linux::IoAttempt::Blocked(wait) =
-        owner.start_retained_file(file, 29, io.args, &mut memory, 7, &Arc::downgrade(&wake))
+    let Some(trames_linux::IoAttempt::Blocked(wait)) =
+        owner.rearm(io, &mut memory, 7, &Arc::downgrade(&wake))
     else {
         panic!("same original output page");
     };
@@ -645,7 +728,7 @@ fn task_metadata_source_releases_slot_and_keeps_original_name_or_scalar_across_r
                 audio: None,
                 gpu: None,
                 pid: 7,
-                cpu,
+                cpu: cpu.into(),
                 memory: None,
                 control: Arc::new(Control::new(100)),
                 trace: Default::default(),
@@ -660,7 +743,6 @@ fn task_metadata_source_releases_slot_and_keeps_original_name_or_scalar_across_r
             &mut memory,
             None,
             0,
-            false,
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert!(matches!(
@@ -668,7 +750,7 @@ fn task_metadata_source_releases_slot_and_keeps_original_name_or_scalar_across_r
             Some(SliceOutcome::Yield { instructions: 0 })
         ));
         assert_eq!(step.syscalls, 1);
-        job.waiting = step.parked;
+
         assert_eq!(job.stop_hold(), Some(true));
         let done = job.finish(None, 0);
         let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -758,7 +840,7 @@ fn key_description_source_keeps_original_registry_key_and_snapshot_after_return(
             audio: None,
             gpu: None,
             pid: 7,
-            cpu,
+            cpu: cpu.into(),
             memory: None,
             control: Arc::new(Control::new(100)),
             trace: Default::default(),
@@ -773,7 +855,6 @@ fn key_description_source_keeps_original_registry_key_and_snapshot_after_return(
         &mut memory,
         None,
         0,
-        false,
         SliceOutcome::Syscall { instructions: 0 },
     );
     assert!(matches!(
@@ -781,7 +862,7 @@ fn key_description_source_keeps_original_registry_key_and_snapshot_after_return(
         Some(SliceOutcome::Yield { instructions: 0 })
     ));
     assert_eq!(step.syscalls, 1);
-    job.waiting = step.parked;
+
     assert_eq!(job.stop_hold(), Some(true));
     let done = job.finish(None, 0);
     let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -846,7 +927,7 @@ fn fd_status_source_preserves_original_ofd_and_copy_stage_through_return_and_reb
         snapshot
             .io_routes
             .directory
-            .publish(&owner.io, 8, 8, 8, 0, 0);
+            .publish_task(&owner.io, 8, 8, 8);
         let replacement = trames_kernel::signal::Signals {
             io_directory: snapshot.io_routes.directory.clone(),
             ..Default::default()
@@ -854,7 +935,7 @@ fn fd_status_source_preserves_original_ofd_and_copy_stage_through_return_and_reb
         snapshot
             .io_routes
             .directory
-            .publish(&replacement.io, 9, 9, 9, 0, 0);
+            .publish_task(&replacement.io, 9, 9, 9);
         let routes = snapshot.io_routes.clone();
         let mut memory = memory();
         let page = Deferred::install(&mut memory, 0x2000);
@@ -894,7 +975,7 @@ fn fd_status_source_preserves_original_ofd_and_copy_stage_through_return_and_reb
                 audio: None,
                 gpu: None,
                 pid: 7,
-                cpu,
+                cpu: cpu.into(),
                 memory: None,
                 control: Arc::new(Control::new(100)),
                 trace: Default::default(),
@@ -909,7 +990,6 @@ fn fd_status_source_preserves_original_ofd_and_copy_stage_through_return_and_reb
             &mut memory,
             None,
             0,
-            false,
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert!(matches!(
@@ -917,7 +997,7 @@ fn fd_status_source_preserves_original_ofd_and_copy_stage_through_return_and_reb
             Some(SliceOutcome::Yield { instructions: 0 })
         ));
         assert_eq!(step.syscalls, 1);
-        job.waiting = step.parked;
+
         assert_eq!(job.stop_hold(), Some(true));
         let done = job.finish(None, 0);
         let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -1016,22 +1096,22 @@ fn queued_signal_source_keeps_original_input_and_pidfd_after_return_and_rebindin
             io_directory: snapshot.io_routes.directory.clone(),
             ..Default::default()
         };
-        source.publish_policy(&snapshot.io_routes.namespace, true);
+        source.bind_policy(&snapshot.io_routes.namespace);
         snapshot.io_signals = source.io.clone();
         snapshot
             .io_routes
             .directory
-            .publish(&source.io, 7, 7, 7, 0, 0);
+            .publish_task(&source.io, 7, 7, 7);
         let mut target = trames_kernel::signal::Signals {
             io_directory: snapshot.io_routes.directory.clone(),
             ..Default::default()
         };
-        target.publish_policy(&snapshot.io_routes.namespace, true);
+        target.bind_policy(&snapshot.io_routes.namespace);
         target.set_mask(1 << 34);
         snapshot
             .io_routes
             .directory
-            .publish(&target.io, 8, 8, 8, 0, 0);
+            .publish_task(&target.io, 8, 8, 8);
         let child = Arc::new(trames_kernel::children::Child::default());
         target.io.lifecycle().bind(&child, None, 8, 0);
         let fd = snapshot
@@ -1064,7 +1144,7 @@ fn queued_signal_source_keeps_original_input_and_pidfd_after_return_and_rebindin
                 audio: None,
                 gpu: None,
                 pid: 7,
-                cpu,
+                cpu: cpu.into(),
                 memory: None,
                 control: Arc::new(Control::new(100)),
                 trace: Default::default(),
@@ -1079,7 +1159,6 @@ fn queued_signal_source_keeps_original_input_and_pidfd_after_return_and_rebindin
             &mut memory,
             None,
             0,
-            false,
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert!(matches!(
@@ -1087,7 +1166,7 @@ fn queued_signal_source_keeps_original_input_and_pidfd_after_return_and_rebindin
             Some(SliceOutcome::Yield { instructions: 0 })
         ));
         assert_eq!(step.syscalls, 1);
-        job.waiting = step.parked;
+
         assert_eq!(job.stop_hold(), Some(true));
         let done = job.finish(None, 0);
         let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -1144,7 +1223,7 @@ fn perf_source_resumes_original_attributes_and_factory_after_cpu_return() {
     let mut vfs = trames_vfs::Vfs::default();
     let mut snapshot = syscall_snapshot();
     let task = snapshot.io_signals.clone();
-    snapshot.io_routes.directory.publish(&task, 7, 7, 7, 0, 0);
+    snapshot.io_routes.directory.publish_task(&task, 7, 7, 7);
     task.credentials().publish_pidfd_resources(
         &vfs.credentials,
         &vfs.shared_files(),
@@ -1178,7 +1257,7 @@ fn perf_source_resumes_original_attributes_and_factory_after_cpu_return() {
             audio: None,
             gpu: None,
             pid: 7,
-            cpu,
+            cpu: cpu.into(),
             memory: None,
             control: Arc::new(Control::new(100)),
             trace: Default::default(),
@@ -1193,7 +1272,6 @@ fn perf_source_resumes_original_attributes_and_factory_after_cpu_return() {
         &mut memory,
         None,
         0,
-        false,
         SliceOutcome::Syscall { instructions: 0 },
     );
     assert!(matches!(
@@ -1201,7 +1279,7 @@ fn perf_source_resumes_original_attributes_and_factory_after_cpu_return() {
         Some(SliceOutcome::Yield { instructions: 0 })
     ));
     assert_eq!(step.syscalls, 1);
-    job.waiting = step.parked;
+
     assert_eq!(job.stop_hold(), Some(true));
     let done = job.finish(None, 0);
     let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -1272,7 +1350,7 @@ fn original_usage_and_robust_queries_release_source_slot_and_keep_their_snapshot
                 audio: None,
                 gpu: None,
                 pid: 7,
-                cpu,
+                cpu: cpu.into(),
                 memory: None,
                 control: Arc::new(Control::new(100)),
                 trace: Default::default(),
@@ -1287,7 +1365,6 @@ fn original_usage_and_robust_queries_release_source_slot_and_keep_their_snapshot
             &mut memory,
             None,
             0,
-            false,
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert!(matches!(
@@ -1295,7 +1372,7 @@ fn original_usage_and_robust_queries_release_source_slot_and_keep_their_snapshot
             Some(SliceOutcome::Yield { instructions: 0 })
         ));
         assert_eq!(step.syscalls, 1);
-        job.waiting = step.parked;
+
         assert_eq!(job.stop_hold(), Some(true));
         let done = job.finish(None, 0);
         let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -1335,7 +1412,7 @@ fn original_usage_and_robust_queries_release_source_slot_and_keep_their_snapshot
 fn scheduling_source_rearms_from_original_input_page_to_original_migration_completion() {
     let snapshot = syscall_snapshot();
     let task = snapshot.io_signals.clone();
-    snapshot.io_routes.directory.publish(&task, 7, 7, 7, 0, 0);
+    snapshot.io_routes.directory.publish_task(&task, 7, 7, 7);
     task.scheduling.set_affinity(15);
     let lease = task.lifecycle().enter(&task, 7);
     let mut memory = memory();
@@ -1352,7 +1429,7 @@ fn scheduling_source_rearms_from_original_input_page_to_original_migration_compl
             audio: None,
             gpu: None,
             pid: 7,
-            cpu,
+            cpu: cpu.into(),
             memory: None,
             control: Arc::new(Control::new(100)),
             trace: Default::default(),
@@ -1367,7 +1444,6 @@ fn scheduling_source_rearms_from_original_input_page_to_original_migration_compl
         &mut memory,
         None,
         0,
-        false,
         SliceOutcome::Syscall { instructions: 0 },
     );
     assert!(matches!(
@@ -1375,7 +1451,7 @@ fn scheduling_source_rearms_from_original_input_page_to_original_migration_compl
         Some(SliceOutcome::Yield { instructions: 0 })
     ));
     assert_eq!(step.syscalls, 1);
-    job.waiting = step.parked;
+
     let done = job.finish(None, 0);
     let Some(WaitState::Signal(wait)) = done.waiting else {
         panic!("accepted affinity input");
@@ -1424,7 +1500,7 @@ fn limit_and_timer_controls_release_source_slot_and_resume_original_state_after_
         snapshot
             .io_routes
             .directory
-            .publish(&snapshot.io_signals, 7, 7, 7, 0, 0);
+            .publish_task(&snapshot.io_signals, 7, 7, 7);
         snapshot.limits = Some(trames_kernel::limits::Authority {
             directory: Arc::default(),
             limits: limits.clone(),
@@ -1485,7 +1561,7 @@ fn limit_and_timer_controls_release_source_slot_and_resume_original_state_after_
                 audio: None,
                 gpu: None,
                 pid: 7,
-                cpu,
+                cpu: cpu.into(),
                 memory: None,
                 control: Arc::new(Control::new(100)),
                 trace: Default::default(),
@@ -1500,7 +1576,6 @@ fn limit_and_timer_controls_release_source_slot_and_resume_original_state_after_
             &mut memory,
             None,
             0,
-            false,
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert!(matches!(
@@ -1508,7 +1583,7 @@ fn limit_and_timer_controls_release_source_slot_and_resume_original_state_after_
             Some(SliceOutcome::Yield { instructions: 0 })
         ));
         assert_eq!(step.syscalls, 1);
-        job.waiting = step.parked;
+
         assert_eq!(job.stop_hold(), Some(true));
         let done = job.finish(None, 0);
         let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -1632,7 +1707,7 @@ fn signal_controls_release_the_original_source_slot_and_survive_return_and_rebin
                 audio: None,
                 gpu: None,
                 pid: 7,
-                cpu,
+                cpu: cpu.into(),
                 memory: None,
                 control: Arc::new(Control::new(100)),
                 trace: Default::default(),
@@ -1647,7 +1722,6 @@ fn signal_controls_release_the_original_source_slot_and_survive_return_and_rebin
             &mut memory,
             None,
             0,
-            false,
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert!(matches!(
@@ -1655,7 +1729,7 @@ fn signal_controls_release_the_original_source_slot_and_survive_return_and_rebin
             Some(SliceOutcome::Yield { instructions: 0 })
         ));
         assert_eq!(step.syscalls, 1);
-        job.waiting = step.parked;
+
         assert_eq!(job.stop_hold(), Some(true));
         let done = job.finish(None, 0);
         let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -2127,6 +2201,53 @@ fn signal_copy_callback_can_retire_the_accepted_control() {
         page.wait.finish();
         assert!(!signal.ready());
         assert!(!wait.external());
+    }
+}
+
+#[test]
+fn futex_signal_cannot_restart_a_claimed_wake_or_timeout() {
+    for timeout in [false, true] {
+        let snapshot = syscall_snapshot();
+        let mut memory = memory();
+        let table = crate::futex::Futexes::default();
+        let keys = [(0, 7, 0x1000), (0, 7, 0x2000)];
+        let wait = table
+            .wait_vector(&keys, 1, None, || Ok::<_, ()>(()))
+            .unwrap();
+        // Selection is committed, but the runnable job has not yet been published.
+        let expected = if timeout {
+            assert!(wait.timeout());
+            (-110i64) as u64
+        } else {
+            assert_eq!(table.wake(keys[1], 1, 1), 1);
+            1
+        };
+        let delivery = Delivery::new(
+            35,
+            selected(&snapshot, 17),
+            Action {
+                handler: 0x20000,
+                flags: 0x1000_0000,
+                ..Default::default()
+            },
+            Some(WaitState::Futex {
+                wait,
+                deadline: Some(Instant::now().into()),
+            }),
+            None,
+        );
+        let delivered = delivery.progress(&mut memory).unwrap();
+        assert!(delivery.progress(&mut memory).is_none());
+        let mut cpu = Cpu::new(0x30004, 0x40000);
+        cpu.set_x(8, 449);
+        cpu.set_x(0, 0x1000);
+        assert!(snapshot
+            .finish_delivery(&mut cpu, &mut memory, &mut Default::default(), delivered)
+            .unwrap()
+            .is_none());
+        assert_eq!(memory.read_u64(cpu.sp() + 568).unwrap(), 0x30004);
+        assert_eq!(memory.read_u64(cpu.sp() + 312).unwrap(), expected);
+        assert!(table.kernel().is_empty());
     }
 }
 

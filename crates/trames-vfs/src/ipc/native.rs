@@ -150,7 +150,7 @@ impl<H: Read + Write> PipeRelay<H> {
         const LIMIT: usize = 16384;
         if let Some(wake) = &self.wake {
             if self.waiting_host && !wake.native.ready() {
-                let pipe = self.guest.data.lock().unwrap();
+                let pipe = self.guest.data.lock();
                 return if self.to_native {
                     !pipe.eof()
                 } else {
@@ -754,7 +754,7 @@ impl Connection {
                     .readiness
                     .set_driver(Arc::downgrade(&driver));
             }
-            let pipe = relay.guest.data.lock().unwrap();
+            let pipe = relay.guest.data.lock();
             let needed = if relay.to_native {
                 pipe.readable()
             } else {
@@ -1341,7 +1341,7 @@ mod tests {
         fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
             assert!(self.pipe.unlocked());
             self.calls += 1;
-            let pipe = self.pipe.lock().unwrap();
+            let pipe = self.pipe.lock();
             assert_eq!(pipe.reserved(), bytes.len());
             if self.calls == 1 {
                 return Err(io::ErrorKind::WouldBlock.into());
@@ -1355,7 +1355,7 @@ mod tests {
             assert!(self.pipe.unlocked());
             self.calls += 1;
             assert_eq!(bytes, b"abc");
-            let mut pipe = self.pipe.lock().unwrap();
+            let mut pipe = self.pipe.lock();
             assert_eq!(pipe.read(1), Err(Errno(11)));
             if self.calls == 1 {
                 return Err(io::ErrorKind::WouldBlock.into());
@@ -1383,13 +1383,13 @@ mod tests {
             relay.wake = Some(wake.clone());
             relay.subscription = Some(peer.data.readiness.subscribe(&parent));
             if to_native {
-                peer.data.lock().unwrap().write(b"abc").unwrap();
+                peer.data.lock().write(b"abc").unwrap();
             }
             parent.reset();
             assert!(relay.pump());
             assert_eq!(relay.host.calls, 1);
             assert!(parent.ready());
-            assert_eq!(peer.data.lock().unwrap().reserved(), 0);
+            assert_eq!(peer.data.lock().reserved(), 0);
             // The reservation release and other descriptors may wake this
             // connection. None is a reason to touch the stalled host pipe.
             for _ in 0..1024 {
@@ -1402,7 +1402,7 @@ mod tests {
             assert!(parent.ready());
             assert!(relay.pump());
             assert_eq!(relay.host.calls, 2);
-            let mut data = peer.data.lock().unwrap();
+            let mut data = peer.data.lock();
             assert_eq!(data.reserved(), 0);
             assert_eq!(
                 data.read(8).unwrap(),

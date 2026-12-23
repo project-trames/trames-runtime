@@ -1,30 +1,63 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Sparse, non-executable hardware-protected views of ordinary guest RAM.
 #[cfg(unix)]
+#[cfg(any(feature = "software-execution", test))]
 pub(super) mod access;
+#[cfg(any(feature = "software-execution", test))]
 mod cache;
+#[cfg(any(feature = "software-execution", test))]
 pub(crate) use cache::Cache;
 #[cfg(all(unix, feature = "bench-internals", target_arch = "aarch64"))]
 pub(crate) mod benchmark;
 #[cfg(unix)]
+#[cfg(any(feature = "software-execution", test))]
 mod fault;
 #[cfg(all(unix, feature = "native-code"))]
 pub(crate) use fault::NativeDataRange;
 #[cfg(not(unix))]
+#[cfg(any(feature = "software-execution", test))]
 pub(super) use host::access;
 #[cfg_attr(not(unix), path = "checked.rs")]
+#[cfg(any(feature = "software-execution", test))]
 pub(crate) mod host;
+#[cfg(any(feature = "software-execution", test))]
 mod physical;
+#[cfg(any(feature = "software-execution", test))]
 mod worker;
 use super::*;
+#[cfg(any(feature = "software-execution", test))]
 use host::WINDOW;
+#[cfg(unix)]
+pub(super) fn page_size() -> Option<usize> {
+    static PAGE_SIZE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // The host mapping granule is constant for this process.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let size = usize::try_from(size).ok()?;
+        (size.is_power_of_two() && (4096..=65536).contains(&size)).then_some(size)
+    })
+}
 pub(super) fn host_mapping_granule() -> usize {
-    host::page_size().unwrap_or(PAGE_SIZE as usize)
+    #[cfg(unix)]
+    {
+        page_size().unwrap_or(PAGE_SIZE as usize)
+    }
+    #[cfg(not(unix))]
+    {
+        PAGE_SIZE as usize
+    }
 }
 use alloc::sync::Arc;
+#[cfg(any(feature = "software-execution", test))]
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
-use core::{ops::Deref, ops::DerefMut, ptr::NonNull};
-pub(crate) use physical::{Pool, Slot};
+#[cfg(any(feature = "software-execution", test))]
+use core::{cell::RefCell, ptr::NonNull};
+use core::{ops::Deref, ops::DerefMut};
+#[cfg(any(feature = "software-execution", test))]
+pub(crate) use physical::Pool;
+#[cfg(any(feature = "software-execution", test))]
+pub(crate) use physical::Slot;
+#[cfg(any(feature = "software-execution", test))]
 pub(crate) use worker::Frozen;
 #[cfg(feature = "native-code")]
 pub(crate) use worker::{Lazy, LazyPage};
@@ -32,13 +65,18 @@ pub(crate) use worker::{Lazy, LazyPage};
 #[cfg(all(test, unix))]
 mod tests;
 
+#[cfg(any(feature = "software-execution", test))]
 const ELIGIBLE: u8 = 4;
+#[cfg(any(feature = "software-execution", test))]
 const CODE: u8 = 8;
+#[cfg(any(feature = "software-execution", test))]
 const READ: u8 = 1;
+#[cfg(any(feature = "software-execution", test))]
 const WRITE: u8 = 2;
 // A mapping boundary already proved this host group software-only. Ordinary
 // stores cannot fill holes or change permissions/backing, so do not retry its
 // preparation until the next map/protect/unmap/discard/remap or fork boundary.
+#[cfg(any(feature = "software-execution", test))]
 const SOFTWARE: u8 = 16;
 const P: usize = PAGE_SIZE as usize;
 
@@ -49,6 +87,7 @@ pub(super) enum PageBytes {
     Zero,
     Concurrent(Arc<crate::SharedPage>),
     Heap(Box<[u8; P]>),
+    #[cfg(any(feature = "software-execution", test))]
     Mapped {
         owner: Arc<host::Mapping>,
         offset: usize,
@@ -109,6 +148,7 @@ impl PageBytes {
     pub fn new(bytes: [u8; P]) -> Self {
         Self::Heap(Box::new(bytes))
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn from_slot(slot: Arc<Slot>) -> Self {
         Self::Mapped {
             owner: slot.owner.clone(),
@@ -116,6 +156,7 @@ impl PageBytes {
             _lease: Some(slot),
         }
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn physical(&self) -> Option<(&Arc<host::Mapping>, usize)> {
         match self {
             Self::Mapped { owner, offset, .. } => Some((owner, *offset)),
@@ -123,6 +164,7 @@ impl PageBytes {
             _ => None,
         }
     }
+    #[cfg(any(feature = "software-execution", test))]
     fn belongs(&self, owner: &Arc<host::Mapping>, offset: usize) -> bool {
         self.physical()
             .is_some_and(|(old, at)| Arc::ptr_eq(owner, old) && at == offset)
@@ -148,6 +190,7 @@ impl Deref for PageBytes {
             // this live RW kernel mapping. Original-mm access is exclusively
             // borrowed (with root custody for CLONE_VM); no direct CPU write
             // occurs while a shared byte borrow is live.
+            #[cfg(any(feature = "software-execution", test))]
             Self::Mapped { owner, offset, .. } => unsafe {
                 &*owner.kernel.as_ptr().add(*offset).cast()
             },
@@ -166,6 +209,7 @@ impl DerefMut for PageBytes {
             // SAFETY: Arc::make_mut detached any fork peers. Different page
             // objects cover disjoint subranges; this exclusive borrow excludes
             // CPU access, native callbacks and mapping mutation on the owner.
+            #[cfg(any(feature = "software-execution", test))]
             Self::Mapped { owner, offset, .. } => unsafe {
                 &mut *owner.kernel.as_ptr().add(*offset).cast()
             },
@@ -173,6 +217,7 @@ impl DerefMut for PageBytes {
     }
 }
 
+#[cfg(any(feature = "software-execution", test))]
 pub(crate) struct Window {
     base: u64,
     // Workers need only the CPU view. Coordinator windows additionally own
@@ -186,6 +231,7 @@ pub(crate) struct Window {
     granule: usize,
     shift: u32,
 }
+#[cfg(any(feature = "software-execution", test))]
 impl Window {
     fn new(base: u64, granule: usize) -> Option<Self> {
         let mapping = Arc::new(host::Mapping::new()?);
@@ -272,7 +318,9 @@ impl Window {
     }
 }
 
+#[cfg(any(feature = "software-execution", test))]
 pub(super) struct Arena {
+    pub(super) translations: [Cell<Translation>; TRANSLATION_SLOTS],
     windows: RefCell<BTreeMap<u64, Arc<Window>>>,
     unavailable: RefCell<BTreeSet<u64>>,
     cache: Cache,
@@ -280,9 +328,11 @@ pub(super) struct Arena {
     #[cfg(test)]
     preparations: Cell<usize>,
 }
+#[cfg(any(feature = "software-execution", test))]
 impl Default for Arena {
     fn default() -> Self {
         Self {
+            translations: core::array::from_fn(|_| Cell::new(Translation::EMPTY)),
             windows: RefCell::new(BTreeMap::new()),
             unavailable: RefCell::default(),
             cache: Cache::default(),
@@ -292,23 +342,11 @@ impl Default for Arena {
         }
     }
 }
+#[cfg(any(feature = "software-execution", test))]
 impl Arena {
-    /// Hardware executors own their translations. Keep canonical byte owners,
-    /// never create a second protected CPU alias arena at later mmap/write/fork.
-    pub fn without_cpu_aliases() -> Self {
-        Self {
-            granule: 0,
-            ..Self::default()
-        }
-    }
-    pub fn cpu_aliases_enabled(&self) -> bool {
-        self.granule != 0
-    }
-    pub fn empty_like(&self) -> Self {
-        if self.cpu_aliases_enabled() {
-            Self::default()
-        } else {
-            Self::without_cpu_aliases()
+    pub(super) fn invalidate(&self) {
+        for entry in &self.translations {
+            entry.set(Translation::EMPTY);
         }
     }
     fn window(&self, address: u64, create: bool) -> Option<Arc<Window>> {
@@ -369,7 +407,10 @@ impl Arena {
     /// Fork stops using old CPU aliases before publishing another byte owner.
     /// Retired kernel aliases stay alive through their PageBytes. New mapping
     /// windows are populated lazily; fork does not eagerly copy guest RAM.
-    pub fn retire(&self) {
+    fn retire(&self) {
+        // Cached CPU addresses may point anywhere in the retired windows,
+        // including pages unrelated to the operation that triggered retirement.
+        self.invalidate();
         self.cache.clear();
         self.unavailable.borrow_mut().clear();
         for window in self.windows.borrow().values() {
@@ -501,50 +542,89 @@ impl Arena {
     }
 }
 
+// Eager direct indexing is a software CPU policy, independent of
+// whether a particular execution has started, yielded or dropped its cache.
+#[cfg(any(feature = "software-execution", test))]
+pub(super) const DIRECT_MAPPING_BYTES: u64 = 64 * 1024;
+
 impl Memory {
-    pub(super) fn prepare_mmu_write(
+    #[cfg(any(feature = "software-execution", test))]
+    pub(super) fn project_small_mapping(&mut self, address: u64, len: u64) -> bool {
+        if self.owner.mmu.is_none()
+            || len > DIRECT_MAPPING_BYTES
+            || self
+                .owner
+                .mm
+                .state
+                .as_ref()
+                .is_some_and(|backend| !backend.software_mappings())
+        {
+            return false;
+        }
+        self.materialize_descriptors(address, len as usize);
+        true
+    }
+
+    #[cfg(any(feature = "software-execution", test))]
+    pub(super) fn retire_cpu_aliases(&self) {
+        if let Some(mmu) = &self.owner.mmu {
+            mmu.retire();
+        }
+    }
+    pub(super) fn prepare_kernel_write(
         &mut self,
         address: u64,
         len: usize,
     ) -> Result<(), MemoryError> {
-        let granule = self.mmu.granule as u64;
-        let base = address & !(PAGE_SIZE - 1);
-        let cached = self.translations[Translation::slot(base)].get();
-        if granule > PAGE_SIZE
-            && !self.has_parallel_users()
-            && len <= (PAGE_SIZE - address % PAGE_SIZE) as usize
-            && cached.matches(base, Translation::VALID)
-            && cached.frame & anonymous::TOKEN != 0
+        #[cfg(any(feature = "software-execution", test))]
         {
-            // The software CPU aliases protect a host granule at a time. Only
-            // reached granules need descriptors; untouched neighbors stay zero
-            // and uncharged. Hardware-only executors keep granule == 0.
-            let begin = address & !(granule - 1);
-            self.materialize_descriptors(begin, granule as usize);
-        } else {
-            self.materialize_descriptors(address, len);
-        }
-        if self.materialize_zero(address, len)? {
-            self.invalidate_translations();
-        }
-        if len <= P - (address as usize & (P - 1)) {
-            if self.mmu.prepared(address) {
-                return Ok(());
-            }
-            // Backings always retain the software path (including live EOF
-            // checks after private COW). Rebuilding host groups on every file
-            // store can never make this page eligible.
+            let granule = self.owner.mmu.as_ref().map_or(0, |mmu| mmu.granule as u64);
             let base = address & !(PAGE_SIZE - 1);
-            if self.frame(base).is_some_and(|frame| {
-                self.frames[frame]
-                    .as_ref()
-                    .is_some_and(|page| page.backing.is_some())
-            }) {
-                return Ok(());
+            if granule > PAGE_SIZE
+                && !self.has_accessors()
+                && len <= (PAGE_SIZE - address % PAGE_SIZE) as usize
+                && self.cached_translation(base).is_some_and(|cached| {
+                    cached.matches(base, Translation::VALID) && cached.frame & anonymous::TOKEN != 0
+                })
+            {
+                // The software CPU aliases protect a host granule at a time. Only
+                // reached granules need descriptors; untouched neighbors stay zero
+                // and uncharged. Hardware-only executors have no CPU projection.
+                let begin = address & !(granule - 1);
+                self.materialize_descriptors(begin, granule as usize);
+            } else {
+                self.materialize_descriptors(address, len);
             }
         }
-        if self.refresh_mmu(address, len as u64) {
+        #[cfg(not(any(feature = "software-execution", test)))]
+        self.materialize_descriptors(address, len);
+        if self.prepare_joined_store(address, len)? {
             self.invalidate_translations();
+        }
+        #[cfg(any(feature = "software-execution", test))]
+        {
+            let Some(mmu) = &self.owner.mmu else {
+                return Ok(());
+            };
+            if len <= P - (address as usize & (P - 1)) {
+                if mmu.prepared(address) {
+                    return Ok(());
+                }
+                // Backings always retain the software path (including live EOF
+                // checks after private COW). Rebuilding host groups on every file
+                // store can never make this page eligible.
+                let base = address & !(PAGE_SIZE - 1);
+                if self.frame(base).is_some_and(|frame| {
+                    self.owner.frames[frame]
+                        .as_ref()
+                        .is_some_and(|page| page.backing.is_some())
+                }) {
+                    return Ok(());
+                }
+            }
+            if self.refresh_mmu(address, len as u64) {
+                self.invalidate_translations();
+            }
         }
         Ok(())
     }
@@ -553,19 +633,27 @@ impl Memory {
     /// physical owners remain frozen. Track all snapshot generations, not just
     /// strong references to the current cached Snapshot. Runtime joined paths
     /// normally have no users and retain their existing source windows.
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn refresh_mapping_mmu(&mut self, address: u64, len: u64) -> bool {
-        if self.has_parallel_users() {
-            self.invalidate_translations();
-            self.mmu.retire();
+        let Some(mmu) = &self.owner.mmu else {
+            return false;
+        };
+        if self.has_accessors() {
+            mmu.retire();
         }
         self.refresh_mmu(address, len)
     }
     /// Called only at quiescent mapping/COW boundaries. Hardware groups with
     /// holes, mixed permissions or backing I/O stay on the shared software path.
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn refresh_mmu(&mut self, address: u64, len: u64) -> bool {
+        let original = &mut *self.owner;
+        let Some(mmu) = &original.mmu else {
+            return false;
+        };
         #[cfg(test)]
-        self.mmu.preparations.set(self.mmu.preparations.get() + 1);
-        let granule = self.mmu.granule;
+        mmu.preparations.set(mmu.preparations.get() + 1);
+        let granule = mmu.granule;
         if granule == 0 || len == 0 {
             return false;
         }
@@ -576,21 +664,19 @@ impl Memory {
             .saturating_add(granule as u64 - 1)
             & !(granule as u64 - 1);
         let window_mask = !(WINDOW as u64 - 1);
-        let mut windows: BTreeSet<_> = self
+        let mut windows: BTreeSet<_> = original
             .pages
             .range(begin..end)
             .map(|(&base, _)| base & window_mask)
             .collect();
         windows.extend(
-            self.mmu
-                .windows
+            mmu.windows
                 .borrow()
                 .range((begin & window_mask)..end)
                 .map(|(&base, _)| base),
         );
         windows.extend(
-            self.mmu
-                .unavailable
+            mmu.unavailable
                 .borrow()
                 .range((begin & window_mask)..end)
                 .copied(),
@@ -598,24 +684,22 @@ impl Memory {
         for window_base in windows {
             let mut at = begin.max(window_base);
             let stop = end.min(window_base + WINDOW as u64);
-            let Some(window) = self
-                .mmu
-                .window(at, self.pages.range(at..stop).next().is_some())
+            let Some(window) = mmu.window(at, original.pages.range(at..stop).next().is_some())
             else {
                 let base = at & !(WINDOW as u64 - 1);
-                if self
+                if original
                     .pages
                     .range(base..base + WINDOW as u64)
                     .next()
                     .is_none()
                 {
-                    self.mmu.unavailable.borrow_mut().remove(&base);
+                    mmu.unavailable.borrow_mut().remove(&base);
                 }
                 // Huge reserved/hole ranges own no physical windows. Skip the
                 // entire sparse window instead of inspecting every 4KiB page.
                 continue;
             };
-            if self
+            if original
                 .pages
                 .range(window.base..window.base + WINDOW as u64)
                 .next()
@@ -623,8 +707,8 @@ impl Memory {
             {
                 // Quiescent unmap/fixed-replacement boundary. Byte owners in a
                 // fork or retained snapshot may live on, but not this CPU VA.
-                self.mmu.cache.clear();
-                self.mmu.windows.borrow_mut().remove(&window.base);
+                mmu.cache.clear();
+                mmu.windows.borrow_mut().remove(&window.base);
                 changed = true;
                 continue;
             }
@@ -639,15 +723,15 @@ impl Memory {
                 let mut frames = Vec::new();
                 let mut permissions = None;
                 for base in (at..at + granule as u64).step_by(P) {
-                    let Some(&frame) = self.pages.get(&base) else {
+                    let Some(&frame) = original.pages.get(&base) else {
                         break;
                     };
-                    let page = self.frames[frame].as_ref().expect("mapped page");
+                    let page = original.frames[frame].as_ref().expect("mapped page");
                     // Physical pins must survive regrouping, mprotect and
                     // arena retirement. Keep only affected host groups on the
                     // software path instead of rehoming pinned byte owners.
                     if page.backing.is_some()
-                        || (!self.pinned.is_empty() && self.page_pinned(page))
+                        || page.bytes.shared().is_some_and(|storage| storage.pinned())
                         || permissions.is_some_and(|p| p != page.permissions)
                     {
                         break;
@@ -664,20 +748,23 @@ impl Memory {
                     // this anonymous page was ever written. Promoting every
                     // uncharged alias through snapshot()+memcpy materializes
                     // sparse BSS/heap zeros at mapping and 16KiB regrouping
-                    // boundaries. Quota admission precedes every real store;
-                    // uncharged anonymous bytes are therefore still zeros.
+                    // boundaries. Preserve native bytes even if the host
+                    // has paged them out and their RSS ticket is deferred.
                     for (index, &frame) in frames.iter().enumerate() {
-                        let page = self.frames[frame].as_mut().expect("mapped page");
-                        if !page.charge.resident() && !page.bytes.is_zero() {
+                        let page = original.frames[frame].as_mut().expect("mapped page");
+                        if !page.charge.retains_contents() && !page.bytes.is_zero() {
                             page.bytes = Arc::new(PageBytes::Zero);
-                            if self.parallel_cache.is_some() {
-                                self.parallel_mappings.insert(at + index as u64 * PAGE_SIZE);
+                            if original.projected() || original.mm.tracking_mappings() {
+                                original
+                                    .edits
+                                    .explicit
+                                    .insert(at + index as u64 * PAGE_SIZE);
                             }
                             changed = true;
                         }
                     }
                     if frames.iter().enumerate().any(|(index, &frame)| {
-                        let page = self.frames[frame].as_ref().expect("mapped page");
+                        let page = original.frames[frame].as_ref().expect("mapped page");
                         !page.bytes.is_zero()
                             && (Arc::strong_count(&page.bytes) != 1
                                 || !page.bytes.belongs(mapping, first + index * P))
@@ -688,7 +775,7 @@ impl Memory {
                         let data: Vec<_> = frames
                             .iter()
                             .map(|&frame| {
-                                let page = self.frames[frame].as_ref().unwrap();
+                                let page = original.frames[frame].as_ref().unwrap();
                                 (!page.bytes.is_zero()).then(|| page.bytes.snapshot())
                             })
                             .collect();
@@ -713,14 +800,17 @@ impl Memory {
                             // its host group. Refresh those neighbors too: a
                             // cached worker frame must not retain their old
                             // SharedPage after the coordinator replaces it.
-                            if self.parallel_cache.is_some() {
-                                self.parallel_mappings.insert(at + index as u64 * PAGE_SIZE);
+                            if original.projected() || original.mm.tracking_mappings() {
+                                original
+                                    .edits
+                                    .explicit
+                                    .insert(at + index as u64 * PAGE_SIZE);
                             }
-                            self.frames[frame].as_mut().unwrap().bytes = replacement;
+                            original.frames[frame].as_mut().unwrap().bytes = replacement;
                         }
                     }
                     for (index, &frame) in frames.iter().enumerate() {
-                        if self.frames[frame].as_ref().unwrap().bytes.is_zero() {
+                        if original.frames[frame].as_ref().unwrap().bytes.is_zero() {
                             window.zero_page(first + index * P);
                         }
                         window.frames[first / P + index].store(frame, Ordering::Relaxed);

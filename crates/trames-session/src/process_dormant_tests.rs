@@ -94,10 +94,10 @@ fn cross_mm_shared_futex_wake_admits_the_original_dormant_task_without_joining_p
             .futexes
             .wait(key, 3, u32::MAX, || Ok::<_, Errno>(()))
             .unwrap();
-        sleeper.state = State::Futex {
+        sleeper.state = State::Waiting(crate::run_queue::WaitState::Futex {
             wait: registration,
             deadline: None,
-        };
+        });
         for p in [&root, &peer, &sleeper] {
             p.signals.io.scheduling.set_affinity((1 << slots) - 1);
         }
@@ -161,30 +161,36 @@ fn cold_futex_timeout_and_sleep_deadline_resume_on_the_original_queue() {
         cold.cpu.set_pc(0x5000);
         let deadline = Instant::now() + Duration::from_millis(100);
         cold.state = if timed_futex {
-            State::Futex {
+            State::Waiting(crate::run_queue::WaitState::Futex {
                 wait: k
                     .futexes
                     .wait((0, 3, 0x1000), 3, u32::MAX, || Ok::<_, Errno>(()))
                     .unwrap(),
                 deadline: Some(deadline.into()),
-            }
+            })
         } else {
-            State::Sleep(deadline, 0)
+            State::Waiting(crate::run_queue::WaitState::Sleep {
+                deadline,
+                remaining: 0,
+            })
         };
         let shared = cold.memory.share();
         let mut sibling = cold.fork_with_memory(shared);
         sibling.cpu.set_pc(0x5100);
         sibling.tgid = 4;
         sibling.state = if timed_futex {
-            State::Futex {
+            State::Waiting(crate::run_queue::WaitState::Futex {
                 wait: k
                     .futexes
                     .wait((0, 3, 0x1000), 4, u32::MAX, || Ok::<_, Errno>(()))
                     .unwrap(),
                 deadline: Some(deadline.into()),
-            }
+            })
         } else {
-            State::Sleep(deadline, 0)
+            State::Waiting(crate::run_queue::WaitState::Sleep {
+                deadline,
+                remaining: 0,
+            })
         };
         k.processes.insert(4, sibling);
         k.processes.insert(1, root);
@@ -269,13 +275,13 @@ fn caught_and_fatal_signals_reach_cold_futex_tasks_without_owner_adoption() {
         cold.tgid = 3;
         cold.cpu.set_pc(0x5000);
         cold.signals.actions.set_handler(10, 0x6000);
-        cold.state = State::Futex {
+        cold.state = State::Waiting(crate::run_queue::WaitState::Futex {
             wait: k
                 .futexes
                 .wait((0, 3, 0x1000), 3, u32::MAX, || Ok::<_, Errno>(()))
                 .unwrap(),
             deadline: None,
-        };
+        });
         k.processes.insert(1, root);
         k.processes.insert(2, peer);
         k.processes.insert(3, cold);
@@ -323,10 +329,10 @@ fn dormant_cancellation_preserves_original_waits_without_preparing_byte_views() 
             .futexes
             .wait((0, 3, 0x1000), 3, u32::MAX, || Ok::<_, Errno>(()))
             .unwrap();
-        cold.state = State::Futex {
+        cold.state = State::Waiting(crate::run_queue::WaitState::Futex {
             wait: wait.clone(),
             deadline: None,
-        };
+        });
         k.processes.insert(1, process());
         k.processes.insert(3, cold);
         k.publish_io_tasks(None);
@@ -346,19 +352,19 @@ fn dormant_cancellation_preserves_original_waits_without_preparing_byte_views() 
             assert_eq!(k.futexes.wake((0, 3, 0x1000), 1, u32::MAX), 1);
         }
         epoch.add_dormant(job, identity);
-        assert!(k.processes.read(&3).memory.parallel_views_quiescent());
+        assert!(k.processes.read(&3).memory.tasks_idle());
         assert!(epoch.take_checkpoint().is_none());
         epoch.stop();
         let done = epoch.drain();
         assert_eq!(done.len(), 1);
-        assert_eq!(done[0].instructions, 0);
+        assert_eq!(done[0].stats.instructions, 0);
         k.adopt_worker_return(done.into_iter().next().unwrap(), true);
-        assert!(k.processes.read(&3).memory.parallel_views_quiescent());
+        assert!(k.processes.read(&3).memory.tasks_idle());
         if already_woken {
             assert!(matches!(k.processes.read(&3).state, State::Ready));
         } else {
             assert!(
-                matches!(&k.processes.read(&3).state,State::Futex {wait:original,..} if Arc::ptr_eq(original,&wait))
+                matches!(&k.processes.read(&3).state,State::Waiting(crate::run_queue::WaitState::Futex {wait:original,..}) if Arc::ptr_eq(original,&wait))
             );
             assert_eq!(k.futexes.wake((0, 3, 0x1000), 1, u32::MAX), 1);
             assert!(k.resume_futex_ready());
@@ -375,13 +381,13 @@ fn cold_task_custody_wait_releases_the_slot_and_wakes_on_its_original_resource()
     let mut cold = root.fork();
     cold.vm_id = 3;
     cold.tgid = 3;
-    cold.state = State::Futex {
+    cold.state = State::Waiting(crate::run_queue::WaitState::Futex {
         wait: k
             .futexes
             .wait((0, 3, 0x1000), 3, u32::MAX, || Ok::<_, Errno>(()))
             .unwrap(),
         deadline: None,
-    };
+    });
     k.processes.insert(1, root);
     k.processes.insert(3, cold);
     k.publish_io_tasks(None);
@@ -389,7 +395,7 @@ fn cold_task_custody_wait_releases_the_slot_and_wakes_on_its_original_resource()
     let control = Arc::new(crate::workers::Control::new(1000));
     let epoch = crate::run_queue::Epoch::new(control.clone());
     epoch.bind_lifecycle(lifecycle::Lifecycle::capture(&k));
-    let (_, _, view) = k.prepare_parallel_views(&[(1, 0)]).unwrap().pop().unwrap();
+    let (_, _, view) = k.attach_cohort(&[(1, 0)]).unwrap().pop().unwrap();
     epoch.add(k.capture_worker(
         1,
         view,
@@ -410,7 +416,7 @@ fn cold_task_custody_wait_releases_the_slot_and_wakes_on_its_original_resource()
         ),
         identity,
     );
-    assert!(original.read().memory.parallel_views_quiescent());
+    assert!(original.read().memory.tasks_idle());
     let (held, ready) = std::sync::mpsc::channel();
     let (release, wait) = std::sync::mpsc::channel();
     let borrowed = original.clone();
@@ -436,8 +442,8 @@ fn cold_task_custody_wait_releases_the_slot_and_wakes_on_its_original_resource()
     );
     release.send(()).unwrap();
     borrower.join().unwrap();
-    assert!(original.read().memory.parallel_views_quiescent());
-    assert!(!k.processes.read(&1).memory.parallel_views_quiescent());
+    assert!(original.read().memory.tasks_idle());
+    assert!(!k.processes.read(&1).memory.tasks_idle());
     assert!(
         epoch.take_checkpoint().is_none(),
         "original admission must not become owner work"
@@ -451,8 +457,8 @@ fn cold_task_custody_wait_releases_the_slot_and_wakes_on_its_original_resource()
     for done in epoch.drain() {
         k.adopt_worker_return(done, true);
     }
-    assert!(original.read().memory.parallel_views_quiescent());
-    assert!(k.processes.read(&1).memory.parallel_views_quiescent());
+    assert!(original.read().memory.tasks_idle());
+    assert!(k.processes.read(&1).memory.tasks_idle());
 }
 
 #[test]
@@ -460,7 +466,10 @@ fn enrolled_deadlines_do_not_poll_stale_projections_or_hide_legacy_waits() {
     let mut k = kernel();
     let mut waiting = process();
     waiting.vm_id = 91;
-    waiting.state = State::Sleep(Instant::now() - Duration::from_secs(1), 0);
+    waiting.state = State::Waiting(crate::run_queue::WaitState::Sleep {
+        deadline: Instant::now() - Duration::from_secs(1),
+        remaining: 0,
+    });
     k.processes.insert(1, waiting);
     k.processes.insert(2, process());
     let owned = alloc::collections::BTreeSet::from([1]);
@@ -469,11 +478,13 @@ fn enrolled_deadlines_do_not_poll_stale_projections_or_hide_legacy_waits() {
         k.parallel_timeout_for(Some(&owned)),
         Duration::from_millis(10)
     );
-    k.processes.get_mut(&1).unwrap().state = State::Sigwait {
-        mask: 0,
-        info: 0,
-        deadline: Some(Instant::now()),
-    };
+    k.processes.get_mut(&1).unwrap().state = State::Waiting(crate::run_queue::WaitState::Signal(
+        crate::run_queue::SignalWait::new(trames_kernel::signal::SignalWait::Timed {
+            mask: 0,
+            info: 0,
+            deadline: Some(Instant::now()),
+        }),
+    ));
     assert_eq!(
         k.parallel_timeout_for(Some(&owned)),
         Duration::from_millis(10)
@@ -576,13 +587,13 @@ fn initially_frozen_cold_futex_preserves_its_wake_until_source_thaw() {
     cold.vm_id = 3;
     cold.tgid = 3;
     cold.cpu.set_pc(0x5000);
-    cold.state = State::Futex {
+    cold.state = State::Waiting(crate::run_queue::WaitState::Futex {
         wait: k
             .futexes
             .wait(key, 3, u32::MAX, || Ok::<_, Errno>(()))
             .unwrap(),
         deadline: None,
-    };
+    });
     assert!(cold.frozen(3));
     k.processes.insert(1, root);
     k.processes.insert(2, peer);

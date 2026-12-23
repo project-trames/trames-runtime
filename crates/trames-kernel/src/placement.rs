@@ -2,166 +2,253 @@
 //! Ready queue policy shared by hosted workers and the freestanding kernel.
 use alloc::vec::Vec;
 
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use trames_shared::cpu_set::CpuMap;
+pub use trames_shared::cpu_set::CpuSet;
+
+/// Owned jobs live behind the individual CPU locks. Each CPU is the only
+/// writer of its bit while holding that lock. These are scheduling hints,
+/// not publication of a job or a substitute for locking its queue. A local
+/// handoff has a running owner until both the wait and the new turn commit.
+/// An idle/last-owner decision is made by the control path, after all such
+/// owners return. That path cannot observe a transient empty scheduler.
+pub struct Runnable {
+    occupied: CpuMap,
+    multiple: CpuMap,
+    count: AtomicUsize,
+}
+impl Runnable {
+    pub fn new(cpus: usize) -> Self {
+        Self {
+            occupied: CpuMap::new(cpus),
+            multiple: CpuMap::new(cpus),
+            count: AtomicUsize::new(0),
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.count.load(Relaxed)
+    }
+    pub fn occupied(&self) -> CpuSet {
+        self.occupied.load(Relaxed)
+    }
+    pub fn local_word(&self, slot: usize) -> u64 {
+        self.occupied.local_word(slot)
+    }
+    pub fn local(&self, slot: usize) -> bool {
+        self.occupied.contains(slot, Relaxed)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn change(&self, slot: usize, before: usize, after: usize) {
+        if before == after {
+            return;
+        }
+        self.count.fetch_add(after.wrapping_sub(before), Relaxed);
+        if before == 0 {
+            self.occupied.insert(slot, Relaxed);
+        } else if after == 0 {
+            self.occupied.remove(slot, Relaxed);
+        }
+        if before < 2 && after >= 2 {
+            self.multiple.insert(slot, Relaxed);
+        } else if before >= 2 && after < 2 {
+            self.multiple.remove(slot, Relaxed);
+        }
+    }
+    pub fn targets(&self) -> impl ExactSizeIterator<Item = (CpuSet, usize)> {
+        self.occupied()
+            .into_iter()
+            .map(|cpu| (CpuSet::one(cpu), cpu))
+    }
+    pub fn destination(
+        &self,
+        affinity: &CpuSet,
+        previous: usize,
+        active: &CpuSet,
+        running: &CpuSet,
+    ) -> usize {
+        let possible = affinity.intersection(&active.union(running));
+        if possible.is_empty() {
+            // Before the first CPU enters, affinity describes eligibility,
+            // not available parallelism. Keep each cohort in FIFO order.
+            return if affinity.contains(previous) {
+                previous
+            } else {
+                affinity.first().unwrap_or(previous)
+            };
+        }
+        let free = possible.without(&self.occupied());
+        let choices = if !free.is_empty() {
+            let idle = free.without(running);
+            if idle.is_empty() {
+                free
+            } else {
+                idle
+            }
+        } else {
+            let spread = possible.without(&self.multiple.load(Relaxed));
+            if spread.is_empty() {
+                possible
+            } else {
+                spread
+            }
+        };
+        if choices.contains(previous) {
+            previous
+        } else {
+            choices.first().unwrap()
+        }
+    }
+    pub fn donors(&self, active: &CpuSet, running: &CpuSet) -> CpuSet {
+        let occupied = self.occupied();
+        self.multiple
+            .load(Relaxed)
+            .union(&occupied.without(&active.without(running)))
+    }
+}
+
+/// Only cold worker activation needs to examine the affinities of all jobs.
+pub struct Expansion {
+    desired: usize,
+    active: CpuSet,
+    valid: CpuSet,
+    selected: CpuSet,
+    eligible: CpuSet,
+}
+impl Expansion {
+    pub fn new(active: CpuSet, cpus: usize, demand: usize) -> Self {
+        let valid = CpuSet::possible(cpus);
+        Self {
+            selected: active.intersection(&valid),
+            active,
+            valid,
+            desired: demand.min(cpus),
+            eligible: CpuSet::default(),
+        }
+    }
+    pub fn consider(&mut self, mask: CpuSet) {
+        let choices = mask.intersection(&self.valid);
+        self.eligible = self.eligible.union(&choices);
+        if !choices.intersects(&self.selected) {
+            if let Some(cpu) = choices.first() {
+                self.selected.insert(cpu);
+            }
+        }
+    }
+    pub fn additional(mut self) -> CpuSet {
+        let missing = self.desired.saturating_sub(self.selected.count());
+        for cpu in self
+            .eligible
+            .without(&self.selected)
+            .into_iter()
+            .take(missing)
+        {
+            self.selected.insert(cpu);
+        }
+        self.selected.without(&self.active)
+    }
+}
+
 /// Existing fair ready-queue handoff interval. This is a cooperative quantum,
 /// not a host real-time deadline; the syscall and executor share its value.
 pub const FAIR_QUANTUM_NS: u64 = 250_000;
 
-/// Allocate the result for callers without their own placement buffer.
-pub fn assign_cpus(ready: impl IntoIterator<Item = (u32, u64)>, count: usize) -> Vec<(u32, usize)> {
-    assign_into(ready, count, &mut [(0, 0); 64]).to_vec()
+/// Protect only a new owner after a contested handoff. Never extend a
+/// continuous run on kernel reentry or defer an earlier execution deadline.
+#[inline]
+pub fn handoff_deadline(
+    yielded: Option<u32>,
+    next: u32,
+    began: trames_shared::time::Instant,
+) -> Option<trames_shared::time::Instant> {
+    if yielded? == next {
+        return None;
+    }
+    Some(began + core::time::Duration::from_micros(25))
 }
 
-/// Assign in queue order, preferring the lowest free eligible slot. Each job
-/// occurs once. The caller provides space for `count` CPUs (at most 64).
-pub fn assign_into<const N: usize>(
-    ready: impl IntoIterator<Item = (u32, u64)>,
+/// Assign in queue order, preferring the lowest free eligible slot.
+/// Displacement state is indexed by CPU number, independently of task IDs.
+pub fn assign_cpus<M: Into<CpuSet>>(
+    ready: impl IntoIterator<Item = (u32, M)>,
     count: usize,
-    output: &mut [(u32, usize); N],
-) -> &[(u32, usize)] {
-    assert!(count <= N && N <= 64);
+) -> Vec<(u32, usize)> {
+    let mut output = Vec::<(u32, usize)>::with_capacity(count);
     if count == 0 {
-        return &[];
+        return output;
     }
-    const ROOT: u8 = u8::MAX;
-    let active = u64::MAX >> (64 - count);
-    let mut free = active;
-    let mut selected = 0;
-    let mut masks = [0u64; N]; // indexed by queue rank in output
-    let mut owner = [0u8; N]; // slot -> rank
-    let mut parent = [ROOT; N]; // slot -> preceding slot on the search path
+    let mut free = CpuSet::possible(count);
+    let mut masks = Vec::<CpuSet>::with_capacity(count);
+    let mut owner = alloc::vec![0usize; count];
+    let mut parent = alloc::vec![None; count];
     for (pid, mask) in ready {
-        let root = mask & active;
-        let mut from = ROOT;
-        let mut visited = 0u64;
+        let root = mask.into();
+        let mut from: Option<usize> = None;
+        let mut visited = CpuSet::default();
         loop {
-            let eligible = if from == ROOT {
-                root
-            } else {
-                masks[owner[from as usize] as usize]
-            } & !visited;
-            let available = eligible & free;
-            if available != 0 {
-                // Only change ownership once the entire displacement path fits.
-                let mut slot = available.trailing_zeros() as usize;
-                free &= !(1 << slot);
-                while from != ROOT {
-                    let prev = from as usize;
+            let eligible = from.map_or(&root, |slot| &masks[owner[slot]]);
+            if let Some(mut slot) = eligible.into_iter().find(|&cpu| free.contains(cpu)) {
+                free.remove(slot);
+                while let Some(prev) = from {
                     let rank = owner[prev];
                     owner[slot] = rank;
-                    output[rank as usize].1 = slot;
+                    output[rank].1 = slot;
                     slot = prev;
                     from = parent[prev];
                 }
-                owner[slot] = selected as u8;
-                masks[selected] = root;
-                output[selected] = (pid, slot);
-                selected += 1;
+                owner[slot] = output.len();
+                masks.push(root);
+                output.push((pid, slot));
                 break;
             }
-            if eligible != 0 {
-                // Follow the lowest untried occupied slot. A failed subtree
-                // stays visited when backing up to the next alternative.
-                let next = eligible.trailing_zeros() as usize;
-                visited |= 1 << next;
+            if let Some(next) = eligible
+                .into_iter()
+                .find(|&cpu| cpu < count && !visited.contains(cpu))
+            {
+                visited.insert(next);
                 parent[next] = from;
-                from = next as u8;
-            } else if from != ROOT {
-                from = parent[from as usize];
+                from = Some(next);
+            } else if let Some(prev) = from {
+                from = parent[prev];
             } else {
                 break;
             }
         }
-        if free == 0 {
+        if free.is_empty() {
             break;
         }
     }
-    &output[..selected]
+    output
 }
 
-/// One first-dispatch preference per runnable job. Only ready jobs own a
-/// claim. Leaving the queue, including for a checkpoint, releases the bit.
+/// A CPU owns the first dispatch of at most its queue head. Removing that
+/// head releases the preference. An affinity change revokes it immediately.
 #[derive(Default)]
-pub struct Claim(u64);
-
+pub struct Claim(Option<usize>);
 impl Claim {
-    /// An affinity update may precede its queue notification.
-    pub fn slot(&self, affinity: impl FnOnce() -> u64) -> Option<usize> {
-        (self.0 != 0 && self.0 & affinity() != 0).then(|| self.0.trailing_zeros() as usize)
+    pub fn slot(&self, affinity: &CpuSet) -> Option<usize> {
+        self.0.filter(|&slot| affinity.contains(slot))
     }
-
-    pub fn target(&self, affinity: u64) -> u64 {
-        if self.0 & affinity != 0 {
-            self.0
-        } else {
-            affinity
-        }
-    }
-}
-
-/// Queue-local reservation bits. Mutate together with the original job under
-/// the queue's existing lock. No allocation or lookup by numeric task ID.
-#[derive(Default)]
-pub struct Reservations(u64);
-
-impl Reservations {
-    pub fn is_empty(&self) -> bool {
-        self.0 == 0
-    }
-
-    pub fn assign(&mut self, claim: &mut Claim, slot: usize, affinity: u64) -> bool {
-        let bit = 1u64 << slot;
-        if bit & affinity == 0 || bit & self.0 != 0 || claim.0 != 0 {
+    pub fn assign(&mut self, slot: usize, affinity: &CpuSet) -> bool {
+        if !affinity.contains(slot) || self.0.is_some() {
             return false;
         }
-        self.0 |= bit;
-        claim.0 = bit;
+        self.0 = Some(slot);
         true
     }
-
-    /// Prefer a returning task's cache only when there is idle capacity.
     pub fn returning(
         &mut self,
-        claim: &mut Claim,
         slot: usize,
-        affinity: u64,
-        sleeping: u64,
+        affinity: &CpuSet,
+        sleeping: &CpuSet,
         ready: usize,
     ) -> bool {
-        ready < sleeping.count_ones() as usize && self.assign(claim, slot, affinity & sleeping)
+        ready < sleeping.count() && sleeping.contains(slot) && self.assign(slot, affinity)
     }
-
-    pub fn release(&mut self, claim: &mut Claim) {
-        self.0 &= !core::mem::take(&mut claim.0);
+    pub fn release(&mut self) {
+        self.0 = None;
     }
-}
-
-/// New participants for an existing execution epoch. Pick one CPU for each
-/// uncovered affinity first, then fill spare capacity in CPU order. Snapshot
-/// each ready task once and return only bits that need activation.
-pub fn additional(
-    active: u64,
-    cpus: usize,
-    running: usize,
-    ready: impl ExactSizeIterator<Item = u64>,
-) -> u64 {
-    assert!(cpus <= 64);
-    let valid = u64::MAX.checked_shr((64 - cpus) as u32).unwrap_or(0);
-    let desired = (running + ready.len()).min(cpus);
-    let mut selected = active & valid;
-    let mut eligible = 0;
-    for mask in ready {
-        let choices = mask & valid;
-        eligible |= choices;
-        if choices & selected == 0 {
-            selected |= choices.isolate_lowest_one();
-        }
-    }
-    let mut available = eligible & !selected;
-    while (selected.count_ones() as usize) < desired && available != 0 {
-        selected |= available.isolate_lowest_one();
-        available &= available - 1;
-    }
-    selected & !active
 }
 
 /// Greedy coverage for wake selection and cooperative preemption hints.
@@ -169,37 +256,37 @@ pub fn additional(
 /// This does not change a job's placement or reserve a CPU for it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Coverage {
-    pub assigned: u64,
-    pub contended: u64,
+    pub assigned: CpuSet,
+    pub contended: CpuSet,
     pub unmatched: bool,
 }
 
 /// The iterator is lazy: after all free and busy bits are accounted for,
 /// its remaining length suffices even if later jobs have restricted affinity.
-pub fn cover(
-    mut ready: impl ExactSizeIterator<Item = (u64, usize)>,
-    mut free: u64,
-    busy: u64,
+pub fn cover<M: Into<CpuSet>>(
+    mut ready: impl ExactSizeIterator<Item = (M, usize)>,
+    free: impl Into<CpuSet>,
+    busy: impl Into<CpuSet>,
 ) -> Coverage {
+    let mut free = free.into();
+    let busy = busy.into();
     let mut result = Coverage::default();
-    while free != 0 || result.contended != busy {
+    while !free.is_empty() || result.contended != busy {
         let Some((mask, previous)) = ready.next() else {
             return result;
         };
-        let eligible = mask & free;
-        if eligible == 0 {
-            result.unmatched = true;
-            result.contended |= mask & busy;
-            continue;
-        }
-        let previous = 1u64 << previous;
-        let slot = if eligible & previous != 0 {
+        let mask = mask.into();
+        let slot = if mask.contains(previous) && free.contains(previous) {
             previous
+        } else if let Some(slot) = mask.intersection(&free).first() {
+            slot
         } else {
-            eligible.isolate_lowest_one()
+            result.unmatched = true;
+            result.contended = result.contended.union(&mask.intersection(&busy));
+            continue;
         };
-        result.assigned |= slot;
-        free &= !slot;
+        result.assigned.insert(slot);
+        free.remove(slot);
     }
     result.unmatched |= ready.len() != 0;
     result
@@ -213,7 +300,7 @@ pub fn select<T: Copy>(
     slot: usize,
     floor: u64,
     reserved: Option<impl Fn(T) -> Option<usize>>,
-    affinity: impl Fn(T) -> u64,
+    affinity: impl Fn(T) -> CpuSet,
     service: impl Fn(T) -> Option<u64>,
 ) -> Option<usize> {
     if let Some(reservation) = &reserved {
@@ -223,7 +310,7 @@ pub fn select<T: Copy>(
     }
     let mut best = None;
     for (index, job) in ready.enumerate() {
-        if reserved.as_ref().is_some_and(|r| r(job).is_some()) || affinity(job) & (1 << slot) == 0 {
+        if reserved.as_ref().is_some_and(|r| r(job).is_some()) || !affinity(job).contains(slot) {
             continue;
         }
         let Some(value) = service(job) else {
@@ -248,24 +335,65 @@ mod tests {
     use alloc::vec;
 
     #[test]
+    fn only_a_different_owner_after_yield_gets_a_bounded_window() {
+        use trames_shared::time::Instant;
+        let start = Instant::now();
+        assert_eq!(handoff_deadline(None, 2, start), None);
+        assert_eq!(handoff_deadline(Some(2), 2, start), None);
+        let until = handoff_deadline(Some(1), 2, start).unwrap();
+        assert_eq!(
+            until.duration_since(start),
+            core::time::Duration::from_micros(25)
+        );
+        assert!(until.duration_since(start).as_nanos() < FAIR_QUANTUM_NS.into());
+        assert_eq!(handoff_deadline(Some(2), 2, until), None);
+    }
+
+    fn additional(
+        active: u64,
+        cpus: usize,
+        running: usize,
+        ready: impl ExactSizeIterator<Item = u64>,
+    ) -> CpuSet {
+        let mut expansion = Expansion::new(active.into(), cpus, running + ready.len());
+        for mask in ready {
+            expansion.consider(mask.into());
+        }
+        expansion.additional()
+    }
+
+    #[test]
+    fn pinned_displacement_and_wake_span_machine_words() {
+        let peers = (0..256).map(|cpu| (cpu as u32, CpuSet::one(cpu).union(&CpuSet::one(cpu + 1))));
+        let assignment = assign_cpus(peers.chain([(256, CpuSet::one(0))]), 257);
+        assert_eq!(assignment.len(), 257);
+        assert!(assignment
+            .iter()
+            .all(|&(id, cpu)| cpu == (id as usize + 1) % 257));
+        let queue = Runnable::new(257);
+        queue.change(256, 0, 2);
+        queue.change(65, 0, 1);
+        let all = CpuSet::possible(257);
+        let idle = CpuSet::default();
+        assert_eq!(queue.destination(&all, 256, &all, &idle), 0);
+        assert_eq!(queue.donors(&all, &idle), CpuSet::one(256));
+        let coverage = cover(queue.targets(), all, idle);
+        assert_eq!(coverage.assigned, CpuSet::one(65).union(&CpuSet::one(256)));
+    }
+
+    #[test]
     fn claims_require_idle_capacity_and_live_affinity() {
-        let mut claims = Reservations::default();
-        let mut a = Claim::default();
-        let mut b = Claim::default();
-        assert!(!claims.returning(&mut a, 1, 3, 2, 1));
-        assert!(!claims.returning(&mut a, 1, 3, 1, 0));
-        assert!(claims.returning(&mut a, 1, 3, 2, 0));
-        assert!(!claims.assign(&mut b, 1, 2));
-        assert_eq!(a.slot(|| 3), Some(1));
-        assert_eq!(a.target(3), 2);
-        assert_eq!(a.slot(|| 1), None);
-        assert_eq!(a.target(1), 1);
-        claims.release(&mut a);
-        assert!(claims.assign(&mut b, 1, 2));
-        claims.release(&mut a);
-        assert!(!claims.is_empty());
-        claims.release(&mut b);
-        assert!(claims.is_empty());
+        let mut head = Claim::default();
+        assert!(!head.returning(1, &3.into(), &2.into(), 1));
+        assert!(!head.returning(1, &3.into(), &1.into(), 0));
+        assert!(head.returning(1, &3.into(), &2.into(), 0));
+        assert!(!head.assign(1, &2.into()));
+        assert_eq!(head.slot(&3.into()), Some(1));
+        assert_eq!(head.slot(&1.into()), None);
+        head.release();
+        assert!(head.assign(1, &2.into()));
+        head.release();
+        assert_eq!(head.slot(&3.into()), None);
     }
 
     #[test]
@@ -282,24 +410,18 @@ mod tests {
 
     #[test]
     fn failed_branches_preserve_owners_and_try_the_next_slot() {
-        let mut out = [(0, 0); 4];
         // 3 must bypass pinned 1 and move 2. Then 4 cannot fit anywhere.
         let jobs = [(1, 1), (2, 6), (3, 3), (4, 3), (5, 8), (6, 15)];
-        let chosen = assign_into(
-            jobs.into_iter().inspect(|&(pid, _)| assert!(pid < 6)),
-            4,
-            &mut out,
-        );
+        let chosen = assign_cpus(jobs.into_iter().inspect(|&(pid, _)| assert!(pid < 6)), 4);
         assert_eq!(chosen, [(1, 0), (2, 2), (3, 1), (5, 3)]);
-        assert_eq!(assign_into([(7, 8), (8, u64::MAX)], 1, &mut out), [(8, 0)]);
+        assert_eq!(assign_cpus([(7, 8), (8, u64::MAX)], 1), [(8, 0)]);
         assert_eq!(assign_cpus([(9, 1 << 63)], 64), [(9, 63)]);
     }
 
     #[test]
     fn full_displacement_chain_reaches_last_slot_in_queue_order() {
         let jobs = (0..31).map(|i| (i + 1, 3u64 << i)).chain([(32, 1)]);
-        let mut out = [(0, 0); 32];
-        let chosen = assign_into(jobs, 32, &mut out);
+        let chosen = assign_cpus(jobs, 32);
         assert_eq!(chosen.len(), 32);
         for (i, &pair) in chosen.iter().enumerate() {
             assert_eq!(pair, (i as u32 + 1, (i + 1) % 32));
@@ -326,18 +448,21 @@ mod tests {
                         let jobs: [(u64, usize); 3] =
                             core::array::from_fn(|i| ((masks >> (3 * i)) & 7, previous[i]));
                         for n in 0..=3 {
+                            let mut assigned = 0u64;
                             let mut expected = Coverage::default();
                             for &(mask, worker) in &jobs[..n] {
-                                let eligible = mask & free & !expected.assigned;
+                                let eligible = mask & free & !assigned;
                                 if eligible == 0 {
                                     expected.unmatched = true;
-                                    expected.contended |= mask & busy;
+                                    expected.contended =
+                                        expected.contended.union(&(mask & busy).into());
                                 } else if eligible & (1 << worker) != 0 {
-                                    expected.assigned |= 1 << worker;
+                                    assigned |= 1 << worker;
                                 } else {
-                                    expected.assigned |= 1 << eligible.trailing_zeros();
+                                    assigned |= 1 << eligible.trailing_zeros();
                                 }
                             }
+                            expected.assigned = assigned.into();
                             assert_eq!(cover(jobs[..n].iter().copied(), free, busy), expected);
                         }
                     }
@@ -362,8 +487,8 @@ mod tests {
             assert_eq!(
                 plan,
                 Coverage {
-                    assigned: free,
-                    contended: busy,
+                    assigned: free.into(),
+                    contended: busy.into(),
                     unmatched: true
                 }
             );
@@ -381,7 +506,7 @@ mod tests {
                 0,
                 10,
                 Some(|i: usize| reserved[i]),
-                |i| masks[i],
+                |i| masks[i].into(),
                 |i| service[i],
             )
         };
@@ -401,7 +526,7 @@ mod tests {
             0,
             10,
             None::<fn(i32) -> Option<usize>>,
-            |_| 1,
+            |_| 1.into(),
             |i| Some(if i == 0 { 20 } else { 5 }),
         );
         assert_eq!(winner, Some(1));

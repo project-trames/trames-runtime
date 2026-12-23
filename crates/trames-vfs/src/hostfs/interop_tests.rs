@@ -278,7 +278,7 @@ fn native_flock_unlock_is_waitable_and_private_mapping_keeps_ofd_lock() {
     let guest = v.open_at(AT_FDCWD, b"/host/file", 2, 0).unwrap();
     assert_eq!(unsafe { libc::flock(native.as_raw_fd(), libc::LOCK_EX) }, 0);
     assert_eq!(v.flock(guest, 2), Err(Errno(11)));
-    let (request, lease) = v.retain_flock(guest, 2).unwrap();
+    let request = v.retain_flock(guest, 2).unwrap();
     let fd = request.native_wait_fd().unwrap();
     assert_eq!(unsafe { libc::flock(native.as_raw_fd(), libc::LOCK_UN) }, 0);
     let began = Instant::now();
@@ -286,7 +286,6 @@ fn native_flock_unlock_is_waitable_and_private_mapping_keeps_ofd_lock() {
     assert!(began.elapsed() < Duration::from_millis(500));
     request.try_lock().unwrap();
     drop(request);
-    drop(lease);
     let pages = v.mapping_pages(guest, 0, 4096, false, true).unwrap();
     v.close(guest).unwrap();
     assert_ne!(

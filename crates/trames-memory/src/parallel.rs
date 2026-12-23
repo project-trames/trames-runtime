@@ -2,29 +2,38 @@
 //! CPU/native views between quiescent kernel checkpoints. Scoped page guards
 //! stay on workers; mapping preparation shares original backing identities.
 //! Mutable byte cells have an audited region-guard Sync boundary in page.rs.
+#[cfg(any(feature = "software-execution", test))]
 mod access;
+#[cfg(any(feature = "software-execution", test))]
 pub(super) mod anonymous;
+#[cfg(any(feature = "software-execution", test))]
 mod commit;
 mod edit;
+#[cfg(any(feature = "software-execution", test))]
 use commit::prepare_frame;
-#[cfg(target_os = "none")]
-pub use edit::MappingLease;
-pub use edit::MappingRead;
-pub use trames_execution::memory::mapping::AnonymousEdit;
+pub use edit::Remap;
 #[cfg(test)]
 mod exclusive;
+#[cfg(any(feature = "software-execution", test))]
 mod hardware;
-pub use hardware::{HardwareAdmission, HardwareMappingReset};
+#[cfg(any(feature = "software-execution", test))]
+use crate::HardwareAdmission;
 #[cfg(test)]
 mod layout_tests;
+#[cfg(any(feature = "software-execution", test))]
 mod mapping;
+#[cfg(any(feature = "software-execution", test))]
 mod native;
 #[cfg(feature = "native-code")]
 mod native_shared;
+#[cfg(any(feature = "software-execution", test))]
 mod observation;
+#[cfg(any(feature = "software-execution", test))]
+mod operands;
 pub(super) mod page;
 #[cfg(test)]
 mod readonly;
+#[cfg(any(feature = "software-execution", test))]
 mod registry;
 #[cfg(test)]
 mod retirement;
@@ -32,19 +41,25 @@ mod retirement;
 mod scalar_tests;
 #[cfg(test)]
 mod sharing;
+#[cfg(any(feature = "software-execution", test))]
 mod snapshot;
+#[cfg(any(feature = "software-execution", test))]
 mod translation;
+#[cfg(any(feature = "software-execution", test))]
 use translation::Entry as Translation;
+#[cfg(any(feature = "software-execution", test))]
 mod raw_access;
+#[cfg(any(feature = "software-execution", test))]
 mod read_pointer;
 use super::*;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
+#[cfg(any(feature = "software-execution", test))]
+use alloc::sync::Weak;
 
 #[derive(Default)]
+#[cfg(any(feature = "software-execution", test))]
 pub struct Registry {
-    hardware: bool,
-    hardware_cow: bool,
-    mmu: mmu::Pool,
+    fastmem: bool,
     shared: registry::SharedPages,
     code_epoch: Arc<AtomicU64>,
     pub metrics: Metrics,
@@ -96,32 +111,81 @@ impl Metrics {
     }
 }
 
+// A descriptor holds at most one export, deferred source, or fork.
+// A slot fork borrows the original charge's one first-store decision.
+// A sparse fork uses the resident's existing withdrawal protocol.
+#[derive(Default)]
+#[cfg(any(feature = "software-execution", test))]
+enum Loaded {
+    #[default]
+    None,
+    Source(Arc<crate::backing::FileFault>),
+    Constant(crate::residency::Resolution),
+    Fork(Arc<SharedPage>, Arc<crate::residency::Resolution>),
+    Sparse(Arc<SharedPage>, crate::residency::Resolution),
+}
+#[cfg(any(feature = "software-execution", test))]
+impl Loaded {
+    fn original(&self) -> Option<&Arc<SharedPage>> {
+        match self {
+            Self::Fork(original, _) | Self::Sparse(original, _) => Some(original),
+            _ => None,
+        }
+    }
+    fn get(&self) -> Option<&Arc<SharedPage>> {
+        match self {
+            Self::None | Self::Constant(_) => None,
+            Self::Source(fault) => fault.get(),
+            Self::Sparse(_, bytes) => bytes.get(),
+            Self::Fork(_, bytes) => bytes.get(),
+        }
+    }
+    fn exported(&self) -> Option<&Arc<SharedPage>> {
+        match self {
+            Self::Constant(bytes) => bytes.get(),
+            _ => None,
+        }
+    }
+}
+#[cfg(any(feature = "software-execution", test))]
 pub(super) struct ConcurrentPage {
     identity: u64,
-    hardware_constant: trames_shared::Published<Arc<SharedPage>>,
     constant: Option<Arc<PageBytes>>,
     bytes: Option<Arc<page::MutablePage>>,
-    loaded: trames_shared::Published<Arc<page::MutablePage>>,
-    source: Option<Arc<dyn PageSource>>,
-    source_generation: u64,
-    private_source: bool,
-    dirty: AtomicU64,
+    loaded: Loaded,
     version: AtomicU64,
     executable: core::sync::atomic::AtomicBool,
     code_epoch: Arc<AtomicU64>,
 }
+#[cfg(any(feature = "software-execution", test))]
+impl Drop for ConcurrentPage {
+    fn drop(&mut self) {
+        if *self.executable.get_mut() {
+            if let Some(storage) = self.bytes.as_ref() {
+                storage.unwatch_code();
+            } else if let Some(file) = self.source() {
+                file.unwatch_code();
+            }
+        }
+    }
+}
+#[cfg(any(feature = "software-execution", test))]
 impl ConcurrentPage {
+    fn observe_code(&self) {
+        if !self.executable.swap(true, Ordering::Relaxed) {
+            if let Some(storage) = self.bytes.as_ref() {
+                storage.watch_code();
+            } else if let Some(file) = self.source() {
+                file.watch_code();
+            }
+        }
+    }
     fn shared(bytes: Arc<SharedPage>, code_epoch: Arc<AtomicU64>) -> Self {
         Self {
             identity: bytes.identity,
-            hardware_constant: Default::default(),
             bytes: Some(bytes),
             loaded: Default::default(),
-            source: None,
-            source_generation: 0,
-            private_source: false,
             constant: None,
-            dirty: AtomicU64::new(0),
             version: AtomicU64::new(0),
             executable: core::sync::atomic::AtomicBool::new(false),
             code_epoch,
@@ -129,69 +193,55 @@ impl ConcurrentPage {
     }
     fn deferred(
         identity: u64,
-        source: Arc<dyn PageSource>,
-        private_source: bool,
+        source: Arc<crate::backing::FileFault>,
         code_epoch: Arc<AtomicU64>,
     ) -> Self {
-        let source_generation = source.generation();
         Self {
             identity,
-            hardware_constant: Default::default(),
             constant: None,
             bytes: None,
-            loaded: Default::default(),
-            source: Some(source),
-            source_generation,
-            private_source,
-            dirty: AtomicU64::new(0),
+            loaded: Loaded::Source(source),
             version: AtomicU64::new(0),
             executable: core::sync::atomic::AtomicBool::new(false),
             code_epoch,
         }
     }
-    fn forked(original: Arc<SharedPage>, epoch: Arc<AtomicU64>) -> Self {
+    fn forked(
+        original: Arc<SharedPage>,
+        epoch: Arc<AtomicU64>,
+        resolution: Option<Arc<crate::residency::Resolution>>,
+    ) -> Self {
         // The read-only physical owner stays pinned, including across a
         // failing allocation. Only this mm can publish a private successor.
         let mut page = Self::from_storage(None, None, epoch);
         page.identity = original.identity;
-        assert!(page.hardware_constant.set(original).is_ok());
+        page.loaded = match resolution {
+            Some(split) => Loaded::Fork(original, split),
+            None => Loaded::Sparse(original, Default::default()),
+        };
         page
     }
     pub(super) fn mutable(&self) -> Option<&Arc<page::MutablePage>> {
         self.bytes
             .as_ref()
             .or_else(|| self.loaded.get())
-            .or_else(|| {
-                // An ordinary constant's hardware export is not mutable RAM.
-                if self.constant.is_none() && self.source.is_none() {
-                    self.hardware_constant.get()
-                } else {
-                    None
-                }
-            })
+            .or_else(|| self.loaded.original())
+    }
+    fn source(&self) -> Option<&Arc<crate::backing::FileFault>> {
+        match &self.loaded {
+            Loaded::Source(f) => Some(f),
+            _ => None,
+        }
     }
     fn load(&self) -> Result<(), MemoryError> {
-        if self.source.is_none() {
-            return Ok(());
-        }
-        if self.loaded.get().is_none() {
-            if let Some(source) = &self.source {
-                let page = source.load()?;
-                let page = if self.private_source {
-                    Arc::new(if page.unmaterialized_zero() {
-                        SharedPage::zero()
-                    } else {
-                        SharedPage::new(page.snapshot())
-                    })
-                } else {
-                    page
-                };
-                // One retained winner; losing first-access proposals are simply
-                // dropped. No coordinator or busy-wait service is introduced.
-                let _ = self.loaded.set(page);
-            }
+        if let Some(fault) = self.source() {
+            fault.load()?;
         }
         Ok(())
+    }
+    fn dirty(&self) -> u64 {
+        self.mutable()
+            .map_or(0, |page| page.dirty.load(Ordering::Relaxed))
     }
     fn version(&self) -> &AtomicU64 {
         self.mutable().map_or(&self.version, |bytes| &bytes.version)
@@ -202,13 +252,11 @@ impl ConcurrentPage {
                 || self.version.load(Ordering::Acquire),
                 |bytes| bytes.revision(),
             )
-            .wrapping_add(if self.private_source {
-                0
-            } else {
-                self.source
-                    .as_ref()
-                    .map_or(0, |source| source.instruction_revision())
-            })
+            .wrapping_add(
+                self.source()
+                    .filter(|s| !s.private)
+                    .map_or(0, |file| file.source.instruction_revision()),
+            )
     }
     fn new(
         bytes: [u8; PAGE_SIZE as usize],
@@ -253,14 +301,13 @@ impl ConcurrentPage {
     ) -> Self {
         Self {
             identity: new_backing_identity(),
-            hardware_constant: Default::default(),
+            loaded: if immutable.is_some() {
+                Loaded::Constant(Default::default())
+            } else {
+                Loaded::default()
+            },
             constant: immutable,
             bytes: mutable,
-            loaded: Default::default(),
-            source: None,
-            source_generation: 0,
-            private_source: false,
-            dirty: AtomicU64::new(0),
             version: AtomicU64::new(0),
             executable: core::sync::atomic::AtomicBool::new(false),
             code_epoch,
@@ -276,9 +323,8 @@ impl ConcurrentPage {
         if len == 0 {
             return;
         }
-        if let Some(storage) = self.mutable() {
-            storage.observed_write();
-        }
+        let storage = self.mutable().expect("writable physical bytes");
+        storage.observed_write();
         // One bit per 64-byte fragment. No unrelated clean bytes are written
         // back over an alias; full-page snapshots would lose concurrent edits.
         let first = offset / 64;
@@ -305,12 +351,14 @@ impl ConcurrentPage {
         }
         // Only the joined coordinator clears dirty bits. Once this region is
         // dirty in an epoch, another RMW per store/copy adds no information.
-        if self.dirty.load(Ordering::Relaxed) & mask != mask {
+        if storage.dirty.load(Ordering::Relaxed) & mask != mask {
             if state.is_exclusive() {
-                self.dirty
-                    .store(self.dirty.load(Ordering::Relaxed) | mask, Ordering::Relaxed);
+                storage.dirty.store(
+                    storage.dirty.load(Ordering::Relaxed) | mask,
+                    Ordering::Relaxed,
+                );
             } else {
-                self.dirty.fetch_or(mask, Ordering::Relaxed);
+                storage.dirty.fetch_or(mask, Ordering::Relaxed);
             }
         }
         if self.executable.load(Ordering::Relaxed) {
@@ -343,9 +391,40 @@ impl ConcurrentPage {
         Ok(())
     }
 }
+// A write has one destination. A fork source is retained by the original
+// COW owners. A shared alias names the actual provider without keeping it
+// mapped after withdrawal. Only a shared provider can reject a VMA write.
+#[derive(Clone)]
+#[cfg(any(feature = "software-execution", test))]
+enum WriteTarget {
+    Private,
+    Fork(Weak<PageBytes>),
+    Shared(Weak<dyn PageBacking>),
+    Denied(MemoryError),
+}
+#[cfg(any(feature = "software-execution", test))]
+impl WriteTarget {
+    fn fork(&self) -> Option<&Weak<PageBytes>> {
+        match self {
+            Self::Fork(source) => Some(source),
+            _ => None,
+        }
+    }
+    fn shared(&self) -> bool {
+        matches!(self, Self::Shared(_) | Self::Denied(_))
+    }
+    fn error(&self) -> Option<&MemoryError> {
+        match self {
+            Self::Denied(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 // Keep actual access facts in the first cache line, independently of Rust's
 // default field reordering. No extra alignment/padding allocation is required.
 #[repr(C)]
+#[cfg(any(feature = "software-execution", test))]
 pub(super) struct Frame {
     pub(super) bytes: Arc<ConcurrentPage>,
     pub(super) charge: Arc<Charge>,
@@ -364,28 +443,45 @@ pub(super) struct Frame {
     native_one_shot: core::sync::atomic::AtomicBool,
     native_live_private: core::sync::atomic::AtomicBool,
     proc_anonymous: core::sync::atomic::AtomicBool,
-    hardware_shared_export: bool,
-    hardware_track_writes: bool,
-    hardware_writer_versions: bool,
-    hardware_write_epoch: Option<Arc<AtomicU64>>,
     backing_domain: Option<(u64, u64)>,
     error: Option<MemoryError>,
-    write_error: Option<MemoryError>,
-    // Logical permissions are unchanged. A complete hardware cohort may
-    // restore writes to the original storage once the last sibling leaves.
-    fork_source: Option<Weak<PageBytes>>,
+    target: WriteTarget,
     #[cfg(feature = "native-code")]
     lazy_cpu: trames_shared::Published<Option<mmu::LazyPage>>,
 }
 
+#[cfg(any(feature = "software-execution", test))]
 impl Frame {
+    // The original page already owns ordinary anonymous and resident
+    // shared bytes. Retain only a split or temporary write buffer which
+    // has not yet reached its destination. Pin before publishing the bit.
+    #[inline]
+    fn hold_write(&self) {
+        if let Some(source) = self.write_source() {
+            self.charge
+                .hold_write(self.bytes.mutable().expect("writer storage"), source);
+        }
+    }
+    #[inline]
+    fn write_source(&self) -> Option<crate::residency::WriteSource> {
+        use crate::residency::WriteSource;
+        if self.target.fork().is_some() || self.bytes.source().is_some_and(|file| file.private) {
+            Some(WriteSource::Split)
+        } else if !self.direct {
+            Some(WriteSource::Copy)
+        } else if self.bytes.source().is_some() {
+            Some(WriteSource::Deferred)
+        } else {
+            None
+        }
+    }
     #[inline]
     fn pending_fork(&self) -> bool {
-        self.fork_source.is_some() && self.bytes.loaded.get().is_none()
+        self.target.fork().is_some() && self.bytes.loaded.get().is_none()
     }
     #[inline]
     fn admits_write(&self) -> bool {
-        !self.pending_fork() && self.write_error.is_none()
+        !self.pending_fork() && self.target.error().is_none()
     }
     /// Same VM/storage, changed software permissions. Retain the old storage
     /// protocol and private bits: an old raw writer or guarded reader can still
@@ -410,14 +506,9 @@ impl Frame {
             native_one_shot: core::sync::atomic::AtomicBool::new(true),
             native_live_private: core::sync::atomic::AtomicBool::new(false),
             proc_anonymous: core::sync::atomic::AtomicBool::new(true),
-            hardware_shared_export: self.hardware_shared_export,
-            hardware_track_writes: self.hardware_track_writes,
-            hardware_writer_versions: self.hardware_writer_versions,
-            hardware_write_epoch: self.hardware_write_epoch.clone(),
             backing_domain: self.backing_domain,
             error: self.error.clone(),
-            write_error: self.write_error.clone(),
-            fork_source: self.fork_source.clone(),
+            target: self.target.clone(),
             #[cfg(feature = "native-code")]
             lazy_cpu: trames_shared::Published::new(),
         }
@@ -487,12 +578,13 @@ impl Frame {
         );
     }
 }
-fn shared_futex_page_key(page: &Page) -> Option<(u64, u64)> {
+pub(crate) fn shared_futex_page_key(page: &Page) -> Option<(u64, u64)> {
     page.backing
         .as_ref()
         .filter(|b| b.shared)
-        .and_then(|b| b.object.parallel_key())
+        .and_then(|b| b.object.futex_key())
 }
+#[cfg(any(feature = "software-execution", test))]
 fn direct_matches(page: &Page, frame: &Frame) -> bool {
     let backing = page
         .backing
@@ -501,14 +593,14 @@ fn direct_matches(page: &Page, frame: &Frame) -> bool {
     // A deferred shared source may first become resident on a worker. The
     // original root Page still owns that source, rather than a resident byte
     // alias. Joining those writes must not demand a second materialization.
-    if !frame.bytes.private_source
-        && frame.bytes.source.as_ref().is_some_and(|source| {
+    if frame
+        .bytes
+        .source()
+        .filter(|s| !s.private)
+        .is_some_and(|file| {
             backing
                 .and_then(|b| b.object.page_source())
-                .is_some_and(|original| {
-                    Arc::ptr_eq(&original, source)
-                        && original.generation() == frame.bytes.source_generation
-                })
+                .is_some_and(|original| file.source.matches(&original) && file.current())
         })
     {
         return true;
@@ -521,86 +613,61 @@ fn direct_matches(page: &Page, frame: &Frame) -> bool {
         .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
 }
 
+#[cfg(any(feature = "software-execution", test))]
 use trames_execution::memory::dirty::DirtyPages;
 
+#[cfg(any(feature = "software-execution", test))]
 pub(super) struct Snapshot {
-    hardware_publication: (u64, u64),
-    execution_state: Option<Arc<dyn ExecutionState>>,
-    ic_epoch: Arc<AtomicU64>,
     va_limit: u64,
-    userfaults: Option<Arc<userfault::Faults>>,
-    account: Arc<Account>,
-    locks: locking::Locks,
     pub(super) anonymous: anonymous::Anonymous,
-    hardware: bool,
-    hardware_cow: bool,
-    hardware_generation: u64,
-    hardware_chunks: BTreeMap<u64, u64>,
-    hardware_changes: trames_execution::memory::revocation::HardwareHistory,
-    hardware_writes: AtomicU64,
-    hardware_private_dirty: core::sync::atomic::AtomicBool,
-    anonymous_dirty: Arc<core::sync::atomic::AtomicBool>,
-    mmu: mmu::Frozen,
-    has_aliases: bool,
+    interpreter: Option<Box<operands::Interpreter>>,
     dynamic_code: bool,
     dynamic_code_pages: usize,
     external_code: bool,
-    async_sources: bool,
-    identities: BTreeMap<u64, usize>,
-    alias_count: usize,
-    backed_pages: BTreeSet<u64>,
     backings: snapshot::BackingIndex,
-    positions: Slots<Option<usize>>,
     backing_revision: u64,
-    identity: u64,
-    original_identity: u64,
+    code_identity: u64,
     code_revision: u64,
-    pages: BTreeMap<u64, usize>,
-    frames: Slots<Frame>,
+    frames: crate::slots::Sparse<Frame>,
     // One bit per virtual frame, independent of the physical dirty fragments.
     // Workers mark reached frames; only the joined coordinator clears bits.
     dirty_pages: Arc<DirtyPages>,
-    reservations: trames_shared::state::SingleWriter<vma_policy::Ranges>,
-    code_epoch: Arc<AtomicU64>,
-    users: Arc<Users>,
-    tlb_epoch: AtomicU64,
-    mapping: mapping::Publication,
-    tlbs: trames_shared::state::Slot<Vec<translation::Retired>>,
-    fast_reads: bool,
-    striped_tlb_epoch: AtomicU64,
-    striped_anonymous_epoch: AtomicU64,
-    prepared_raw: core::sync::atomic::AtomicBool,
+    translations: trames_shared::Published<Box<translation::Translations>>,
+    // Last field: retire the generation after all its cached capabilities.
+    users: Generation,
 }
+#[cfg(any(feature = "software-execution", test))]
 pub(super) struct SnapshotCache {
     pub(super) snapshot: Arc<Snapshot>,
     source_revision: u64,
     source_fork_epoch: u64,
     source_backing_revision: u64,
 }
+#[cfg(any(feature = "software-execution", test))]
 impl SnapshotCache {
+    pub(super) fn fastmem(&self) -> bool {
+        self.snapshot.fastmem()
+    }
     pub(super) fn instruction_epoch(&self) -> Option<&AtomicU64> {
         self.snapshot
             .dynamic_code
-            .then_some(&*self.snapshot.code_epoch)
+            .then_some(self.snapshot.anonymous.code_epoch().as_ref())
     }
 
     #[cfg(test)]
     pub(super) fn anonymous_frame_cached(&self, address: u64) -> bool {
         self.snapshot.anonymous.cached(address).is_some()
     }
-    pub(super) fn shrink_joined_hardware_cache(&mut self) {
-        if let Some(snapshot) = Arc::get_mut(&mut self.snapshot).filter(|s| s.hardware) {
+    pub(super) fn shrink_fastmem_cache(&mut self) {
+        if let Some(snapshot) = Arc::get_mut(&mut self.snapshot).filter(|s| s.fastmem()) {
             debug_assert!(!snapshot.dirty_pages.pending());
             snapshot.invalidate_tlb_epoch();
             snapshot.anonymous.shrink_hardware_cache();
         }
     }
-    pub(super) fn has_uncommitted(&self) -> bool {
-        self.snapshot.dirty_pages.pending()
-    }
     pub(super) fn code_epoch(&self) -> u64 {
         if self.snapshot.dynamic_code {
-            self.snapshot.code_epoch.load(Ordering::Acquire)
+            self.snapshot.anonymous.code_epoch().load(Ordering::Acquire)
         } else {
             0
         }
@@ -608,6 +675,7 @@ impl SnapshotCache {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
+#[cfg(any(feature = "software-execution", test))]
 enum PrivateMode {
     Guarded = 0,
     Exclusive = 1,
@@ -617,6 +685,7 @@ enum PrivateMode {
 /// A previously checked worker page, read through its original residency and
 /// byte-ownership rules. This is metadata, never a borrowed guest byte pointer.
 #[derive(Clone, Copy, Debug)]
+#[cfg(any(feature = "software-execution", test))]
 pub struct InterpreterRead {
     frame: core::ptr::NonNull<Frame>,
     mode: PrivateMode,
@@ -624,11 +693,13 @@ pub struct InterpreterRead {
     direct_read: Option<core::ptr::NonNull<ReadLease>>,
 }
 #[derive(Default)]
+#[cfg(any(feature = "software-execution", test))]
 struct ReadLease {
     // Worker-local, initialized only after the zero has materialized. None is a
     // permanent opaque/hardware decline, not an empty logical zero pointer.
     reader: core::cell::OnceCell<Option<Arc<page::ReadDescriptor>>>,
 }
+#[cfg(any(feature = "software-execution", test))]
 impl ReadLease {
     fn pointer(&self, storage: &page::MutablePage) -> Option<*const u8> {
         self.reader
@@ -637,64 +708,99 @@ impl ReadLease {
             .pointer()
     }
 }
-/// The original mm's all-generation View lifetime and optional idle waiters.
+/// The original mm's task lifetime and optional idle waiters.
 /// The readiness object is allocated only when a real retirement must wait.
 #[derive(Default)]
 pub(super) struct Users {
-    count: core::sync::atomic::AtomicUsize,
-    idle: trames_shared::Published<Arc<trames_shared::Readiness>>,
+    #[cfg(any(feature = "software-execution", test))]
+    generations: core::sync::atomic::AtomicUsize,
+    pub(super) count: core::sync::atomic::AtomicUsize,
+    pub(super) idle: trames_shared::Published<Arc<trames_shared::Readiness>>,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HardwareActors {
-    Unverified,
-    One,
-    Multiple,
+/// One token per immutable execution generation, not per task. A live
+/// edit holds the current snapshot and the original Memory exclusively.
+/// Older snapshots can disappear concurrently, but a new one cannot
+/// appear until the original Memory is released. Two independent View
+/// counters could spuriously compare equal during a concurrent drop.
+#[cfg(any(feature = "software-execution", test))]
+struct Generation(Arc<Users>);
+#[cfg(any(feature = "software-execution", test))]
+impl Generation {
+    fn new(users: &Arc<Users>) -> Self {
+        users.generations.fetch_add(1, Ordering::Relaxed);
+        Self(users.clone())
+    }
+    fn sole(&self) -> bool {
+        self.0.generations.load(Ordering::Acquire) == 1
+    }
+}
+#[cfg(any(feature = "software-execution", test))]
+impl core::ops::Deref for Generation {
+    type Target = Users;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+#[cfg(any(feature = "software-execution", test))]
+impl Drop for Generation {
+    fn drop(&mut self) {
+        self.0.generations.fetch_sub(1, Ordering::Release);
+    }
+}
+// A loan from an active anonymous mapping keeps the exact Frame until its
+// caller crosses a mutable boundary. Metadata borrows can coexist across
+// revisions at the same address, so retain those by allocation identity.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[cfg(any(feature = "software-execution", test))]
+enum Pin {
+    Anonymous(u64),
+    Metadata(usize),
 }
 
-/// Send, with worker-local translations and read leases; never Sync.
+/// An admitted user mapping. Only software execution owns operand
+/// translations and interpreter leases. Send, never Sync.
+// Place the snapshot, operand base and access modes together. Hardware
+// mapping tokens are never needed for a software operand hit.
+#[repr(C)]
+#[cfg(any(feature = "software-execution", test))]
 pub struct View {
-    stack_limits: Option<Arc<regions::MemoryPolicy>>,
-    nodes: vma_policy::NodePolicies,
     snapshot: Arc<Snapshot>,
-    publication: Option<Arc<layout::Publication>>,
-    translations: translation::Table,
-    cached_tlb_epoch: u64,
-    mapping_actor: mapping::Actor,
-    mmu_cache: mmu::Cache,
-    hardware_chunks: [Cell<(u64, u64)>; 16],
+    operands: Option<translation::ActiveOperands>,
+    mm: Option<Arc<Mm>>,
     private_mode: PrivateMode,
-    hardware_mode: bool,
-    hardware_actors: HardwareActors,
+    fastmem: bool,
     raw_enabled: bool,
-    raw_writes: core::cell::RefCell<BTreeMap<u64, crate::PageWriter>>,
-    read_leases: core::cell::RefCell<BTreeMap<(u64, usize), Box<ReadLease>>>,
-    interpreter_scope: Option<crate::InterpreterScope>,
+    stack_limits: Option<Arc<regions::MemoryPolicy>>,
+    publication: Option<Arc<layout::Publication>>,
     // Cold borrowed metadata survives row collisions until the mutable scope
     // boundary. Hot rows own their exact anonymous Frames, not the whole mm.
-    scoped_frames: core::cell::RefCell<trames_shared::collections::HashMap<usize, Arc<Frame>>>,
+    scoped_frames: core::cell::RefCell<trames_shared::collections::HashMap<Pin, Arc<Frame>>>,
 }
 /// Clone a worker-local view over the same frozen address space, with its own
 /// translation cells. This is a shared-VM view, not a process fork.
+#[cfg(any(feature = "software-execution", test))]
 impl Clone for View {
     fn clone(&self) -> Self {
-        let mut view = Self::new(
+        let mut view = Self::from_mapping(
+            self.mm.as_ref().expect("live mm"),
             self.snapshot.clone(),
             self.publication.clone(),
-            self.nodes.clone(),
+            self.operands.is_some(),
         );
         view.stack_limits.clone_from(&self.stack_limits);
-        if self.hardware_mode {
-            view.enable_hardware();
-        }
+        view.fastmem = self.fastmem;
         view
     }
 }
+#[cfg(any(feature = "software-execution", test))]
 impl Drop for View {
     fn drop(&mut self) {
         self.retire_raw_writes();
         self.scoped_frames.get_mut().clear();
         self.retire_tlb();
-        self.snapshot.mapping.unregister(&self.mapping_actor);
+        // A waiter observing the final release must be able to replace the
+        // backend immediately, even if this generation remains cached.
+        drop(self.mm.take());
         if self.snapshot.users.count.fetch_sub(1, Ordering::Release) == 1 {
             if let Some(idle) = self.snapshot.users.idle.get() {
                 idle.notify_atomic();
@@ -702,7 +808,11 @@ impl Drop for View {
         }
     }
 }
+#[cfg(any(feature = "software-execution", test))]
 impl View {
+    pub fn mm(&self) -> &Mm {
+        self.mm.as_deref().expect("live mm")
+    }
     pub fn bind_stack_limits(&mut self, limits: Arc<regions::MemoryPolicy>) {
         self.stack_limits = Some(limits);
     }
@@ -713,32 +823,32 @@ impl View {
         self.snapshot.backings.commit_domains()
     }
     fn new(
+        mm: &Arc<Mm>,
         snapshot: Arc<Snapshot>,
         publication: Option<Arc<layout::Publication>>,
-        nodes: vma_policy::NodePolicies,
+    ) -> Self {
+        // The backing format alone does not grant CPU execution rights.
+        let software = !snapshot.fastmem();
+        Self::from_mapping(mm, snapshot, publication, software)
+    }
+    fn from_mapping(
+        mm: &Arc<Mm>,
+        snapshot: Arc<Snapshot>,
+        publication: Option<Arc<layout::Publication>>,
+        software: bool,
     ) -> Self {
         snapshot.users.count.fetch_add(1, Ordering::Relaxed);
-        let mapping_actor = snapshot.mapping.register(&snapshot.tlb_epoch);
-        let cached_tlb_epoch = mapping_actor.epoch();
-        let translations = snapshot.take_tlb();
+        let operands = software.then(|| translation::ActiveOperands::acquire(&snapshot));
         Self {
             stack_limits: None,
+            mm: Some(mm.clone()),
             snapshot,
-            nodes,
             publication,
-            cached_tlb_epoch,
-            mapping_actor,
-            mmu_cache: mmu::Cache::default(),
-            hardware_chunks: core::array::from_fn(|_| Cell::new((u64::MAX, 0))),
             private_mode: PrivateMode::Guarded,
-            hardware_mode: false,
-            hardware_actors: HardwareActors::Unverified,
+            fastmem: false,
+            operands,
             raw_enabled: false,
-            raw_writes: Default::default(),
-            read_leases: Default::default(),
-            interpreter_scope: None,
             scoped_frames: Default::default(),
-            translations,
         }
     }
     /// Bind layout-stop readiness before publishing this execution actor.
@@ -754,33 +864,6 @@ impl View {
     pub fn layout_requested(&self) -> bool {
         self.publication.as_ref().is_some_and(|p| p.pending())
     }
-    /// A complete hardware cohort may restore write access to the same
-    /// physical page. Replacing the page still requires exclusive custody.
-    ///
-    /// # Safety
-    /// All original mm owners must be stopped and admitted together. Do
-    /// not fork, clone views or access the original mm until the cohort
-    /// rejoins. Views from earlier generations disqualify this admission.
-    pub unsafe fn admit_hardware_epoch(views: &mut [&mut Self]) {
-        let Some(first) = views.first() else { return };
-        if !first.hardware_mode || !first.snapshot.hardware_cow {
-            return;
-        }
-        let actors = if first.snapshot.users.count.load(Ordering::Acquire) != views.len()
-            || views
-                .iter()
-                .any(|v| !v.hardware_mode || !Arc::ptr_eq(&v.snapshot, &first.snapshot))
-        {
-            HardwareActors::Unverified
-        } else if views.len() == 1 {
-            HardwareActors::One
-        } else {
-            HardwareActors::Multiple
-        };
-        for view in views {
-            view.hardware_actors = actors;
-        }
-    }
     /// Admit the private-page fast path for one joined runtime epoch.
     /// Returns false if any other View of this VM survives, across generations.
     ///
@@ -795,16 +878,18 @@ impl View {
     /// completion through finish_mapping_edit.
     /// Shared/custom backings and physically shared fork pages never qualify.
     pub unsafe fn try_exclusive_private(&mut self) -> bool {
-        self.interpreter_scope = None;
+        if let Some(operands) = &mut self.operands {
+            operands.loans.scope = None;
+        }
         self.private_mode = PrivateMode::Guarded;
-        if self.hardware_mode {
+        if self.operands.is_none() || self.fastmem {
             return false;
         }
         if self.snapshot.users.count.load(Ordering::Acquire) != 1 {
             return false;
         }
         self.private_mode = PrivateMode::Exclusive;
-        self.interpreter_scope = Some(crate::InterpreterScope::new());
+        self.operands.as_mut().unwrap().loans.scope = Some(crate::InterpreterScope::new());
         true
     }
     pub fn exclusive_private_enabled(&self) -> bool {
@@ -837,7 +922,9 @@ impl View {
     }
     unsafe fn admit_epoch<const RAW: bool>(views: &mut [&mut Self]) -> bool {
         for view in views.iter_mut() {
-            view.interpreter_scope = None;
+            if let Some(operands) = &mut view.operands {
+                operands.loans.scope = None;
+            }
             view.retire_raw_writes();
             view.raw_enabled = false;
             view.private_mode = PrivateMode::Guarded;
@@ -845,7 +932,7 @@ impl View {
         let Some(first) = views.first() else {
             return false;
         };
-        if views.iter().any(|v| v.hardware_mode)
+        if views.iter().any(|v| v.operands.is_none() || v.fastmem)
             || first.snapshot.users.count.load(Ordering::Acquire) != views.len()
             || views
                 .iter()
@@ -854,13 +941,20 @@ impl View {
             return false;
         }
         let mut reset_epoch = None;
-        if views.len() > 1 && first.snapshot.fast_reads {
-            let snapshot = &first.snapshot;
-            let anonymous_epoch = snapshot.anonymous.frame_generation();
-            let epoch = snapshot.tlb_epoch.load(Ordering::Relaxed);
-            let full = snapshot.striped_tlb_epoch.load(Ordering::Relaxed) != epoch
-                || snapshot.prepared_raw.load(Ordering::Relaxed) != RAW;
-            if full || snapshot.striped_anonymous_epoch.load(Ordering::Relaxed) != anonymous_epoch {
+        let snapshot = &first.snapshot;
+        if let Some(interpreter) = snapshot
+            .interpreter
+            .as_ref()
+            .filter(|i| views.len() > 1 && i.fast_reads)
+        {
+            let translations = snapshot.translations();
+            let anonymous_epoch = interpreter.anonymous.frame_generation();
+            let epoch = translations.tlb_epoch.load(Ordering::Relaxed);
+            let full = interpreter.striped_tlb_epoch.load(Ordering::Relaxed) != epoch
+                || interpreter.prepared_raw.load(Ordering::Relaxed) != RAW;
+            if full
+                || interpreter.striped_anonymous_epoch.load(Ordering::Relaxed) != anonymous_epoch
+            {
                 let mut changed = false;
                 let mut invalidate = |base| {
                     changed = true;
@@ -883,30 +977,35 @@ impl View {
                             }
                         }
                     }
-                    snapshot
-                        .anonymous
-                        .prepare_backend::<RAW>(full, &mut invalidate);
+                    interpreter.anonymous.prepare_backend::<RAW>(
+                        &snapshot.anonymous,
+                        full,
+                        &mut invalidate,
+                    );
                 }
                 let epoch = if changed {
                     // SAFETY: every affected active cell was cleared; cached
                     // epochs below retag all actors before releasing the cohort.
-                    let epoch = unsafe { snapshot.invalidate_admitted_tlb_epoch() };
+                    let epoch = unsafe { translations.invalidate_admitted_tlb_epoch() };
                     reset_epoch = Some(epoch);
                     epoch
                 } else {
                     epoch
                 };
-                snapshot.prepared_raw.store(RAW, Ordering::Relaxed);
-                snapshot.striped_tlb_epoch.store(epoch, Ordering::Relaxed);
-                snapshot
+                interpreter.prepared_raw.store(RAW, Ordering::Relaxed);
+                interpreter
+                    .striped_tlb_epoch
+                    .store(epoch, Ordering::Relaxed);
+                interpreter
                     .striped_anonymous_epoch
                     .store(anonymous_epoch, Ordering::Relaxed);
             }
         }
         if let Some(epoch) = reset_epoch {
             for view in views.iter_mut() {
-                view.cached_tlb_epoch = epoch;
-                view.mapping_actor.acknowledge(epoch);
+                let active = view.operands.as_mut().unwrap();
+                active.loans.epoch = epoch;
+                active.actor.acknowledge(epoch);
             }
         }
         let mode = if views.len() == 1 {
@@ -916,9 +1015,9 @@ impl View {
         };
         for view in views {
             view.private_mode = mode;
-            view.interpreter_scope = Some(crate::InterpreterScope::new());
+            view.operands.as_mut().unwrap().loans.scope = Some(crate::InterpreterScope::new());
             view.raw_enabled = RAW
-                && view.snapshot.fast_reads
+                && view.snapshot.fast_reads()
                 && cfg!(target_arch = "aarch64")
                 && !view.userfaults_active();
         }
@@ -929,86 +1028,29 @@ impl View {
     }
 }
 
+#[cfg(any(feature = "software-execution", test))]
 impl Registry {
-    pub fn use_hardware(&mut self) {
-        self.hardware = true;
-    }
-    /// The backend supports local fork faults and synchronous withdrawal
-    /// of inactive roots. All other backends keep their existing admission.
-    pub fn use_hardware_cow(&mut self) {
-        self.use_hardware();
-        self.hardware_cow = true;
+    pub fn use_fastmem(&mut self) {
+        self.fastmem = true;
     }
 }
-impl Memory {
-    /// Cold filesystem-layout ownership only. This walks mapped provider
-    /// metadata, never guest bytes or an ordinary CPU/data path.
-    pub fn uses_backing_domains(&self, domains: &alloc::collections::BTreeSet<u64>) -> bool {
-        if domains.is_empty() {
-            return false;
-        }
-        if let Some(shared) = &self.shared {
-            return shared.borrow().uses_backing_domains(domains);
-        }
-        self.frames.iter().flatten().any(|page| {
-            page.backing.as_ref().is_some_and(|backing| {
-                backing
-                    .object
-                    .parallel_change_domain()
-                    .is_some_and(|(id, _)| domains.contains(&id))
-                    || backing
-                        .object
-                        .parallel_metadata_domain()
-                        .is_some_and(|(id, _)| domains.contains(&id))
-            })
-        })
-    }
-    pub fn prepare_hardware(&mut self) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
-            return shared.borrow_mut().prepare_hardware();
-        }
-        // Pins retain the original SharedPage, never a cached byte pointer.
-        // Its complete region guard serializes cold storage transfer, and each
-        // later pin access enters the existing HardwareStorage borrow gate.
-        if !self.parallel_views_quiescent() {
-            return Err(MemoryError::BackingIo(95));
-        }
-        // A canonical SharedPage can transfer Heap -> hardware storage during
-        // this epoch. Retire coordinator cached byte pointers at every admission,
-        // even though the separate software CPU alias arena stays disabled.
-        self.invalidate_translations();
-        if let Some(cache) = &mut self.parallel_cache {
-            if let Some(snapshot) = Arc::get_mut(&mut cache.snapshot) {
-                // No live View: retire derived canonical read addresses before
-                // Heap -> Hardware can free their allocation. Keep spare table
-                // allocations; the next borrower clears their old-generation rows.
-                snapshot.invalidate_tlb_epoch();
-            } else {
-                // A retained non-View snapshot may still own metadata. At this
-                // quiescent boundary no worker can return another stale table.
-                drop(cache.snapshot.tlbs.replace(Vec::new()));
-            }
-        }
-        if self.mmu.cpu_aliases_enabled() {
-            self.mmu = mmu::Arena::without_cpu_aliases();
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
 // Cold manual-benchmark controls. These change only this View's derived cache;
 // no production field, branch or per-access instrumentation is added.
 #[cfg(feature = "bench-internals")]
+#[cfg(any(feature = "software-execution", test))]
 impl View {
     pub fn benchmark_disable_cached_alias(&mut self, address: u64) -> Result<usize, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
+        if self.operands.is_none() {
+            return Err(MemoryError::InvalidRange);
+        }
         let mut entry = self.operand_translation(address, Access::Read)?;
         let original = entry.cpu;
         entry.cpu = 0;
-        self.translations.entry(base).set(entry);
+        self.operands().entry(base).set(entry);
         Ok(original)
     }
     pub fn benchmark_private_access(&self, address: u64) -> Result<u8, MemoryError> {
@@ -1016,7 +1058,7 @@ impl View {
     }
     pub fn benchmark_cached_alias(&self, address: u64) -> Option<usize> {
         let base = address & !(PAGE_SIZE - 1);
-        let entry = self.translations.entry(base).get();
+        let entry = self.operands.as_ref()?.entry(base).get();
         entry.matches(base, Translation::VALID).then_some(entry.cpu)
     }
 }

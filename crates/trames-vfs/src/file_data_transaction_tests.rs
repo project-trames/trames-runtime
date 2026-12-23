@@ -3,7 +3,7 @@ use super::*;
 
 #[test]
 fn suspended_plain_file_transaction_declines_direct_writes_and_retains_its_actual_wait() {
-    let file = PlainFile::new(Bytes::Memory(b"base".to_vec()));
+    let file = PlainFile::new(Bytes::Memory(b"base".to_vec(), None));
     let lease = file.begin_transaction().unwrap().unwrap();
     let scope = crate::resource_io::Scope::enter();
     assert_eq!(file.write_at(0, b"late"), Err(Errno(11)));
@@ -24,7 +24,7 @@ fn suspended_plain_file_transaction_declines_direct_writes_and_retains_its_actua
         assert_eq!(file.write_at(0, b"part"), Ok(4));
         assert_eq!(file.read_at(0, 4, None).unwrap(), b"part");
     }
-    let other = PlainFile::new(Bytes::Memory(Vec::new()));
+    let other = PlainFile::new(Bytes::Memory(Vec::new(), None));
     assert_eq!(other.write_at(0, b"independent"), Ok(11));
     {
         let _writeback = trames_shared::FileTransactionScope::writeback();
@@ -38,7 +38,7 @@ fn suspended_plain_file_transaction_declines_direct_writes_and_retains_its_actua
 
 #[test]
 fn group_lookup_can_reenter_metadata_and_must_use_the_final_gid() {
-    let file = PlainFile::new(Bytes::Memory(Vec::new()));
+    let file = PlainFile::new(Bytes::Memory(Vec::new(), None));
     let before = FileMeta {
         mode: 0o2640,
         gid: 1,
@@ -62,7 +62,7 @@ fn group_lookup_can_reenter_metadata_and_must_use_the_final_gid() {
 
 #[test]
 fn speculative_read_declines_a_writer_without_taking_the_file_position() {
-    let file = PlainFile::new(Bytes::Memory(b"abc".to_vec()));
+    let file = PlainFile::new(Bytes::Memory(b"abc".to_vec(), None));
     let borrowed = file.bytes.write().unwrap();
     assert!(file.register_read().is_none());
     assert!(file

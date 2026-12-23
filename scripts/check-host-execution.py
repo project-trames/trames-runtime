@@ -33,5 +33,60 @@ for path in session.glob('process*.rs'):
     assert not re.search(r'\.initialize\(|trames_linux::GuestOutput|\.poll_control\(|io\.control\(', text), path
     if not path.name.startswith('process_lifecycle'):
         assert not re.search(r'\.cpu\s*\.run\w*\(|kernel\.engine|self\.engine', text), path
-assert not re.search(r'\bPARALLEL\b|run_coordinated', (root / 'crates/trames-engine/src/lib.rs').read_text())
+engine = (root / 'crates/trames-engine/src/lib.rs').read_text()
+assert not re.search(r'\bPARALLEL\b|run_coordinated|run_scheduled_(?:memory_pause|deferred)|fn run_(?:quiesced|parallel)', engine)
+
+# Linux tasks carry the selected CPU's opaque image settings. Software
+# optimization flags and the JIT observation interval belong to the backend.
+def check_settings(source):
+    forbidden = re.search(
+        r'\b(?:ExecutionOptions|interpreter_(?:data_tlb|cooperative|cached_extensions|fusion)|'
+        r'native_stub_fusion|OBSERVATION_POLL)\b', production(source))
+    assert not forbidden, ('executor-specific settings in session', forbidden[0])
+
+for name in ('registers', 'process', 'process_birth', 'process_exec', 'process_lifecycle_host', 'workers'):
+    check_settings((session / (name + '.rs')).read_text())
+for setting in ['options: ExecutionOptions', 'options.interpreter_fusion', 'budget = OBSERVATION_POLL']:
+    try:
+        check_settings(setting)
+    except AssertionError:
+        continue
+    raise AssertionError(('missed backend-specific setting', setting))
+
+# A resident user entry borrows its current mm. Reconstructing a standalone
+# execution, borrowing an interpreter poll or parking a host thread is invalid.
+def check_resident(source):
+    forbidden = re.search(
+        r'\b(?:MemoryPause|POLL_INSTRUCTIONS|run_parallel|run_scheduled\w*|'
+        r'parallel_view|commit_parallel|QUIESCED|PARKABLE)\b', production(source))
+    assert not forbidden, ('resident CPU requests a hosted operation', forbidden[0])
+
+# Each architecture has precisely one boot crate, tied to the original
+# resident Session. Keep archived input decoders independent of boot code.
+def check_boot_roots(sources):
+    entries = {name for name, src in sources.items() if re.search(r'#!\[no_main\]', src)}
+    assert entries == {'aarch64/session/main.rs', 'amd64/session/main.rs'}, entries
+    for name in entries:
+        assert '../../common/session.rs' in sources[name], name
+    assert 'session.run(' in sources['common/session.rs']
+    assert 'trames_session::' in sources['common/launch.rs']
+
+guest = root / 'guest'
+sources = {p.relative_to(guest).as_posix(): p.read_text() for p in guest.rglob('*.rs')}
+check_boot_roots(sources)
+try:
+    check_boot_roots({**sources, 'amd64/main.rs': '#![no_main]'})
+except AssertionError:
+    pass
+else:
+    raise AssertionError('second guest kernel accepted')
+
+check_resident((root / 'guest/common/cpu.rs').read_text())
+for operation in ['memory.parallel_view(registry)', 'control.claim(POLL_INSTRUCTIONS)',
+                  'cpu.run_scheduled_memory_pause(engine)', 'dyn MemoryPause']:
+    try:
+        check_resident('fn run() { ' + operation + '; }')
+    except AssertionError:
+        continue
+    raise AssertionError(('missed resident entry violation', operation))
 print('Host execution verified: one bootstrap, live-only execution interface, no host CPU loop or stopped callback')

@@ -12,6 +12,7 @@ use trames_vfs::{
     capabilities, Credentials, DescriptorLimit, Errno, FileSizeLimit, PidNamespace, Vfs,
 };
 pub struct Limits {
+    owner: trames_shared::Published<Weak<crate::task_control::Group>>,
     policy: Policy<crate::sync::TaskLocks>,
     file_size: FileSizeLimit,
     nofile: DescriptorLimit,
@@ -21,6 +22,7 @@ pub struct Limits {
 impl Limits {
     pub fn new(vfs: &Vfs) -> Arc<Self> {
         Arc::new(Self {
+            owner: trames_shared::Published::new(),
             policy: Policy::initial(
                 vfs.file_size_limit_handle().get(),
                 (
@@ -48,6 +50,23 @@ impl Limits {
         vfs.bind_resource_limits(self.file_size.clone(), self.nofile.clone());
         vfs.bind_memory_resource_limits(self.vm.clone());
     }
+    pub(crate) fn bind_group(&self, group: &Arc<crate::task_control::Group>) {
+        self.owner.get_or_publish(|| Arc::downgrade(group));
+    }
+    fn notify_cpu_limit(&self, resource: u64) {
+        if resource == 0 && self.cpu_limited() {
+            if let Some(group) = self.owner.get().and_then(Weak::upgrade) {
+                // prlimit can target another group.
+                group.cpu_deadline_changed(None);
+            }
+        }
+    }
+    pub fn stack_policy(&self) -> Arc<trames_memory::regions::MemoryPolicy> {
+        self.vm.stack_policy()
+    }
+    pub fn stack_limit(&self) -> u64 {
+        self.vm.stack()
+    }
     pub fn snapshot(&self) -> MutableLimits {
         self.policy.snapshot()
     }
@@ -56,7 +75,8 @@ impl Limits {
     }
     pub fn set(&self, resource: u64, value: Pair) {
         self.policy
-            .set(resource, value, |soft| self.enforce(resource, soft))
+            .set(resource, value, |soft| self.enforce(resource, soft));
+        self.notify_cpu_limit(resource);
     }
     fn enforce(&self, resource: u64, soft: u64) {
         match resource {
@@ -96,7 +116,8 @@ impl Limits {
         } else {
             0
         };
-        self.policy
+        let previous = self
+            .policy
             .exchange(
                 resource,
                 next,
@@ -105,7 +126,11 @@ impl Limits {
                 |soft| self.enforce(resource, soft),
                 privileged,
             )
-            .map_err(Errno)
+            .map_err(Errno)?;
+        if next.is_some() {
+            self.notify_cpu_limit(resource);
+        }
+        Ok(previous)
     }
 }
 pub use trames_vfs::FixedLimits as Fixed;

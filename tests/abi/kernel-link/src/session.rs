@@ -7,7 +7,6 @@ use trames_execution::Aarch64Abi as Abi;
 #[cfg(target_arch = "x86_64")]
 use trames_execution::X86_64Abi as Abi;
 use trames_execution::{ArchitecturalState, ExecutionArchitecture, SyscallRegisters};
-use trames_memory::{parallel::View, Memory};
 use trames_session::{MemoryLimits, Runtime, RuntimeOptions};
 type State = <Abi as ExecutionArchitecture>::State;
 #[derive(Clone, Default)]
@@ -60,7 +59,9 @@ impl Traps {
     }
 }
 impl Cpu<Abi> for Traps {
+    type Access = trames_memory::TaskMemory;
     type Engine = ();
+    type Options = ();
     #[cfg(target_arch = "aarch64")]
     const FEATURES: trames_execution::Features = trames_execution::Features {
         hwcap: 0,
@@ -70,6 +71,9 @@ impl Cpu<Abi> for Traps {
     const FEATURES: trames_execution::X86_64Features = trames_execution::X86_64Features;
     const FEATURE_NAMES: &'static str = "session fixture";
     const EXACT_INSTRUCTIONS: bool = true;
+    fn initialize_mm(memory: &mut trames_memory::Memory) -> Result<(), trames_memory::MemoryError> {
+        memory.prepare_hardware()
+    }
     fn new(pc: u64, sp: u64) -> Self {
         Self(Abi::initial_state(pc, sp))
     }
@@ -100,10 +104,13 @@ impl Cpu<Abi> for Traps {
     fn decode_stats(&self) -> DecodeStats {
         Default::default()
     }
-    fn run(&mut self, _: &mut (), _: &mut Memory, _: u64) -> SliceOutcome<Abi> {
-        self.step()
-    }
-    fn run_parallel(&mut self, _: &mut (), _: &mut View, _: u64) -> SliceOutcome<Abi> {
+    fn run_resident(
+        &mut self,
+        _: &mut (),
+        _: &mut trames_memory::TaskMemory,
+        _: bool,
+        _: &impl trames_engine::SliceControl,
+    ) -> SliceOutcome<Abi> {
         self.step()
     }
 }

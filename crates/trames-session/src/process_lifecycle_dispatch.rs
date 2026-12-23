@@ -26,7 +26,8 @@ impl<C: Cpu> Lifecycle<C> {
                 && (job.checkpoint_syscall().is_none()
                     || job.structural_call().is_some()
                         && job
-                            .seccomp_entry
+                            .entry
+                            .decision
                             .as_ref()
                             .is_none_or(|entry| entry.allowed()))
             {
@@ -41,66 +42,64 @@ impl<C: Cpu> Lifecycle<C> {
                 .clone();
             let p = &mut *original.write();
             if p.signals.io.lifecycle().termination().is_some() {
-                job.checkpoint = None;
+                job.complete_checkpoint();
                 job.maintenance_scope = false;
                 index += 1;
                 continue;
             }
-            if job.maintenance_scope {
-                if let Some(background) = &mut job.uring {
-                    crate::profile::user(&mut p.memory, |memory| {
-                        background.progress_original(&mut p.linux, memory)
-                    })
-                    .map_err(|e| RuntimeError::Backend(e.to_string()))?;
-                } else {
-                    crate::profile::user(&mut p.memory, |memory| {
-                        p.linux.progress_uring(memory, job.work.pid)
-                    });
+            let task = p.signals.io.clone();
+            let result = task.kernel_stack.run(|| -> Result<_, RuntimeError> {
+                if job.maintenance_scope {
+                    if let Some(background) = &mut job.uring {
+                        crate::profile::user(&mut p.memory, |memory| {
+                            background.progress_original(&mut p.linux, memory)
+                        })
+                        .map_err(|e| RuntimeError::Backend(e.to_string()))?;
+                    } else {
+                        crate::profile::user(&mut p.memory, |memory| {
+                            p.linux.progress_uring(memory, job.work.pid)
+                        });
+                    }
+                    job.maintenance_scope = false;
+                    if !matches!(
+                        job.checkpoint(),
+                        Some(SliceOutcome::Syscall { .. } | SliceOutcome::NativeCall { .. })
+                    ) {
+                        job.complete_checkpoint();
+                    }
+                    if job.checkpoint_syscall().is_none() || job.structural_call().is_some() {
+                        return Ok(None);
+                    }
                 }
-                job.maintenance_scope = false;
-                if !matches!(
-                    job.checkpoint,
-                    Some(SliceOutcome::Syscall { .. } | SliceOutcome::NativeCall { .. })
-                ) {
-                    job.checkpoint = None;
+                let _memory_scope = p
+                    .signals
+                    .io
+                    .cgroup()
+                    .map(trames_vfs::CgroupTask::memory_scope);
+                let execution = ExecutionTime::begin(p, slot);
+                p.linux.vfs.sync_task_namespaces();
+                p.linux.vfs.set_process_context(job.work.pid);
+                p.linux.vfs.set_lock_owner(p.tgid);
+                let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
+                let number = crate::profile::number(&*job.work.cpu);
+                let args = core::array::from_fn(|i| crate::profile::argument(&*job.work.cpu, i));
+                let result = self.dispatch_call(epoch, job, p, number, args);
+                execution.syscall(job, report);
+                let result = result?;
+                p.memory.memory_report();
+                control.finish(job.stop_hold());
+                if let Some(cgroup) = p.signals.io.cgroup() {
+                    cgroup.acknowledge();
                 }
-                if job.checkpoint_syscall().is_none() || job.structural_call().is_some() {
-                    index += 1;
-                    continue;
-                }
-            }
-            let _memory_scope = p
-                .signals
-                .io
-                .cgroup()
-                .map(trames_vfs::CgroupTask::memory_scope);
-            let began = Instant::now();
-            p.linux.vfs.sync_task_namespaces();
-            p.linux.vfs.set_process_context(job.work.pid);
-            p.linux.vfs.set_lock_owner(p.tgid);
-            let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
-            let number = crate::profile::number(&job.work.cpu);
-            let args = core::array::from_fn(|i| crate::profile::argument(&job.work.cpu, i));
-            let result = self.dispatch_call(epoch, job, p, number, args)?;
-            let elapsed = began.elapsed();
-            job.stats.elapsed += elapsed;
-            job.stats.cpu_times[slot] += elapsed;
-            if job.work.syscalls.as_ref().is_some_and(|s| s.profile) {
-                job.stats.syscall_time += elapsed;
-            }
-            report.time[3] += elapsed;
-            p.memory.memory_report();
-            control.finish(job.stop_hold());
-            if let Some(cgroup) = p.signals.io.cgroup() {
-                cgroup.acknowledge();
-            }
+                Ok(result)
+            })?;
             match result {
                 None => {
                     index += 1;
                 }
                 Some(exit) => {
                     let mut job = checkpoint.jobs.swap_remove(index);
-                    let outcome = job.checkpoint.take();
+                    let outcome = job.take_checkpoint();
                     let done = job.finish_retired(
                         outcome,
                         epoch.progress.load(core::sync::atomic::Ordering::Relaxed),
@@ -126,32 +125,26 @@ impl<C: Cpu> Lifecycle<C> {
             job.work.pid,
             Some(self.layouts.sync_executor()),
         );
-        if job.retry.is_none() {
-            let resumed = job.seccomp_entry.is_some();
+        if job.io.retry().is_none() {
+            let outcome = job.take_checkpoint().expect("accepted syscall");
             let step = crate::syscall_dispatch::execute(
                 job,
                 &mut p.memory,
                 Some(epoch),
                 job.stats.worker,
-                resumed,
-                SliceOutcome::Syscall { instructions: 0 },
+                outcome,
             );
             job.stats.syscalls += step.syscalls;
             if let Some(exit) = step.thread_exit {
+                if let Some(outcome) = step.outcome {
+                    job.request_checkpoint(outcome);
+                }
                 return Ok(Some(exit));
             }
-            if step.outcome.is_none()
-                || step.maintenance
-                || step.yielded
-                || step.parked.is_some()
-                || step.io.is_some()
-            {
-                job.checkpoint = None;
-                job.seccomp_entry = None;
-                job.waiting = step.parked;
-                job.io = step.io;
+            if step.outcome.is_none() || step.action.is_some() {
                 return Ok(None);
             }
+            job.request_checkpoint(step.outcome.expect("original-resource syscall"));
         }
         let Process {
             memory,
@@ -189,14 +182,14 @@ impl<C: Cpu> Lifecycle<C> {
             .expect("original source resources");
         // An imported retry owns its original ABI, deadline and OFD. Never
         // rediscover an accepted descriptor from a potentially reused number.
-        let retry = job.retry.take();
-        let source = retry.as_ref().and_then(|call| call.retained_byte.clone());
-        let socket = retry.as_ref().and_then(|call| call.retained_socket.clone());
+        let retry = job.io.take_retry();
+        let source = retry.as_ref().and_then(|call| call.held.byte().cloned());
+        let socket = retry.as_ref().and_then(|call| call.held.socket().cloned());
         let mut packet_unix = source.as_ref().is_some_and(|file| file.packet_unix());
-        let attempt = if let Some(call) = retry {
-            if let Some(file) = call.file_checkpoint {
+        let attempt = if let Some(mut call) = retry {
+            if let Some(file) = call.held.take_file_checkpoint() {
                 Some(self.file_boundary_user(epoch, job, p, file, number, args))
-            } else if let Some(file) = call.file {
+            } else if let Some(file) = call.held.take_file() {
                 Some(snapshot.direct.start_retained_file(
                     file,
                     number,
@@ -205,7 +198,7 @@ impl<C: Cpu> Lifecycle<C> {
                     job.work.pid,
                     &epoch.io_target,
                 ))
-            } else if let Some(socket) = call.retained_socket {
+            } else if let Some(socket) = call.held.take_socket() {
                 Some(snapshot.direct.retry_owned_socket_vfs(
                     socket,
                     &mut p.linux.vfs,
@@ -213,7 +206,7 @@ impl<C: Cpu> Lifecycle<C> {
                     job.work.pid,
                     &epoch.io_target,
                 ))
-            } else if let Some(file) = call.retained_byte {
+            } else if let Some(file) = call.held.take_byte() {
                 if file.is_unix() {
                     snapshot.direct.start_local_transfer(
                         Some(file),
@@ -239,69 +232,10 @@ impl<C: Cpu> Lifecycle<C> {
                             .expect("accepted original byte body"),
                     )
                 }
-            } else if let Some(wait) = call.retained_poll {
-                Some(snapshot.direct.start_retained_poll(
-                    wait,
-                    args,
-                    &mut *p.memory,
-                    job.work.pid,
-                    &epoch.io_target,
-                    call.deadline,
-                ))
-            } else if let Some(message) = call.message {
-                Some(snapshot.direct.start_retained_message(
-                    message,
-                    &mut *p.memory,
-                    job.work.pid,
-                    &epoch.io_target,
-                ))
-            } else if let Some(binder) = call.binder {
-                Some(snapshot.direct.start_retained_binder(
-                    binder,
-                    &mut *p.memory,
-                    job.work.pid,
-                    &epoch.io_target,
-                ))
-            } else if let Some(aio) = call.aio {
-                Some(snapshot.direct.start_retained_aio(
-                    aio,
-                    &mut *p.memory,
-                    job.work.pid,
-                    &epoch.io_target,
-                ))
-            } else if let Some(uring) = call.uring {
-                Some(snapshot.direct.start_retained_uring(
-                    uring,
-                    args,
-                    &mut *p.memory,
-                    job.work.pid,
-                    &epoch.io_target,
-                ))
-            } else if let Some(flock) = call.flock {
-                Some(snapshot.direct.start_flock(
-                    flock,
-                    args,
-                    &mut *p.memory,
-                    job.work.pid,
-                    &epoch.io_target,
-                ))
-            } else if let Some(record) = call.record {
-                Some(snapshot.direct.start_record_wait(
-                    record,
-                    args,
-                    &mut *p.memory,
-                    job.work.pid,
-                    &epoch.io_target,
-                ))
             } else {
-                snapshot.direct.start(
-                    number,
-                    args,
-                    &mut *p.memory,
-                    job.work.pid,
-                    &epoch.io_target,
-                    call.deadline,
-                )
+                snapshot
+                    .direct
+                    .rearm(call, &mut *p.memory, job.work.pid, &epoch.io_target)
             }
         } else {
             snapshot
@@ -346,7 +280,7 @@ impl<C: Cpu> Lifecycle<C> {
         attempt = match attempt {
             Some(IoAttempt::SocketCheckpoint(call)) => {
                 Some(snapshot.direct.retry_owned_socket_vfs(
-                    call,
+                    *call,
                     &mut p.linux.vfs,
                     &mut *p.memory,
                     job.work.pid,
@@ -361,12 +295,11 @@ impl<C: Cpu> Lifecycle<C> {
             }
             Some(IoAttempt::Complete(value)) => value,
             Some(IoAttempt::Blocked(wait)) => {
-                if let Some(poll) = &wait.retained_poll {
+                if let Some(poll) = wait.call.held.poll() {
                     snapshot.begin_wait_mask(poll);
                 }
-                job.io = Some(wait);
-                job.checkpoint = None;
-                job.seccomp_entry = None;
+                job.io = crate::run_queue::Io::Armed(wait);
+                job.complete_checkpoint();
                 return Ok(None);
             }
             Some(IoAttempt::WaitCheckpoint(wait)) => {
@@ -380,12 +313,11 @@ impl<C: Cpu> Lifecycle<C> {
                 match attempt {
                     IoAttempt::Complete(value) => value,
                     IoAttempt::Blocked(wait) => {
-                        if let Some(poll) = &wait.retained_poll {
+                        if let Some(poll) = wait.call.held.poll() {
                             snapshot.begin_wait_mask(poll);
                         }
-                        job.io = Some(wait);
-                        job.checkpoint = None;
-                        job.seccomp_entry = None;
+                        job.io = crate::run_queue::Io::Armed(wait);
+                        job.complete_checkpoint();
                         return Ok(None);
                     }
                     IoAttempt::HostError(error) => {
@@ -401,7 +333,7 @@ impl<C: Cpu> Lifecycle<C> {
             Some(IoAttempt::ByteCheckpoint(file)) => {
                 packet_unix = file.packet_unix();
                 let attempt = snapshot.direct.start_original_byte(
-                    file,
+                    *file,
                     number,
                     args,
                     p.linux,
@@ -412,9 +344,8 @@ impl<C: Cpu> Lifecycle<C> {
                 match attempt {
                     IoAttempt::Complete(value) => value,
                     IoAttempt::Blocked(wait) => {
-                        job.io = Some(wait);
-                        job.checkpoint = None;
-                        job.seccomp_entry = None;
+                        job.io = crate::run_queue::Io::Armed(wait);
+                        job.complete_checkpoint();
                         return Ok(None);
                     }
                     IoAttempt::HostError(error) => {
@@ -437,7 +368,9 @@ impl<C: Cpu> Lifecycle<C> {
                 ));
             }
             None => {
-                if let Some(value) = snapshot.invoke(&job.work.cpu, &mut *p.memory) {
+                if let Some(value) =
+                    snapshot.invoke(&*job.work.cpu, &mut *p.memory, job.stats.worker)
+                {
                     Ok(value)
                 } else if let Some(attempt) = snapshot.direct.start_metadata_copy(
                     number,
@@ -449,18 +382,16 @@ impl<C: Cpu> Lifecycle<C> {
                     match attempt {
                         IoAttempt::Complete(value) => value,
                         IoAttempt::Blocked(wait) => {
-                            job.io = Some(wait);
-                            job.checkpoint = None;
-                            job.seccomp_entry = None;
+                            job.io = crate::run_queue::Io::Armed(wait);
+                            job.complete_checkpoint();
                             return Ok(None);
                         }
                         IoAttempt::FileCheckpoint(file) => {
                             match self.file_boundary_user(epoch, job, p, file, number, args) {
                                 IoAttempt::Complete(value) => value,
                                 IoAttempt::Blocked(wait) => {
-                                    job.io = Some(wait);
-                                    job.checkpoint = None;
-                                    job.seccomp_entry = None;
+                                    job.io = crate::run_queue::Io::Armed(wait);
+                                    job.complete_checkpoint();
                                     return Ok(None);
                                 }
                                 IoAttempt::HostError(error) => {
@@ -503,7 +434,7 @@ impl<C: Cpu> Lifecycle<C> {
                     crate::profile::dispatch_task_untraced(
                         job.work.pid,
                         p.linux,
-                        &mut job.work.cpu,
+                        &mut *job.work.cpu,
                         p.memory.owner_mut(),
                         &mut output,
                     );
@@ -528,10 +459,9 @@ impl<C: Cpu> Lifecycle<C> {
             trames_vfs::TaskSignal::raise(&*snapshot.io_signals, 25);
         }
         snapshot.finish_event_mask(value);
-        job.work.trace.finish(&mut job.work.cpu, raw);
+        job.work.trace.finish(&mut *job.work.cpu, raw);
         job.stats.syscalls += 1;
-        job.checkpoint = None;
-        job.seccomp_entry = None;
+        job.complete_checkpoint();
         Ok(None)
     }
 
@@ -653,6 +583,22 @@ impl<C: Cpu> Lifecycle<C> {
                 job.work.pid,
                 &epoch.io_target,
             ),
+            FileBoundary::Transfer(call) => {
+                let pending = call.finish(&mut p.linux.vfs, number);
+                job.work
+                    .syscalls
+                    .as_ref()
+                    .unwrap()
+                    .direct
+                    .start_retained_file(
+                        pending,
+                        number,
+                        args,
+                        &mut *p.memory,
+                        job.work.pid,
+                        &epoch.io_target,
+                    )
+            }
             FileBoundary::Owner { work, output } => {
                 let target = work.target().cloned();
                 let result = Arc::new(trames_linux::FileResult::wake_joined());
@@ -771,12 +717,7 @@ mod tests {
         let epoch = Epoch::with_events(Arc::new(Control::new(10000)), k.workers.events(), true);
         epoch.bind_session(true);
         epoch.bind_lifecycle(Lifecycle::capture(k));
-        let view = k
-            .prepare_parallel_views(&[(1, 0)])
-            .unwrap()
-            .pop()
-            .unwrap()
-            .2;
+        let view = k.attach_cohort(&[(1, 0)]).unwrap().pop().unwrap().2;
         epoch.add(k.capture_worker(
             1,
             view,
@@ -815,15 +756,14 @@ mod tests {
             let (lifecycle, epoch, mut job) = cold_job(&mut k);
             let original = k.processes.handle(&1).unwrap();
             let mut p = original.write();
-            p.memory.commit_parallel().unwrap();
-            job.checkpoint = Some(SliceOutcome::Syscall { instructions: 0 });
+            p.memory.publish_joined().unwrap();
+            job.request_checkpoint(SliceOutcome::Syscall { instructions: 0 });
             assert!(lifecycle
                 .dispatch_call(&epoch, &mut job, &mut p, 64, args)
                 .unwrap()
                 .is_none());
-            let wait = job.io.take().expect("capacity wait");
-            job.retry = Some(crate::run_queue::IoCall::from(&wait));
-            drop(wait);
+            let wait = job.io.take_wait().expect("capacity wait");
+            job.io = crate::run_queue::Io::detached(wait);
             p.linux.vfs.close(tx).unwrap();
             let replacement_kind = if kind == 1 { 2 } else { 1 };
             let [new_tx, _] = p.linux.vfs.socketpair(1, replacement_kind, 0).unwrap();
@@ -835,7 +775,7 @@ mod tests {
                 .unwrap()
                 .shutdown(0)
                 .unwrap();
-            job.checkpoint = Some(SliceOutcome::Syscall { instructions: 0 });
+            job.request_checkpoint(SliceOutcome::Syscall { instructions: 0 });
             assert!(lifecycle
                 .dispatch_call(&epoch, &mut job, &mut p, 64, args)
                 .unwrap()
@@ -878,8 +818,8 @@ mod tests {
                 let (lifecycle, epoch, mut job) = cold_job(&mut k);
                 let original = k.processes.handle(&1).unwrap();
                 let mut p = original.write();
-                p.memory.commit_parallel().unwrap();
-                job.checkpoint = Some(SliceOutcome::Syscall { instructions: 0 });
+                p.memory.publish_joined().unwrap();
+                job.request_checkpoint(SliceOutcome::Syscall { instructions: 0 });
                 let deadline = Instant::now() + Duration::from_secs(5);
                 loop {
                     match lifecycle
@@ -892,7 +832,7 @@ mod tests {
                             other.is_some()
                         ),
                     }
-                    let Some(wait) = job.io.take() else {
+                    let Some(wait) = job.io.take_wait() else {
                         break;
                     };
                     while !wait.signal.ready() {
@@ -902,7 +842,7 @@ mod tests {
                         );
                         std::thread::yield_now();
                     }
-                    job.retry = Some(crate::run_queue::IoCall::from(&wait));
+                    job.io = crate::run_queue::Io::detached(wait);
                 }
                 if number == 153 && (expected as i64) >= 0 {
                     let upper = (k.started.elapsed().as_millis() / 10) as u64;

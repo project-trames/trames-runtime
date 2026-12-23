@@ -136,7 +136,10 @@ fn solo_signal_request_keeps_original_task_authority_while_guest_waits_in_a_live
             128u32.to_le_bytes()
         );
         let mut root = k.processes.get_mut(&1).unwrap();
-        assert!(matches!(root.state, State::Futex { .. }));
+        assert!(matches!(
+            root.state,
+            State::Waiting(crate::run_queue::WaitState::Futex { .. })
+        ));
         assert_eq!(
             root.memory.read_array::<4>(0x1000).unwrap(),
             10u32.to_le_bytes()

@@ -17,7 +17,6 @@ impl<C: Cpu> Lifecycle<C> {
     pub(crate) fn activate_futexes(&self, epoch: &Epoch<C>) {
         let driver = self.futex_driver.get().expect("bound futex resource");
         driver.signal.reset();
-        let target = self.futexes.ready_target();
         for ticket in self.futexes.take_source_ready(&driver.signal) {
             if epoch.wake(&ticket) {
                 continue;
@@ -26,12 +25,20 @@ impl<C: Cpu> Lifecycle<C> {
             let Some(task) = self.tasks.handle(&pid) else {
                 continue;
             };
-            let _custody = match tasks::admit_one(&task, pid, &target) {
+            let mut deferred = None;
+            let _custody = match tasks::admit_one_with(&task, pid, || {
+                deferred
+                    .get_or_insert_with(|| self.futexes.prepare_retry())
+                    .target()
+            }) {
                 Ok(Some(custody)) => custody,
                 Ok(None) => continue,
                 Err(wait) => {
-                    self.futexes
-                        .defer_ready(ticket, wait.signal, wait.subscriptions);
+                    deferred.expect("subscribed custody").submit(
+                        crate::futex::Retry::Delivery(ticket),
+                        wait.signal,
+                        wait.subscriptions,
+                    );
                     continue;
                 }
             };
@@ -40,7 +47,7 @@ impl<C: Cpu> Lifecycle<C> {
                 // A numerical PID is only a lookup hint. Timeout, cancellation,
                 // replacement waits and PID reuse cannot donate an old wake.
                 if !self.tasks.contains_original(pid, &task)
-                    || !matches!(&p.state, State::Futex { wait, .. } if Arc::ptr_eq(&wait.ticket, &ticket))
+                    || !matches!(&p.state, State::Waiting(crate::run_queue::WaitState::Futex { wait, .. }) if Arc::ptr_eq(&wait.ticket, &ticket))
                 {
                     continue;
                 }
@@ -146,7 +153,7 @@ mod tests {
         let mut cold = root.fork_with_memory(shared);
         cold.cpu.set_pc(0x5000);
         cold.tgid = 3;
-        cold.state = State::Futex {
+        cold.state = State::Waiting(crate::run_queue::WaitState::Futex {
             wait: k
                 .futexes
                 .wait((if mode >= 4 { 2 } else { 0 }, 1, 0x2000), 3, 2, || {
@@ -154,7 +161,7 @@ mod tests {
                 })
                 .unwrap(),
             deadline: None,
-        };
+        });
         let shared = root.memory.share();
         let mut peer = root.fork_with_memory(shared);
         peer.cpu.set_pc(0x6000);
@@ -186,7 +193,7 @@ mod tests {
         }
         if mode == 6 {
             let group = k.processes.read(&2).signals.io.lifecycle().clone();
-            k.processes.get_mut(&2).unwrap().state = State::Suspend(0);
+            k.processes.get_mut(&2).unwrap().suspend_for_test();
             group.request_exit(9);
             k.queue_exit_group(group);
         }
@@ -204,7 +211,7 @@ mod tests {
             .filter(|id| matches!(k.processes.read(id).state, State::Ready))
             .map(|id| (id, 0))
             .collect();
-        for (pid, _, view) in k.prepare_parallel_views(&members).unwrap() {
+        for (pid, _, view) in k.attach_cohort(&members).unwrap() {
             epoch.add(k.capture_worker(
                 pid,
                 view,
@@ -220,7 +227,7 @@ mod tests {
         epoch.stop();
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut stopped = 0;
-        while stopped < epoch.active_slots().count_ones() {
+        while stopped < epoch.active_slots().count() {
             match k
                 .workers
                 .event_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -236,6 +243,39 @@ mod tests {
             k.adopt_worker_return(done, false);
         }
     }
+    #[test]
+    fn futex_dispatch_moves_the_original_registration_and_returns_it_on_stop() {
+        let mut k = setup(0, 2);
+        let original = match &k.processes.read(&3).state {
+            State::Waiting(crate::run_queue::WaitState::Futex { wait, .. }) => Arc::downgrade(wait),
+            _ => unreachable!(),
+        };
+        let epoch = Epoch::new(Arc::new(Control::new(100)));
+        let (_, _, view) = k.attach_cohort(&[(3, 0)]).unwrap().pop().unwrap();
+        let job = k.capture_worker(
+            3,
+            view,
+            &epoch.control,
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+        );
+        assert_eq!(
+            original.strong_count(),
+            1,
+            "Process retained an active wait"
+        );
+        epoch.add(job);
+        epoch.stop();
+        let mut done = epoch.drain();
+        assert_eq!(done.len(), 1);
+        k.adopt_worker_return(done.pop().unwrap(), false);
+        assert!(matches!(&k.processes.read(&3).state,
+            State::Waiting(crate::run_queue::WaitState::Futex { wait, .. }) if original.ptr_eq(&Arc::downgrade(wait))));
+        assert_eq!(original.strong_count(), 1);
+        assert_eq!(k.futexes.wake((0, 1, 0x2000), 1, 2), 1);
+    }
+
     #[test]
     fn all_unbound_wake_operations_and_clear_tid_admit_the_original_task_on_existing_workers() {
         for slots in [1, 4, 12] {
@@ -292,7 +332,7 @@ mod tests {
                 let epoch = epoch(&mut k, true);
                 let task = k.processes.handle(&3).unwrap();
                 let original = match &task.read().state {
-                    State::Futex { wait, .. } => wait.clone(),
+                    State::Waiting(crate::run_queue::WaitState::Futex { wait, .. }) => wait.clone(),
                     _ => unreachable!(),
                 };
                 let mm = task.write().memory.share();
@@ -331,13 +371,14 @@ mod tests {
                             k.processes.insert(3, replacement);
                         }
                         task.write().state = State::Ready;
-                        k.processes.get_mut(&3).unwrap().state = State::Futex {
-                            wait: k
-                                .futexes
-                                .wait((0, 1, 0x2000), 3, 2, || Ok::<_, Errno>(()))
-                                .unwrap(),
-                            deadline: None,
-                        };
+                        k.processes.get_mut(&3).unwrap().state =
+                            State::Waiting(crate::run_queue::WaitState::Futex {
+                                wait: k
+                                    .futexes
+                                    .wait((0, 1, 0x2000), 3, 2, || Ok::<_, Errno>(()))
+                                    .unwrap(),
+                                deadline: None,
+                            });
                     }
                     let job = epoch.take(0).unwrap();
                     epoch.park(job, None);

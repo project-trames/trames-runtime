@@ -16,6 +16,13 @@ use std::sync::Mutex;
 pub trait ResourceWait: Send + Sync {
     fn ready(&self) -> bool;
     fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription>;
+    /// True only when every transition that can unblock this wait is
+    /// published to its subscribers. This contract must remain true for
+    /// the entire registration. A dynamic clock can have no deadline yet.
+    /// Existing providers keep dynamic sampling unless they opt out.
+    fn event_only(&self) -> bool {
+        false
+    }
     fn deadline(&self) -> Option<Instant> {
         None
     }
@@ -207,6 +214,11 @@ impl Readiness {
     }
 }
 impl Readiness {
+    /// A snapshot of active registrations. Use under the resource lock to
+    /// choose who drives progress. Never use it to skip an atomic wake.
+    pub fn observed(&self) -> bool {
+        self.queue.observed()
+    }
     pub fn subscribe(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
         let id = self.queue.subscribe(signal);
         #[cfg(feature = "hosted")]
@@ -285,8 +297,13 @@ impl IoSubscription {
             _ => None,
         }
     }
+    /// The subscription always retains its original resource, including
+    /// event-only owners. Only genuine clocks are indexed by the executor.
+    pub fn timer_source(&self) -> Option<&Arc<dyn ResourceWait>> {
+        self.resource_wait().filter(|wait| !wait.event_only())
+    }
     pub fn deadline(&self) -> Option<Instant> {
-        self.resource_wait().and_then(|wait| wait.deadline())
+        self.timer_source().and_then(|wait| wait.deadline())
     }
     pub fn retain_signal(mut self, signal: Arc<IoSignal>) -> Self {
         self.retained_signal = Some(signal);
