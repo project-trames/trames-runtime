@@ -33,7 +33,7 @@ mod nic;
 #[path = "../../crates/trames-distro/src/systemd.rs"]
 mod systemd;
 pub(crate) fn devices_enabled() -> bool {
-    nic::enabled() || console::enabled() || gpu::enabled()
+    disk::has_async_lanes() || nic::enabled() || console::enabled() || gpu::enabled()
 }
 pub(crate) fn device_interrupt() {
     disk::interrupt();

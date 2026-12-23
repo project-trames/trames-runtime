@@ -196,6 +196,7 @@ pub struct IoSubscription {
     host_error: Option<Arc<crate::io::Error>>,
     #[cfg(feature = "hosted")]
     external: bool,
+    completion: bool,
     dynamic: Option<Box<DynamicSource>>,
     retained_signal: Option<Arc<IoSignal>>,
 }
@@ -242,6 +243,7 @@ impl Readiness {
             host_error,
             #[cfg(feature = "hosted")]
             external: false,
+            completion: false,
             dynamic: None,
             retained_signal: None,
         }
@@ -330,6 +332,7 @@ impl IoSubscription {
             host: None,
             host_error: None,
             external: true,
+            completion: false,
             dynamic: None,
             retained_signal: None,
         };
@@ -397,7 +400,16 @@ impl IoSubscription {
     }
 }
 impl IoSubscription {
+    /// An accepted device request can complete with all tasks asleep.
+    /// The original queue delivers its notification without a pollable fd.
+    pub fn with_external_completion(mut self) -> Self {
+        self.completion = true;
+        self
+    }
     pub fn notification_external(&self) -> bool {
+        if self.completion {
+            return true;
+        }
         self.source
             .as_ref()
             .and_then(|s| s.driver.get())
@@ -405,6 +417,9 @@ impl IoSubscription {
             .is_some_and(|d| d.notification_only() && d.external())
     }
     pub fn external(&self) -> bool {
+        if self.completion {
+            return true;
+        }
         if self
             .source
             .as_ref()

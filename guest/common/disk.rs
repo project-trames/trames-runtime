@@ -226,6 +226,11 @@ impl Channel for Board {
 pub(super) fn present() -> bool {
     word(23) != 0
 }
+// Interrupt routing is set up before root() publishes LANES. Use the
+// immutable monitor grant here, including on a disk-only offline boot.
+pub(super) fn has_async_lanes() -> bool {
+    word(44) == 0x54524d5350475232
+}
 pub(super) fn initialize() -> bool {
     word(26) == 1
 }
@@ -256,7 +261,7 @@ pub(super) fn root() -> Result<(Vfs, Option<Remote>), Box<dyn core::error::Error
     {
         return Err("invalid disk grant".into());
     }
-    if word(44) == 0x54524d5350475232 {
+    if has_async_lanes() {
         let base = start + stride * CPUS as u64;
         let n = word(45) as usize;
         let words = n.div_ceil(64);

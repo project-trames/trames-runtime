@@ -43,7 +43,7 @@ impl ResourceWait for Submission {
             .with(|s| matches!(s.phase, State::Done(_) | State::Consumed))
     }
     fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
-        alloc::vec![self.signal.subscribe(signal)]
+        alloc::vec![self.signal.subscribe(signal).with_external_completion()]
     }
 }
 impl Submission {
@@ -400,6 +400,22 @@ mod tests {
             preallocated_on_load: 0,
             dirty: Default::default(),
         })
+    }
+    #[test]
+    fn outstanding_disk_request_keeps_an_offline_session_alive() {
+        struct Wake;
+        impl trames_shared::IoWake for Wake {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+        }
+        let target: Arc<dyn trames_shared::IoWake> = Arc::new(Wake);
+        let signal = IoSignal::new(1, Arc::downgrade(&target));
+        let request = Submission::new(source(), 0).unwrap();
+        let subscriptions = request.subscribe(&signal);
+        assert!(subscriptions.iter().any(IoSubscription::external));
+        assert!(subscriptions.iter().any(IoSubscription::notification_external));
+        assert!(!signal.ready());
+        request.finish(reply(0), &[]);
+        assert!(signal.ready());
     }
     #[test]
     fn barrier_is_published_once_and_has_no_byte_payload() {
