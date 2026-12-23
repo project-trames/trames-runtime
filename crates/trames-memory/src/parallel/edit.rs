@@ -357,10 +357,15 @@ impl Memory {
         // original page-fault path and must acquire the read side to finish.
         let result = withdrawal.and_then(|change| {
             state.complete_mapping_edit(change.generation)?;
-            Ok(MappingProgress::Committed {
-                value,
-                completion: change.wait.filter(|wait| !wait.ready()),
-            })
+            let completion = change.wait.filter(|wait| !wait.ready());
+            // Dirty leaves disconnected by a live edit can otherwise pin
+            // an entire unlinked shmem inode until this mm stops running.
+            // No page-table or admission gate spans metadata notification.
+            // Deferred TLB users keep the usual publication obligation.
+            if hardware && completion.is_none() {
+                self.owner.mm.file_writes.finish_withdrawal();
+            }
+            Ok(MappingProgress::Committed { value, completion })
         });
         #[cfg(any(feature = "software-execution", test))]
         drop(retired);

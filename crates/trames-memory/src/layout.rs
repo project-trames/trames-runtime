@@ -293,6 +293,29 @@ impl LayoutRead {
     }
     pub(super) fn admit(&self, va: u64, at: Option<u64>, inherited: bool) -> bool {
         let layout = &self.0.layout;
+        // Only the uncontended, writer-free case can extend a run in
+        // place. The normal transaction below arbitrates pending writers,
+        // inherited stops, and retained snapshots.
+        #[cfg(target_os = "none")]
+        if let Some(offset) = at {
+            if layout
+                .state
+                .try_edit_unique(|s| {
+                    if !s.writers.is_empty() {
+                        return None;
+                    }
+                    s.readers
+                        .get_unique_mut(&self.0.id)?
+                        .aliases
+                        .as_mut()?
+                        .extend(va, offset)
+                        .then_some(())
+                })
+                .is_some()
+            {
+                return true;
+            }
+        }
         if layout.state.inspect(|s| {
             s.readers[&self.0.id]
                 .aliases

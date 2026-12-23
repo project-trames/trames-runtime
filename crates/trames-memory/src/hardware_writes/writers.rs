@@ -10,7 +10,17 @@ use trames_shared::{
 /// One entry per writing address space, shared by all writable aliases of
 /// these bytes. Only version observers and binding edits visit this list.
 #[derive(Default)]
-pub(crate) struct PageWriters(Catalog<Writers>, core::sync::atomic::AtomicUsize);
+pub(crate) struct PageWriters(Slot<Owners>, core::sync::atomic::AtomicUsize);
+// Dirty-bit roots only need the clock and the alias count until a peer
+// mm arrives. Conservative roots also need detached journal observations.
+// Promotion is one-way so readers can safely pin the shared catalog.
+#[derive(Default)]
+struct Owners {
+    retired: u64,
+    live: Option<Writer>,
+    shared: Option<Arc<Catalog<Writers>>>,
+}
+
 #[derive(Default, Clone)]
 struct Writers {
     retired: u64,
@@ -45,6 +55,28 @@ struct Writer {
     aliases: usize,
 }
 impl Writer {
+    fn new(clock: &Arc<Clock>, root: usize) -> Self {
+        Self {
+            clock: clock.clone(),
+            start: clock.sequence.load(Relaxed),
+            root_xor: root,
+            aliases: 1,
+        }
+    }
+    fn add(&mut self, root: usize) -> bool {
+        self.aliases += 1;
+        self.root_xor ^= root;
+        self.aliases == 2
+    }
+    fn remove(&mut self, root: usize, retired: &mut u64) -> bool {
+        self.aliases -= 1;
+        self.root_xor ^= root;
+        if self.aliases == 0 {
+            *retired = retired.wrapping_add(self.delta());
+        }
+        self.aliases == 1
+    }
+
     fn delta(&self) -> u64 {
         self.clock.sequence.load(Relaxed).wrapping_sub(self.start)
     }
@@ -126,43 +158,87 @@ impl Writers {
 impl PageWriters {
     /// True only when this writer has just acquired a second grant.
     pub(super) fn bind(&self, clock: &Arc<Clock>, root: usize, conservative: bool) -> bool {
-        self.0.edit(|writers| {
-            if let Some(index) = writers.changing(clock) {
-                let w = writers.changing_root(index, conservative);
-                w.aliases += 1;
-                w.root_xor ^= root;
-                w.aliases == 2
-            } else {
-                // A single writing mm covers all its aliases. Do not
-                // provision a vector of unused peer roots on every page.
-                if writers.origins.is_empty() {
-                    writers.origins.reserve_exact(1);
+        let fast = self.0.with(|owners| {
+            if let Some(shared) = &owners.shared {
+                return Err(Some(shared.clone()));
+            }
+            if conservative {
+                return Err(None);
+            }
+            match &mut owners.live {
+                Some(w) if Arc::ptr_eq(&w.clock, clock) => Ok(w.add(root)),
+                Some(_) => Err(None),
+                None => {
+                    owners.live = Some(Writer::new(clock, root));
+                    Ok(false)
                 }
-                writers.origins.push(Origin::Live(Writer {
-                    clock: clock.clone(),
-                    start: clock.sequence.load(Relaxed),
-                    root_xor: root,
-                    aliases: 1,
-                }));
+            }
+        });
+        let shared = match fast {
+            Ok(aliased) => return aliased,
+            Err(Some(catalog)) => catalog,
+            Err(None) => self.promote(),
+        };
+        shared.edit(|writers| {
+            if let Some(index) = writers.changing(clock) {
+                writers.changing_root(index, conservative).add(root)
+            } else {
+                writers.origins.push(Origin::Live(Writer::new(clock, root)));
                 false
             }
         })
     }
+    fn promote(&self) -> Arc<Catalog<Writers>> {
+        let mut prepared = Arc::new(Catalog::new(Writers {
+            retired: 0,
+            origins: Vec::with_capacity(2),
+        }));
+        self.0.with(|owners| {
+            if let Some(shared) = &owners.shared {
+                return shared.clone();
+            }
+            // Move the current state under its gate, including any intervening
+            // bind/retire. No allocation or last-owner drop in this section.
+            let writers = Arc::get_mut(&mut prepared)
+                .unwrap()
+                .get_unique_mut()
+                .unwrap();
+            writers.retired = owners.retired;
+            if let Some(w) = owners.live.take() {
+                writers.origins.push(Origin::Live(w));
+            }
+            owners.shared = Some(prepared.clone());
+            prepared.clone()
+        })
+    }
     /// True only on the transition back to a single grant.
     pub(super) fn unbind(&self, clock: &Arc<Clock>, root: usize, conservative: bool) -> bool {
-        self.0.edit(|writers| {
-            let index = writers.changing(clock).expect("registered writer");
-            let w = writers.changing_root(index, conservative);
-            w.aliases -= 1;
-            w.root_xor ^= root;
-            if w.aliases == 0 {
-                let delta = w.delta();
-                writers.retired = writers.retired.wrapping_add(delta);
-                writers.origins.swap_remove(index);
-                false
-            } else {
-                w.aliases == 1
+        let mut removed = None;
+        let shared = match self.0.with(|owners| {
+            if let Some(shared) = &owners.shared {
+                return Err(shared.clone());
             }
+            let w = owners.live.as_mut().expect("registered writer");
+            debug_assert!(!conservative && Arc::ptr_eq(&w.clock, clock));
+            let single = w.remove(root, &mut owners.retired);
+            if w.aliases == 0 {
+                removed = owners.live.take();
+            }
+            Ok(single)
+        }) {
+            Ok(single) => return single,
+            Err(shared) => shared,
+        };
+        shared.edit(|writers| {
+            let index = writers.changing(clock).expect("registered writer");
+            let mut retired = writers.retired;
+            let w = writers.changing_root(index, conservative);
+            let single = w.remove(root, &mut retired);
+            if w.aliases == 0 {
+                writers.retired = retired;
+                writers.origins.swap_remove(index);
+            }
+            single
         })
     }
     /// smaps can be queried through another mm sharing the same physical
@@ -177,10 +253,22 @@ impl PageWriters {
         self.1.load(Relaxed) != 0
             || self
                 .0
-                .inspect(|writers| writers.origins.iter().any(Origin::pending))
+                .with(|owners| owners.shared.clone())
+                .is_some_and(|shared| {
+                    shared.inspect(|writers| writers.origins.iter().any(Origin::pending))
+                })
     }
     pub(crate) fn revision(&self) -> u64 {
-        self.0.inspect(|writers| {
+        let shared = match self.0.with(|owners| match &owners.shared {
+            Some(shared) => Err(shared.clone()),
+            None => Ok(owners
+                .retired
+                .wrapping_add(owners.live.as_ref().map_or(0, Writer::delta))),
+        }) {
+            Ok(version) => return version,
+            Err(shared) => shared,
+        };
+        shared.inspect(|writers| {
             writers
                 .origins
                 .iter()
@@ -195,5 +283,40 @@ impl PageWriters {
 impl core::fmt::Debug for PageWriters {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PageWriters").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inline_aliases_retire_once_and_promote_without_resetting_versions() {
+        let pages = PageWriters::default();
+        let a = Arc::new(Clock::default());
+        let b = Arc::new(Clock::default());
+        assert!(!pages.bind(&a, 4, false));
+        a.sequence.store(3, Relaxed);
+        assert!(pages.bind(&a, 7, false));
+        assert!(!pages.bind(&a, 9, false));
+        assert!(!pages.unbind(&a, 7, false));
+        assert!(pages.unbind(&a, 9, false));
+        assert!(!pages.unbind(&a, 4, false));
+        assert_eq!(pages.revision(), 3);
+        a.sequence.store(17, Relaxed);
+        assert!(!pages.bind(&a, 11, false));
+        a.sequence.store(19, Relaxed);
+        assert!(pages.0.with(|s| s.shared.is_none()));
+        assert!(!pages.bind(&b, 11, true));
+        assert_eq!(pages.revision(), 5);
+        b.sequence.store(4, Relaxed);
+        assert!(pages.bind(&a, 12, false));
+        assert!(pages.unbind(&a, 11, false));
+        assert!(!pages.unbind(&b, 11, true));
+        b.sequence.store(8, Relaxed);
+        a.sequence.store(20, Relaxed);
+        assert!(!pages.unbind(&a, 12, false));
+        assert_eq!(pages.revision(), 10);
+        assert_eq!(Arc::strong_count(&a), 1);
+        assert_eq!(Arc::strong_count(&b), 1);
     }
 }

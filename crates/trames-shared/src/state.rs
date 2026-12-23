@@ -423,6 +423,18 @@ pub struct Catalog<T>(
 );
 
 impl<T> Catalog<T> {
+    /// Fill an unpublished catalog from already prepared storage.
+    pub fn get_unique_mut(&mut self) -> Option<&mut T> {
+        #[cfg(feature = "hosted")]
+        {
+            Some(self.0.get_mut())
+        }
+        #[cfg(not(feature = "hosted"))]
+        {
+            Arc::get_mut(self.0.get_mut().as_mut()?)
+        }
+    }
+
     /// Short, nonblocking edit only. No allocation, reclamation or external
     /// callbacks under the gate. A pinned reader or pending publisher forces
     /// the normal out-of-gate copy path. Return None only without mutation.

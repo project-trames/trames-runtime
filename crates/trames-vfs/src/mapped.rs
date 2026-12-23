@@ -3403,11 +3403,19 @@ mod tests {
     }
     #[test]
     fn retiring_sparse_file_writes_do_not_extend_memfd_write_admission() {
+        check_file_retirement(None);
+        check_file_retirement(Some(Arc::new(trames_memory::PageWait::default())));
+    }
+
+    fn check_file_retirement(wait: Option<Arc<trames_memory::PageWait>>) {
         use trames_memory::{
             AnonymousEdit, CpuMemory, ExecutionState, HardwareWrites, MappingProgress,
             MappingWithdrawal,
         };
-        struct Backend(std::sync::Mutex<HardwareWrites>);
+        struct Backend(
+            std::sync::Mutex<HardwareWrites>,
+            Option<Arc<trames_memory::PageWait>>,
+        );
         impl ExecutionState for Backend {
             fn invalidate_instructions(&self) {}
             fn concurrent_mappings(&self) -> bool {
@@ -3423,7 +3431,7 @@ mod tests {
                 }
                 Ok(MappingWithdrawal {
                     generation: 1,
-                    wait: None,
+                    wait: self.1.clone(),
                 })
             }
             fn complete_mapping_edit(&self, _: u64) -> core::result::Result<(), MemoryError> {
@@ -3436,15 +3444,17 @@ mod tests {
         v.truncate_fd(fd, PAGE_SIZE).unwrap();
         let mut mm = Memory::unprojected(1 << 26);
         let backend = mm
-            .get_or_init_execution_state(|| Ok(Arc::new(Backend(Default::default()))))
+            .get_or_init_execution_state(|| Ok(Arc::new(Backend(Default::default(), wait.clone()))))
             .unwrap();
         let aliases = [0x1000, 0x5000];
+        let mut publications = Vec::new();
         for va in aliases {
             let file = v
                 .mapping_file(fd)
                 .unwrap()
                 .source_for_memory(0, PAGE_SIZE, true, true, &mm)
                 .unwrap();
+            publications.push(file.file_publication().unwrap());
             mm.map_linear(va, PAGE_SIZE, file, true, Permissions::RW, false)
                 .unwrap();
         }
@@ -3459,13 +3469,20 @@ mod tests {
             assert!(matches!(
                 mm.edit_anonymous_live(va, PAGE_SIZE, AnonymousEdit::Unmap),
                 Some(Ok(MappingProgress::Committed {
-                    completion: None,
+                    completion,
                     ..
-                }))
+                })) if completion.is_some() == wait.is_some()
             ));
         }
-        // There is still a live CPU, and both aliases have pending writes.
-        // Neither notification grants permission to write another byte.
+        // A peer with a stale translation retains publication until join.
+        // An unrelated live task alone must not pin this page. In both
+        // cases the fd owns the bytes and no write lease survives.
+        if let Some(wait) = wait {
+            assert!(publications.iter().all(|p| p.upgrade().is_some()));
+            wait.finish();
+        } else {
+            assert!(publications.iter().all(|p| p.upgrade().is_none()));
+        }
         assert_eq!(v.seals(fd, Some(8)), Ok(0));
         assert_eq!(v.pread(fd, 2, 0).unwrap(), b"AB");
         assert!(matches!(
@@ -3474,6 +3491,7 @@ mod tests {
         ));
         drop(task);
         mm.publish_joined().unwrap();
+        assert!(publications.iter().all(|p| p.upgrade().is_none()));
         assert_eq!(v.pread(fd, 2, 0).unwrap(), b"AB");
     }
 

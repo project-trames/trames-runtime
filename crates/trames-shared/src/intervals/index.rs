@@ -205,8 +205,20 @@ impl<K: Copy + Ord, V: Clone> Ordered<K, V> {
         }
         old
     }
+    /// A scalar update under a resident gate cannot copy a retained node.
+    /// Check the entire search path, even if the index itself is unique.
+    pub fn get_unique_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.lookup_mut(key, Arc::get_mut)
+    }
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        let mut node = Arc::make_mut(self.root.as_mut()?);
+        self.lookup_mut(key, |node| Some(Arc::make_mut(node)))
+    }
+    fn lookup_mut(
+        &mut self,
+        key: &K,
+        edit: impl Fn(&mut Arc<Node<K, V>>) -> Option<&mut Node<K, V>>,
+    ) -> Option<&mut V> {
+        let mut node = edit(self.root.as_mut()?)?;
         loop {
             match node {
                 Node::Leaf(items) => {
@@ -215,7 +227,7 @@ impl<K: Copy + Ord, V: Clone> Ordered<K, V> {
                 }
                 Node::Branch(children) => {
                     let i = Node::child(children, *key);
-                    node = Arc::make_mut(&mut children[i].1);
+                    node = edit(&mut children[i].1)?;
                 }
             }
         }
@@ -473,7 +485,10 @@ mod tests {
         map.insert(34, 34); // Only the first child remains shared.
         assert_eq!(map.insert_spare(0, || panic!()), None);
         assert_eq!(old.first_key_value(), Some((&1, &1)));
+        assert!(map.get_unique_mut(&1).is_none());
+        assert_eq!(map.get_unique_mut(&34).as_deref(), Some(&34));
         drop(old);
+        assert_eq!(map.get_unique_mut(&1).as_deref(), Some(&1));
         assert_eq!(map.insert_spare(0, || 7), Some(()));
         assert_eq!(map.insert_spare(0, || panic!()), None);
         assert_eq!(map.len(), 35);

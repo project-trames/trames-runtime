@@ -7,6 +7,10 @@ use trames_shared::intervals::Ranges;
 
 #[derive(Clone, Default)]
 pub(super) struct Aliases {
+    // The current linear mapping is a complete reverse mapping by itself.
+    // Readers see it immediately. Partition by file offset only when a
+    // different run arrives or a structural edit needs the owner sets.
+    linear: Option<(Range<u64>, u64)>,
     runs: Index<(u64, Index<()>)>,
     // Providers without a file position cannot promise disjoint changes.
     unpositioned: Ranges,
@@ -16,7 +20,9 @@ pub(super) struct Aliases {
 }
 impl Aliases {
     pub(super) fn intersects(&self, bytes: &Range<u64>) -> bool {
-        !self.unpositioned.is_empty()
+        self.linear.as_ref().is_some_and(|(span, _)| {
+            !bytes.is_empty() && span.start < bytes.end && bytes.start < span.end
+        }) || !self.unpositioned.is_empty()
             || (!bytes.is_empty()
                 && self
                     .retiring
@@ -31,18 +37,25 @@ impl Aliases {
                     .is_some_and(|(_, (end, _))| *end > bytes.start))
     }
     pub(super) fn empty(&self) -> bool {
-        self.runs.is_empty() && self.unpositioned.is_empty() && self.retiring.is_empty()
+        self.linear.is_none()
+            && self.runs.is_empty()
+            && self.unpositioned.is_empty()
+            && self.retiring.is_empty()
     }
     pub(super) fn covers(&self, va: u64, at: Option<u64>) -> bool {
         let Some(at) = at else {
             return self.unpositioned.contains(va);
         };
-        self.runs
-            .range(..=at)
-            .next_back()
-            .is_some_and(|(_, (end, aliases))| {
-                *end > at && aliases.contains_key(&va.wrapping_sub(at))
-            })
+        self.linear
+            .as_ref()
+            .is_some_and(|(span, delta)| span.contains(&at) && *delta == va.wrapping_sub(at))
+            || self
+                .runs
+                .range(..=at)
+                .next_back()
+                .is_some_and(|(_, (end, aliases))| {
+                    *end > at && aliases.contains_key(&va.wrapping_sub(at))
+                })
     }
     fn split(&mut self, at: u64) {
         let Some((&start, (end, aliases))) = self.runs.range(..at).next_back() else {
@@ -75,14 +88,55 @@ impl Aliases {
             self.unpositioned.insert(va, va + PAGE_SIZE);
             return;
         };
+        if !self.extend(va, at) {
+            self.partition();
+            self.linear = Some((at..at.saturating_add(PAGE_SIZE), va.wrapping_sub(at)));
+        }
+    }
+    // No allocation, destruction or provider calls under the layout gate.
+    pub(super) fn extend(&mut self, va: u64, at: u64) -> bool {
+        let Some((span, delta)) = &mut self.linear else {
+            return false;
+        };
+        if *delta != va.wrapping_sub(at) {
+            return false;
+        }
         let end = at.saturating_add(PAGE_SIZE);
-        self.split(at);
-        self.split(end);
-        let mut owners = self.runs.remove(&at).map(|(_, a)| a).unwrap_or_default();
-        owners.insert(va.wrapping_sub(at), ());
-        self.runs.insert(at, (end, owners));
-        self.merge(end);
-        self.merge(at);
+        if span.end == at {
+            span.end = end;
+        } else if span.start == end {
+            span.start = at;
+        } else {
+            return false;
+        }
+        true
+    }
+    fn partition(&mut self) {
+        let Some((span, delta)) = self.linear.take() else {
+            return;
+        };
+        self.split(span.start);
+        self.split(span.end);
+        let mut pos = span.start;
+        while pos < span.end {
+            let end = if let Some((end, owners)) = self.runs.get_mut(&pos) {
+                owners.insert(delta, ());
+                *end
+            } else {
+                let end = self
+                    .runs
+                    .range(pos..span.end)
+                    .next()
+                    .map_or(span.end, |(&at, _)| at);
+                let mut owners = Index::default();
+                owners.insert(delta, ());
+                self.runs.insert(pos, (end, owners));
+                end
+            };
+            self.merge(pos);
+            pos = end;
+        }
+        self.merge(span.end);
     }
     // The destination has already been cleared. Only the VA displacement
     // changes. Keep the file offsets continuously registered, including
@@ -97,6 +151,7 @@ impl Aliases {
             }
             return;
         };
+        self.partition();
         let stop = at.saturating_add(va.end - va.start);
         let old = va.start.wrapping_sub(at);
         let new = dest.wrapping_sub(at);
@@ -125,6 +180,7 @@ impl Aliases {
             return;
         };
         let delta = va.start.wrapping_sub(at);
+        self.partition();
         let stop = at.saturating_add(va.end - va.start);
         self.split(at);
         self.split(stop);
@@ -147,6 +203,7 @@ impl Aliases {
         if bytes.is_empty() {
             return;
         }
+        self.partition();
         let start = bytes.start & !(PAGE_SIZE - 1);
         let stop = bytes.end.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         changed.extend(self.unpositioned.spans().iter().map(|(&a, &b)| a..b));
@@ -161,5 +218,48 @@ impl Aliases {
                     .map(|d| at.wrapping_add(*d)..end.wrapping_add(*d)),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_faults_publish_immediately_and_partition_only_on_edits() {
+        let mut a = Aliases::default();
+        let p = PAGE_SIZE;
+        for i in (1..128).rev().chain(128..256) {
+            a.add((i + 300) * p, Some(i * p));
+            assert!(a.intersects(&(i * p..i * p + 1)));
+            assert!(a.covers((i + 300) * p, Some(i * p)));
+            assert!(a.runs.is_empty());
+        }
+        assert!(!a.intersects(&(0..p)));
+        assert!(!a.intersects(&(256 * p..257 * p)));
+        let old = a.clone();
+        a.relocate(302 * p..304 * p, Some(2 * p), 700 * p);
+        assert!(old.covers(302 * p, Some(2 * p)));
+        assert!(!a.covers(302 * p, Some(2 * p)));
+        assert!(a.covers(700 * p, Some(2 * p)));
+        a.forget(700 * p..702 * p, Some(2 * p), true);
+        assert!(a.intersects(&(2 * p..4 * p)));
+        a.published();
+        assert!(!a.intersects(&(2 * p..4 * p)));
+        // Overlap both remaining spans and their hole.
+        for i in 0..257 {
+            a.add((1000 + i) * p, Some(i * p));
+        }
+        let mut changed = Vec::new();
+        a.withdraw(&(p..5 * p), &mut changed);
+        let mut pages: Vec<_> = changed
+            .into_iter()
+            .flat_map(|r| r.start / p..r.end / p)
+            .collect();
+        pages.sort_unstable();
+        assert_eq!(pages, [301, 304, 1001, 1002, 1003, 1004]);
+        assert!(a.covers(1000 * p, Some(0)));
+        assert!(a.covers(1005 * p, Some(5 * p)));
+        assert!(!a.intersects(&(p..5 * p)));
     }
 }

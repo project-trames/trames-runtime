@@ -119,6 +119,10 @@ fn sparse_aliases_keep_dirty_suffix_and_close_on_original_resource() {
     assert_eq!(m.worker_dirty_backing(A), Some(false));
     drop(task);
     file.fail.store(true, Relaxed);
+    // A live shmem withdrawal cannot consume a fallible provider or
+    // advance its failure/retry sequence.
+    m.owner.mm.file_writes.finish_withdrawal();
+    assert!(file.seen.lock().unwrap().is_empty());
     assert_eq!(m.publish_joined(), Err(MemoryError::BackingIo(5)));
     assert!(m.task_memory().is_none());
     assert_eq!(*file.seen.lock().unwrap(), [(0, 64)]);

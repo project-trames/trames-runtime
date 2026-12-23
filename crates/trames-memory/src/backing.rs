@@ -195,9 +195,16 @@ pub struct JoinedWrites(Option<(Arc<dyn WriteDomain>, core::ops::Range<u64>)>);
 impl JoinedWrites {
     pub fn append(&mut self, domain: Arc<dyn WriteDomain>, bytes: core::ops::Range<u64>) {
         if let Some((previous, run)) = &mut self.0 {
-            if Arc::ptr_eq(previous, &domain) && run.end == bytes.start {
-                run.end = bytes.end;
-                return;
+            if Arc::ptr_eq(previous, &domain) {
+                if run.end == bytes.start {
+                    run.end = bytes.end;
+                    return;
+                }
+                // A detached file-write list is in reverse enqueue order.
+                if bytes.end == run.start {
+                    run.start = bytes.start;
+                    return;
+                }
             }
         }
         self.flush();
@@ -519,6 +526,8 @@ pub trait PageBacking: Send + Sync {
     }
     /// A shared read may install a writable leaf if hardware reports dirty
     /// stores. Providers requiring a write fault must keep the default.
+    /// With file_publication(), this also promises canonical resident bytes
+    /// and infallible dirty notification during live mapping withdrawal.
     fn shared_dirty_tracking(&self) -> bool {
         false
     }

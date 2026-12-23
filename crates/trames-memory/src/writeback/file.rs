@@ -9,15 +9,24 @@ use trames_shared::state::Slot;
 
 #[derive(Default)]
 pub(crate) struct FileWrites {
-    head: Slot<Option<Arc<FileWrite>>>,
+    heads: Slot<Heads>,
     retry: AtomicBool,
     // Only conservative roots without a dirty-bit harvest use this stamp.
     pub(crate) stamp: AtomicU64,
 }
 
+// Stable shared storage is already the file. Its infallible metadata
+// notification can complete at TLB acknowledgement without joining the mm.
+// Other providers retain ordered publication, error and retry semantics.
+#[derive(Default)]
+struct Heads {
+    resident: Option<Arc<FileWrite>>,
+    joined: Option<Arc<FileWrite>>,
+}
+
 enum Target<P, F> {
     Exact(P),
-    File(F),
+    File(F, bool),
 }
 
 pub(crate) struct FileWrite {
@@ -52,7 +61,7 @@ impl FileWrite {
         crate::fork::try_arc(Self {
             queue: Arc::downgrade(&mm.file_writes),
             target: match provider.file_publication() {
-                Some(file) => Target::File(file),
+                Some(file) => Target::File(file, provider.shared_dirty_tracking()),
                 None => Target::Exact(Arc::downgrade(provider)),
             },
             storage: Arc::downgrade(bytes),
@@ -71,7 +80,9 @@ impl FileWrite {
         let queue = self.queue.upgrade().ok_or(MemoryError::InvalidRange)?;
         let target = match &self.target {
             Target::Exact(p) => Target::Exact(p.upgrade().ok_or(MemoryError::InvalidRange)?),
-            Target::File(p) => Target::File(p.upgrade().ok_or(MemoryError::InvalidRange)?),
+            Target::File(p, resident) => {
+                Target::File(p.upgrade().ok_or(MemoryError::InvalidRange)?, *resident)
+            }
         };
         let storage = self.storage.upgrade().ok_or(MemoryError::InvalidRange)?;
         self.enqueue(
@@ -97,8 +108,12 @@ impl FileWrite {
                 // head *before* inspecting links. No allocation, calls to
                 // providers or last-owner drops under either gate.
                 self.observers.enqueue();
-                queue.head.with(|head| {
+                queue.heads.with(|heads| {
                     let mut entry = item.take().unwrap();
+                    let head = match entry.target {
+                        Target::File(_, true) => &mut heads.resident,
+                        _ => &mut heads.joined,
+                    };
                     entry.next = head.replace(self.clone());
                     *link = Some(entry);
                 });
@@ -109,7 +124,8 @@ impl FileWrite {
 
 impl FileWrites {
     pub(crate) fn pending(&self) -> bool {
-        self.head.with(|h| h.is_some())
+        self.heads
+            .with(|h| h.resident.is_some() || h.joined.is_some())
     }
     pub(crate) fn retry_required(&self) -> bool {
         self.retry.load(Relaxed)
@@ -118,8 +134,29 @@ impl FileWrites {
         if self.stamp.load(Relaxed) != 0 {
             self.stamp.store(0, Relaxed);
         }
-        let mut cursor = self.head.replace(None);
-        let changed = cursor.is_some();
+        let heads = self.heads.replace(Heads::default());
+        let changed = heads.resident.is_some() || heads.joined.is_some();
+        self.notify_resident(heads.resident, batch);
+        let result = self.publish(heads.joined, batch);
+        self.retry.store(result.is_err(), Relaxed);
+        result.map(|_| changed)
+    }
+
+    pub(crate) fn finish_withdrawal(&self) {
+        let resident = self.heads.with(|heads| heads.resident.take());
+        if resident.is_some() {
+            self.notify_resident(resident, &mut Batch::default());
+        }
+    }
+    fn notify_resident(&self, head: Option<Arc<FileWrite>>, batch: &mut Batch) {
+        self.publish(head, batch)
+            .expect("resident metadata notification");
+    }
+    fn publish(
+        &self,
+        mut cursor: Option<Arc<FileWrite>>,
+        batch: &mut Batch,
+    ) -> Result<(), MemoryError> {
         let mut result = Ok(());
         // External kernel writers may still append while a retiring task
         // publishes. A mark after take creates a new, independent obligation.
@@ -137,7 +174,7 @@ impl FileWrites {
             if result.is_ok() {
                 let before = entry.mask;
                 match &entry.target {
-                    Target::File(file) => {
+                    Target::File(file, _) => {
                         file.dirty(&mut batch.joined);
                         entry.mask = 0;
                     }
@@ -155,8 +192,7 @@ impl FileWrites {
                 writer.enqueue(self, entry);
             }
         }
-        self.retry.store(result.is_err(), Relaxed);
-        result.map(|_| changed)
+        result
     }
 }
 
@@ -164,10 +200,12 @@ impl Drop for FileWrites {
     fn drop(&mut self) {
         // A failed final write can leave arbitrarily many links. Do not
         // recursively release them on the vCPU kernel stack.
-        let mut cursor = self.head.get_mut().take();
-        while let Some(writer) = cursor {
-            writer.observers.dequeue();
-            cursor = writer.link.replace(None).and_then(|mut p| p.next.take());
+        let heads = self.heads.get_mut();
+        for mut cursor in [heads.resident.take(), heads.joined.take()] {
+            while let Some(writer) = cursor {
+                writer.observers.dequeue();
+                cursor = writer.link.replace(None).and_then(|mut p| p.next.take());
+            }
         }
     }
 }
