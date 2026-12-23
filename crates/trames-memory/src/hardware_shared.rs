@@ -19,18 +19,25 @@ pub fn anonymous_file(
     {
         const _: () = assert!(trames_shared::ResidentStorage::SIZE == crate::PAGE_SIZE as usize);
         trames_shared::SharedFile::resident_in(budget, |storage| {
-            // SAFETY: one zeroed, page-aligned allocation per canonical page.
-            // The owner and every alias retain this exact byte domain.
-            Arc::new(unsafe {
-                crate::SharedPage::from_shared_mapping(
-                    storage.pointer(),
-                    trames_shared::ResidentStorage::SIZE,
-                    0,
-                    storage,
-                )
-            })
+            Arc::new(crate::SharedPage::from_hardware(storage))
         })
     }
+}
+
+// SAFETY: the resident file allocator owns one zeroed, aligned physical
+// frame per page. A PTE pins that allocation and its charge directly. The
+// original SharedPage still owns the byte guards for file and CPU access.
+// No external backing can replace the frame or revoke hardware access.
+#[cfg(target_os = "none")]
+unsafe impl HardwareStorage for trames_shared::ResidentStorage {
+    fn pointer(&self) -> *mut u8 {
+        self.pointer()
+    }
+    fn physical_address(&self) -> u64 {
+        self.physical_address()
+    }
+    fn begin_host_access(&self) {}
+    fn end_host_access(&self) {}
 }
 #[cfg(target_os = "none")]
 fn page_io_error(error: crate::MemoryError) -> trames_shared::io::Error {

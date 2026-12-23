@@ -94,6 +94,7 @@ impl Pool {
     fn trim(
         &self,
         all: bool,
+        discard: bool,
         still: &mut usize,
         target: usize,
         offer: &mut impl FnMut(usize, usize) -> bool,
@@ -109,7 +110,13 @@ impl Pool {
             } else {
                 0
             };
-            while bits != 0 || (*still < target && cold != 0) {
+            while bits != 0 || cold != 0 {
+                // An elastic loan ends at the requested byte count. A fresh
+                // request can scan cold blocks again, so unused hints here
+                // need not be replayed. Legacy discard never withholds RAM.
+                if !discard && *still >= target {
+                    return;
+                }
                 let source = if bits != 0 { &mut bits } else { &mut cold };
                 let block = i * WORD + source.trailing_zeros() as usize;
                 *source &= *source - 1;
@@ -121,7 +128,7 @@ impl Pool {
                 // can reuse every other free block even if this CPU stalls.
                 self.tag_return(first, MIN_PAGES, WITHHELD);
                 let accepted = offer(self.base + first * PAGE, BLOCK);
-                if accepted && *still < target {
+                if accepted && !discard {
                     *still += BLOCK;
                 } else {
                     self.tag_return(first, MIN_PAGES, 0);
@@ -152,7 +159,7 @@ impl Collector {
 impl Arena {
     pub(super) fn reclaim(
         &self,
-        requested: impl FnOnce() -> usize,
+        requested: impl FnOnce() -> Option<usize>,
         mut offer: impl FnMut(usize, usize) -> bool,
         publish: impl FnOnce(usize),
     ) -> Option<usize> {
@@ -160,9 +167,12 @@ impl Arena {
         if collector.active.swap(true, Acquire) {
             return None;
         }
-        // The low alignment bits distinguish a repeated request after a
-        // partial or rejected offer. Ordinary idle only consumes new hints.
+        // The original monitor had no request word and only accepted
+        // discard hints. With elastic RAM, zero explicitly asks to retain
+        // the grant. The low bits distinguish retries of a partial loan.
         let request = requested();
+        let discard = request.is_none();
+        let request = request.unwrap_or(0);
         let target = request & !(BLOCK - 1);
         let fresh = collector.request.swap(request, Relaxed) != request;
         let mut bytes = collector.withheld.load(Relaxed);
@@ -170,7 +180,12 @@ impl Arena {
             if bytes > target {
                 pool.readmit(&mut bytes, target);
             }
-            pool.trim(fresh && bytes < target, &mut bytes, target, &mut offer);
+            if discard || bytes < target {
+                pool.trim(fresh, discard, &mut bytes, target, &mut offer);
+            }
+            if !discard && bytes == target {
+                break;
+            }
         }
         collector.withheld.store(bytes, Release);
         publish(bytes);

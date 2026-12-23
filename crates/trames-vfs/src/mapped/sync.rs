@@ -593,9 +593,9 @@ mod tests {
         fn changed(&self) -> bool {
             true
         }
-        fn commit(self: Box<Self>, count: usize) -> Arc<dyn Send + Sync> {
+        fn commit(self: Box<Self>, count: usize) -> trames_shared::allocation::ChargePin {
             self.commits.lock().unwrap().push((self.offset, count));
-            Arc::new(())
+            None
         }
     }
     impl SharedFileAccounting for Account {

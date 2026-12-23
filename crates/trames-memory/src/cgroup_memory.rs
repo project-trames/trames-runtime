@@ -881,6 +881,12 @@ impl Drop for PhysicalCharge {
 #[derive(Clone)]
 pub struct CgroupPageCharge(Option<Arc<PhysicalCharge>>);
 impl CgroupPageCharge {
+    /// A slice of an already admitted, root-owned extent. A later mapping
+    /// from a controlled group must inherit that original ownership.
+    pub fn root_owned() -> Self {
+        Self(None)
+    }
+
     pub(super) fn existing(charge: Option<Arc<PhysicalCharge>>) -> Self {
         Self(charge)
     }

@@ -99,7 +99,9 @@ pub trait SharedFileCharge: Send {
     /// New resource state uses the file's existing allocation transaction.
     /// Existing byte operations retain their original concurrent execution.
     fn changed(&self) -> bool;
-    fn commit(self: Box<Self>, used: usize) -> Arc<dyn Send + Sync>;
+    /// Commit the completed prefix. Only a real external charge needs to be
+    /// retained by a mapping after the transaction ends.
+    fn commit(self: Box<Self>, used: usize) -> ChargePin;
 }
 /// Page charges in byte-offset order. Reserving a sparse range costs time
 /// proportional to its overlapping extents, including when quota rejects it.
@@ -191,7 +193,7 @@ impl<L: From<Charges>> SharedAllocation<L> {
             }
             return operation().map(|value| {
                 let count = used(&value);
-                (value, accounting.map(|charge| charge.commit(count)))
+                (value, accounting.and_then(|charge| charge.commit(count)))
             });
         };
         self.budget.reserve(extra)?;
@@ -218,7 +220,7 @@ impl<L: From<Charges>> SharedAllocation<L> {
                 if bytes != extra {
                     self.budget.release(extra - bytes);
                 }
-                Ok((value, accounting.map(|charge| charge.commit(count))))
+                Ok((value, accounting.and_then(|charge| charge.commit(count))))
             }
             Err(error) => {
                 self.budget.release(extra);

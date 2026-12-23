@@ -58,6 +58,9 @@ mod counter;
 pub(crate) use arena::ram;
 use ram::LOW;
 
+// Private image ABI for frame-sized allocations from the direct map.
+// Multi-page scatter allocations and imported mappings resolve separately.
+#[unsafe(export_name = "trames_guest_frame_address")]
 fn physical(pointer: *mut u8) -> u64 {
     ram::physical(pointer as u64 - DIRECT)
 }
@@ -471,13 +474,7 @@ fn balance_ram() {
     // the reserved Session header. The first version has neither field.
     let header = HEADER as *const AtomicU64;
     arena::reclaim(
-        || {
-            if elastic {
-                unsafe { (*header.add(46)).load(Ordering::Acquire) as usize }
-            } else {
-                0
-            }
-        },
+        || elastic.then(|| unsafe { (*header.add(46)).load(Ordering::Acquire) as usize }),
         |bytes| {
             if elastic {
                 unsafe {

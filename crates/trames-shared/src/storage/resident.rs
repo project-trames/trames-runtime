@@ -70,6 +70,15 @@ impl ResidentStorage {
     pub fn pointer(&self) -> *mut u8 {
         self.pointer.as_ptr()
     }
+    #[cfg(target_os = "none")]
+    pub fn physical_address(&self) -> u64 {
+        unsafe extern "Rust" {
+            fn trames_guest_frame_address(frame: *mut u8) -> u64;
+        }
+        // SAFETY: new() uses the board's single-frame allocation layout.
+        // This loan prevents deallocation until address resolution finishes.
+        unsafe { trames_guest_frame_address(self.pointer()) }
+    }
 }
 impl Drop for ResidentStorage {
     fn drop(&mut self) {
@@ -78,12 +87,16 @@ impl Drop for ResidentStorage {
     }
 }
 
+// The descriptor lives in the catalog. A scatter list or single-page
+// mapping clones the same two owners, so truncation observes every alias
+// through the canonical byte domain.
+#[derive(Clone)]
 struct Page {
     storage: Arc<ResidentStorage>,
     bytes: Arc<dyn ResidentPage>,
 }
 pub(super) struct Physical {
-    pages: Catalog<CatalogMap<usize, Arc<Page>>>,
+    pages: Catalog<CatalogMap<usize, Page>>,
     create: Factory,
     pub(super) allocation: Arc<Allocation>,
 }
@@ -91,10 +104,10 @@ impl Physical {
     pub(super) fn grow(&self, _: usize, _: usize) -> io::Result<()> {
         Ok(())
     }
-    fn allocate(&self) -> io::Result<Arc<Page>> {
+    fn allocate(&self) -> io::Result<Page> {
         let storage = ResidentStorage::new(self.allocation.clone())?;
         let bytes = (self.create)(storage.clone());
-        Ok(Arc::new(Page { storage, bytes }))
+        Ok(Page { storage, bytes })
     }
     fn pages_for(&self, first: usize, last: usize) -> io::Result<Pages> {
         if last == first + 1 {
@@ -132,7 +145,7 @@ impl Physical {
         });
         Ok(Pages::Many(pages))
     }
-    fn get(&self, index: usize) -> io::Result<Arc<Page>> {
+    fn get(&self, index: usize) -> io::Result<Page> {
         if let Some(page) = self.pages.inspect(|pages| pages.get(&index).cloned()) {
             return Ok(page);
         }
@@ -168,7 +181,7 @@ impl Physical {
             let mut loans = Vec::new();
             for (&i, page) in snapshot.range(index..) {
                 let at = if i == index { length % WINDOW } else { 0 };
-                if at != 0 || Arc::strong_count(page) > 1 || Arc::strong_count(&page.bytes) > 1 {
+                if at != 0 || Arc::strong_count(&page.bytes) > 1 {
                     loans
                         .try_reserve(1)
                         .map_err(|_| io::ErrorKind::OutOfMemory)?;
@@ -242,11 +255,11 @@ impl SharedFile {
 
 #[derive(Clone)]
 enum Pages {
-    One(Arc<Page>),
-    Many(Arc<[Arc<Page>]>),
+    One(Page),
+    Many(Arc<[Page]>),
 }
 impl Pages {
-    fn slice(&self) -> &[Arc<Page>] {
+    fn slice(&self) -> &[Page] {
         match self {
             Self::One(page) => core::slice::from_ref(page),
             Self::Many(pages) => pages,
@@ -292,7 +305,7 @@ impl Mapping {
         if let Some(pin) = self._pin {
             let _ = page.storage.pin.set(pin);
         }
-        Some(page.bytes.clone())
+        Some(page.bytes)
     }
     pub fn allocation_pointer(&self) -> *mut u8 {
         assert_eq!(

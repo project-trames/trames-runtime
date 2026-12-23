@@ -439,8 +439,8 @@ mod tests {
             fn changed(&self) -> bool {
                 true
             }
-            fn commit(self: Box<Self>, _: usize) -> Arc<dyn Send + Sync> {
-                Arc::new(())
+            fn commit(self: Box<Self>, _: usize) -> crate::allocation::ChargePin {
+                None
             }
         }
         impl SharedFileAccounting for Account {

@@ -1493,11 +1493,18 @@ pub(crate) mod probe;
 mod tests;
 
 #[cfg(not(test))]
-pub(super) fn reclaim(requested: impl Fn() -> usize, publish: impl FnOnce(usize)) {
-    // Only the owner may surrender its cache. A different CPU can still
-    // provide the entire collection pass without waiting for this one.
-    if requested() & !(elastic::BLOCK - 1) > HEAP.collector.withheld.load(Acquire) {
-        drain_local();
+pub(super) fn reclaim(requested: impl Fn() -> Option<usize>, publish: impl FnOnce(usize)) {
+    if let Some(request) = requested() {
+        let target = request & !(elastic::BLOCK - 1);
+        let held = HEAP.collector.withheld.load(Acquire);
+        if target == held {
+            return;
+        }
+        // Only the owner may surrender its cache. A different CPU can still
+        // provide the entire collection pass without waiting for this one.
+        if target > held {
+            drain_local();
+        }
     }
     HEAP.reclaim(requested, super::return_ram, publish);
 }

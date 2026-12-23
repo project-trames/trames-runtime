@@ -968,7 +968,7 @@ fn physical_discard_excludes_neighbours_and_is_reusable_after_rejection() {
         pool.release(1, count);
         assert_eq!(
             heap.reclaim(
-                || 0,
+                || None,
                 |start, bytes| {
                     sent += bytes;
                     assert!(start >= low);
@@ -990,10 +990,55 @@ fn physical_discard_excludes_neighbours_and_is_reusable_after_rejection() {
             (high & !(elastic::BLOCK - 1)) - low.next_multiple_of(elastic::BLOCK)
         );
         assert_eq!(heap.usage(), (total, 2 * PAGE));
-        heap.reclaim(|| 0, |_, _| panic!("old hint replayed"), |_| {});
+        heap.reclaim(|| None, |_, _| panic!("old hint replayed"), |_| {});
         pool.claim(1, count + 1).unwrap();
     }
     pool.release(0, count + 2);
+    empty(&heap);
+}
+
+#[test]
+fn elastic_idle_keeps_free_frames_and_limits_returns_to_the_requested_loan() {
+    let grant = Grant::new(16 << 20);
+    let heap = Arena::new();
+    let total = attach(&heap, &grant);
+    let pool = heap.pools().next().unwrap();
+    let n = 4 * elastic::MIN_PAGES;
+    let first = pool.run(n, elastic::BLOCK).unwrap();
+    pool.release(first, n);
+    heap.reclaim(
+        || Some(0),
+        |_, _| panic!("no pressure"),
+        |b| assert_eq!(b, 0),
+    );
+    pool.claim(first, first + n).unwrap();
+    pool.release(first, n);
+    let mut offers = 0;
+    heap.reclaim(
+        || Some(elastic::BLOCK + 1),
+        |_, _| {
+            offers += 1;
+            true
+        },
+        |b| assert_eq!(b, elastic::BLOCK),
+    );
+    assert_eq!(offers, 1);
+    assert_eq!(heap.usage(), (total - elastic::BLOCK, 0));
+    let extra = pool.single(false).unwrap();
+    pool.release(extra, 1);
+    heap.reclaim(
+        || Some(elastic::BLOCK + 1),
+        |_, _| panic!("loan already satisfied"),
+        |b| assert_eq!(b, elastic::BLOCK),
+    );
+    heap.reclaim(
+        || Some(2),
+        |_, _| panic!("cancelling loan"),
+        |b| assert_eq!(b, 0),
+    );
+    assert_eq!(heap.usage(), (total, 0));
+    pool.claim(first, first + n).unwrap();
+    pool.release(first, n);
     empty(&heap);
 }
 
@@ -1016,15 +1061,15 @@ fn fragmented_final_release_can_withdraw_and_regrow_the_original_grant() {
     for page in last + 1..limit {
         pool.release_group_mask(page / WORD, 1 << (page % WORD), 1);
     }
-    heap.reclaim(|| 0, |_, _| panic!("live device page returned"), |_| {});
+    heap.reclaim(|| None, |_, _| panic!("live device page returned"), |_| {});
     assert_eq!(*unsafe { frame.unpin::<i32>() }.unwrap(), 42);
     pool.release_group_mask(last / WORD, 1 << (last % WORD), 1);
     let lent = heap.reclaim(
-        || elastic::BLOCK,
+        || Some(elastic::BLOCK),
         |at, bytes| {
             assert_eq!((at, bytes), (address, elastic::BLOCK));
             assert_eq!(
-                heap.reclaim(|| 0, |_, _| unreachable!(), |_| unreachable!()),
+                heap.reclaim(|| Some(0), |_, _| unreachable!(), |_| unreachable!()),
                 None
             );
             assert!(pool.claim(start, limit).is_err());
@@ -1038,7 +1083,11 @@ fn fragmented_final_release_can_withdraw_and_regrow_the_original_grant() {
     for page in start..limit {
         assert!(heap.frame_at(pool.base + page * PAGE).is_none());
     }
-    heap.reclaim(|| 0, |_, _| panic!("reactivation needs no device"), |_| {});
+    heap.reclaim(
+        || Some(0),
+        |_, _| panic!("reactivation needs no device"),
+        |_| {},
+    );
     assert_eq!(heap.usage(), (total, 0));
     pool.claim(start, limit).unwrap();
     assert!(heap.frame_at(address).is_some());
@@ -1054,7 +1103,7 @@ fn a_new_request_can_retry_a_rejected_grant_without_polling_the_host() {
     let block = elastic::BLOCK;
     let mut attempts = 0;
     heap.reclaim(
-        || 2 * block + 1,
+        || Some(2 * block + 1),
         |_, _| {
             attempts += 1;
             attempts == 1
@@ -1063,22 +1112,26 @@ fn a_new_request_can_retry_a_rejected_grant_without_polling_the_host() {
     );
     assert!(attempts > 1);
     heap.reclaim(
-        || 2 * block + 1,
+        || Some(2 * block + 1),
         |_, _| panic!("idle must not retry a failed offer"),
         |bytes| assert_eq!(bytes, block),
     );
     heap.reclaim(
-        || 2 * block + 2,
+        || Some(2 * block + 2),
         |_, _| true,
         |bytes| assert_eq!(bytes, 2 * block),
     );
     assert_eq!(heap.usage(), (total - 2 * block, 0));
     heap.reclaim(
-        || block + 3,
+        || Some(block + 3),
         |_, _| unreachable!(),
         |bytes| assert_eq!(bytes, block),
     );
-    heap.reclaim(|| 4, |_, _| unreachable!(), |bytes| assert_eq!(bytes, 0));
+    heap.reclaim(
+        || Some(4),
+        |_, _| unreachable!(),
+        |bytes| assert_eq!(bytes, 0),
+    );
     assert_eq!(heap.usage(), (total, 0));
     empty(&heap);
 }
@@ -1097,7 +1150,7 @@ fn short_grants_and_busy_collectors_never_block_unrelated_pages() {
         let collector = scope.spawn(move || {
             let mut first = true;
             shared.reclaim(
-                || 2 * elastic::BLOCK,
+                || Some(2 * elastic::BLOCK),
                 |at, _| {
                     if !core::mem::take(&mut first) {
                         return false;
@@ -1116,7 +1169,7 @@ fn short_grants_and_busy_collectors_never_block_unrelated_pages() {
         assert!(!(address..address + elastic::BLOCK).contains(&other));
         assert!(heap.frame_at(other).is_some());
         assert_eq!(
-            heap.reclaim(|| 0, |_, _| unreachable!(), |_| unreachable!()),
+            heap.reclaim(|| Some(0), |_, _| unreachable!(), |_| unreachable!()),
             None
         );
         go.send(()).unwrap();
@@ -1124,7 +1177,7 @@ fn short_grants_and_busy_collectors_never_block_unrelated_pages() {
         assert_eq!(heap.usage(), (total - elastic::BLOCK, PAGE));
         pool.release(page, 1);
     });
-    heap.reclaim(|| 0, |_, _| true, |_| {});
+    heap.reclaim(|| Some(0), |_, _| true, |_| {});
     empty(&heap);
 }
 

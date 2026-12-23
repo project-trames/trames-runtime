@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A release or completion inside an epoch transaction can synchronously call
-//! wake_io on the same executor. The event is already latched. Dispatch that
-//! callback after publication, without trying to borrow the epoch twice.
+//! A device completion can call wake_io on the same executor, even while
+//! waiting for a lane with a sleeper bucket held. The signal is already
+//! latched. Dispatch the callback after the last scheduler lock is released.
 use alloc::sync::{Arc, Weak};
 use core::cell::RefCell;
+use core::marker::PhantomData;
+use core::ops::{Deref, DerefMut};
 use trames_kernel::sync::batch::Batch;
 use trames_shared::{IoSignal, IoWake};
 
@@ -21,11 +23,31 @@ trames_shared::thread_local! {
 
 // Queue guards cannot migrate. Other CPUs still publish directly. Keep only
 // owned signals here, never a queue borrow or a pointer into a task stack.
-pub(super) struct Scope;
+pub(super) struct Scope(PhantomData<*mut ()>);
 impl Scope {
     pub(super) fn enter() -> Self {
         LOCAL.with_borrow_mut(|local| local.depth += 1);
-        Self
+        Self(PhantomData)
+    }
+}
+
+// Field order matters. Release the actual lock, including any synchronous
+// unlock notification, before re-entering the scheduler on this executor.
+pub(super) struct Guard<G>(G, Scope);
+impl<G> Guard<G> {
+    pub(super) fn new(inner: G) -> Self {
+        Self(inner, Scope::enter())
+    }
+}
+impl<G: Deref> Deref for Guard<G> {
+    type Target = G::Target;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl<G: DerefMut> DerefMut for Guard<G> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }
 
@@ -111,6 +133,45 @@ mod tests {
         signal.reset();
         signal.notify();
         assert_eq!(target.calls.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn local_delivery_defers_reentry_through_bucket_lane_and_unlock() {
+        use std::sync::Mutex;
+        struct Scheduler {
+            me: Weak<Self>,
+            bucket: Mutex<u32>,
+            lane: Mutex<u32>,
+        }
+        impl IoWake for Scheduler {
+            fn wake_io(&self, signal: &Arc<IoSignal>) {
+                if defer(&self.me, signal) {
+                    return;
+                }
+                let mut bucket = self.bucket.try_lock().expect("bucket still held");
+                let mut lane = self.lane.try_lock().expect("lane still held");
+                *bucket += signal.pid;
+                *lane += signal.pid;
+            }
+        }
+        let s = Arc::new_cyclic(|me| Scheduler {
+            me: me.clone(),
+            bucket: Mutex::new(0),
+            lane: Mutex::new(0),
+        });
+        // No epoch guard. A device completion while acquiring the lane
+        // re-enters the very bucket that directed delivery already owns.
+        let bucket = Guard::new(s.bucket.lock().unwrap());
+        let signal = IoSignal::new(1, s.me.clone());
+        signal.notify();
+        let lane = Guard::new(s.lane.try_lock().unwrap());
+        assert!(signal.ready());
+        IoSignal::new(2, s.me.clone()).notify();
+        drop(bucket);
+        assert_eq!(*lane, 0);
+        drop(lane);
+        assert_eq!(*s.bucket.lock().unwrap(), 3);
+        assert_eq!(*s.lane.lock().unwrap(), 3);
     }
 
     #[test]
