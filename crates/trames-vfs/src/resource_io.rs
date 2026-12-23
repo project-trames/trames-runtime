@@ -137,6 +137,37 @@ impl<T> Data<T> {
         }
     }
 }
+/// A task can leave before the first effect. Synchronous metadata and
+/// destruction (including committing an existing prefix) keep the original
+/// ownership until they finish. The successful fast path never consults TLS.
+pub(super) fn data<T: Send + 'static>(
+    owner: &trames_shared::Custody<T>,
+) -> crate::Result<trames_shared::CustodyWrite<'_, T>> {
+    if let Some(data) = owner.try_borrow_mut() {
+        return Ok(data);
+    }
+    if can_suspend() {
+        return Err(blocked(owner.availability()));
+    }
+    Ok(owner.borrow_mut_control())
+}
+
+/// Keep an internal admission miss distinct from a Linux EAGAIN, including
+/// for nonblocking descriptors. A successfully transferred prefix always
+/// wins. The original byte operation (and its cursor) stays with the task.
+pub fn byte_attempt(
+    run: impl FnOnce() -> Option<crate::Result<u64>>,
+) -> core::result::Result<Option<crate::Result<u64>>, Arc<PageWait>> {
+    let scope = Scope::enter();
+    let result = run();
+    if let Some(wait) = scope.finish() {
+        if matches!(result, Some(Err(Errno(11)))) {
+            return Err(wait.wait);
+        }
+    }
+    Ok(result)
+}
+
 pub(super) fn blocked(wait: Arc<dyn trames_shared::ResourceWait>) -> Errno {
     memory_error(PageWait::resource(wait).fault(0))
 }
@@ -280,6 +311,56 @@ pub(super) fn memory_result<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn byte_owner_unlock_latches_only_the_registered_task_and_never_invents_eagain() {
+        use trames_shared::{Custody, IoSignal, IoWake};
+        struct Wake;
+        impl IoWake for Wake {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+        }
+        let wake: Arc<dyn IoWake> = Arc::new(Wake);
+        let owner = Custody::new(17u64);
+        let guard = owner.borrow_mut_control();
+        let contender = owner.clone();
+        let wait = std::thread::spawn(move || {
+            byte_attempt(|| Some(data(&contender).map(|v| *v))).unwrap_err()
+        })
+        .join()
+        .unwrap();
+        assert!(!wait.ready());
+        let stale = IoSignal::new(11, Arc::downgrade(&wake));
+        drop(wait.subscribe(&stale));
+        let active = IoSignal::new(12, Arc::downgrade(&wake));
+        let _live = wait.subscribe(&active);
+        assert!(!active.ready());
+        drop(guard);
+        assert!(wait.ready() && active.ready() && !stale.ready());
+        // Release before the subscription is caught by the post-bind recheck.
+        let late = IoSignal::new(13, Arc::downgrade(&wake));
+        let _after = wait.subscribe(&late);
+        if wait.ready() {
+            late.notify();
+        }
+        assert!(late.ready());
+        assert_eq!(
+            byte_attempt(|| Some(data(&owner).map(|v| *v))).ok(),
+            Some(Some(Ok(17)))
+        );
+        assert_eq!(
+            byte_attempt(|| Some(Err(Errno(11)))).ok(),
+            Some(Some(Err(Errno(11))))
+        );
+        let _guard = owner.borrow_mut_control();
+        assert_eq!(
+            byte_attempt(|| {
+                let _ = data(&owner);
+                Some(Ok(7))
+            })
+            .ok(),
+            Some(Some(Ok(7)))
+        );
+        assert!(Scope::enter().finish().is_none());
+    }
     #[test]
     fn nested_requests_keep_their_original_waits_and_cancel_without_a_stale_slot() {
         let first = Arc::new(PageWait::default());

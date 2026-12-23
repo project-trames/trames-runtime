@@ -880,7 +880,6 @@ impl DirectSyscalls {
                             },
                             signal,
                             subscriptions,
-                            target,
                         ));
                     }
                 }
@@ -905,7 +904,6 @@ impl DirectSyscalls {
                     memory,
                     signal,
                     subscriptions,
-                    target,
                 ));
             }
             if number == 2 {
@@ -952,7 +950,6 @@ impl DirectSyscalls {
                                         },
                                         signal,
                                         subscriptions,
-                                        target,
                                     ));
                                 }
                                 input::Next::Ready(request, work) => {
@@ -1238,7 +1235,6 @@ impl DirectSyscalls {
                         memory,
                         signal,
                         subscriptions,
-                        target,
                     ));
                 }
             }
@@ -1258,7 +1254,6 @@ impl DirectSyscalls {
                 },
                 signal,
                 subscriptions,
-                target,
             ))
         })();
         let mut result = result.unwrap_or_else(|e| {
@@ -1286,7 +1281,6 @@ impl DirectSyscalls {
         call: RetainedAio,
         signal: Arc<IoSignal>,
         subscriptions: Vec<IoSubscription>,
-        target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
         let number = call.number;
         let a = call.args;
@@ -1297,31 +1291,11 @@ impl DirectSyscalls {
         } else {
             call.deadline
         };
-        self.park(Parked {
-            operand: None,
-            process_vm: None,
-            binder: None,
-            aio: Some(call),
-            number,
-            args: a,
-            deadline,
+        self.park(Parked::new(
+            IoCall::new(number, a, deadline, IoRequest::Aio(call)),
             signal,
-            retained_socket: None,
-            native_tcp: None,
-            resource_deadline: None,
-            retained_poll: None,
-            epoll_revision: None,
-            terminal_job: false,
-            _subscriptions: subscriptions,
-            tcp_interest: None,
-            #[cfg(not(target_os = "none"))]
-            socket_subscriptions: Vec::new(),
-            uring: None,
-            poll_uring: None,
-            file: None,
-            fifo_open: None,
-            target: target.clone(),
-        })
+            subscriptions,
+        ))
     }
     fn aio_events(
         &self,
@@ -1329,7 +1303,6 @@ impl DirectSyscalls {
         memory: &mut impl CpuMemory,
         signal: Arc<IoSignal>,
         mut subscriptions: Vec<IoSubscription>,
-        target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
         let Some(address) = call
             .reaped
@@ -1369,12 +1342,12 @@ impl DirectSyscalls {
                 {
                     IoAttempt::Complete(Ok(call.reaped))
                 } else {
-                    self.park_aio(call, signal, subscriptions, target)
+                    self.park_aio(call, signal, subscriptions)
                 }
             }
             Err(fault) => {
                 subscriptions.extend(fault.wait.subscribe(&signal));
-                self.park_aio(call, signal, subscriptions, target)
+                self.park_aio(call, signal, subscriptions)
             }
         }
     }
@@ -1385,8 +1358,8 @@ impl Parked {
     /// for users. Retain any resulting VMA close writeback on that same call.
     pub fn retain_aio_mapping_close(&mut self, close: Arc<FileResult>) {
         let context = &self
-            .aio
-            .as_ref()
+            .held
+            .aio()
             .expect("original AIO mapping destruction")
             .context;
         assert!(
@@ -1460,7 +1433,8 @@ mod tests {
         else {
             panic!("native work must park");
         };
-        let retired = submit.aio.as_ref().unwrap().clone();
+        let retired = submit.held.aio().unwrap().clone();
+        let registration = Arc::downgrade(&submit.signal);
         submit.cancel_copies();
         assert!(context.state.lock().unwrap().active.contains(&0x2000));
         assert_eq!(context.state.lock().unwrap().users, 0);
@@ -1479,7 +1453,7 @@ mod tests {
             Err(Errno(4))
         );
         assert_eq!(memory.read_array::<4>(0x3000).unwrap(), [0; 4]);
-        assert_eq!(value(direct.resume(submit, &mut memory)), Err(Errno(4)));
+        assert!(registration.upgrade().is_none());
     }
 
     #[test]
@@ -1577,7 +1551,10 @@ mod tests {
         else {
             panic!("context get_user waits before EINVAL")
         };
-        assert!(wait.aio.is_none(), "lookup has not acquired a context user");
+        assert!(
+            wait.call.held.aio().is_none(),
+            "lookup has not acquired a context user"
+        );
         memory.write_array(0x2008, 7u32.to_le_bytes()).unwrap();
         page.finish();
         assert_eq!(value(direct.resume(wait, &mut memory)), Err(Errno(22)));
@@ -1604,9 +1581,9 @@ mod tests {
         else {
             panic!("original completion copy waits")
         };
-        let retired_snapshot = getter.aio.clone().unwrap();
+        let retired_snapshot = getter.held.aio().cloned().unwrap();
         assert_eq!(context.state.lock().unwrap().users, 1);
-        assert!(!getter.aio.as_ref().unwrap().interruptible());
+        assert!(!getter.held.aio().unwrap().interruptible());
         let IoAttempt::Blocked(mut destroy) = direct
             .start(1, [id, 0, 0, 0, 0, 0], &mut memory, 2, &target, None)
             .unwrap()
@@ -1616,7 +1593,7 @@ mod tests {
         let close = Arc::new(FileResult::default());
         destroy.retain_aio_mapping_close(close.clone());
         assert!(aio.context(id, &memory).is_err());
-        assert!(!destroy.aio.as_ref().unwrap().interruptible());
+        assert!(!destroy.held.aio().unwrap().interruptible());
         page.finish();
         assert_eq!(value(direct.resume(getter, &mut memory)), Ok(1));
         assert_eq!(context.state.lock().unwrap().users, 0);
@@ -1653,8 +1630,8 @@ mod tests {
         else {
             panic!("a partial batch waits for its remaining minimum")
         };
-        assert!(wait.aio.as_ref().unwrap().interruptible());
-        assert_eq!(wait.aio.as_ref().unwrap().interrupted(), Ok(1));
+        assert!(wait.call.held.aio().unwrap().interruptible());
+        assert_eq!(wait.call.held.aio().unwrap().interrupted(), Ok(1));
         assert_eq!(context.head(), 1);
         drop(wait);
         assert_eq!(context.state.lock().unwrap().users, 0);
@@ -2179,7 +2156,7 @@ mod tests {
             IoAttempt::Blocked(p) => p,
             _ => panic!("empty CQ must park"),
         };
-        let stale = wait.aio.clone().unwrap();
+        let stale = wait.call.held.aio().cloned().unwrap();
         let IoAttempt::Blocked(destroy) = direct
             .start(1, [id, 0, 0, 0, 0, 0], &mut memory, 2, &target, None)
             .unwrap()

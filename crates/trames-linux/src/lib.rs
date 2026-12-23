@@ -34,7 +34,7 @@ mod transfer;
 pub use direct::{
     epoll_parameters, epoll_scatter, Aio, DetachedIo, DirectSyscalls, EnterControl, FileBoundary,
     FileCheckpoint, FileExecutor, FileOutput, FilePending, FileResult, IoAttempt, IoCall,
-    IoResources, PendingIo, Registration, RetainedAio, RetainedBinder, RetainedByte,
+    IoRequest, IoResources, PendingIo, Registration, RetainedAio, RetainedBinder, RetainedByte,
     RetainedMessage, RetainedSocket, UringActor, UringBackground, UringEnter, UringEpoch,
     UringSnapshot, WaitInput,
 };

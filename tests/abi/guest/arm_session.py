@@ -95,7 +95,7 @@ def launch(root, argv, environment, stdin, *, systemd=Init.DISABLED, reopen=Fals
     return header + strings(argv) + strings(environment) + sized(stdin) + root
 
 
-def pack(kernel, user, memory=None):
+def pack(kernel, user, memory=None, *, max_memory=None):
     # No allocation proportional to unused RAM. The output contains just
     # boot tables, kernel, stack, and private launch input. The monitor supplies
     # zero-filled, initially untouched backing for the rest of the grant.
@@ -140,18 +140,21 @@ def pack(kernel, user, memory=None):
     limit = ((1 << 47) - (1 << 39)) if x86 else (1 << 36) - GAP
     if memory % PAGE or not 0 < memory <= limit:
         raise ValueError('invalid RAM grant for the board address space')
+    capacity = memory if max_memory is None else max_memory
+    if not memory <= capacity <= limit or (capacity > memory and (capacity | memory) % BLOCK):
+        raise ValueError('hot-add requires aligned boot and maximum grants within the direct map')
     # Reserve an upper bound for table pages. The dense direct map needs
     # a directory per GiB and one parent per 512 GiB. Each contiguous
     # interval needs at most two leaf tables for its unaligned ends.
     # The low trampoline, the control/device area and the linked amd64
     # kernel also need separate paths (at most three tables each).
     scratch = [i for i in range(0x3000, 0x100000, PAGE) if i != entry]
-    directories = sum((memory + (1 << shift) - 1) >> shift for shift in (30, 39))
+    directories = sum((capacity + (1 << shift) - 1) >> shift for shift in (30, 39))
     intervals = len(segments) + 3 * cpus + 4  # stacks, entropy, reports, GIC and data
     # Leave room for holes and delayed VA reuse. Never reduce the direct
     # grant. Even on the largest amd64 board the last slot is available.
-    first = max((direct + memory + (1 << 39) - 1) >> 39,
-                (KERNEL_DIRS - 4 * memory) >> 39)
+    first = max((direct + capacity + (1 << 39) - 1) >> 39,
+                (KERNEL_DIRS - 4 * capacity) >> 39)
     if not x86:
         first = max(first, (direct + (1 << 47)) >> 39)  # above the GIC
     roots = (1 << 25) - first
@@ -219,7 +222,9 @@ def pack(kernel, user, memory=None):
     # Supervisor NX. The arena pins the input until the last reader
     # retires. Never donate the extra table pages in [prefix, heap).
     interval(image, prefix, rw)
-    interval(heap, memory, rw)
+    # Stage one describes the aperture. No additional RAM is accessible
+    # until the monitor actually maps an extension in the second stage.
+    interval(heap, capacity, rw)
     # User CR3 roots inherit the same supervisor branches. Give the guest
     # access to these directories alone, never a writable alias of CR3.
     root = 0x1000 if x86 else 0x2000
@@ -238,6 +243,8 @@ def pack(kernel, user, memory=None):
     struct.pack_into('<7Q', ram, 0x100000, direct + top, 0, memory, image, len(payload), heap,
                      BOARD if cpus == 1 else MULTI)
     struct.pack_into('<3Q', ram, 0x100000 + 16 * 8, cpus, STRIDE, 1)
+    if capacity > memory:
+        struct.pack_into('<Q', ram, 0x100000 + 51 * 8, capacity)
     struct.pack_into('<Q', ram, 0x100000 + 96 * 8, first << 39)
     return memoryview(ram)
 
@@ -245,10 +252,8 @@ def pack(kernel, user, memory=None):
 def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=False,
           register_probe=False, display_probe=False, exit_probe=False, exit_bench=False,
           handoff_probe=False, file_probe=False, boot_probe=None):
-    # Mirror placement::CPU_BITS. The common scheduler's affinity word
-    # and the set of CPUs which can be sent a wakeup must agree.
-    if not 1 <= cpus <= struct.calcsize('<Q') * 8:
-        raise ValueError("CPU topology does not fit the Session affinity mask")
+    if cpus < 1:
+        raise ValueError("Session requires an online CPU")
     arch = "amd64" if amd64 else "aarch64"
     isa = "x86_64" if amd64 else "aarch64"
     features = 'guest-amd64,guest-crng' if amd64 else 'guest-crng'
@@ -312,6 +317,7 @@ if __name__ == '__main__':
     parser.add_argument('--amd64', action='store_true')
     parser.add_argument('--cpus', type=int, default=1)
     parser.add_argument('--memory-mib', type=int, help='RAM grant, defaults to fit the launch image')
+    parser.add_argument('--max-memory-mib', type=int, help='optional physical expansion limit in MiB')
     parser.add_argument('--product', action='store_true',
                         help='build an empty, reusable Session image for the native launcher')
     parser.add_argument('--display-probe', action='store_true',
@@ -326,21 +332,22 @@ if __name__ == '__main__':
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
     memory = None if args.memory_mib is None else args.memory_mib << 20
+    maximum = None if args.max_memory_mib is None else args.max_memory_mib << 20
     if args.display_probe:
         if args.product or args.rootfs or args.env or args.stdin:
             parser.error('--display-probe is a standalone test image')
         from session_probes import build_probes
         probe, = build_probes(out.resolve(), args.amd64, ['session_display'])
         kernel = build(out, args.amd64, args.cpus, display_probe=True)
-        (out / 'session.ram').write_bytes(pack(kernel, probe.read_bytes(), memory))
+        (out / 'session.ram').write_bytes(pack(kernel, probe.read_bytes(), memory, max_memory=maximum))
         sys.exit(0)
     if args.product:
         if not memory or args.rootfs or args.env or args.stdin:
             parser.error('--product requires --memory-mib and no launch arguments')
-        image = pack(build(out, args.amd64, args.cpus), b'', memory)
+        image = pack(build(out, args.amd64, args.cpus), b'', memory, max_memory=maximum)
         (out / f'session-{args.cpus}-{args.memory_mib}.ram').write_bytes(image)
         sys.exit(0)
     user = (launch(filesystem(args.rootfs, memory), args.argv, args.env,
                    args.stdin.read_bytes() if args.stdin else b'')
             if args.rootfs else payload(out, args.amd64))
-    (out / 'session.ram').write_bytes(pack(build(out, args.amd64, args.cpus), user, memory))
+    (out / 'session.ram').write_bytes(pack(build(out, args.amd64, args.cpus), user, memory, max_memory=maximum))

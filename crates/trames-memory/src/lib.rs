@@ -541,7 +541,6 @@ struct Original {
     // its immutable root. Hardware PFNs are resolved by the RAM owner.
     pages: trames_shared::intervals::Index<usize>,
     attachments: attachments::Mappings,
-    vma_policy: vma_policy::Policy,
     future_lock: Option<bool>,
     anonymous: anonymous::Anonymous,
     edits: MappingEdits,
@@ -754,7 +753,6 @@ impl Memory {
             mmu: None,
             pages: Default::default(),
             attachments: Default::default(),
-            vma_policy: Default::default(),
             future_lock: None,
             anonymous: anonymous::Anonymous::default(),
             edits: Default::default(),
@@ -1259,7 +1257,6 @@ impl Memory {
         self.check_mapping_boundary(end)?;
         self.flush_before_edit()?;
         self.owner.attachments.remove(address, end);
-        self.owner.vma_policy.remove(address, end);
         self.owner.mm.locks.remove(address, end);
         self.invalidate_proc_reads(address, end);
         self.invalidate_sparse_translations();

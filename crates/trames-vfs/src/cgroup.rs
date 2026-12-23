@@ -4,6 +4,7 @@
 use super::*;
 use alloc::{collections::BTreeSet, sync::Weak};
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU32};
+use trames_shared::cpu_set::{Affinity, CpuSet};
 use trames_shared::state::{Slot, WeakTarget};
 
 mod controllers;
@@ -95,8 +96,8 @@ struct Group {
     subtree: u8,
     cpu: controllers::CpuSettings,
     cpu_usage: u64,
-    cpus: Option<u64>,
-    mems: Option<u64>,
+    cpus: Option<CpuSet>,
+    mems: Option<CpuSet>,
     memory: Option<Arc<trames_memory::MemoryCgroup>>,
     io: Option<Arc<io::Group>>,
     retired: Resources,
@@ -163,7 +164,7 @@ struct Member {
     exit_readiness: trames_shared::Published<Arc<Readiness>>,
     oom: trames_shared::Published<Weak<OomTask>>,
     cpu_base: AtomicU64,
-    cpus: AtomicU64,
+    cpus: Affinity,
     cpu_limited: AtomicBool,
     bandwidth: Slot<Arc<[Arc<controllers::CpuBandwidth>]>>,
     memory: Arc<trames_memory::CgroupMemoryTarget>,
@@ -191,7 +192,7 @@ impl Member {
             exit_readiness: Default::default(),
             oom: Default::default(),
             cpu_base: AtomicU64::new(0),
-            cpus: AtomicU64::new(u64::MAX),
+            cpus: Affinity::default(),
             cpu_limited: AtomicBool::new(false),
             bandwidth: Default::default(),
             memory: Arc::default(),
@@ -341,8 +342,8 @@ impl CgroupTask {
             .chain(deadline)
             .max()
     }
-    pub fn cpus(&self) -> u64 {
-        self.member.cpus.load(Ordering::Relaxed)
+    pub fn cpus(&self) -> Option<CpuSet> {
+        self.member.cpus.load()
     }
     pub fn memory_oom(&self) -> bool {
         let Some((_, limit)) = self.member.memory.take_oom() else {
@@ -765,9 +766,7 @@ impl Cgroups {
         member.memory.set(self.memory_at(id));
         member.io.set(self.io_at(id));
         self.publish_bandwidth(&member);
-        member
-            .cpus
-            .store(self.effective_cpus(id, u64::MAX), Ordering::Relaxed);
+        member.cpus.replace(self.effective_cpus(id));
         member.kill_pending.store(pending, Ordering::Relaxed);
         assert!(self.tasks.insert(child, member).is_none());
         self.adjust(id, 1, i64::from(frozen));
@@ -1707,11 +1706,12 @@ impl CgroupFile {
                 group.cpu.period
             ),
             b"cpu.weight" => format!("{}\n", group.cpu.weight),
-            b"cpuset.cpus" => controllers::format_mask(group.cpus.unwrap_or(0)),
-            b"cpuset.cpus.effective" => controllers::format_mask(
-                cg.effective_cpus(id, controllers::possible_cpus(caller.cpus)),
-            ),
-            b"cpuset.mems" => controllers::format_mask(group.mems.unwrap_or(0)),
+            b"cpuset.cpus" => controllers::format_mask(group.cpus.as_ref()),
+            b"cpuset.cpus.effective" => controllers::format_mask(Some(
+                &cg.effective_cpus(id)
+                    .unwrap_or_else(|| CpuSet::possible(caller.cpus.max(1))),
+            )),
+            b"cpuset.mems" => controllers::format_mask(group.mems.as_ref()),
             b"cpuset.mems.effective" => "0\n".to_owned(),
             b"memory.current" => format!("{}\n", group.memory.as_ref().ok_or(Errno(19))?.current()),
             b"memory.stat" => group.memory.as_ref().ok_or(Errno(19))?.format_stat(),
@@ -1951,11 +1951,7 @@ impl CgroupFile {
             }
             b"cpuset.cpus" | b"cpuset.mems" => {
                 let cpus = name == b"cpuset.cpus";
-                let possible = if cpus {
-                    controllers::possible_cpus(caller.cpus)
-                } else {
-                    1
-                };
+                let possible = if cpus { caller.cpus.max(1) } else { 1 };
                 let mask = if text.is_empty() {
                     None
                 } else {
@@ -2067,8 +2063,8 @@ impl CgroupFile {
                     task.group.store(id, Ordering::Relaxed);
                     let moved_memory = task.memory.set(cg.memory_at(id));
                     let moved_io = task.io.set(cg.io_at(id));
-                    let cpus = cg.effective_cpus(id, u64::MAX);
-                    let moved_cpu = task.cpus.swap(cpus, Ordering::Relaxed) != cpus;
+                    let cpus = cg.effective_cpus(id);
+                    let moved_cpu = task.cpus.replace(cpus);
                     let moved = task.frozen.swap(frozen, Ordering::Relaxed) != frozen;
                     let ack = if moved {
                         let target = task.wake.upgrade();

@@ -210,11 +210,10 @@ impl<C: Cpu> Kernel<C> {
                 self.call(pid, &mut p, number, args, io);
                 job.work.trace = core::mem::take(&mut p.trace);
                 self.vm_checkpoint_time[3] += call_began.elapsed();
-                if number == 1 && p.byte_wait.is_some() {
-                    job.io = p
-                        .byte_wait
-                        .take()
-                        .map_or(crate::run_queue::Io::Idle, crate::run_queue::Io::Armed);
+                if number == 1 && p.io.waiting().is_some() {
+                    job.io =
+                        p.io.take_wait()
+                            .map_or(crate::run_queue::Io::Idle, crate::run_queue::Io::Armed);
                     p.state = State::Ready;
                 }
                 assert!(matches!(p.state, State::Ready), "mapping call cannot park");
@@ -1722,7 +1721,7 @@ mod tests {
                 map(&mut p, 0x2000, completed.clone(), None);
                 p.cpu.set_x(9, 0x2000 + (id as u64 - 1) * 8);
                 k.call(id, &mut p, 63, [reader as u64, 0x1000, 1, 0, 0, 0], &mut io);
-                assert!(p.byte_wait.is_some());
+                assert!(p.io.waiting().is_some());
                 p.linux.vfs.close(reader).unwrap();
                 assert_eq!(p.linux.vfs.eventfd(9, O_NONBLOCK).unwrap(), reader);
                 k.processes.insert(id, p);
@@ -1741,7 +1740,7 @@ mod tests {
             assert_eq!(k.worker_direct_syscalls, 2);
             assert_eq!(k.service_requests, 0);
             for (id, mut p) in k.processes.iter_mut() {
-                assert!(p.held_io.byte.is_none());
+                assert!(p.io.held().byte().is_none());
                 if id == 1 {
                     assert_eq!(p.linux.vfs.read(reader, 8).unwrap(), 9u64.to_le_bytes());
                 } else {

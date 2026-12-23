@@ -259,19 +259,6 @@ impl Memory {
             if self.owner.mm.locks.overlaps(address, end) {
                 return None;
             }
-            // Unmapping a placement-bound VMA changes the old View's immutable
-            // NUMA policy too. Other cold fork/dump flags remain original-mm owned.
-            if matches!(
-                edit,
-                None | Some(
-                    AnonymousEdit::Unmap
-                        | AnonymousEdit::Map { replace: true, .. }
-                        | AnonymousEdit::Reserve { replace: true }
-                )
-            ) && self.owner.vma_policy.nodes.overlaps(address, end)
-            {
-                return None;
-            }
             let enabling_write = state.software_mappings()
                 && matches!(edit, Some(AnonymousEdit::Protect(p)) if p.write);
             for (_, r) in self.owner.anonymous.overlapping(address, end) {

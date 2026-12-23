@@ -52,6 +52,29 @@ pub fn classify_exception(state: &X86_64UserState, debug_status: u64) -> Option<
     )
 }
 
+/// Model a failed user return before the CPU attempts to restore the frame.
+/// Publish the same observable registers and Linux signal as a hardware trap.
+pub fn return_exception(
+    state: &mut X86_64UserState,
+    vector: u64,
+) -> trames_execution::X86_64Exception {
+    state.trap = vector;
+    state.error_code = 0;
+    state.fault_address = 0;
+    state.orig_rax = u64::MAX;
+    let Some(Exception::Signal(fault)) = classify_exception(state, 0) else {
+        unreachable!("user return must produce #SS or #GP")
+    };
+    trames_execution::X86_64Exception {
+        pc: state.regs.rip,
+        vector: vector as u32,
+        error_code: 0,
+        address: Some(fault.address),
+        signal: fault.signal,
+        code: fault.code,
+    }
+}
+
 /// A local MMU repair must not overwrite the task's last observable
 /// exception or the syscall to restart. Inspect the trap before committing it.
 pub fn classify_trap(

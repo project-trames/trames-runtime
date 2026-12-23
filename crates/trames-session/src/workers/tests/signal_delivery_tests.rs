@@ -667,14 +667,15 @@ fn ioctl_source_keeps_original_snapshot_and_ofd_across_cpu_return_and_new_owner_
         .io
         .into_retry()
         .expect("original ioctl must survive the CPU return");
-    let file = io.held.file.expect("original ioctl copy receipt");
+    assert!(io.held.task_operand() && io.held.file().is_none());
+    assert_eq!(io.number, 29);
     vfs.close(fd).unwrap();
     assert_eq!(vfs.eventfd(99, 0).unwrap(), fd);
     assert_eq!(vfs.write(writer, b"more"), Ok(4));
     let owner = trames_linux::DirectSyscalls::default();
     let wake: Arc<dyn trames_shared::IoWake> = Arc::new(ControlWake);
-    let trames_linux::IoAttempt::Blocked(wait) =
-        owner.start_retained_file(file, 29, io.args, &mut memory, 7, &Arc::downgrade(&wake))
+    let Some(trames_linux::IoAttempt::Blocked(wait)) =
+        owner.rearm(io, &mut memory, 7, &Arc::downgrade(&wake))
     else {
         panic!("same original output page");
     };

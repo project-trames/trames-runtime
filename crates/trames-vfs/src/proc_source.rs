@@ -734,7 +734,7 @@ process_metadata! {
     processor: u32,
     nice: i32,
     scheduler: u32,
-    affinity: u64,
+    affinity: trames_shared::cpu_set::CpuSet,
     tgid: u32,
     parent: u32,
     group: u32,

@@ -63,7 +63,7 @@ fn blocking_receive_rearms_the_original_queue_after_namespace_change_and_id_coll
         !pending.signal.ready(),
         "MSG_COPY changes no data or capacity"
     );
-    let retained = pending.retained_message().cloned().unwrap();
+    let retained = pending.held.message().cloned().unwrap();
     drop(pending);
     let next = DirectSyscalls::default().with_resources(next);
     assert_eq!(
@@ -151,4 +151,120 @@ fn receive_copyout_fault_consumes_message_but_msg_copy_does_not() {
         ),
         Err(Errno(42))
     );
+}
+
+#[test]
+fn received_message_survives_a_late_page_wait_without_repeating_the_type_or_dequeue() {
+    let factory = trames_vfs::Vfs::default().descriptor_factory();
+    let id = factory.message_get(0, 0o600).unwrap();
+    let direct = DirectSyscalls::default().with_resources(factory.clone());
+    let wake: Arc<dyn IoWake> = Arc::new(Wake);
+    let mut m = crate::direct::test_memory::Gate::new(false, true);
+    let pending = blocked(
+        direct
+            .start(
+                188,
+                [id as u64, 0x2ff8, 64, 0, 0, 0],
+                &mut m,
+                1,
+                &Arc::downgrade(&wake),
+                None,
+            )
+            .unwrap(),
+    );
+    for text in [b"one", b"two"] {
+        factory
+            .message_send(id, 5, text.to_vec(), 1)
+            .unwrap()
+            .attempt()
+            .unwrap();
+    }
+    let copy = blocked(direct.resume(pending, &mut m));
+    assert!(!copy.signal.ready());
+    assert_eq!(
+        m.memory.read_array::<8>(0x2ff8).unwrap(),
+        5i64.to_le_bytes()
+    );
+    m.memory.write_array(0x2ff8, 7i64.to_le_bytes()).unwrap();
+    m.write_wait.finish();
+    assert_eq!(complete(direct.resume(copy, &mut m)), Ok(3));
+    assert_eq!(
+        m.memory.read_array::<8>(0x2ff8).unwrap(),
+        7i64.to_le_bytes()
+    );
+    assert_eq!(m.memory.read_array::<3>(0x3000).unwrap(), *b"one");
+    assert_eq!(
+        call(
+            &factory,
+            188,
+            [id as u64, 0x1000, 64, 0, 0x800, 0],
+            &mut m,
+            1
+        ),
+        Ok(3)
+    );
+    assert_eq!(m.memory.read_array::<3>(0x1008).unwrap(), *b"two");
+}
+
+#[test]
+fn posix_queue_import_and_copyout_survive_fd_reuse_and_page_waits() {
+    let mut v = trames_vfs::Vfs::default();
+    let fd = v
+        .mq_open(b"queue-a", 0x40 | 2, 0o600, Some([2, 64]))
+        .unwrap();
+    let other = v.dup(fd, 0, false).unwrap();
+    let factory = v.descriptor_factory();
+    let direct = DirectSyscalls::default().with_resources(factory.clone());
+    let wake: Arc<dyn IoWake> = Arc::new(Wake);
+    let target = Arc::downgrade(&wake);
+    let mut m = crate::direct::test_memory::Gate::new(true, true);
+    m.memory.write(0x2ffe, b"1234").unwrap();
+    let wait = blocked(
+        direct
+            .start(
+                182,
+                [fd as u64, 0x2ffe, 4, 6, 0, 0],
+                &mut m,
+                1,
+                &target,
+                None,
+            )
+            .unwrap(),
+    );
+    v.close(fd).unwrap();
+    let new = v
+        .mq_open(b"queue-b", 0x40 | 2, 0o600, Some([2, 64]))
+        .unwrap();
+    assert_eq!(fd, new);
+    m.memory.write(0x2ffe, b"9876").unwrap();
+    m.read_wait.finish();
+    assert_eq!(complete(direct.resume(wait, &mut m)), Ok(0));
+    assert!(matches!(
+        factory.mq_descriptor(new).unwrap().queue.receive(64),
+        Err(Errno(11))
+    ));
+    let copy = blocked(
+        direct
+            .start(
+                183,
+                [other as u64, 0x3000, 64, 0x1000, 0, 0],
+                &mut m,
+                1,
+                &target,
+                None,
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        m.memory.read_array::<4>(0x1000).unwrap(),
+        6u32.to_le_bytes()
+    );
+    assert!(matches!(
+        factory.mq_descriptor(other).unwrap().queue.receive(64),
+        Err(Errno(11))
+    ));
+    v.close(other).unwrap();
+    m.write_wait.finish();
+    assert_eq!(complete(direct.resume(copy, &mut m)), Ok(4));
+    assert_eq!(m.memory.read_array::<4>(0x3000).unwrap(), *b"1276");
 }

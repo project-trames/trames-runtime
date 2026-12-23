@@ -1139,7 +1139,7 @@ mod tests {
             .open_at_resolve(AT_FDCWD, b"/file", 0, 0, 0, &files)
             .unwrap()
             .unwrap();
-        let accepted = files.get(fd).unwrap().shared_file().unwrap();
+        let accepted = files.get(fd).unwrap().shared_file();
         owner.close(fd).unwrap();
         epoch.finish();
         let mut next = FileEpoch::default();

@@ -65,21 +65,7 @@ impl State {
     }
     fn cancel(self) {
         if let Finish::Io(io) = self.finish {
-            if let Some(binder) = &io.held.binder {
-                binder.cancel();
-            }
-            if let Some(uring) = &io.held.uring {
-                uring.cancel();
-            }
-            if let Some(aio) = &io.held.aio {
-                aio.cancel();
-            }
-            if let Some(file) = &io.held.file {
-                file.cancel_import();
-            }
-            if let Some(call) = &io.held.file_checkpoint {
-                call.cancel();
-            }
+            io.held.cancel();
         }
     }
 }
@@ -194,21 +180,16 @@ impl State {
         let mut fault = None;
         let completion = match &mut self.finish {
             Finish::Io(io) => {
-                if let Some(binder) = &io.held.binder {
+                if let Some(binder) = io.held.binder() {
                     let result = binder.interrupted(memory);
                     fault = binder.copy_fault();
                     result.map(|result| {
                         Interrupted::io(self.action, io.number, io.args, result, IoWait::Binder)
                     })
                 } else {
-                    let result = if let Some(wait) = &io.held.poll {
+                    let result = if let Some(wait) = io.held.poll() {
                         wait.finish(memory, Err(Errno(4)))
-                    } else if let Some(result) = io
-                        .held
-                        .file
-                        .as_mut()
-                        .and_then(|file| file.interrupted(memory))
-                    {
+                    } else if let Some(result) = io.held.interrupt_file(memory) {
                         match result {
                             Ok(value) => value,
                             Err(page) => {
@@ -218,23 +199,17 @@ impl State {
                         }
                     } else {
                         io.held
-                            .uring
-                            .as_ref()
+                            .uring()
                             .map(trames_linux::UringEnter::interrupted)
-                            .or_else(|| {
-                                io.held
-                                    .aio
-                                    .as_ref()
-                                    .map(trames_linux::RetainedAio::interrupted)
-                            })
-                            .or_else(|| io.held.byte.as_ref()?.interrupted(memory))
-                            .or_else(|| io.held.socket.as_ref()?.interrupted(memory))
+                            .or_else(|| io.held.aio().map(trames_linux::RetainedAio::interrupted))
+                            .or_else(|| io.held.byte()?.interrupted(memory))
+                            .or_else(|| io.held.socket()?.interrupted(memory))
                             .unwrap_or(Err(Errno(4)))
                     };
                     fault = trames_linux::DirectSyscalls::interrupted_copy_fault(
-                        io.held.byte.as_ref(),
-                        io.held.socket.as_ref(),
-                        io.held.poll.as_ref(),
+                        io.held.byte(),
+                        io.held.socket(),
+                        io.held.poll(),
                     );
                     let wait = if io.deadline.is_some() {
                         IoWait::Timed

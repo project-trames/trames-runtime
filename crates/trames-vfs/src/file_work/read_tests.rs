@@ -173,18 +173,7 @@ fn query_splice_keeps_its_outer_transfer_while_a_regular_child_waits_for_io() {
         if cancel {
             drop(pending);
             assert_eq!(target.0.open.file_position.snapshot(), 0);
-            assert_eq!(
-                output
-                    .open
-                    .pipe
-                    .as_ref()
-                    .unwrap()
-                    .data
-                    .lock()
-                    .unwrap()
-                    .reserved(),
-                0
-            );
+            assert_eq!(output.open.pipe.as_ref().unwrap().data.lock().reserved(), 0);
             assert_eq!(v.read(reader, 1), Err(Errno(11)));
             assert_eq!(stat(&mut v, "rios="), 1);
         } else {

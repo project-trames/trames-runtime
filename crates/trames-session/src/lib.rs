@@ -897,7 +897,7 @@ impl<C: Cpu> Runtime<C> {
     }
 
     fn execution_slots(&self) -> usize {
-        self.cpu_count.clamp(1, trames_kernel::placement::CPU_BITS)
+        self.cpu_count.max(1)
     }
 
     pub fn run(

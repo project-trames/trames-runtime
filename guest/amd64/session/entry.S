@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Each CPU owns a GS bank, GDT, TSS, IDT and double-fault stack.
+// Each CPU owns a GS bank, GDT, TSS, IDT and separate #DF and #PF stacks.
 // Only the monitor-supplied RDI selects a bank. Never trust user TLS.
-.set bank_size, 12288
+.set bank_size, 28672
 .set user_sp, 8
 .set tss, 16
 .set rsp0, tss + 4
@@ -18,7 +18,7 @@ _start:
     movabs rax, offset high
     jmp rax
     // The monitor may grant AVX only to a kernel with the YMM handoff.
-    .org 0xff0
+.section .rodata.boot,"a"
     .quad 0x5452414d41565831
 
 .macro gate n, dpl=0, ist=0
@@ -45,8 +45,10 @@ high:
     imul rcx, rdi, bank_size
     add rbx, rcx
     mov [rbx], rdi
-    lea rax, [rbx + bank_size]
+    lea rax, [rbx + 12288]
     mov [rbx + tss + 36], rax
+    lea rax, [rbx + bank_size]
+    mov [rbx + tss + 44], rax
     mov word ptr [rbx + tss + 102], 104
     lea rsi, [rip + template_gdt]
     lea rdi, [rbx + gdt]
@@ -68,12 +70,13 @@ high:
     lea rdi, [rbx + 4096]
     mov word ptr [rbx + idtr], 4095
     mov [rbx + idtr + 2], rdi
-    .irp n,0,1,5,6,7,10,11,12,13,14,16,17,19,64,65,66,255
+    .irp n,0,1,5,6,7,10,11,12,13,16,17,19,64,65,66,255
         gate \n
     .endr
     gate 3,3
     gate 4,3
     gate 8,0,1
+    gate 14,0,2
     lidt [rbx + idtr]
     mov ecx, 0xc0000081
     xor eax, eax
@@ -129,6 +132,9 @@ enter_user:
     push rsi
     push rdi
     mov gs:[rsp0], rsp
+    // All trap frames, including the #PF copied from IST2, must fit
+    // before changing GS or carrying live user registers.
+    mov qword ptr [rsp - 64], 0
     call resume_fp
     test rcx, rcx
     jz 1f
@@ -223,8 +229,22 @@ vector\n:
 vector14:
     test byte ptr [rsp+16], 3
     jz copy_page_fault
+    // IST2 is for fault entry only. Return user faults to the original
+    // task's RSP0 and the same save path as the other user exceptions.
+    swapgs
+    cld
+    push rax
+    lea rax, [rsp + 8]
+    mov rsp, gs:[rsp0]
+    push qword ptr [rax + 40]
+    push qword ptr [rax + 32]
+    push qword ptr [rax + 24]
+    push qword ptr [rax + 16]
+    push qword ptr [rax + 8]
+    push qword ptr [rax]
+    mov rax, [rax - 8]
     push 14
-    jmp stopped
+    jmp save_user
 
 // Use a single user operand for scalar copies. A byte string move does
 // not guarantee a coherent futex word. Only the labelled user load or
@@ -307,7 +327,11 @@ copy_page_fault:
     // checks. Do not touch user FS/GS or invoke a general exception path.
     test qword ptr [rsp], -4
     jnz fatal
+    push rax
     mov rax, cr2
+    test rax, rax
+    js stack_page_fault
+    add rsp, 8
     mov r8, rax
     shr r8, 47
     jnz fatal
@@ -350,6 +374,38 @@ copy_page_fault:
 .Lucopy_miss:
     mov rax, rcx
     ret
+
+stack_page_fault:
+    // CPL0 not-present data access. The Rust handler accepts only a
+    // reserved interior stack leaf. Keep every interrupted register.
+    test byte ptr [rsp + 8], 1
+    jnz fatal
+    cld
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    sub rsp, 8
+    mov rdi, rax
+    call trames_stack_fault
+    test rax, rax
+    jz fatal
+    add rsp, 8
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    add rsp, 8
+    iretq
 
 stopped:
     cld

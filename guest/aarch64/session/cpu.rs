@@ -79,13 +79,13 @@ pub fn detach() {
 
 impl Registers for User {
     fn pc(&self) -> u64 {
-        self.0.pc
+        self.state.pc
     }
     fn x(&self, i: usize) -> u64 {
-        self.0.x(i)
+        self.state.x(i)
     }
     fn set_x(&mut self, i: usize, x: u64) {
-        self.0.set_x(i, x)
+        self.state.set_x(i, x)
     }
 }
 const _: () = assert!(
@@ -99,7 +99,7 @@ const _: () = assert!(
 #[cfg(session_register_probe)]
 impl User {
     pub(super) fn damage_vector(&mut self) {
-        self.0.vectors[31] &= u64::MAX as u128;
+        self.state.vectors[31] &= u64::MAX as u128;
     }
 }
 
@@ -228,7 +228,7 @@ impl User {
             let mut trap = [0; 2];
             // SAFETY: assembly uses only the two exclusive images during
             // this call. All registers are restored before resuming Rust.
-            unsafe { enter_el0(&mut self.0, &mut trap) }
+            unsafe { enter_el0(&mut self.state, &mut trap) }
             let [esr, far] = trap;
             if esr == u64::MAX {
                 match time::user_irq() {
@@ -245,8 +245,8 @@ impl User {
                     time::UserIrq::Spurious => continue,
                 }
             }
-            if esr >> 26 == 0 && self.1 {
-                if let Some(call) = Self::media_call(&self.0, task)? {
+            if esr >> 26 == 0 && self.media {
+                if let Some(call) = Self::media_call(&self.state, task)? {
                     return Ok(call);
                 }
             }
@@ -258,13 +258,13 @@ impl User {
                     return Ok(match esr >> 26 {
                         0x15 => SliceOutcome::Syscall { instructions: 0 },
                         0x3c => SliceOutcome::Fault(CpuFault::Trap {
-                            pc: self.0.pc,
+                            pc: self.state.pc,
                             instruction: 0,
                             signal: 5,
                             code: 1,
                         }),
                         _ => SliceOutcome::Fault(CpuFault::Instruction {
-                            pc: self.0.pc,
+                            pc: self.state.pc,
                             instruction: 0,
                         }),
                     });

@@ -35,7 +35,7 @@ impl Board {
         }
         let offset = (ptr as u64).checked_sub(DIRECT)?;
         let floor = word(5);
-        let limit = word(2);
+        let limit = super::arena::growth::granted() as u64;
         if offset < floor || offset.checked_add(len as u64).is_none_or(|end| end > limit) {
             return None;
         }
@@ -72,7 +72,7 @@ impl Channel for Board {
         drop(self.retained.edit(|all| all.remove(&token)));
     }
     fn capacity(&self) -> usize {
-        word(2) as usize
+        super::arena::growth::granted()
     }
     fn exchange(&self, p: &mut Packet, input: &[u8]) -> Result<Vec<u8>, i32> {
         let header = (self.start + self.stride * trames_guest_cpu()) as *mut Packet;

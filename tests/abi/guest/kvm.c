@@ -319,7 +319,7 @@ static void *execute(void *arg) {
         } else
 #endif
         if (session && port == 0xfb) {
-            if (value != 1 || !ram_release(p->provider->ram, p->index)) exit(2);
+            if (value != 1 || !ram_transfer(p->provider->ram, p->index)) exit(2);
         } else if (session ? value != 1 || !replenish(p->provider->ram, p->index)
                     : !handle_extent(p->provider, value)) exit(2);
         call(p->cpu, KVM_RUN, 0);
@@ -397,7 +397,7 @@ int main(int argc, char **argv) {
     FILE *image = fopen(argv[1], "rb");
     size_t size = session ? session_size(image, DIRECT_LIMIT) : RAM;
     if (!size) return 2;
-    void *ram = session ? alloc_session_ram(size)
+    void *ram = session ? alloc_session_ram(ram_capacity)
                         : mmap(NULL, size, PROT_READ | PROT_WRITE,
                                MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
     if (!image || ram == MAP_FAILED || (session ? !load_session(ram, image, size) :
@@ -461,7 +461,7 @@ int main(int argc, char **argv) {
     if (screen_port) screen_start(vm);
 #endif
     set_epoch(ram);
-    if (session) { ram_enable(ram, size); session_epoch(ram); }
+    if (session) { ram_enable(ram, size, (uintptr_t)vm); session_epoch(ram); }
 #ifdef SESSION_WATCHDOG_MS
     timer_t watchdog;
     if (session) {
@@ -519,7 +519,7 @@ int main(int argc, char **argv) {
         report(ram, start, end);
         report_extent(&provider);
     }
-    if (session) return capture_session(ram, size, result, end.wall-start.wall);
+    if (session) return capture_session(ram, ram_bound(), result, end.wall-start.wall);
     if ((result >> 8) == 0x4d3500) return (int)(result & 255);
     return result != 0x4d340001;
 }

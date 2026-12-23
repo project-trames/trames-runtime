@@ -238,6 +238,7 @@ use core::{
 pub use file_actor::{FileActorScope, FileActorSnapshot};
 pub use linux_namespace::{NamespaceProjection, PidfdNamespaces, SharedNamespaceSnapshot};
 pub use pseudo::{FdInfo, ProcessInfo, RuntimeInfo};
+pub use resource_io::byte_attempt;
 // Resource lifetime changes invalidate cached epoll/direct capabilities.
 // Mutable OFD status is shared separately and needs no cache invalidation.
 static FD_FLAGS_REVISION: AtomicU64 = AtomicU64::new(0);

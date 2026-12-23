@@ -21,8 +21,8 @@ pub(super) use projection_caps::{PreparedCaps, PublishedCaps};
 mod transaction_tests;
 
 pub(super) enum Bytes {
-    Memory(Vec<u8>),
-    Tmpfs(Box<tmpfs::SparseFile>),
+    Memory(Vec<u8>, Option<file_caps::FileCaps>),
+    Tmpfs(Box<tmpfs::SparseFile>, Option<file_caps::FileCaps>),
     Disk(DiskObject),
 }
 // Large in-memory files share RAM with executable pages, page tables and
@@ -173,8 +173,8 @@ impl PlainFile {
     }
     pub fn new(bytes: Bytes) -> Arc<Self> {
         let length = match &bytes {
-            Bytes::Memory(data) => data.len() as u64,
-            Bytes::Tmpfs(data) => data.length,
+            Bytes::Memory(data, _) => data.len() as u64,
+            Bytes::Tmpfs(data, _) => data.length,
             Bytes::Disk(_) => 0,
         };
         let backing = match &bytes {
@@ -190,7 +190,7 @@ impl PlainFile {
         Arc::new(Self {
             #[cfg(all(feature = "hostfs", unix))]
             host: backing.as_ref().and_then(|b| b.host.clone()),
-            tmpfs: matches!(bytes, Bytes::Tmpfs(_)),
+            tmpfs: matches!(bytes, Bytes::Tmpfs(_, _)),
             bytes: Data::new(bytes),
             local_length: AtomicU64::new(length),
             charge: trames_shared::Published::new(),
@@ -373,7 +373,7 @@ impl PlainFile {
             return backing.allocation();
         }
         if self.tmpfs {
-            if let Bytes::Tmpfs(file) = &*self.bytes.read()? {
+            if let Bytes::Tmpfs(file, _) = &*self.bytes.read()? {
                 return Ok(storage::Blocks::Ready(file.charge.size() / 512));
             }
         }
@@ -451,7 +451,7 @@ impl PlainFile {
             return Ok(Some(cache.page(offset)));
         }
         if self.tmpfs {
-            if let Bytes::Tmpfs(file) = &mut *self.bytes.write()? {
+            if let Bytes::Tmpfs(file, _) = &mut *self.bytes.write()? {
                 return Ok(Some(file.page(offset / trames_memory::PAGE_SIZE)));
             }
         }
@@ -484,7 +484,7 @@ impl PlainFile {
                 Ok(data) => data,
                 Err(e) => return Some(Err(e)),
             };
-            let Bytes::Tmpfs(file) = &mut *data else {
+            let Bytes::Tmpfs(file, _) = &mut *data else {
                 unreachable!()
             };
             return Some(file.fault_page(offset));
@@ -553,11 +553,7 @@ impl PlainFile {
         d.set_caps(caps)
     }
     pub(super) fn capabilities(&self) -> Result<Option<file_caps::FileCaps>> {
-        Ok(match &*self.bytes.read()? {
-            Bytes::Tmpfs(file) => file.capabilities,
-            Bytes::Disk(d) => d.capabilities,
-            _ => None,
-        })
+        Ok(self.bytes.read()?.capabilities())
     }
     pub(super) fn revoke_capabilities(&self) -> Result<()> {
         match &mut *self.bytes.write()? {
@@ -567,14 +563,13 @@ impl PlainFile {
                 }
                 d.revoke_caps()
             }
-            Bytes::Tmpfs(file) => {
-                if file.capabilities.is_some() {
+            Bytes::Memory(_, caps) | Bytes::Tmpfs(_, caps) => {
+                if caps.is_some() {
                     self.check_transaction()?;
+                    *caps = None;
                 }
-                file.capabilities = None;
                 Ok(())
             }
-            Bytes::Memory(_) => Ok(()),
         }
     }
     pub(super) fn edit_capabilities(
@@ -583,11 +578,10 @@ impl PlainFile {
         flags: u32,
     ) -> Result<()> {
         let mut data = self.bytes.write()?;
-        let old = match &*data {
-            Bytes::Tmpfs(file) => file.capabilities,
-            Bytes::Disk(d) if d.backing._store.is_some() => d.capabilities,
-            _ => return Err(Errno(95)),
-        };
+        if matches!(&*data, Bytes::Disk(d) if d.backing._store.is_none()) {
+            return Err(Errno(95));
+        }
+        let old = data.capabilities();
         if old.is_some() && flags & 1 != 0 {
             return Err(Errno(17));
         }
@@ -596,15 +590,14 @@ impl PlainFile {
         }
         self.check_transaction()?;
         match &mut *data {
-            Bytes::Tmpfs(file) => {
-                file.capabilities = caps;
+            Bytes::Memory(_, slot) | Bytes::Tmpfs(_, slot) => {
+                *slot = caps;
                 Ok(())
             }
             Bytes::Disk(d) => match caps {
                 None => d.revoke_caps(),
                 Some(c) => d.set_caps(c),
             },
-            _ => unreachable!(),
         }
     }
     /// Publish the change of byte authority under the same lock as direct I/O.
@@ -803,17 +796,18 @@ impl PlainFile {
         quota: &Arc<file_accounting::FileQuota>,
     ) -> Result<storage::FileData> {
         let bytes = self.bytes.read()?;
-        let Bytes::Tmpfs(file) = &*bytes else {
+        let Bytes::Tmpfs(file, _) = &*bytes else {
             unreachable!()
         };
-        Ok(storage::FileData::Plain(Self::new(Bytes::Tmpfs(Box::new(
-            file.copy_up(quota)?,
-        )))))
+        Ok(storage::FileData::Plain(Self::new(Bytes::Tmpfs(
+            Box::new(file.copy_up(quota)?),
+            None,
+        ))))
     }
     pub fn reserve_tmpfs(&self, offset: u64, end: u64) -> Result<()> {
         let mut bytes = self.bytes.write()?;
         self.check_transaction()?;
-        let Bytes::Tmpfs(file) = &mut *bytes else {
+        let Bytes::Tmpfs(file, _) = &mut *bytes else {
             return Err(Errno(95));
         };
         file.allocate(offset, end)
@@ -827,7 +821,7 @@ impl PlainFile {
         if self.tmpfs || self.backing.is_some() || length == 0 {
             return Ok(());
         }
-        if let Bytes::Memory(bytes) = &mut *self.bytes.write()? {
+        if let Bytes::Memory(bytes, _) = &mut *self.bytes.write()? {
             let len = usize::try_from(length).map_err(|_| Errno(27))?;
             // The page allocator already rounds large allocations to pages.
             let page = trames_memory::PAGE_SIZE as usize;
@@ -848,7 +842,7 @@ impl PlainFile {
         let charge = self.charge.get();
         let growth = charge.map(|c| c.grow(end)).transpose()?.flatten();
         match &mut *data {
-            Bytes::Memory(bytes) => {
+            Bytes::Memory(bytes, _) => {
                 let length = usize::try_from(end).map_err(|_| Errno(27))?;
                 bytes
                     .try_reserve_exact(length.saturating_sub(bytes.len()))
@@ -861,7 +855,7 @@ impl PlainFile {
                 disk.backing.allocation_changed();
                 result?;
             }
-            Bytes::Tmpfs(file) => return file.allocate(offset, end),
+            Bytes::Tmpfs(file, _) => return file.allocate(offset, end),
         }
         if let Some(charge) = charge {
             charge.set_preallocated(charge.preallocated().max(end));
@@ -877,7 +871,7 @@ impl PlainFile {
             return self.read_at(offset, page as usize, None);
         }
         let mut bytes = self.bytes.write()?;
-        let Bytes::Tmpfs(file) = &mut *bytes else {
+        let Bytes::Tmpfs(file, _) = &mut *bytes else {
             unreachable!()
         };
         if offset >= file.length {
@@ -889,7 +883,7 @@ impl PlainFile {
     }
     pub(super) fn has_allocated_after(&self, length: u64) -> Result<bool> {
         Ok(self.tmpfs
-            && matches!(&*self.bytes.read()?, Bytes::Tmpfs(file) if file.has_allocated_after(length)))
+            && matches!(&*self.bytes.read()?, Bytes::Tmpfs(file, _) if file.has_allocated_after(length)))
     }
     pub fn truncate(&self, length: u64) -> Result<()> {
         let mut data = self.bytes.write()?;
@@ -903,10 +897,14 @@ impl PlainFile {
             .transpose()?
             .flatten();
         match &mut *data {
-            Bytes::Tmpfs(file) => file.resize(length),
-            Bytes::Memory(b) => {
+            Bytes::Tmpfs(file, caps) => {
+                *caps = None;
+                file.resize(length);
+            }
+            Bytes::Memory(b, caps) => {
                 let n = usize::try_from(length).map_err(|_| Errno(27))?;
                 reserve_memory(b, n)?;
+                *caps = None;
                 b.resize(n, 0);
             }
             Bytes::Disk(d) => {
@@ -974,10 +972,18 @@ impl PlainFile {
     }
 }
 impl Bytes {
+    // The same byte guard serializes in-memory data and its inode metadata.
+    // The backing format (dense archive or sparse tmpfs) is not an xattr policy.
+    fn capabilities(&self) -> Option<file_caps::FileCaps> {
+        match self {
+            Self::Memory(_, caps) | Self::Tmpfs(_, caps) => *caps,
+            Self::Disk(d) => d.capabilities,
+        }
+    }
     fn len(&self) -> u64 {
         match self {
-            Self::Memory(b) => b.len() as u64,
-            Self::Tmpfs(file) => file.length,
+            Self::Memory(b, _) => b.len() as u64,
+            Self::Tmpfs(file, _) => file.length,
             Self::Disk(d) => {
                 #[cfg(all(feature = "hostfs", unix))]
                 if let Some(host) = &d.backing.host {
@@ -1009,8 +1015,8 @@ impl Bytes {
             return Ok(());
         }
         match self {
-            Self::Tmpfs(file) => file.read_into(offset, count, out),
-            Self::Memory(bytes) => {
+            Self::Tmpfs(file, _) => file.read_into(offset, count, out),
+            Self::Memory(bytes, _) => {
                 out.try_reserve_exact(count).map_err(|_| Errno(12))?;
                 out.extend_from_slice(&bytes[offset as usize..offset as usize + count]);
                 Ok(())
@@ -1054,8 +1060,14 @@ impl Bytes {
         cache: Option<&mut DiskReadCache>,
     ) -> Result<usize> {
         match self {
-            Self::Tmpfs(file) => file.write(offset, bytes),
-            Self::Memory(b) => {
+            Self::Tmpfs(file, caps) => {
+                let count = file.write(offset, bytes)?;
+                if count != 0 {
+                    *caps = None;
+                }
+                Ok(count)
+            }
+            Self::Memory(b, caps) => {
                 let end = usize::try_from(offset)
                     .ok()
                     .and_then(|n| n.checked_add(bytes.len()))
@@ -1063,6 +1075,9 @@ impl Bytes {
                 if end > b.len() {
                     reserve_memory(b, end)?;
                     b.resize(end, 0);
+                }
+                if !bytes.is_empty() {
+                    *caps = None;
                 }
                 b[offset as usize..end].copy_from_slice(bytes);
                 Ok(bytes.len())

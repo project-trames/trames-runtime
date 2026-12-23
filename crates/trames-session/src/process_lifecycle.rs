@@ -1201,7 +1201,7 @@ mod tests {
                         Some(Event::VmReady | Event::Idle) => owner_events += 1,
                         _ => panic!("source fork did not finish"),
                     }
-                    if stopped == epoch.active_slots().count_ones() {
+                    if stopped == epoch.active_slots().count() {
                         break;
                     }
                 }

@@ -16,13 +16,12 @@ use parking_lot::{Condvar as IdleSlot, Mutex as ControlLock, MutexGuard as Guard
 use std::sync::{Condvar, OnceLock};
 use trames_engine::{DecodeStats, Preemption};
 use trames_kernel::parked::Review;
-#[cfg(test)]
-use trames_kernel::placement::CPU_BITS;
-use trames_kernel::placement::{cpu_mask, Runnable, Slots};
+use trames_kernel::placement::{CpuSet, Runnable};
 #[cfg(target_os = "none")]
 use trames_kernel::sync::batch::Batch;
 use trames_kernel::sync::binding::Binding;
 use trames_kernel::wake::idle::{Decision, Idle, Service};
+use trames_shared::cpu_set::CpuMap;
 use trames_shared::prelude::*;
 #[cfg(not(target_os = "none"))]
 use trames_shared::sync::Mutex;
@@ -58,8 +57,19 @@ mod scheduling_tests;
 pub(super) use delivery::{Delivered, Delivery};
 pub(super) use domains::{Checkpoint, CpuBinding, Domain};
 
+#[cfg(test)]
+fn seed_slots(map: &CpuMap, mask: u64, order: Ordering) {
+    let previous = map.load(Ordering::Relaxed);
+    for cpu in previous {
+        map.remove(cpu, order);
+    }
+    for cpu in CpuSet::from(mask) {
+        map.insert(cpu, order);
+    }
+}
+
 trait Activate: Send + Sync {
-    fn cover(&self, mask: u64);
+    fn cover(&self, mask: CpuSet);
     fn expand(&self);
 }
 impl<C: Cpu> Activate for Epoch<C> {
@@ -70,11 +80,11 @@ impl<C: Cpu> Activate for Epoch<C> {
         for slot in self.additional_slots(self.active_slots(), starter.capacity()) {
             // Pausing, stopping and concurrent activation all win over
             // deferred work. No worker is prepared under the queue lock.
-            let _ = self.start_slot(slot, Some(1 << slot));
+            let _ = self.start_slot(slot, Some(CpuSet::one(slot)));
         }
     }
-    fn cover(&self, mask: u64) {
-        let _ = self.start_slot(mask.trailing_zeros() as usize, Some(mask));
+    fn cover(&self, mask: CpuSet) {
+        let _ = self.start_slot(mask.first().unwrap(), Some(mask));
     }
 }
 
@@ -82,7 +92,7 @@ use trames_kernel::futex::queue::Resume as FutexResume;
 
 enum ExecutionRequest {
     RetireFutex(Arc<Wait>),
-    Activate(Weak<dyn Activate>, u64),
+    Activate(Weak<dyn Activate>, CpuSet),
     Expand(Weak<dyn Activate>),
     Control(Arc<dyn trames_engine::ExecutionInterrupt>),
     Memory(Arc<dyn trames_engine::ExecutionInterrupt>),
@@ -481,7 +491,7 @@ impl<C: Cpu> Drop for HostAdmission<C> {
 pub(super) struct Job<C: Cpu> {
     pub work: Work<C>,
     pub stats: Stats,
-    pub affinity: u64,
+    pub affinity: CpuSet,
     next: Option<Box<Job<C>>>,
     pub waiting: Option<WaitState>,
     pub sleep_stop_generation: u64,
@@ -601,7 +611,7 @@ impl<C: Cpu> Job<C> {
     }
     pub fn new(
         mut work: Work<C>,
-        affinity: u64,
+        affinity: impl Into<CpuSet>,
         last_cpu: usize,
         waiting: Option<WaitState>,
     ) -> Box<Self> {
@@ -617,7 +627,7 @@ impl<C: Cpu> Job<C> {
                 .as_ref()
                 .map_or(0, |s| s.io_signals.lifecycle().stop_generation()),
             work,
-            affinity,
+            affinity: affinity.into(),
             next: None,
             waiting,
             parked_interest: Default::default(),
@@ -762,11 +772,11 @@ impl<C: Cpu> Job<C> {
         self.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
         true
     }
-    pub fn affinity(&self) -> u64 {
-        self.work
-            .syscalls
-            .as_ref()
-            .map_or(self.affinity, |s| s.io_signals.effective_affinity())
+    pub fn affinity(&self) -> CpuSet {
+        self.work.syscalls.as_ref().map_or_else(
+            || self.affinity.clone(),
+            |s| s.io_signals.effective_affinity(),
+        )
     }
     fn cpu_share(&self) -> Option<Arc<trames_vfs::CpuShare>> {
         self.work
@@ -890,7 +900,7 @@ impl<C: Cpu> Job<C> {
             if self
                 .io
                 .waiting()
-                .and_then(|io| io.aio.as_ref())
+                .and_then(|io| io.call.held.aio())
                 .is_some_and(|call| call.exit_waiting())
             {
                 return self.io.waiting().is_some_and(|io| {
@@ -1112,14 +1122,14 @@ pub(super) struct Epoch<C: Cpu> {
     timers: Published<Arc<trames_kernel::timers::Timers>>,
     starter: Published<crate::workers::Starter<C>>,
     lifecycle: Published<crate::process::lifecycle::Lifecycle<C>>,
-    active_slots: AtomicU64,
+    active_slots: CpuMap,
     activation_failed: core::sync::atomic::AtomicBool,
     deadline_origin: Instant,
     next_deadline: AtomicU64,
     runnable: Runnable,
     sleepers: parked::Buckets<C>,
-    running_slots: AtomicU64,
-    sleeping_slots: AtomicU64,
+    running_slots: CpuMap,
+    sleeping_slots: CpuMap,
     maintenance: AtomicBool,
     maintenance_slot: trames_kernel::wake::Maintenance,
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -1147,7 +1157,7 @@ impl<C: Cpu> Epoch<C> {
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn new(control: Arc<Control>) -> Arc<Self> {
-        Self::configured(control, None, false, CPU_BITS)
+        Self::configured(control, None, false, u64::BITS as usize)
     }
     fn configured(
         control: Arc<Control>,
@@ -1177,7 +1187,7 @@ impl<C: Cpu> Epoch<C> {
             #[cfg(not(target_os = "none"))]
             slot_changed: (0..capacity).map(|_| IdleSlot::default()).collect(),
             preemption_slots: matches!(C::PREEMPTION, Preemption::ExternalInterrupt)
-                .then(|| Box::new(ControlLock::new(preemption::Slots::default()))),
+                .then(|| Box::new(ControlLock::new(preemption::Slots::new(capacity)))),
             #[cfg(test)]
             wake_traffic: core::array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(all(test, trames_interpreter_conformance))]
@@ -1193,14 +1203,14 @@ impl<C: Cpu> Epoch<C> {
             timers: Published::new(),
             starter: Published::new(),
             lifecycle: Published::new(),
-            active_slots: AtomicU64::new(0),
+            active_slots: CpuMap::new(capacity),
             activation_failed: core::sync::atomic::AtomicBool::new(false),
             deadline_origin: Instant::now(),
             next_deadline: AtomicU64::new(u64::MAX),
-            runnable: Runnable::default(),
+            runnable: Runnable::new(capacity),
             sleepers: parked::Buckets::new(capacity),
-            running_slots: AtomicU64::new(0),
-            sleeping_slots: AtomicU64::new(0),
+            running_slots: CpuMap::new(capacity),
+            sleeping_slots: CpuMap::new(capacity),
             maintenance: AtomicBool::new(false),
             maintenance_slot: Default::default(),
             #[cfg(all(test, trames_interpreter_conformance))]
@@ -1225,7 +1235,7 @@ impl<C: Cpu> Epoch<C> {
         events: crate::workers::Sender<crate::workers::Event<C>>,
         persistent: bool,
     ) -> Arc<Self> {
-        Self::configured(control, Some(events), persistent, CPU_BITS)
+        Self::configured(control, Some(events), persistent, u64::BITS as usize)
     }
     /// Suspend guest dispatch without returning CPUs, Views or accepted waits.
     /// The original execution leases close both pause/pre-entry orders. Existing
@@ -1327,7 +1337,7 @@ impl<C: Cpu> Epoch<C> {
     pub fn bind_starter(&self, starter: crate::workers::Starter<C>) {
         self.starter.get_or_publish(|| starter);
     }
-    pub fn active_slots(&self) -> u64 {
+    pub fn active_slots(&self) -> CpuSet {
         self.active_slots.load(Ordering::Relaxed)
     }
     pub fn activation_failed(&self) -> bool {
@@ -1336,11 +1346,13 @@ impl<C: Cpu> Epoch<C> {
     pub fn activate(&self, slot: usize) -> trames_shared::io::Result<()> {
         self.start_slot(slot, None)
     }
-    fn start_slot(&self, slot: usize, demand: Option<u64>) -> trames_shared::io::Result<()> {
-        let bit = 1u64 << slot;
+    fn start_slot(&self, slot: usize, demand: Option<CpuSet>) -> trames_shared::io::Result<()> {
         let skip = || {
             self.control.stopped()
-                || self.active_slots() & demand.unwrap_or(bit) != 0
+                || demand.as_ref().map_or_else(
+                    || self.active_slots.contains(slot, Ordering::Relaxed),
+                    |set| self.active_slots().intersects(set),
+                )
                 || (demand.is_some() && self.host_pause.load(Ordering::Relaxed))
         };
         if skip() {
@@ -1362,31 +1374,30 @@ impl<C: Cpu> Epoch<C> {
             self.notify(&mut q);
             return Err(error);
         }
-        self.active_slots.fetch_or(bit, Ordering::Relaxed);
+        self.active_slots.insert(slot, Ordering::Relaxed);
         self.adopt(slot);
         self.balance();
         Ok(())
     }
-    fn activate_for(&self, exits: &mut ExitRequests, mask: u64) {
+    fn activate_for(&self, exits: &mut ExitRequests, mask: &CpuSet) {
         if self.control.stopped() || self.host_pause.load(Ordering::Relaxed) {
             return;
         }
         let Some(starter) = self.starter.get() else {
             return;
         };
-        let mask = mask & cpu_mask(starter.capacity());
-        if mask != 0 && mask & self.active_slots() == 0 {
+        let mask = mask.intersection(&CpuSet::possible(starter.capacity()));
+        if !mask.is_empty() && !mask.intersects(&self.active_slots()) {
             exits.append(ExecutionRequest::Activate(self.me.clone(), mask));
         }
     }
     // A broadcast or deadline can make a whole cohort runnable without
     // adding a task or changing any affinity. One deferred placement pass
     // sees the final queue after the whole batch, including returning jobs.
-    fn expand_for(&self, exits: &mut ExitRequests, affinity: u64) {
+    fn expand_for(&self, exits: &mut ExitRequests, affinity: CpuSet) {
         let active = self.active_slots();
-        if self.running().count_ones() as usize + self.runnable.len()
-            <= active.count_ones() as usize
-            || (self.runnable.len() == 1 && affinity & !active == 0)
+        if self.running().count() + self.runnable.len() <= active.count()
+            || (self.runnable.len() == 1 && affinity.without(&active).is_empty())
             || self.control.stopped()
             || self.host_pause.load(Ordering::Relaxed)
         {
@@ -1395,7 +1406,7 @@ impl<C: Cpu> Epoch<C> {
         let Some(starter) = self.starter.get() else {
             return;
         };
-        let cold = !active & cpu_mask(starter.capacity());
+        let cold = CpuSet::possible(starter.capacity()).without(&active);
         if cold != 0
             && !exits
                 .iter()
@@ -1433,7 +1444,7 @@ impl<C: Cpu> Epoch<C> {
         let external = q.events.external() || self.protocols.external();
         self.maintenance
             .store(maintenance || external, Ordering::Relaxed);
-        let sleeping = self.sleeping_slots.fetch_or(0, Ordering::AcqRel);
+        let sleeping = self.sleeping_slots.synchronize();
         let capacity = trames_kernel::wake::Capacity {
             active: self.active_slots(),
             running: self.running(),
@@ -1446,10 +1457,12 @@ impl<C: Cpu> Epoch<C> {
             let due = self.deadline_due();
             let earlier_sleep = deadline.is_some_and(|at| {
                 !q.sleep_deadlines.iter().enumerate().any(|(slot, old)| {
-                    sleeping & (1 << slot) != 0 && old.is_some_and(|old| old <= at)
+                    capacity.sleeping.contains(slot) && old.is_some_and(|old| old <= at)
                 })
             });
-            let idle_probe = self.running() == 0 && q.completing == 0 && self.runnable.is_empty();
+            let idle_probe = self.running_slots.is_empty(Ordering::Acquire)
+                && q.completing == 0
+                && self.runnable.is_empty();
             let earlier_event =
                 deadline.is_some_and(|at| q.host_wait_deadline.is_none_or(|old| at < old));
             trames_kernel::wake::Demand {
@@ -1460,7 +1473,7 @@ impl<C: Cpu> Epoch<C> {
                 idle_probe,
             }
         });
-        for slot in Slots(plan.slots) {
+        for slot in plan.slots {
             self.notify_slot(q, slot);
         }
         self.wake_preemption();
@@ -1489,11 +1502,11 @@ impl<C: Cpu> Epoch<C> {
             || self.timers.get().is_some_and(|t| t.due())
             || self.protocols.due()
     }
-    fn running(&self) -> u64 {
+    fn running(&self) -> CpuSet {
         self.running_slots.load(Ordering::Acquire)
     }
-    fn idle_slots(&self) -> u64 {
-        self.active_slots() & !self.running_slots.load(Ordering::Acquire)
+    fn idle_slots(&self) -> CpuSet {
+        self.active_slots().without(&self.running())
     }
     fn returned_slot(&self, slot: usize) {
         // Serialize the last directed enqueue with the idle observer. A
@@ -1501,7 +1514,7 @@ impl<C: Cpu> Epoch<C> {
         // controlled placement after this CPU relinquishes it.
         {
             let _lane = self.lanes[slot].lock();
-            self.running_slots.fetch_and(!(1 << slot), Ordering::AcqRel);
+            self.running_slots.remove(slot, Ordering::AcqRel);
         }
         self.balance();
         #[cfg(all(test, trames_interpreter_conformance))]
@@ -1528,7 +1541,7 @@ impl<C: Cpu> Epoch<C> {
         q.idle.invalidate();
         let slot = job.stats.worker;
         let affinity = job.affinity();
-        self.activate_for(exits, affinity);
+        self.activate_for(exits, &affinity);
         if self.enqueue(job, None) {
             self.notify_slot(q, slot);
         }
@@ -1545,7 +1558,7 @@ impl<C: Cpu> Epoch<C> {
             return;
         };
         slots.lock().bind(slot, began, interrupt);
-        if self.runnable.occupied() != 0 || self.next_deadline.load(Ordering::Relaxed) != u64::MAX {
+        if !self.runnable.is_empty() || self.next_deadline.load(Ordering::Relaxed) != u64::MAX {
             self.wake_preemption();
         }
     }
@@ -1574,12 +1587,12 @@ impl<C: Cpu> Epoch<C> {
         };
         let active = self.active_slots();
         let mut preemption = slots.lock();
-        if self.runnable.is_empty() && preemption.live() & active != active {
+        if self.runnable.is_empty() && !active.without(&preemption.live()).is_empty() {
             return; // An idle executor services deadlines without waking the owner.
         }
         let needed = preemption.deadline(
             self.runnable.targets().map(|(mask, _)| mask),
-            active,
+            &active,
             self.preemption_hint(),
         );
         if preemption.wake_if_earlier(needed) {
@@ -1596,10 +1609,10 @@ impl<C: Cpu> Epoch<C> {
         let now = Instant::now();
         let due = deadline.is_some_and(|at| at <= now);
         let active = self.active_slots();
-        let all_busy = active != 0 && preemption.live() & active == active;
+        let all_busy = active != 0 && active.without(&preemption.live()).is_empty();
         let maintenance = if due && all_busy {
             preemption
-                .oldest(active)
+                .oldest(&active)
                 .map(|slot| self.maintenance_slot.elect(slot))
         } else {
             None
@@ -1607,7 +1620,7 @@ impl<C: Cpu> Epoch<C> {
         let next = preemption.service(
             now,
             self.runnable.targets().map(|(mask, _)| mask),
-            active,
+            &active,
             maintenance,
             |interrupt| exits.append(ExecutionRequest::Control(interrupt.clone())),
         );
@@ -1626,7 +1639,8 @@ impl<C: Cpu> Epoch<C> {
         self.maintenance_due(slot) || self.competes(slot)
     }
     fn competes(&self, slot: usize) -> bool {
-        self.runnable.occupied() & self.running() & (1u64 << slot) != 0
+        self.runnable.local(slot)
+            && self.running_slots.contains(slot, Ordering::Acquire)
             && !self.host_pause.load(Ordering::Relaxed)
     }
     fn maintenance_due(&self, slot: usize) -> bool {
@@ -1674,7 +1688,7 @@ impl<C: Cpu> Epoch<C> {
         self.sleepers.update(&mut q.events, pid, |job| {
             let io = job.io.waiting_mut().unwrap();
             io.deadline = Some(deadline);
-            if let Some(wait) = io.retained_poll.as_mut() {
+            if let Some(wait) = io.call.held.poll_mut() {
                 Arc::make_mut(wait).deadline = Some(deadline);
             }
         });
@@ -1931,7 +1945,7 @@ impl<C: Cpu> Epoch<C> {
         // Initial placement belongs to runnable work. A parked parent must
         // not reserve a CPU that its child's new peer can later occupy.
         for &(pid, slot) in chosen {
-            for from in Slots(self.runnable.occupied()) {
+            for from in self.runnable.occupied() {
                 if let Some(job) = self.withdraw(from, |job| job.work.pid == pid) {
                     self.enqueue(job, Some(slot));
                     break;
@@ -2033,13 +2047,13 @@ impl<C: Cpu> Epoch<C> {
     }
     /// Extend existing CPU participation only when ready/running work needs
     /// it, including a child whose affinity excludes every active executor.
-    pub fn additional_slots(&self, active: u64, cpus: usize) -> impl Iterator<Item = usize> {
+    pub fn additional_slots(&self, active: CpuSet, cpus: usize) -> impl Iterator<Item = usize> {
         let mask = if self.host_pause.load(Ordering::Relaxed) {
-            0
+            CpuSet::default()
         } else {
             self.expansion(active, cpus)
         };
-        (0..cpus).filter(move |slot| mask & (1 << slot) != 0)
+        mask.into_iter()
     }
     /// Locate the scheduler's current domain through an actual original task.
     /// The owner selected that task by MemoryReport resource identity, never a
@@ -2087,7 +2101,7 @@ impl<C: Cpu> Epoch<C> {
         }
         // An Idle event may predate the latest park or a maintenance wake.
         // Match the worker's decision, including a pending proc reader.
-        let idle = self.running() == 0
+        let idle = self.running_slots.is_empty(Ordering::Acquire)
             && q.completing == 0
             && self.runnable.is_empty()
             && !q.domains.any_paused()
@@ -2115,7 +2129,7 @@ impl<C: Cpu> Epoch<C> {
         !self.control.closing()
             && !self.host_pause.load(Ordering::Relaxed)
             && !self.host_external.load(Ordering::Relaxed)
-            && self.running() == 0
+            && self.running_slots.is_empty(Ordering::Acquire)
             && q.completing == 0
             && self.runnable.is_empty()
             && q.host_admissions.is_empty()
@@ -2240,7 +2254,7 @@ impl<C: Cpu> Epoch<C> {
     /// candidate. The owner is still on this CPU and no other consumer
     /// can observe the task between withdrawal and dispatch.
     fn local_winner(&self, q: &Queues<C>, job: &Job<C>, slot: usize) -> bool {
-        self.runnable.occupied() & (1 << slot) == 0
+        !self.runnable.local(slot)
             && job.stats.worker == slot
             && job.work.memory.is_some()
             && !self.control.stopped()
@@ -2248,7 +2262,7 @@ impl<C: Cpu> Epoch<C> {
             && !self.host_pause.load(Ordering::Relaxed)
             && !q.domains.paused(job.work.pid)
             && !job.stopped()
-            && job.affinity() & (1 << slot) != 0
+            && job.affinity().contains(slot)
     }
 
     /// Only the CPU holding the exact return ticket can take this path.
@@ -2293,7 +2307,7 @@ impl<C: Cpu> Epoch<C> {
         // Also hand off a newly published deadline if this worker
         // takes the last job while peers are asleep with older timers.
         if !self.runnable.is_empty()
-            || ((self.sleeping_slots.load(Ordering::Acquire) != 0 || q.host_waiting)
+            || ((!self.sleeping_slots.is_empty(Ordering::Acquire) || q.host_waiting)
                 && (deadline.is_some() || self.protocols.due()))
         {
             self.notify(q);
@@ -2379,7 +2393,10 @@ impl<C: Cpu> Epoch<C> {
         if self.control.stopped() {
             return true;
         }
-        if self.running() == 0 && q.completing == 0 && !self.control.budget_ready() {
+        if self.running_slots.is_empty(Ordering::Acquire)
+            && q.completing == 0
+            && !self.control.budget_ready()
+        {
             self.control.close(crate::execution_control::End::Budget);
             self.notify(q);
             return true;
@@ -2654,7 +2671,7 @@ impl<C: Cpu> Epoch<C> {
             if let Some(job) = available {
                 return Some(self.dispatch_selected(&mut q, slot, job, deadline));
             }
-            if self.running() == 0
+            if self.running_slots.is_empty(Ordering::Acquire)
                 && q.completing == 0
                 && self.runnable.is_empty()
                 && deadline.is_none()
@@ -2889,7 +2906,9 @@ impl<C: Cpu> Epoch<C> {
     #[cfg(all(test, trames_interpreter_conformance))]
     pub(crate) fn host_pause_settled_for_test(&self) -> bool {
         let q = self.queues.lock();
-        self.host_pause.load(Ordering::Relaxed) && self.running() == 0 && q.completing == 0
+        self.host_pause.load(Ordering::Relaxed)
+            && self.running_slots.is_empty(Ordering::Acquire)
+            && q.completing == 0
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub(crate) fn await_ready_job(&self, pid: u32) {
@@ -3118,7 +3137,7 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
         // A late signal from a previous registration cannot match by PID.
         if let Some(cpu) = signal.ready_cpu() {
             if let Some(job) = self.withdraw(cpu, |job| {
-                job.owns_signal(signal) && job.affinity() & (1 << cpu) == 0
+                job.owns_signal(signal) && !job.affinity().contains(cpu)
             }) {
                 self.ready(&mut q, job, &mut exits);
                 self.notify(&mut q);
@@ -3520,7 +3539,7 @@ mod tests {
             let epoch = Epoch::with_events(Arc::new(Control::new(1000)), pool.events(), true);
             epoch.bind_starter(pool.starter());
             let mut requests = ExitRequests::default();
-            epoch.activate_for(&mut requests, 3);
+            epoch.activate_for(&mut requests, &3.into());
             assert_eq!(requests.len(), 1);
             assert_eq!(epoch.active_slots(), 0);
             match ending {
@@ -3542,7 +3561,7 @@ mod tests {
             epoch.bind_starter(pool.starter());
             epoch.pause_host(pause);
             let mut source = job(7, &epoch);
-            source.affinity = 8;
+            source.affinity = 8.into();
             epoch.add(source);
             if pause {
                 assert_eq!(epoch.active_slots(), 0);
@@ -3643,14 +3662,12 @@ mod tests {
         result.complete(trames_vfs::FileOutcome::Waiting(work));
         current.io = Io::detached(IoCall {
             number: 43,
-            held: trames_linux::IoResources {
-                file: Some(trames_linux::FilePending::new(
-                    result,
-                    trames_linux::FileOutput::None,
-                    None,
-                )),
-                ..Default::default()
-            },
+            held: trames_linux::IoRequest::File(trames_linux::FilePending::new(
+                result,
+                trames_linux::FileOutput::None,
+                None,
+            ))
+            .into(),
             ..Default::default()
         });
         let done = current.finish_retired(
@@ -3671,19 +3688,19 @@ mod tests {
     fn initially_parked_task_can_resume_while_its_old_cpu_is_occupied() {
         let epoch = Epoch::new(Arc::new(Control::new(1000)));
         let mut parent = job(1, &epoch);
-        parent.affinity = 3;
+        parent.affinity = 3.into();
         parent.waiting = Some(WaitState::Sleep {
             deadline: Instant::now() + Duration::from_millis(30),
             remaining: 0,
         });
         let mut producer = job(2, &epoch);
-        producer.affinity = 3;
+        producer.affinity = 3.into();
         epoch.add(parent);
         epoch.add(producer);
         epoch.assign(&[(1, 0), (2, 1)]);
         let producer = epoch.take(1).unwrap();
         let mut peer = job(3, &epoch);
-        peer.affinity = 3;
+        peer.affinity = 3.into();
         epoch.add(peer);
         let peer = epoch.take(0).unwrap();
         assert_eq!(peer.work.pid, 3);
@@ -3719,7 +3736,7 @@ mod tests {
         let epoch = Epoch::new(Arc::new(Control::new(100)));
         let mut gpu = job(1, &epoch);
         let mut mapper = job(2, &epoch);
-        mapper.affinity = 2;
+        mapper.affinity = 2.into();
         mapper.work.memory = gpu.work.memory.clone();
         gpu.gpu_pending = Some(crate::gpu::Pending::adopted(crate::gpu::Compile {
             call: crate::gpu::Call {
@@ -3922,7 +3939,7 @@ mod tests {
         let epoch = Epoch::with_events(Arc::new(Control::new(100)), events, true);
         for pid in 1..=2 {
             let mut task = job(pid, &epoch);
-            task.affinity = 1 << (pid - 1);
+            task.affinity = (1 << (pid - 1)).into();
             epoch.add(task);
         }
         let first = epoch.take(0).unwrap();
@@ -3948,7 +3965,7 @@ mod tests {
         }
         let until = Instant::now() + Duration::from_secs(5);
         let mut q = epoch.queues.lock();
-        while epoch.sleeping_slots.load(Ordering::Acquire) & 3 != 3 {
+        while epoch.sleeping_slots.local_word(0) & 3 != 3 {
             let left = until.saturating_duration_since(Instant::now());
             assert!(!left.is_zero());
             epoch.changed.wait_for(&mut q, left);
@@ -4285,7 +4302,7 @@ mod tests {
         }
         let until = Instant::now() + Duration::from_secs(2);
         let mut q = epoch.queues.lock();
-        while epoch.sleeping_slots.load(Ordering::Acquire) & 2 == 0 {
+        while !epoch.sleeping_slots.contains(1, Ordering::Acquire) {
             let left = until.saturating_duration_since(Instant::now());
             assert!(!left.is_zero(), "second executor never slept");
             epoch.changed.wait_for(&mut q, left);
@@ -4423,7 +4440,7 @@ mod tests {
             panic!("flock wait");
         };
         let signal = Arc::downgrade(&pending.signal);
-        let request = pending.flock_request().unwrap().clone();
+        let request = pending.held.flock().unwrap().clone();
         running.io = crate::run_queue::Io::Armed(pending);
         epoch.park_io(running);
         epoch.stop();
@@ -4433,8 +4450,8 @@ mod tests {
             .io
             .retry()
             .unwrap()
-            .flock
-            .as_ref()
+            .held
+            .flock()
             .unwrap()
             .same_owner(&request));
         assert_eq!(done[0].io.retry().unwrap().args, args);
@@ -4632,7 +4649,7 @@ mod tests {
             assert_eq!(core::ptr::from_ref(&*running), ptr);
             assert!(running.waiting.is_none());
             assert_eq!((running.stats.waits, running.stats.resumes), (count, count));
-            assert_eq!((epoch.running(), epoch.running().count_ones()), (1, 1));
+            assert_eq!((epoch.running(), epoch.running().count()), (1.into(), 1));
             assert!(epoch.runnable.is_empty() && !epoch.sleepers.ids().contains(&1));
             assert!(epoch
                 .select_return(&mut q, 0, &ticket, &mut exits)
@@ -4662,7 +4679,7 @@ mod tests {
             let mut current = epoch.take(0).unwrap();
             match condition {
                 "competitor" => epoch.add(job(2, &epoch)),
-                "migrate" => current.affinity = 2,
+                "migrate" => current.affinity = 2.into(),
                 "pause" => epoch.pause_host(true),
                 _ => epoch.stop(),
             }
@@ -4760,10 +4777,10 @@ mod tests {
             assert_eq!(
                 (
                     epoch.running(),
-                    epoch.running().count_ones(),
+                    epoch.running().count(),
                     epoch.runnable.len()
                 ),
-                (1, 1, 1)
+                (1.into(), 1, 1)
             );
         }
         epoch.stop();
@@ -4844,7 +4861,7 @@ mod tests {
         let epoch = Epoch::new(Arc::new(Control::new(100)));
         let key = (0, 1, 0x1000);
         let mut task = job(1, &epoch);
-        task.affinity = 3;
+        task.affinity = 3.into();
         let original = core::ptr::from_ref(&*task);
         epoch.add(task);
         for slot in [0, 1, 0, 1] {
@@ -5027,7 +5044,7 @@ mod tests {
             .wait((0, 1, 0x1000), 1, 1, || Ok::<_, ()>(()))
             .unwrap();
         let mut task = job(1, &epoch);
-        task.affinity = 2;
+        task.affinity = 2.into();
         task.waiting = Some(WaitState::Futex {
             wait,
             deadline: Some((Instant::now() + Duration::from_millis(1)).into()),
@@ -5046,7 +5063,7 @@ mod tests {
     fn initial_assignment_keeps_a_flexible_task_out_of_a_pinned_tasks_slot() {
         let epoch = Epoch::new(Arc::new(Control::new(100)));
         let mut flexible = job(1, &epoch);
-        flexible.affinity = 3;
+        flexible.affinity = 3.into();
         epoch.add(flexible);
         epoch.add(job(2, &epoch));
         epoch.assign(&[(1, 1), (2, 0)]);

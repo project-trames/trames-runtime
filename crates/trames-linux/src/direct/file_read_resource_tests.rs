@@ -228,7 +228,7 @@ fn a_parked_guest_read_signal_returns_its_original_prefix_without_resubmitting_d
                 .unwrap(),
         );
         run_one(&queue);
-        let mut original = pending(direct.start_retained_file(
+        let original = pending(direct.start_retained_file(
             original,
             63,
             args,
@@ -238,7 +238,10 @@ fn a_parked_guest_read_signal_returns_its_original_prefix_without_resubmitting_d
         ));
         assert!(original.interruptible());
         assert_eq!(
-            original.interrupted(&mut memory).transpose().unwrap(),
+            IoResources::from(IoRequest::File(original))
+                .interrupt_file(&mut memory)
+                .transpose()
+                .unwrap(),
             Some(if prefix { Ok(4096) } else { Err(Errno(4)) })
         );
         assert!(queue.try_recv().is_err());
@@ -247,7 +250,6 @@ fn a_parked_guest_read_signal_returns_its_original_prefix_without_resubmitting_d
             Ok([if prefix { 1 } else { 0xcc }])
         );
         assert_eq!(memory.read_array::<1>(0x11000), Ok([0xcc]));
-        drop(original);
         drop(resources);
         assert_eq!(v.seek(fd, 0, 1), Ok(if prefix { 4096 } else { 0 }));
     }

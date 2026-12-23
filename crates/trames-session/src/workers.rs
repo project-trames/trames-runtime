@@ -584,11 +584,9 @@ impl<C: Cpu> Starter<C> {
         }
         let (send, receive) = mpsc::channel::<Command<C>>();
         let run=self.runner(index, move || receive.recv().ok());
-        let mut builder = thread::Builder::new().name(format!("trames-cpu-{index}"));
+        let builder = thread::Builder::new().name(format!("trames-cpu-{index}"));
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        {
-            builder = builder.stack_size(8 * 1024 * 1024);
-        }
+        let builder = builder.stack_size(8 * 1024 * 1024);
         let join = builder.spawn(run)?;
         *slot = Some(Worker::<C> {
             send,
@@ -756,13 +754,13 @@ impl<C: Cpu> Starter<C> {
                                         }
                                         work.cpu.restore_architectural_state(&state);
                                     }
-                                    if epoch.is_some() && snapshot.io_signals.effective_affinity() & (1u64 << index) == 0 {
+                                    if epoch.is_some() && !snapshot.io_signals.effective_affinity().contains(index) {
                                         action = Some(Return::Yield);
                                         break SliceOutcome::Yield { instructions: 0 };
                                     }
                                     if let Some(status) = snapshot.io_signals.lifecycle().termination() {
-                                        if let Some(call) = job.io.waiting().and_then(|io|io.aio.as_ref())
-                                            .or_else(||job.io.retry()?.held.aio.as_ref()).filter(|call|call.must_finish_on_exit()).cloned() {
+                                        if let Some(call) = job.io.waiting().and_then(|io|io.call.held.aio())
+                                            .or_else(||job.io.retry()?.held.aio()).filter(|call|call.must_finish_on_exit()).cloned() {
                                             if call.exit_waiting() && job.io.waiting().is_some_and(|io|!io.signal.ready()
                                                 && !io.wake_deadline().is_some_and(|deadline|deadline<=Instant::now())) {
                                                 action = Some(Return::Io);
@@ -795,14 +793,7 @@ impl<C: Cpu> Starter<C> {
                                             if let Some(compile) = pending.compile.take() { authority.context.abandon(compile.job); }
                                         }
                                         if let Some(wait) = job.waiting.take() { wait.retire(); }
-                                        if let Some(call) = job.io.waiting().and_then(|io|io.binder.as_ref()).or_else(||job.io.retry()?.held.binder.as_ref()) { call.cancel(); }
-                                        if let Some(io) = job.io.waiting() { io.cancel_copies(); }
-                                        if let Some(io) = job.io.retry() {
-                                            if let Some(call) = &io.held.aio { call.cancel(); }
-                                            if let Some(call) = &io.held.uring { call.cancel(); }
-                                            if let Some(file) = &io.held.file { file.cancel_import(); }
-                                            if let Some(call) = &io.held.file_checkpoint { call.cancel(); }
-                                        }
+                                        job.io.cancel();
                                         thread_exit = crate::profile::user(work.memory.as_deref_mut().expect("exit View"), |memory| snapshot.exit_thread(work.pid, status, memory));
                                         break SliceOutcome::Yield { instructions: 0 };
                                     }
@@ -1132,7 +1123,7 @@ impl<C: Cpu> Starter<C> {
                                             continue;
                                         }
                                         IoAttempt::Blocked(pending) => {
-                                            if let Some(wait) = &pending.retained_poll { snapshot.begin_wait_mask(wait); }
+                                            if let Some(wait) = pending.call.held.poll() { snapshot.begin_wait_mask(wait); }
                                             job.io = crate::run_queue::Io::Armed(pending);
                                             action = Some(Return::Io);
                                             break SliceOutcome::Yield { instructions: 0 };
@@ -1252,7 +1243,7 @@ impl<C: Cpu> Starter<C> {
                                                 !s.quiesced() && signals.lifecycle().termination().is_none()
                                                     && !signals.has_pending_frame()
                                                     && !signals.trace_control_pending() && !signals.trace_single_step()
-                                                    && signals.effective_affinity() & (1u64 << index) != 0
+                                                    && signals.effective_affinity().contains(index)
                                                     && !signals.has_cpu_deadline()
                                                     && signals.next_delivery(!signals.mask()).is_none()
                                                     && signals.cgroup().is_none_or(|task| !task.resource_limited() && !task.memory_controlled())
@@ -1402,7 +1393,7 @@ impl<C: Cpu> Starter<C> {
                                     // woken copy. It never re-enters syscall policy or lookup.
                                     if !C::Access::SOFTWARE && epoch.as_ref().is_some_and(|e| e.local_vm)
                                         && matches!(&step.outcome, Some(SliceOutcome::Syscall { .. }))
-                                        && job.io.retry().is_some_and(|call| matches!(call.number, 0 | 1) && call.held.file_checkpoint.is_some()) {
+                                        && job.io.retry().is_some_and(|call| matches!(call.number, 0 | 1) && call.held.file_checkpoint().is_some()) {
                                         vm_checkpoint = false;
                                         continue;
                                     }

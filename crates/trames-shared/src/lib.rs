@@ -22,6 +22,7 @@ pub mod prelude {
 }
 pub mod access;
 pub mod collections;
+pub mod cpu_set;
 pub mod diagnostics;
 pub mod display_wire;
 #[cfg(feature = "hosted")]
@@ -63,7 +64,8 @@ mod custody;
 pub use change_source::{ChangeListener, ChangeSource};
 mod logical_size;
 pub use custody::{
-    try_or_wait, Admission, Custody, CustodyRead, CustodyWrite, OwnedRead, OwnedWrite,
+    try_or_wait, Admission, Custody, CustodyMember, CustodyRead, CustodyWrite, OwnedRead,
+    OwnedWrite,
 };
 pub use logical_size::{LogicalSize, SizeCycle};
 mod file_transaction;

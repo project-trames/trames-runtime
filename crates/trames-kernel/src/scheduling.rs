@@ -3,6 +3,7 @@
 #[cfg(feature = "tasks")]
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use trames_shared::cpu_set::{Affinity, CpuSet};
 
 pub use crate::placement::{assign_cpus, FAIR_QUANTUM_NS};
 mod input;
@@ -27,11 +28,11 @@ impl Authority {
     }
 }
 
-/// Import has already zero-extended a short mask and truncated its tail.
-pub fn affinity(bytes: [u8; 8], cpus: usize, allowed: u64) -> Result<u64, u32> {
-    let valid = crate::placement::cpu_mask(cpus);
-    let mask = u64::from_le_bytes(bytes) & valid;
-    if mask & allowed == 0 {
+/// Preserve the requested online set so a temporary cpuset restriction can
+/// be lifted later. The actual execution mask always uses the current group.
+pub fn affinity(requested: CpuSet, cpus: usize, allowed: Option<CpuSet>) -> Result<CpuSet, u32> {
+    let mask = requested.intersection(&CpuSet::possible(cpus));
+    if mask.is_empty() || allowed.is_some_and(|set| !mask.intersects(&set)) {
         return Err(22);
     }
     Ok(mask)
@@ -40,7 +41,7 @@ pub fn affinity(bytes: [u8; 8], cpus: usize, allowed: u64) -> Result<u64, u32> {
 /// The original task's scheduling attributes, shared by its CPU job and owner.
 /// Single-field guest updates use relaxed atomics; there is no host priority change.
 pub struct Policy {
-    affinity: AtomicU64,
+    affinity: Affinity,
     // High word: policy. Low word: signed nice. sched_setattr changes both.
     cpu: AtomicU64,
     io: AtomicU32,
@@ -50,7 +51,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            affinity: AtomicU64::new(u64::MAX),
+            affinity: Affinity::default(),
             cpu: AtomicU64::new(0),
             io: AtomicU32::new(NO_IO_CONTEXT),
             timer_slack: AtomicU64::new(50_000),
@@ -59,14 +60,14 @@ impl Default for Policy {
     }
 }
 impl Policy {
-    pub fn affinity(&self) -> u64 {
-        self.affinity.load(Ordering::Relaxed)
+    pub fn affinity(&self) -> CpuSet {
+        self.affinity.load().unwrap_or_else(|| CpuSet::one(0))
     }
-    pub fn set_affinity(&self, mask: u64) {
-        self.affinity.store(mask, Ordering::Relaxed);
+    pub fn set_affinity(&self, mask: impl Into<CpuSet>) {
+        self.affinity.replace(Some(mask.into()));
     }
-    pub fn replace_affinity(&self, mask: u64) -> bool {
-        self.affinity.swap(mask, Ordering::Relaxed) != mask
+    pub(crate) fn exchange_affinity(&self, mask: &mut Option<CpuSet>) -> bool {
+        self.affinity.exchange(mask)
     }
     pub fn cpu(&self) -> (u32, i32) {
         let value = self.cpu.load(Ordering::Relaxed);

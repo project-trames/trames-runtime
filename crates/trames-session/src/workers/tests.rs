@@ -735,11 +735,10 @@ fn thread_exit_address_registration_uses_original_task_state_without_owner_reque
                 pool.event_timeout(Duration::from_secs(5)).unwrap()
             else {
                 epoch.stop();
-                panic!("thread registration did not finish locally, waiting for {awaiting:#x}");
+                panic!("thread registration did not finish locally, waiting for {awaiting:?}");
             };
-            let bit = 1u64 << slot;
-            assert_ne!(awaiting & bit, 0, "unexpected stop acknowledgement");
-            awaiting &= !bit;
+            assert!(awaiting.contains(slot), "unexpected stop acknowledgement");
+            awaiting.remove(slot);
         }
         let result = epoch.drain().pop().unwrap();
         assert_eq!(result.cpu.x(8), 93);
@@ -1506,7 +1505,7 @@ fn host_console_releases_only_slot_and_retains_original_output_across_stop_and_f
             .into_retry()
             .unwrap()
             .held
-            .file
+            .take_file()
             .expect("retain original file completion");
         v.close(1).unwrap();
         assert_eq!(v.eventfd(99, 0).unwrap(), 1);
@@ -1637,7 +1636,7 @@ fn aio_releases_the_only_slot_and_retains_its_batch_across_cohort_handoff() {
         results[0].stats.instructions, 1,
         "peer must use the only slot while disk is pending"
     );
-    assert!(source.io.retry().unwrap().held.aio.is_some());
+    assert!(source.io.retry().unwrap().held.aio().is_some());
     assert_eq!(source.stats.serviced_syscalls, 0);
     memory.publish_joined().unwrap();
     let (work, result) = disk.0.lock().unwrap().take().unwrap();

@@ -20,6 +20,9 @@ const DIRS: usize = 0xffff_ffff_4000_0000;
 const MASK: u64 = 0x000f_ffff_ffff_f000;
 const HELD: u64 = 2;
 const PRESENT: u64 = 1;
+// Only interior, nonpresent task stack leaves carry this software bit.
+// Guards, retired VAs, allocations in flight and user faults cannot match.
+const STACK: u64 = HELD | (1 << 9);
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static MAPPED: AtomicUsize = AtomicUsize::new(0);
 static UNMAPPED: AtomicUsize = AtomicUsize::new(0);
@@ -160,7 +163,10 @@ impl Arena {
             return None;
         }
         let (capacity, reserved) = self.usage();
-        if bytes > capacity.saturating_sub(reserved) {
+        // Admit a real top page before publishing the task. The remaining
+        // address space is private and backed on its first actual access.
+        let resident = if guard == 0 { bytes } else { PAGE };
+        if resident > capacity.saturating_sub(reserved) {
             return None;
         }
         let safe = arch::reusable();
@@ -176,9 +182,12 @@ impl Arena {
             .or_else(|| self.reserve(base, limit, extent, align, safe, false))?;
         let start = claimed + guard;
         let end = start + bytes;
+        for va in (start..end - resident).step_by(PAGE) {
+            self.leaf(va, false).unwrap().store(STACK, Relaxed);
+        }
         // Prepare the whole run before making even one translation valid.
         // Failed attempts can therefore roll back without a shootdown.
-        for va in (start..end).step_by(PAGE) {
+        for va in (end - resident..end).step_by(PAGE) {
             let Some(frame) = self.frame() else {
                 self.rollback(claimed, claimed + extent);
                 NEXT.fetch_min(claimed, Relaxed);
@@ -188,35 +197,117 @@ impl Arena {
                 .unwrap()
                 .store(physical(frame as *mut u8) | HELD, Relaxed);
         }
-        for va in (start..end).step_by(PAGE) {
+        for va in (end - resident..end).step_by(PAGE) {
             let slot = self.leaf(va, false).unwrap();
             slot.store((slot.load(Relaxed) & MASK) | arch::LEAF, Release);
         }
         arch::publish();
-        MAPPED.fetch_add(bytes / PAGE, Relaxed);
+        MAPPED.fetch_add(resident / PAGE, Relaxed);
         Some(start)
     }
-    pub(super) fn unmap(&self, start: usize, bytes: usize) {
+    pub(super) fn unmap(&self, start: usize, bytes: usize) -> usize {
         let end = start + bytes;
         for va in (start..end).step_by(PAGE) {
             // Exclusive ownership after the last borrow, including imports.
             self.leaf(va, false).unwrap().fetch_and(!PRESENT, AcqRel);
         }
         let retired = arch::invalidate(start, end);
+        let mut released = 0;
         for va in (start..end).step_by(PAGE) {
             let old = self.leaf(va, false).unwrap().swap(retired, AcqRel);
-            self.release_frame(direct(old));
+            if old != STACK {
+                self.release_frame(direct(old));
+                released += PAGE;
+            }
         }
         NEXT.fetch_min(start, Relaxed);
-        UNMAPPED.fetch_add(bytes / PAGE, Relaxed);
+        UNMAPPED.fetch_add(released / PAGE, Relaxed);
+        released
     }
+}
+
+// A fault may interrupt the allocator itself. Only touch the raw page
+// bitmap and permanent supervisor page tables here. No cache, allocation
+// callback, object guard, user fault handling or monitor operation is safe.
+// Keep one stack of last-resort backing per executor, shared across CPUs.
+// Stop admitting new tasks while that reserve cannot be restored.
+const SPARE_PAGES: usize = (trames_shared::kernel_stack::RESERVE / PAGE - 1) * crate::session::CPUS;
+static SPARES: [AtomicUsize; SPARE_PAGES] = [const { AtomicUsize::new(0) }; SPARE_PAGES];
+static DEBT: AtomicUsize = AtomicUsize::new(SPARES.len());
+
+pub(in crate::session) fn reserve_stacks() -> bool {
+    if DEBT.load(Relaxed) != 0 {
+        let arena = &super::HEAP;
+        if arena.first.load(Acquire).is_null() {
+            arena.prepare();
+        }
+        for spare in &SPARES {
+            if spare.load(Relaxed) != 0 {
+                continue;
+            }
+            let Some(page) = arena.frame() else { break };
+            if spare.compare_exchange(0, page, Release, Relaxed).is_ok() {
+                DEBT.fetch_sub(1, Relaxed);
+            } else {
+                arena.release_frame(page);
+            }
+        }
+    }
+    DEBT.load(Relaxed) == 0
+}
+
+fn emergency_frame() -> Option<usize> {
+    DEBT.fetch_add(1, Relaxed);
+    for spare in &SPARES {
+        let page = spare.swap(0, Acquire);
+        if page != 0 {
+            return Some(page);
+        }
+    }
+    DEBT.fetch_sub(1, Relaxed);
+    None
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn trames_stack_fault(address: usize) -> usize {
+    if !contains(address) {
+        return 0;
+    }
+    let arena = &super::HEAP;
+    let Some(slot) = arena.leaf(address, false) else {
+        return 0;
+    };
+    if slot.load(Acquire) != STACK {
+        return 0;
+    }
+    let Some(page) = arena.frame().or_else(emergency_frame) else {
+        return 0;
+    };
+    #[cfg(session_scatter_probe)]
+    super::scatter_probe::prepare_page(page);
+    // The task has a single execution right and no exported stack
+    // references. The leaf cannot be concurrently installed or retired.
+    slot.store(physical(page as *mut u8) | arch::LEAF, Release);
+    arch::publish();
+    MAPPED.fetch_add(1, Relaxed);
+    arena.adjust(PAGE as isize);
+    1
 }
 
 #[unsafe(no_mangle)]
 pub fn trames_kernel_stack_allocate(bytes: usize) -> usize {
     let arena = &super::HEAP;
     arena.prepare();
-    let Some(base) = arena.map_run(bytes, PAGE, PAGE) else {
+    if !reserve_stacks() {
+        return 0;
+    }
+    let Some(base) = arena.map_run(bytes, PAGE, PAGE).or_else(|| {
+        if super::growth::shortage(PAGE) {
+            arena.map_run(bytes, PAGE, PAGE)
+        } else {
+            None
+        }
+    }) else {
         return 0;
     };
     #[cfg(session_scatter_probe)]
@@ -226,11 +317,11 @@ pub fn trames_kernel_stack_allocate(bytes: usize) -> usize {
             assert!(backing(va).is_none());
         }
         for va in (base..base + bytes).step_by(PAGE) {
-            assert!(backing(va).is_some());
+            assert_eq!(backing(va).is_some(), va == base + bytes - PAGE);
         }
         super::scatter_probe::prepare_stack(base, bytes);
     }
-    arena.adjust(bytes as isize);
+    arena.adjust(PAGE as isize);
     base
 }
 
@@ -239,13 +330,16 @@ pub fn trames_kernel_stack_release(base: usize, bytes: usize) {
     let arena = &super::HEAP;
     #[cfg(session_scatter_probe)]
     super::scatter_probe::measure_stack(base, bytes);
-    arena.unmap(base, bytes);
+    let released = arena.unmap(base, bytes);
     // Neither guard had a valid translation. The interior remains retired
     // until every CPU has crossed the existing supervisor TLB epoch.
     arena.rollback(base - PAGE, base);
     arena.rollback(base + bytes, base + bytes + PAGE);
     NEXT.fetch_min(base - PAGE, Relaxed);
-    arena.adjust(-(bytes as isize));
+    arena.adjust(-(released as isize));
+    if DEBT.load(Relaxed) != 0 {
+        reserve_stacks();
+    }
 }
 
 pub(super) fn backing(addr: usize) -> Option<usize> {

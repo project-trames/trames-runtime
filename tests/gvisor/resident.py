@@ -3,12 +3,14 @@
 """Run a hash-checked gVisor plan in fresh resident Session VMs."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -16,7 +18,7 @@ import tempfile
 import time
 
 from run import (PEER_SUITES, SINGLE_CASE_SUITES, TRACEE_WAIT, UPSTREAM_WAIT_TIMEOUTS,
-                 digest, guest_binary, guest_wrapper, save, suite_flags, watchdog)
+                 digest, guest_binary, guest_terminal, guest_wrapper, reference_nofile, save, suite_flags, watchdog)
 from chunks import xml_rows
 
 HERE = Path(__file__).resolve().parent
@@ -52,8 +54,10 @@ def command(suite, cases, nofile, *, test_on_gvisor=False):
     # child's status and output separate, including binary stdout and stderr.
     work = '/tmp/gvisor'
     xml = work + '/result.xml'
-    wrapper = f'ulimit -Sn {nofile}; rc=0; ' + guest_wrapper(
-        suite, pid2=True, mount_fusectl=True, test_on_gvisor=test_on_gvisor)
+    wrapper = 'rc=0; ' + guest_wrapper(
+        suite, pid2=True, nofile=nofile, mount_fusectl=True, test_on_gvisor=test_on_gvisor)
+    if suite == 'host_pty':
+        _, wrapper = guest_terminal(suite, wrapper)
     wrapper += (' || rc=$?; if [ -f ' + xml + ' ]; then '
                 'n=$(wc -c < ' + xml + '); cat ' + xml + '; '
                 'printf "\\nTRAMES-XML %s\\n" "$n"; fi; exit "$rc"')
@@ -121,6 +125,55 @@ def group_timeout(args, name, cases):
     return sum(watchdog(args, name, case) for case in cases)
 
 
+def monitor_run(args, ram, stem, name, timeout):
+    cmd = [args.monitor.resolve(), ram, '--capture', str(math.ceil(timeout) + 5)]
+    tty = name == 'host_pty' and args.console_pty
+    if not tty and not args.isolated_ethernet:
+        return subprocess.run(cmd, capture_output=True, timeout=timeout), None
+
+    # Use the same board endpoints as the device tests. The Ethernet segment
+    # has no peer or uplink. Never forward Ethernet traffic to the host stack.
+    def drain(link):
+        data = bytearray()
+        while block := link.recv(65536):
+            if tty:
+                data.extend(block)
+        return bytes(data)
+
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        listener.settimeout(min(10, timeout))
+        port = str(listener.getsockname()[1])
+        cmd.extend(['--console', port, '24', '80', '4096'] if tty else
+                   ['--net-stream', port, '256'])
+        start = time.monotonic()
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                link, _ = listener.accept()
+                with link, ThreadPoolExecutor(1) as io:
+                    link.settimeout(timeout)
+                    reader = io.submit(drain, link)
+                    try:
+                        out, err = process.communicate(timeout=max(0, timeout - (time.monotonic() - start)))
+                    except BaseException:
+                        process.kill()
+                        raise
+                    data = reader.result()
+            except OSError as exc:
+                raise ValueError(f'board connection failed: {exc}') from exc
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate()
+            result = subprocess.CompletedProcess(cmd, process.returncode, out, err)
+            if tty:
+                stem.with_suffix('.console').write_bytes(data)
+                # A Linux PTY applies ONLCR after wc measured the original XML.
+                return result, data.replace(b'\r\n', b'\n')
+            return result, None
+
+
 def run_group(args, ram, stem, image, name, cases):
     ram.write_bytes(pack(args.kernel, image, args.memory_mib << 20))
     timeout = group_timeout(args, name, cases)
@@ -130,8 +183,7 @@ def run_group(args, ram, stem, image, name, cases):
     rows = None
     try:
         # Keep an independent fallback in the monitor, past our deadline.
-        result = subprocess.run([args.monitor.resolve(), ram, '--capture', str(math.ceil(timeout) + 5)],
-                                capture_output=True, timeout=timeout)
+        result, terminal = monitor_run(args, ram, stem, name, timeout)
         monitor_code = result.returncode
         stem.with_suffix('.monitor-stderr').write_bytes(result.stderr)
         if result.returncode:
@@ -141,7 +193,7 @@ def run_group(args, ram, stem, image, name, cases):
             status = 'timeout' if timed_out else 'crashed'
         else:
             header, code, out, err = capture(result.stdout)
-            out, xml = split_xml(out)
+            out, xml = split_xml(out if terminal is None else terminal)
             stem.with_suffix('.monitor').write_bytes(header)
             stem.with_suffix('.stdout').write_bytes(out)
             stderr = stem.with_suffix('.stderr')
@@ -174,6 +226,10 @@ def main():
         parser.add_argument('--' + key, type=Path, required=True)
     parser.add_argument('--backend', choices=['hvf', 'kvm', 'whpx'], required=True)
     parser.add_argument('--suite', action='append')
+    parser.add_argument('--isolated-ethernet', action='store_true',
+                        help='Attach a local Ethernet segment without external connectivity')
+    parser.add_argument('--console-pty', action='store_true',
+                        help='Attach the board console and use the Session PTY for host_pty')
     parser.add_argument('--test-on-gvisor', action='store_true',
                         help='Run a separate diagnostic in the upstream userspace-kernel ABI mode')
     parser.add_argument('--exec-file', action='append', default=[], metavar='/GUEST=HOST')
@@ -184,12 +240,15 @@ def main():
     args = parser.parse_args()
     if min(args.chunk_size, args.timeout, args.memory_mib) < 1:
         parser.error('provide positive chunk size, timeout and memory')
+    if args.backend == 'kvm' and (args.isolated_ethernet or args.console_pty):
+        parser.error('KVM uses different board endpoints')
     reference = json.loads(args.reference.read_text())
     # The native harness sets both limits to 2**20. Apply the same soft
     # limit inside the test process, without changing the system default.
-    nofile = reference.get('nofile', [1 << 20])[0]
-    if type(nofile) is not int or nofile <= 0:
-        parser.error('invalid reference RLIMIT_NOFILE')
+    try:
+        nofile = reference_nofile(reference)
+    except ValueError as error:
+        parser.error(str(error))
     pinned = json.loads((HERE / 'upstream.json').read_text())['gvisor']
     if reference.get('upstream', pinned).get('revision') != pinned['revision']:
         parser.error('reference uses a different upstream revision')
@@ -230,7 +289,8 @@ def main():
         suite_timeouts=args.suite_timeouts, upstream_wait_timeouts=UPSTREAM_WAIT_TIMEOUTS,
         memory_mib=args.memory_mib, timeout=args.timeout, chunk_size=args.chunk_size,
         test_on_gvisor=args.test_on_gvisor, process_context='pid2', fresh_vm=True,
-        fixture_limits=['no host PTY or external networking fixture']))
+        isolated_ethernet=args.isolated_ethernet, console_pty=args.console_pty,
+        fixture_limits=['no external uplink'] + ([] if args.console_pty else ['no board PTY'])))
     rows = []
     with tempfile.TemporaryDirectory() as tmp:
         ram = Path(tmp) / 'session.ram'
@@ -243,7 +303,7 @@ def main():
             files = root + record(filename, data)
             for cases in groups(name, suite['cases'], args.chunk_size):
                 stem = logs / f'chunk-{len(rows):06d}'
-                if name == 'host_pty':
+                if name == 'host_pty' and not args.console_pty:
                     group = [dict(suite=name, case=c, status='fixture_failed',
                                   messages=['no host PTY'], code=None, seconds=0) for c in cases]
                 else:

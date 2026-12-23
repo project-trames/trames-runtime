@@ -12,7 +12,7 @@ pub(super) struct ReadLease {
 impl ReadLease {
     pub(super) fn take_bytes(pipe: Arc<PipeResource>, count: usize) -> Result<(Self, Vec<u8>)> {
         let bytes = {
-            let mut data = pipe.lock().unwrap();
+            let mut data = pipe.for_io()?;
             let n = data.read_limit(count);
             data.reserve_read(n)?
         };
@@ -20,7 +20,7 @@ impl ReadLease {
     }
     pub(super) fn take(pipe: Arc<PipeResource>, count: usize) -> Result<(Self, Vec<u8>)> {
         let bytes = {
-            let mut data = pipe.lock().unwrap();
+            let mut data = pipe.for_io()?;
             if data.notification() {
                 return Err(Errno(22));
             }
@@ -29,17 +29,17 @@ impl ReadLease {
         Ok((Self { pipe }, bytes))
     }
     pub(super) fn commit(&self, count: usize) {
-        self.pipe.lock().unwrap().consume(count);
+        self.pipe.lock().consume(count);
     }
 }
 impl Drop for ReadLease {
     fn drop(&mut self) {
-        self.pipe.lock().unwrap().release_read();
+        self.pipe.lock().release_read();
     }
 }
 impl read_reply::CommitRead for ReadLease {
     fn commit(&mut self, copied: usize) {
-        self.pipe.lock().unwrap().consume_read(copied);
+        self.pipe.lock().consume_read(copied);
     }
 }
 pub(super) struct WriteLease {
@@ -61,27 +61,23 @@ impl WriteLease {
         read: Option<&ReadLease>,
         duplicate: bool,
     ) -> Result<usize> {
-        let layout = read.map(|lease| lease.pipe.lock().unwrap().layout(bytes.len(), duplicate));
+        let layout = read.map(|lease| lease.pipe.lock().layout(bytes.len(), duplicate));
         self.pipe
             .lock()
-            .unwrap()
             .commit_transfer(&mut self.count, bytes, layout.as_deref())
     }
     pub(super) fn take(pipe: Arc<PipeResource>, count: usize) -> Result<Self> {
-        let count = pipe.lock().unwrap().reserve_write(count)?;
+        let count = pipe.for_io()?.reserve_write(count)?;
         Ok(Self { pipe, count })
     }
     pub(super) fn commit(&mut self, bytes: &[u8]) -> Result<usize> {
-        self.pipe
-            .lock()
-            .unwrap()
-            .commit_write(&mut self.count, bytes)
+        self.pipe.lock().commit_write(&mut self.count, bytes)
     }
 }
 impl Drop for WriteLease {
     fn drop(&mut self) {
         if self.count != 0 {
-            self.pipe.lock().unwrap().release_write(self.count);
+            self.pipe.lock().release_write(self.count);
         }
     }
 }
@@ -375,7 +371,7 @@ impl StreamTransfer {
         };
         let file = if write { &self.output } else { &self.input };
         if let Some(pipe) = &file.open.pipe {
-            let data = pipe.data.lock().unwrap();
+            let data = pipe.data.lock();
             if write {
                 data.readers == 0 || data.write_room() != 0
             } else {
@@ -579,7 +575,7 @@ impl StreamTransfer {
         cursor.blocked = None;
         // EOF in a drained pipe never waits for space in an unrelated sink.
         if let Some(pipe) = source_pipe.as_ref().filter(|_| cursor.stage.is_none()) {
-            let data = pipe.lock().unwrap();
+            let data = pipe.lock();
             if self.mode == TransferMode::Tee && !data.can_read() {
                 drop(data);
                 self.blocked(cursor, false);
@@ -858,7 +854,7 @@ mod tests {
             Ok(PIPE_CAPACITY - 2)
         );
         drop(write);
-        assert_eq!(pipe.lock().unwrap().buffered(), PIPE_CAPACITY - 2);
+        assert_eq!(pipe.lock().buffered(), PIPE_CAPACITY - 2);
         assert_eq!(v.write(w, b"ab"), Ok(2));
         assert_eq!(v.read(r, 4096).unwrap(), vec![5; 4096]);
         let write = WriteLease::take(pipe.clone(), 2).unwrap();

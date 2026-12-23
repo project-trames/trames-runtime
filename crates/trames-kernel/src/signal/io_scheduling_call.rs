@@ -13,11 +13,12 @@ pub(super) use crate::scheduling::Input;
 use crate::user_access::{Failure, View};
 impl Input {
     pub(super) fn read(
+        cpus: usize,
         number: u32,
         args: [u64; 6],
         memory: &impl CpuMemory,
     ) -> Result<Self, Errno> {
-        Import::default()
+        Import::new(cpus)
             .read(number, args, |at, bytes| {
                 memory
                     .read(at, bytes)
@@ -62,7 +63,7 @@ impl Call {
             cpus,
             number,
             args,
-            input: Default::default(),
+            input: Import::new(cpus),
             prepared: None,
             fault: None,
             result: None,

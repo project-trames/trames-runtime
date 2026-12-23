@@ -281,7 +281,7 @@ impl<C: Cpu> Process<C> {
                 None
             },
             maps,
-            affinity: self.signals.io.scheduling.affinity(),
+            affinity: self.signals.io.effective_affinity(),
             processor: self.last_cpu as u32,
             nice: self.signals.io.scheduling.nice(),
             scheduler: self.signals.io.scheduling.policy(),

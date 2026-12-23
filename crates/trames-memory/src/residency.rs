@@ -1308,56 +1308,77 @@ impl Memory {
                 .is_some_and(|used| used <= total.limit.load(Ordering::Relaxed))
         })
     }
-    pub(super) fn materialize_zero(
+    pub(super) fn prepare_joined_store(
         &mut self,
         address: u64,
         len: usize,
     ) -> Result<bool, MemoryError> {
+        let base = address & !(PAGE_SIZE - 1);
         if len <= (PAGE_SIZE - address % PAGE_SIZE) as usize {
-            // The CPU/native caller has already reached this page. Reuse its
-            // TLB entry; ordinary page-sized operations need no BTree walk.
-            let base = address & !(PAGE_SIZE - 1);
             let frame = self.frame(base).expect("validated write page");
-            let page = self.owner.frames[frame].as_mut().expect("mapped page");
-            let refreshed = page.refresh_private_backing();
-            if page.backing.is_some() {
-                page.check_backing(address)?;
-                page.prepare_source(address)?;
-                page.charge.ensure_write()?;
-                return Ok(refreshed);
+            let original = &mut *self.owner;
+            let page = original.frames[frame].as_mut().expect("mapped page");
+            let changed = page.reserve_store(
+                address,
+                original.mm.tracking_mappings(),
+                &mut original.edits.explicit,
+            )?;
+            if page.backing.is_some() || !page.bytes.is_zero() {
+                return Ok(changed);
             }
-            page.charge.ensure_write()?;
-            if !page.bytes.is_zero() {
-                return Ok(false);
-            }
-            let bytes = self.owner.allocate_zero(base);
-            self.owner.frames[frame]
-                .as_mut()
-                .expect("mapped page")
-                .bytes = bytes;
+            let bytes = original.allocate_zero(base);
+            original.frames[frame].as_mut().unwrap().bytes = bytes;
             return Ok(true);
         }
         let end = address + len as u64;
         let mut changed = false;
-        // Reserve all reached pages before changing bytes, including native and
-        // cross-page writes. Quota failure leaves guest data unchanged.
+        // Reserve the entire range before modifying bytes.
         let original = &mut *self.owner;
-        for (&base, &frame) in original.pages.range(address & !(PAGE_SIZE - 1)..end) {
+        let tracking = original.mm.tracking_mappings();
+        for (&at, &frame) in original.pages.range(base..end) {
             let page = original.frames[frame].as_mut().expect("mapped page");
-            changed |= page.refresh_private_backing();
-            page.check_backing(base.max(address))?;
-            page.prepare_source(base.max(address))?;
-            page.charge.ensure_write()?;
+            changed |=
+                page.reserve_store(at.max(address), tracking, &mut original.edits.explicit)?;
         }
-        for (&base, &frame) in original.pages.range(address & !(PAGE_SIZE - 1)..end) {
-            let page = original.frames[frame].as_mut().expect("mapped page");
+        for (&at, &frame) in original.pages.range(base..end) {
+            let page = original.frames[frame].as_ref().expect("mapped page");
             if page.backing.is_none() && page.bytes.is_zero() {
-                let bytes = original.allocate_zero(base);
+                let bytes = original.allocate_zero(at);
                 original.frames[frame].as_mut().unwrap().bytes = bytes;
                 changed = true;
             }
         }
         Ok(changed)
+    }
+}
+
+impl Page {
+    fn reserve_store(
+        &mut self,
+        address: u64,
+        tracking: bool,
+        edits: &mut alloc::collections::BTreeSet<u64>,
+    ) -> Result<bool, MemoryError> {
+        let refreshed = self.refresh_private_backing();
+        if self.backing.is_some() {
+            self.check_backing(address)?;
+            self.prepare_source(address)?;
+        }
+        self.charge.ensure_write()?;
+        // Joined copies can replace PageBytes via Arc::make_mut without a
+        // hardware write fault. Retire the previous read-only translation
+        // at the same boundary as a fault-driven COW. A unique concurrent
+        // page keeps its physical owner, as do writes to a shared file.
+        if tracking
+            && self.backing.as_ref().is_none_or(|b| !b.shared)
+            && (self.bytes.shared().is_none()
+                || Arc::strong_count(&self.bytes) > 1
+                || self.backing.as_ref().is_some_and(|b| !b.private_current()))
+        {
+            self.charge.finish_joined_fork();
+            edits.insert(address & !(PAGE_SIZE - 1));
+        }
+        Ok(refreshed)
     }
 }
 

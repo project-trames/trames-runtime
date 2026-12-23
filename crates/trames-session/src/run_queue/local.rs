@@ -4,7 +4,7 @@
 //! without coordination. A lane never waits for another lane, bucket
 //! or epoch. A cross-CPU move can try the destination once under the source.
 use super::*;
-use trames_kernel::placement::{self, Claim, Expansion, Slots};
+use trames_kernel::placement::{self, Claim, Expansion};
 
 type Link<C> = Option<Box<Job<C>>>;
 
@@ -93,7 +93,7 @@ impl<C: Cpu> Lane<C> {
         let mut head = true;
         let mut cursor = &mut self.front;
         while let Some(job) = cursor.as_ref() {
-            if take(job, head && self.first.slot(job.affinity()).is_some()) {
+            if take(job, head && self.first.slot(&job.affinity()).is_some()) {
                 if head {
                     self.first.release();
                 }
@@ -146,10 +146,10 @@ impl<C: Cpu> Lane<C> {
             self.merge();
         }
         let first = self.front.as_deref()?;
-        let reserved = self.first.slot(first.affinity());
+        let reserved = self.first.slot(&first.affinity());
         if reserved == Some(slot)
             || (reserved.is_none()
-                && first.affinity() & (1 << slot) != 0
+                && first.affinity().contains(slot)
                 && first.cpu_share().is_none_or(|s| s.service() <= self.floor))
         {
             return Some(0);
@@ -187,7 +187,7 @@ impl<C: Cpu> Epoch<C> {
         result
     }
     fn competitor(&self, cpu: usize) {
-        if self.running() & (1 << cpu) == 0 {
+        if !self.running_slots.contains(cpu, Ordering::Acquire) {
             return;
         }
         if let Preemption::LocalTimer { kick: Some(kick) } = C::PREEMPTION {
@@ -202,16 +202,17 @@ impl<C: Cpu> Epoch<C> {
         let returning = initial.is_none() && job.stats.assignments != 0;
         let sleeping = self.sleeping_slots.load(Ordering::Acquire);
         let preferred = initial.or_else(|| {
-            (returning && sleeping & affinity & (1 << previous) != 0).then_some(previous)
+            (returning && sleeping.contains(previous) && affinity.contains(previous))
+                .then_some(previous)
         });
         let mut pending = Some(job);
         if let Some(cpu) = preferred {
             let reserved = self.change_lane(cpu, |lane| {
                 if if returning {
                     lane.first
-                        .returning(cpu, affinity, sleeping, self.runnable.len())
+                        .returning(cpu, &affinity, &sleeping, self.runnable.len())
                 } else {
-                    lane.first.assign(cpu, affinity)
+                    lane.first.assign(cpu, &affinity)
                 } {
                     lane.reserve(pending.take().unwrap(), cpu);
                     true
@@ -225,15 +226,16 @@ impl<C: Cpu> Epoch<C> {
         }
         let slot =
             self.runnable
-                .destination(affinity, previous, self.active_slots(), self.running());
+                .destination(&affinity, previous, &self.active_slots(), &self.running());
         self.change_lane(slot, |lane| lane.push(pending.unwrap(), slot));
         false
     }
     pub(super) fn withdraw(&self, lane: usize, matches: impl Fn(&Job<C>) -> bool) -> Link<C> {
         self.change_lane(lane, |queue| queue.find(matches))
     }
-    fn steal(&self, slot: usize, donors: u64) -> Link<C> {
-        for from in Slots(donors & !(1 << slot)) {
+    fn steal(&self, slot: usize, mut donors: CpuSet) -> Link<C> {
+        donors.remove(slot);
+        for from in donors {
             if let Some(job) = self.change_lane(from, |lane| {
                 let i = lane.select(slot)?;
                 Some(lane.remove(i))
@@ -247,7 +249,7 @@ impl<C: Cpu> Epoch<C> {
         if self.runnable.is_empty() {
             return None;
         }
-        if self.runnable.occupied() & (1 << slot) != 0 {
+        if self.runnable.local(slot) {
             if let Some(job) = self.change_lane(slot, |lane| {
                 let i = lane.select(slot)?;
                 Some(lane.remove(i))
@@ -257,18 +259,18 @@ impl<C: Cpu> Epoch<C> {
         }
         // Only a CPU without local work may search other queues. Preserve
         // first claims and leave a sole job to an already notified idle CPU.
-        let donors = self.runnable.donors(self.active_slots(), self.running());
+        let donors = self.runnable.donors(&self.active_slots(), &self.running());
         self.steal(slot, donors)
     }
     /// A task may have been queued before any allowed CPU was online. The
     /// first such CPU adopts all unclaimed work from inactive lanes, even if
     /// already busy. Otherwise it can run forever without seeing contention.
     pub(super) fn adopt(&self, slot: usize) {
-        for src in Slots(self.runnable.occupied() & !self.active_slots()) {
+        for src in self.runnable.occupied().without(&self.active_slots()) {
             let mut batch = self.change_lane(src, |lane| {
                 lane.detach(|job, reserved| {
                     let mask = job.affinity();
-                    mask & (1 << slot) != 0 && !reserved
+                    mask.contains(slot) && !reserved
                 })
             });
             if batch.is_some() {
@@ -283,9 +285,11 @@ impl<C: Cpu> Epoch<C> {
     }
     pub(super) fn balance(&self) {
         let active = self.active_slots();
-        let idle = active & !self.running() & !self.runnable.occupied();
-        for slot in Slots(idle) {
-            let donors = self.runnable.donors(active, self.running());
+        let idle = active
+            .without(&self.running())
+            .without(&self.runnable.occupied());
+        for slot in idle {
+            let donors = self.runnable.donors(&active, &self.running());
             if donors == 0 {
                 break;
             }
@@ -297,15 +301,11 @@ impl<C: Cpu> Epoch<C> {
     pub(super) fn account_dispatch(&self, slot: usize, job: &Job<C>) {
         let mut lane = self.lanes[slot].lock();
         lane.account(job);
-        self.running_slots.fetch_or(1 << slot, Ordering::Release);
+        self.running_slots.insert(slot, Ordering::Release);
     }
-    pub(super) fn expansion(&self, active: u64, cpus: usize) -> u64 {
-        let mut policy = Expansion::new(
-            active,
-            cpus,
-            self.running().count_ones() as usize + self.runnable.len(),
-        );
-        for slot in Slots(self.runnable.occupied()) {
+    pub(super) fn expansion(&self, active: CpuSet, cpus: usize) -> CpuSet {
+        let mut policy = Expansion::new(active, cpus, self.running().count() + self.runnable.len());
+        for slot in self.runnable.occupied() {
             let mut lane = self.lanes[slot].lock();
             lane.merge();
             for job in lane.jobs() {
@@ -319,7 +319,11 @@ impl<C: Cpu> Epoch<C> {
         // The admission gate is closed before this walk. Include empty
         // online lanes: a CPU can be publishing a waiter or reentering its
         // domain as we close it. Observe its final decision before capture.
-        for slot in Slots(self.active_slots() | self.running() | self.runnable.occupied()) {
+        for slot in self
+            .active_slots()
+            .union(&self.running())
+            .union(&self.runnable.occupied())
+        {
             // Detach while serialized with rotation. Publishing paused jobs
             // to the domain may grow its collection, so release the CPU first.
             let mut paused = self.change_lane(slot, |lane| {
@@ -333,7 +337,7 @@ impl<C: Cpu> Epoch<C> {
     }
     pub(super) fn drain_lanes(&self, _q: &mut Queues<C>) -> Lane<C> {
         let mut detached = Lane::default();
-        for slot in Slots(self.runnable.occupied()) {
+        for slot in self.runnable.occupied() {
             self.change_lane(slot, |lane| {
                 while let Some(job) = lane.pop() {
                     detached.detach_owner(job);
@@ -366,15 +370,16 @@ impl<C: Cpu> Epoch<C> {
     /// original job for the coordinated transaction.
     fn destination_lane(&self, from: usize, job: &Job<C>) -> Option<(usize, LaneGuard<'_, C>)> {
         let affinity = job.affinity();
-        let active = self.active_slots() | self.running();
-        if affinity & (1 << from) != 0 || affinity & active == 0 || job.work.memory.is_none() {
+        let active = self.active_slots().union(&self.running());
+        if affinity.contains(from) || !affinity.intersects(&active) || job.work.memory.is_none() {
             return None;
         }
         let to = self
             .runnable
-            .destination(affinity, from, active, self.running());
+            .destination(&affinity, from, &active, &self.running());
         let lane = self.lanes[to].try_lock()?;
-        if (self.running() | self.sleeping_slots.load(Ordering::Acquire)) & (1 << to) == 0
+        if (!self.running_slots.contains(to, Ordering::Acquire)
+            && !self.sleeping_slots.contains(to, Ordering::Acquire))
             || self.control.stopped()
             || job.domain.as_ref().is_none_or(|d| d.interrupted())
         {
@@ -385,7 +390,7 @@ impl<C: Cpu> Epoch<C> {
         if let Some(signal) = job.work.syscalls.as_ref().and_then(|s| s.io_wake.as_ref()) {
             signal.begin_rotation(to);
         }
-        if job.affinity() & (1 << to) == 0 {
+        if !job.affinity().contains(to) {
             return None;
         }
         Some((to, lane))
@@ -409,7 +414,7 @@ impl<C: Cpu> Epoch<C> {
             return false;
         };
         let job = source.jobs().nth(index).unwrap();
-        if job.affinity() & (1 << from) != 0 {
+        if job.affinity().contains(from) {
             return true;
         }
         let Some((to, mut destination)) = self.destination_lane(from, job) else {
@@ -465,7 +470,7 @@ impl<C: Cpu> Epoch<C> {
             });
         if next.is_none() {
             domain.release_cpu();
-            self.running_slots.fetch_and(!(1 << slot), Ordering::AcqRel);
+            self.running_slots.remove(slot, Ordering::AcqRel);
         }
         drop(destination);
         drop(source);
@@ -498,27 +503,26 @@ impl<C: Cpu> Epoch<C> {
         }
         let previous = job.stats.worker;
         let affinity = job.affinity();
-        let active = self.active_slots() | self.running();
-        if affinity & active == 0 {
+        let active = self.active_slots().union(&self.running());
+        if !affinity.intersects(&active) {
             return false;
         }
         let slot = self
             .runnable
-            .destination(affinity, previous, active, self.running());
-        let bit = 1u64 << slot;
+            .destination(&affinity, previous, &active, &self.running());
         let mut lane = self.lanes[slot].lock();
         let running = self.running();
         let affinity = job.affinity();
         let available = self
             .starter
             .get()
-            .map_or(self.active_slots(), |s| cpu_mask(s.capacity()));
-        let sleeping = self.sleeping_slots.load(Ordering::Relaxed) & bit != 0;
-        if affinity & bit == 0
+            .map_or(self.active_slots(), |s| CpuSet::possible(s.capacity()));
+        let sleeping = self.sleeping_slots.contains(slot, Ordering::Relaxed);
+        if !affinity.contains(slot)
             || if sleeping {
                 running == 0 || lane.len != 0
             } else {
-                running & bit == 0 || affinity & available & !running != 0
+                !running.contains(slot) || affinity.intersects(&available.without(&running))
             }
             || self.control.stopped()
             || self.host_pause.load(Ordering::Relaxed)
@@ -561,14 +565,13 @@ impl<C: Cpu> Epoch<C> {
         claim: &mut Option<Arc<Ticket>>,
         exits: &mut ExitRequests,
     ) -> Result<Box<Job<C>>, Box<Job<C>>> {
-        let bit = 1u64 << slot;
         if action == Return::Maintenance
             || self.maintenance.load(Ordering::Relaxed)
             || self.control.stopped()
             || !self.control.budget_ready()
             || self.deadline_due()
             || current.work.memory.is_none()
-            || current.affinity() & bit == 0
+            || !current.affinity().contains(slot)
             || current.stopped()
         {
             return Err(current);
@@ -584,7 +587,7 @@ impl<C: Cpu> Epoch<C> {
         let pid = current.work.pid;
         #[cfg(all(target_os = "none", feature = "handoff-probe"))]
         let claimed = claim.is_some();
-        if self.runnable.occupied() & bit == 0 {
+        if !self.runnable.local(slot) {
             // No execution right changes hands. A simultaneous enqueue is
             // observed by the ordinary preemption check on this same CPU.
             if action == Return::Yield || domain.interrupted() {
@@ -636,7 +639,7 @@ impl<C: Cpu> Epoch<C> {
         {
             signal.begin_rotation(slot);
         }
-        if current.affinity() & bit == 0 {
+        if !current.affinity().contains(slot) {
             current.publish_cpu(None);
             return Err(current);
         }
@@ -688,7 +691,7 @@ impl<C: Cpu> Epoch<C> {
     }
     #[cfg(test)]
     pub(super) fn inspect_ready(&self, _q: &Queues<C>, mut inspect: impl FnMut(&mut Job<C>)) {
-        for slot in Slots(self.runnable.occupied()) {
+        for slot in self.runnable.occupied() {
             let mut lane = self.lanes[slot].lock();
             lane.merge();
             let mut current = lane.front.as_deref_mut();
@@ -743,23 +746,20 @@ impl<C: Cpu> Epoch<C> {
             debug_assert!(_lane.armed.is_none());
             _lane.armed = Some(_sleep.wait.as_ref().unwrap().signal().clone());
         }
-        let bit = 1 << slot;
-        let previous = self.sleeping_slots.fetch_or(bit, Ordering::AcqRel);
-        debug_assert_eq!(previous & bit, 0);
+        let inserted = self.sleeping_slots.insert(slot, Ordering::AcqRel);
+        debug_assert!(inserted);
     }
     fn disarm(&self, slot: usize, _lane: &mut Lane<C>) {
         // The waker normally withdrew this registration already. On
         // timeout or a failed last-owner check it is still ours to cancel.
-        let bit = 1 << slot;
-        if self.sleeping_slots.load(Ordering::Relaxed) & bit != 0 {
-            self.sleeping_slots.fetch_and(!bit, Ordering::Release);
+        if self.sleeping_slots.contains(slot, Ordering::Relaxed) {
+            self.sleeping_slots.remove(slot, Ordering::Release);
             #[cfg(target_os = "none")]
             drop(_lane.armed.take());
         }
     }
     fn wake_lane(&self, slot: usize, _lane: &mut Lane<C>) -> Option<Arc<trames_shared::IoSignal>> {
-        let bit = 1 << slot;
-        if self.sleeping_slots.fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
+        if !self.sleeping_slots.remove(slot, Ordering::AcqRel) {
             return None;
         }
         #[cfg(test)]
@@ -803,12 +803,12 @@ impl<C: Cpu> Epoch<C> {
         };
         #[cfg(target_os = "none")]
         let (mut lane, result) = {
-            let running = self.running();
+            let running = self.running_slots.local_word(slot);
             let reason = trames_shared::IdleReason::Queue {
                 running,
-                sleeping: self.sleeping_slots.load(Ordering::Acquire),
+                sleeping: self.sleeping_slots.local_word(slot),
                 ready: self.runnable.len(),
-                contended: self.runnable.occupied() & running,
+                contended: self.runnable.local_word(slot) & running,
                 completing: control.as_ref().map_or(0, |q| q.completing),
             };
             drop(lane);
@@ -877,15 +877,12 @@ impl<C: Cpu> Epoch<C> {
         exits: &mut ExitRequests,
         sleep: &mut CpuIdle,
     ) -> Result<Link<C>, Box<Job<C>>> {
-        let bit = 1u64 << slot;
-        let busy = self.running();
-        if action == Return::Yield && busy & bit != 0 && job.affinity() & bit == 0 && !job.stopped()
-        {
+        let busy = self.running_slots.contains(slot, Ordering::Acquire);
+        if action == Return::Yield && busy && !job.affinity().contains(slot) && !job.stopped() {
             return self.migrate_running(slot, job);
         }
         if !matches!(action, Return::Wait | Return::Io | Return::Hardware)
-            || busy & bit == 0
-            || busy & !bit == 0
+            || !busy
             || !self.runnable.is_empty()
             || !exits.is_empty()
             || job.work.memory.is_none()
@@ -904,7 +901,7 @@ impl<C: Cpu> Epoch<C> {
         if !self.runnable.is_empty()
             || !self.local_service_clear()
             || job.domain.as_ref().is_none_or(|d| d.interrupted())
-            || job.affinity() & bit == 0
+            || !job.affinity().contains(slot)
             || job.stopped()
         {
             self.disarm(slot, &mut lane);
@@ -932,11 +929,7 @@ impl<C: Cpu> Epoch<C> {
             self.disarm(slot, &mut lane);
             return Err(job);
         }
-        if self
-            .running_slots
-            .compare_exchange(busy, busy & !bit, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
+        if !self.running_slots.try_local_change(slot, false) {
             let job = bucket.remove(&pid).unwrap();
             self.disarm(slot, &mut lane);
             return Err(job);
@@ -951,8 +944,10 @@ impl<C: Cpu> Epoch<C> {
         let Some(mut lane) = self.sleep_lane(slot, lane, sleep, None) else {
             return Ok(None);
         };
-        let busy = self.running();
-        if busy == 0 || lane.len != 1 || !self.local_service_clear() {
+        if self.running_slots.is_empty(Ordering::Acquire)
+            || lane.len != 1
+            || !self.local_service_clear()
+        {
             return Ok(None);
         }
         let Some(index) = lane.select(slot) else {
@@ -968,11 +963,7 @@ impl<C: Cpu> Epoch<C> {
         }
         // The first running CPU must invalidate the controller's idle
         // observation. Do not withdraw the job until both claims succeed.
-        if self
-            .running_slots
-            .compare_exchange(busy, busy | bit, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
+        if !self.running_slots.try_local_change(slot, true) {
             domain.release_cpu();
             return Ok(None);
         }

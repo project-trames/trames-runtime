@@ -29,46 +29,6 @@ impl<C: Cpu> Kernel<C> {
 }
 
 impl<C: Cpu> Process<C> {
-    /// Release the old notification target once. The armed wait owns its
-    /// imported ABI, deadline and descriptors. Also consume any task-local
-    /// leases so the dormant task cannot delay last close.
-    pub(super) fn take_io_call(&mut self, number: u32, args: [u64; 6]) -> crate::run_queue::IoCall {
-        let held = core::mem::take(&mut self.held_io);
-        let mut call = if let Some(wait) = self.byte_wait.take() {
-            // The bound operation is authoritative. Joined fixtures may
-            // retain an associated checkpoint until the next dispatch.
-            let mut call = crate::run_queue::IoCall::from(wait);
-            call.held.file_checkpoint = held.file_checkpoint;
-            call
-        } else {
-            crate::run_queue::IoCall {
-                number,
-                args,
-                held,
-                ..Default::default()
-            }
-        };
-        let deadline = if matches!(number, 63..=66 | 202 | 203 | 242) {
-            self.socket_deadline.take()
-        } else {
-            self.poll_deadline.take()
-        };
-        call.deadline = call.deadline.or(deadline);
-        self.file_entry = None;
-        call.flock = call.flock.or_else(|| {
-            if self
-                .flock_wait
-                .as_ref()
-                .is_some_and(|(r, _)| r.retains_file())
-            {
-                self.flock_wait.take().map(|(request, _)| request)
-            } else {
-                // Owner-only controls keep their joined descriptor lease.
-                self.flock_wait.as_ref().map(|(request, _)| request.clone())
-            }
-        });
-        call
-    }
     /// A vfork parent already owns a job. Hand its release to that job
     /// immediately, using the same transfer as initial dispatch.
     pub(super) fn bind_parent_wait(&mut self, job: &mut crate::run_queue::Job<C>) {
@@ -312,20 +272,16 @@ impl Dispatch {
             }
             State::Blocked(number, args) => {
                 p.state = State::Ready;
-                if p.byte_wait
-                    .as_ref()
-                    .is_some_and(|wait| wait.process_transfer())
-                {
-                    job.io = crate::run_queue::Io::Armed(p.byte_wait.take().unwrap());
-                } else if p.byte_wait.is_some()
-                    || p.held_io.file.is_some()
-                    || p.held_io.file_checkpoint.is_some()
-                    || p.held_io.aio.is_some()
-                    || crate::structural::Call::decode(number, args).is_none()
-                {
-                    // Even a structural call can be waiting *after* its edit,
-                    // e.g. on close of the last mapping or detached AIO.
-                    job.io = crate::run_queue::Io::detached(p.take_io_call(number, args));
+                if p.io.active() {
+                    // The same allocation carries the original operation across
+                    // cohorts. Only the old executor's subscriptions change.
+                    job.io = core::mem::take(&mut p.io).close();
+                } else if crate::structural::Call::decode(number, args).is_none() {
+                    job.io = Io::detached(IoCall {
+                        number,
+                        args,
+                        ..Default::default()
+                    });
                 } else if job.entry.outcome.is_none() {
                     crate::profile::restore_number(&mut *job.work.cpu, number as u64);
                     for (i, value) in args.into_iter().enumerate() {

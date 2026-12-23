@@ -10,7 +10,7 @@ impl DirectSyscalls {
                 Err(error) => return Some(Err(error)),
             }
         } else {
-            self.files.get(fd)?.shared_file()?
+            self.files.get(fd)?.shared_file()
         };
         context.file(fd, file).map(Ok)
     }
@@ -112,31 +112,11 @@ impl DirectSyscalls {
         let signal = IoSignal::new(pid, target.clone());
         let subscriptions = vec![request.subscribe(&signal)];
         self.try_armed(
-            Parked {
-                process_vm: None,
-                binder: None,
-                aio: None,
-                operand: Some(super::Operand::Record(request)),
-                number: 25,
-                args,
-                deadline: None,
+            Parked::new(
+                IoCall::new(25, args, None, IoRequest::Record(request)),
                 signal,
-                retained_socket: None,
-                native_tcp: None,
-                resource_deadline: None,
-                epoll_revision: None,
-                retained_poll: None,
-                terminal_job: false,
-                _subscriptions: subscriptions,
-                tcp_interest: None,
-                #[cfg(not(target_os = "none"))]
-                socket_subscriptions: Vec::new(),
-                uring: None,
-                poll_uring: None,
-                target: target.clone(),
-                file: None,
-                fifo_open: None,
-            },
+                subscriptions,
+            ),
             memory,
         )
     }

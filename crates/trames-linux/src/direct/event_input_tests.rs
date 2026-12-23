@@ -87,7 +87,7 @@ fn poll_array_fragments_survive_input_fault_and_fd_lookup_occurs_after_the_compl
     let IoAttempt::Blocked(wait) = source.resume(wait, &mut memory) else {
         panic!("cached original row reaches the replacement only after all input is copied");
     };
-    assert!(wait.retained_poll.is_some());
+    assert!(wait.call.held.poll().is_some());
     assert_eq!(
         wait.interruptible_file_wait(),
         None,
@@ -230,10 +230,7 @@ fn mask_and_timeout_origin_survive_input_wait_and_restore_before_faultable_timeo
     input.finish();
     memory.write_array(0x11000, u32::MAX.to_le_bytes()).unwrap();
     let wait = page_wait(source.resume(wait, &mut memory));
-    assert_eq!(
-        wait.retained_poll.as_ref().unwrap().deadline,
-        Some(deadline)
-    );
+    assert_eq!(wait.call.held.poll().unwrap().deadline, Some(deadline));
     assert_eq!(
         source_mask.current.load(Ordering::Relaxed),
         4,

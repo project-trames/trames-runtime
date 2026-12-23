@@ -15,6 +15,7 @@ pub enum IdleReason {
     Executor,
     Control,
     Resource,
+    // Wire diagnostics use the 64-CPU word containing the reporting CPU.
     Queue {
         running: u64,
         sleeping: u64,

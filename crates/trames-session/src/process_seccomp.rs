@@ -2900,10 +2900,10 @@ mod tests {
                     assert_eq!(n as u64, number);
                     assert_eq!(p.cpu.pc, 0x4008);
                     assert!(
-                        p.byte_wait.is_some()
+                        p.io.waiting().is_some()
                             || (p.file_entry == Some((p.cpu.pc, n, args))
-                                && (p.held_io.file.is_some()
-                                    || p.held_io.file_checkpoint.is_some()))
+                                && (p.io.held().file().is_some()
+                                    || p.io.held().file_checkpoint().is_some()))
                     );
                     pending += 1;
                 }
@@ -2934,7 +2934,7 @@ mod tests {
             assert_eq!(kernel.syscalls, issued);
             assert!(kernel.processes.values().all(|p| {
                 matches!(p.state, State::Ready)
-                    && p.byte_wait.is_none()
+                    && p.io.waiting().is_none()
                     && p.file_entry.is_none()
                     && p.entry.decision.is_none()
             }));

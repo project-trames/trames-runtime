@@ -155,7 +155,7 @@ impl DescriptorControl {
         match command {
             1031 | 1032 => {
                 let pipe = open.shared.pipe.as_ref().ok_or(Errno(9))?;
-                let mut data = pipe.pipe.data.lock().unwrap();
+                let mut data = pipe.pipe.data.lock();
                 if command == 1031 {
                     data.resize(argument, pipe::privileges(credentials))?;
                 }

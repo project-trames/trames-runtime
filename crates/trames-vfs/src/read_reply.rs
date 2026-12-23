@@ -102,6 +102,11 @@ impl Drop for FileRead {
 enum ReadLease {
     File(FileRead),
     Other(Box<dyn CommitRead>),
+    Zero(
+        Arc<SharedOpenDescription>,
+        u32,
+        Option<Arc<dyn SignalReader>>,
+    ),
     None,
 }
 pub struct ReadPosition {
@@ -109,6 +114,19 @@ pub struct ReadPosition {
     copied: usize,
 }
 impl ReadPosition {
+    pub(super) fn zero(
+        open: Arc<SharedOpenDescription>,
+        flags: u32,
+        signals: Option<Arc<dyn SignalReader>>,
+    ) -> Self {
+        Self {
+            resource: ReadLease::Zero(open, flags, signals),
+            copied: 0,
+        }
+    }
+    pub fn interrupted(&self) -> bool {
+        matches!(&self.resource, ReadLease::Zero(_, _, Some(reader)) if reader.interrupted())
+    }
     /// Record successful copy fragments. The actual position remains protected
     /// by the original lease until this accepted result is finished or dropped.
     pub fn record(&mut self, count: usize) {
@@ -120,6 +138,11 @@ impl Drop for ReadPosition {
         match &mut self.resource {
             ReadLease::File(file) => file.commit(self.copied),
             ReadLease::Other(resource) => resource.commit(self.copied),
+            ReadLease::Zero(open, flags, _) => {
+                if self.copied != 0 {
+                    open.copied_zeroes(*flags);
+                }
+            }
             ReadLease::None => {}
         }
         // The original resource then releases its position gate and readiness.

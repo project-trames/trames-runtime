@@ -6,7 +6,7 @@ use trames_shared::state::Slot;
 use trames_shared::sync::Mutex;
 #[path = "file_copyout.rs"]
 mod copyout;
-pub(super) use copyout::FileCopyout;
+pub(crate) use copyout::FileCopyout;
 #[cfg(test)]
 #[path = "file_copyout_tests.rs"]
 pub(crate) mod copyout_tests;
@@ -209,10 +209,59 @@ impl FileOutput {
         memory: &mut impl CpuMemory,
     ) -> Result<u64, Errno> {
         // Standalone synchronous embeddings retain their existing errno API.
-        // Scheduler paths use FilePending and retain the accepted copy cursor.
+        // The scheduler retains the accepted copy cursor on the calling task.
         FileCopyout::new(self, result)
             .progress(memory)
             .unwrap_or(Err(Errno(14)))
+    }
+}
+/// A synchronous operand has one owner. Its cursor is never cloned into
+/// a file service receipt, even when a user fault interrupts signal delivery.
+pub struct TaskCopy(Operand);
+enum Operand {
+    Input(super::file_input::Accepted),
+    Output(FileCopyout),
+}
+impl TaskCopy {
+    fn input(input: super::file_input::Accepted) -> IoRequest {
+        IoRequest::Copy(Box::new(Self(Operand::Input(input))))
+    }
+    fn output(copy: FileCopyout) -> IoRequest {
+        IoRequest::Copy(Box::new(Self(Operand::Output(copy))))
+    }
+}
+impl Parked {
+    pub(crate) fn uring_input_submitted(&self) -> Option<u32> {
+        let IoRequest::Copy(operand) = &self.held.request else {
+            return None;
+        };
+        match &operand.0 {
+            Operand::Input(super::file_input::Accepted::UringEnter(call)) => Some(call.submitted()),
+            _ => None,
+        }
+    }
+}
+impl IoResources {
+    /// Consume an interruptible operation once. After any partial effect
+    /// only the unfinished output can be resumed, never the interrupted work.
+    pub fn interrupt_file(
+        &mut self,
+        memory: &mut impl CpuMemory,
+    ) -> Option<Result<Result<u64, Errno>, trames_memory::PageFault>> {
+        if let IoRequest::File(file) = &self.request {
+            self.request = TaskCopy::output(file.interrupt()?);
+        }
+        let IoRequest::Copy(copy) = &mut self.request else {
+            return None;
+        };
+        let Operand::Output(output) = &mut copy.0 else {
+            return None;
+        };
+        let result = output.progress(memory);
+        if result.is_ok() {
+            self.request = IoRequest::None;
+        }
+        Some(result)
     }
 }
 #[derive(Clone)]
@@ -220,40 +269,15 @@ pub struct FilePending {
     pub result: Arc<FileResult>,
     pub output: FileOutput,
     waiting: Option<Arc<Mutex<Option<trames_vfs::FileWork>>>>,
-    copyout: Option<Arc<Mutex<Option<FileCopyout>>>>,
-    input: Option<Arc<Slot<Option<super::file_input::Accepted>>>>,
 }
 impl FilePending {
-    pub(crate) fn uring_input_submitted(&self) -> Option<u32> {
-        self.input.as_ref()?.with(|slot| match slot.as_ref()? {
-            super::file_input::Accepted::UringEnter(call) => Some(call.submitted()),
-            _ => None,
-        })
-    }
     pub fn cancel_import(&self) {
-        let accepted = self.input.as_ref().and_then(|input| input.take());
         let work = self
             .waiting
             .as_ref()
             .and_then(|waiting| waiting.lock().unwrap().take());
-        let copy = self
-            .copyout
-            .as_ref()
-            .and_then(|copy| copy.lock().unwrap().take())
-            .map(|mut copy| copy.cancel());
         self.result.abandon(None, false);
-        drop(accepted);
         drop(work);
-        drop(copy);
-    }
-    fn copyout(copy: FileCopyout) -> Self {
-        Self {
-            result: Arc::default(),
-            output: FileOutput::None,
-            waiting: None,
-            copyout: Some(Arc::new(Mutex::new(Some(copy)))),
-            input: None,
-        }
     }
     pub fn fuse_interrupt_needed(&self) -> bool {
         self.waiting.as_ref().is_some_and(|w| {
@@ -275,14 +299,6 @@ impl FilePending {
         }
     }
     pub fn interruptible(&self) -> bool {
-        if self.input.as_ref().is_some_and(|input| {
-            input.with(|slot| {
-                slot.as_ref().is_some_and(|input|
-            matches!(input,super::file_input::Accepted::Ioctl(call) if call.interruptible()))
-            })
-        }) {
-            return true;
-        }
         self.waiting.as_ref().is_some_and(|w| {
             w.lock()
                 .unwrap()
@@ -292,33 +308,18 @@ impl FilePending {
     }
     /// Consume only a parked original operation. Submitted host work remains
     /// uninterruptible; its eventual result cannot race a guest-side replay.
-    pub fn interrupted(
-        &mut self,
-        memory: &mut impl CpuMemory,
-    ) -> Option<Result<Result<u64, Errno>, trames_memory::PageFault>> {
-        let waiting = self.waiting.as_ref()?;
-        let mut copy = if let Some(slot) = &self.copyout {
-            slot.lock().unwrap().take()?
-        } else {
-            let work = {
-                let mut waiting = waiting.lock().unwrap();
-                if !waiting.as_ref()?.interruptible_wait() {
-                    return None;
-                }
-                waiting.take()?
-            };
-            let reply = work.interrupted();
-            debug_assert!(!reply.file_size_signal);
-            self.result.abandon(None, false);
-            FileCopyout::new(&self.output, reply.result).retain(reply.resources)
+    fn interrupt(&self) -> Option<FileCopyout> {
+        let work = {
+            let mut waiting = self.waiting.as_ref()?.lock().unwrap();
+            if !waiting.as_ref()?.interruptible_wait() {
+                return None;
+            }
+            waiting.take()?
         };
-        // The operation is over. Signal delivery can still fault while
-        // storing a partial read or the original sendfile offset.
-        let result = copy.progress(memory);
-        if result.is_err() {
-            self.copyout = Some(Arc::new(Mutex::new(Some(copy))));
-        }
-        Some(result)
+        let reply = work.interrupted();
+        debug_assert!(!reply.file_size_signal);
+        self.result.abandon(None, false);
+        Some(FileCopyout::new(&self.output, reply.result).retain(reply.resources))
     }
 
     #[cfg(not(target_os = "none"))]
@@ -345,8 +346,6 @@ impl FilePending {
             result,
             output,
             waiting: None,
-            copyout: None,
-            input: None,
         }
     }
 }
@@ -521,20 +520,15 @@ impl DirectSyscalls {
         file: &trames_vfs::FileTarget,
         number: u32,
         args: [u64; 6],
-        memory: &mut impl CpuMemory,
-    ) -> Option<Result<u64, Errno>> {
-        let read = match number {
-            63 | 65 | 67 | 69 => number,
-            286 if args[3] == u64::MAX => 65,
-            286 => 69,
-            _ => return None,
-        };
-        let result = file.read_zero_device(|| {
-            Linux::copy_device_zeroes(read, args, memory, self.signal_reader.as_deref())
-        })?;
+        memory: &impl CpuMemory,
+    ) -> Option<FileCopyout> {
+        if !matches!(number, 63 | 65 | 67 | 69 | 286) {
+            return None;
+        }
+        let position = file.read_zero_device(self.signal_reader.as_ref())?;
         self.completed.set(self.completed.get() + 1);
         self.file_completed.set(self.file_completed.get() + 1);
-        Some(result)
+        Some(FileCopyout::zeroes(number, args, position, memory))
     }
     pub(super) fn close_membership(&self, args: [u64; 6]) -> Option<Result<u64, Errno>> {
         let files = self.membership.as_ref()?;
@@ -656,37 +650,19 @@ impl DirectSyscalls {
         pid: u32,
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
-        let pending = Parked {
-            process_vm: None,
-            binder: None,
-            aio: None,
-            operand: None,
-            number,
-            args,
-            deadline: None,
-            signal: IoSignal::new(pid, target.clone()),
-            retained_socket: None,
-            native_tcp: None,
-            resource_deadline: None,
-            retained_poll: None,
-            epoll_revision: None,
-            terminal_job: false,
-            _subscriptions: Vec::new(),
-            tcp_interest: None,
-            #[cfg(not(target_os = "none"))]
-            socket_subscriptions: Vec::new(),
-            uring: None,
-            poll_uring: None,
-            file: None,
-            fifo_open: Some(open),
-            target: target.clone(),
-        };
+        let pending = Parked::new(
+            IoCall::new(number, args, None, IoRequest::FifoOpen(open)),
+            IoSignal::new(pid, target.clone()),
+            Vec::new(),
+        );
         self.resume_fifo_open(pending)
     }
     pub(super) fn resume_fifo_open(&self, mut pending: Parked) -> IoAttempt {
         pending.signal.reset();
         pending._subscriptions.clear();
-        let open = pending.fifo_open.as_mut().unwrap();
+        let IoRequest::FifoOpen(open) = &mut pending.call.held.request else {
+            unreachable!()
+        };
         // Subscribe before deciding, so peer open/close cannot lose its wake.
         pending._subscriptions.push(open.subscribe(&pending.signal));
         match open.finish() {
@@ -861,7 +837,7 @@ impl DirectSyscalls {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    fn deliver_copyout(
+    pub(super) fn deliver_copyout(
         &self,
         mut copy: FileCopyout,
         number: u32,
@@ -872,35 +848,14 @@ impl DirectSyscalls {
     ) -> IoAttempt {
         match copy.progress(memory) {
             Ok(value) => Self::copyout_value(copy.signal_owner, value),
-            Err(fault) => {
-                let signal = IoSignal::new(pid, target.clone());
-                self.park_copyout(
-                    FilePending::copyout(copy),
-                    fault,
-                    number,
-                    args,
-                    signal,
-                    target,
-                )
-            }
+            Err(fault) => self.park_original(
+                IoCall::new(number, args, None, TaskCopy::output(copy)),
+                &fault.wait,
+                accepted::Interlock::Copy,
+                pid,
+                target,
+            ),
         }
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn park_copyout(
-        &self,
-        pending: FilePending,
-        fault: trames_memory::PageFault,
-        number: u32,
-        args: [u64; 6],
-        signal: Arc<IoSignal>,
-        target: &Weak<dyn IoWake>,
-    ) -> IoAttempt {
-        signal.reset();
-        let subscriptions = fault.wait.subscribe(&signal);
-        if fault.wait.ready() {
-            signal.notify();
-        }
-        self.wait_file(pending, number, args, signal, subscriptions, target)
     }
     /// Immediate file entry can defer before handing its result to the event
     /// path. Store the original result/cursor, never the operation to replay.
@@ -992,7 +947,7 @@ impl DirectSyscalls {
                 let pending = FilePending::new(Arc::default(), output, work.target().cloned());
                 let signal = IoSignal::new(pid, target.clone());
                 let subscriptions = vec![pending.result.subscribe(&signal)];
-                self.queue_layout(work, pending, number, args, signal, subscriptions, target)
+                self.queue_layout(work, pending, number, args, signal, subscriptions)
             }
             PreparedAction::Reply { reply, output } => {
                 if let Some(open) = self.fifo_reply(number, &reply) {
@@ -1054,15 +1009,7 @@ impl DirectSyscalls {
                     let pending = FilePending::new(Arc::default(), output, work.target().cloned());
                     let signal = IoSignal::new(pid, target.clone());
                     let subscriptions = vec![pending.result.subscribe(&signal)];
-                    return self.queue_layout(
-                        work,
-                        pending,
-                        number,
-                        args,
-                        signal,
-                        subscriptions,
-                        target,
-                    );
+                    return self.queue_layout(work, pending, number, args, signal, subscriptions);
                 }
                 trames_vfs::FileOutcome::Waiting(work) => work,
             }
@@ -1070,7 +1017,7 @@ impl DirectSyscalls {
         let signal = IoSignal::new(pid, target.clone());
         // The work itself owns its OFD until completion or cancellation.
         let pending = FilePending::new(Arc::default(), output, None);
-        self.park_file(pending, work, number, args, signal, target)
+        self.park_file(pending, work, number, args, signal)
     }
     #[allow(clippy::too_many_arguments)] // Caller-owned VFS/Memory, no retained references cross host work.
     pub fn start_owned_file(
@@ -1295,8 +1242,8 @@ impl DirectSyscalls {
             } else {
                 original.filesystem_target()
             };
-            if let Some(result) = self.read_zero_file(&file, number, args, memory) {
-                return Some(IoAttempt::Complete(result));
+            if let Some(copy) = self.read_zero_file(&file, number, args, memory) {
+                return Some(self.deliver_copyout(copy, number, args, memory, pid, target));
             }
             let (imported, pending) = self.import_file_input(
                 || vfs.path_queries(),
@@ -1354,6 +1301,110 @@ impl DirectSyscalls {
             }
         })
     }
+    pub(super) fn resume_copy(
+        &self,
+        operand: TaskCopy,
+        number: u32,
+        args: [u64; 6],
+        memory: &mut impl CpuMemory,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> IoAttempt {
+        let input = match operand.0 {
+            Operand::Input(input) => input,
+            Operand::Output(copy) => {
+                return self.deliver_copyout(copy, number, args, memory, pid, target)
+            }
+        };
+        let input = match input {
+            super::file_input::Accepted::File(input) => input,
+            super::file_input::Accepted::Path(input) => {
+                return self.resume_path_input(input, number, args, memory, pid, target);
+            }
+            super::file_input::Accepted::WaitInput(call) => {
+                return call.resume(self, memory, pid, target);
+            }
+            super::file_input::Accepted::EpollControl(bytes) => {
+                return self.resume_epoll_control(bytes, args, memory, pid, target);
+            }
+            super::file_input::Accepted::EpollControlWait(call) => {
+                return self.start_retained_epoll_control(call, args, pid, target);
+            }
+            super::file_input::Accepted::Registration(call) => {
+                return call.resume(self, memory, pid, target);
+            }
+            super::file_input::Accepted::UringEnter(call) => {
+                return call.resume(self, memory, pid, target);
+            }
+            super::file_input::Accepted::AioLookup(call) => {
+                return call.resume(self, memory, pid, target);
+            }
+            super::file_input::Accepted::AioSetup(call) => {
+                return call.resume(self, memory, pid, target);
+            }
+            super::file_input::Accepted::Uts(call) => {
+                return call.resume(self, memory, pid, target);
+            }
+            super::file_input::Accepted::Transfer(call) => {
+                return call.resume(self, number, args, memory, pid, target);
+            }
+            super::file_input::Accepted::Message(input) => {
+                return self.import_message(*input, number, args, memory, pid, target);
+            }
+            super::file_input::Accepted::Record(call) => {
+                return self.resume_record_lock(*call, args, memory, pid, target);
+            }
+            super::file_input::Accepted::TimerFd(call) => {
+                return call.resume(self, memory, pid, target);
+            }
+            super::file_input::Accepted::MmControl(call) => {
+                return call.resume(self, pid, target);
+            }
+            super::file_input::Accepted::Ioctl(call) => {
+                return call.resume(self, memory, pid, target);
+            }
+            super::file_input::Accepted::UringSetup(mut call) => {
+                return match call.progress(memory) {
+                    Ok(result) => {
+                        self.urings.setup_completed(&result);
+                        IoAttempt::Complete(result)
+                    }
+                    Err(fault) => self.park_input(
+                        super::file_input::Accepted::UringSetup(call),
+                        fault,
+                        number,
+                        args,
+                        pid,
+                        target,
+                    ),
+                };
+            }
+            super::file_input::Accepted::Pair(mut pair) => {
+                return match pair.progress(memory) {
+                    Ok(result) => IoAttempt::Complete(result),
+                    Err(fault) => self.park_input(
+                        super::file_input::Accepted::Pair(pair),
+                        fault,
+                        number,
+                        args,
+                        pid,
+                        target,
+                    ),
+                };
+            }
+        };
+        let (result, fault) = input.read(number, args, memory, &mut self.scratch.borrow_mut());
+        if let Some(fault) = fault {
+            return self.park_file_input(input, fault, number, args, pid, target);
+        }
+        match result {
+            Ok((command, output)) => {
+                let work = trames_vfs::FileWork::new(&input.paths, input.file, command);
+                self.submit_file_work(work, output, number, args, memory, pid, target)
+            }
+            Err(error) => self.complete(number, args, Err(error)),
+        }
+    }
     #[allow(clippy::too_many_arguments)] // Accepted ABI/output and its source memory/wake subscription.
     pub(super) fn resume_file(
         &self,
@@ -1368,135 +1419,13 @@ impl DirectSyscalls {
         if pending.result.cancelled() {
             return IoAttempt::Complete(Err(Errno(4)));
         }
-        if let Some(input) = &pending.input {
-            let Some(input) = input.take() else {
-                return IoAttempt::Complete(Err(Errno(4)));
-            };
-            let input = match input {
-                super::file_input::Accepted::File(input) => input,
-                super::file_input::Accepted::Path(input) => {
-                    return self.resume_path_input(input, number, args, memory, signal.pid, target);
-                }
-                super::file_input::Accepted::Byte(file) => {
-                    return self
-                        .start_retained_byte(file, number, args, memory, signal.pid, target);
-                }
-                super::file_input::Accepted::Socket(call) => {
-                    return self.start_retained_socket(call, memory, signal.pid, target);
-                }
-                super::file_input::Accepted::EventWait(call) => {
-                    return self.start_retained_poll(call, args, memory, signal.pid, target, None);
-                }
-                super::file_input::Accepted::WaitInput(call) => {
-                    return call.resume(self, memory, signal.pid, target);
-                }
-                super::file_input::Accepted::EpollControl(bytes) => {
-                    return self.resume_epoll_control(bytes, args, memory, signal.pid, target);
-                }
-                super::file_input::Accepted::EpollControlWait(call) => {
-                    return self.start_retained_epoll_control(call, args, signal.pid, target);
-                }
-                super::file_input::Accepted::Registration(call) => {
-                    return call.resume(self, memory, signal.pid, target);
-                }
-                super::file_input::Accepted::UringEnter(call) => {
-                    return call.resume(self, memory, signal.pid, target);
-                }
-                super::file_input::Accepted::AioLookup(call) => {
-                    return call.resume(self, memory, signal.pid, target);
-                }
-                super::file_input::Accepted::AioSetup(call) => {
-                    return call.resume(self, memory, signal.pid, target);
-                }
-                super::file_input::Accepted::Uts(call) => {
-                    return call.resume(self, memory, signal.pid, target);
-                }
-                super::file_input::Accepted::Transfer(call) => {
-                    return call.resume(self, number, args, memory, signal.pid, target);
-                }
-                super::file_input::Accepted::Record(call) => {
-                    return self.resume_record_lock(*call, args, memory, signal.pid, target);
-                }
-                super::file_input::Accepted::TimerFd(call) => {
-                    return call.resume(self, memory, signal.pid, target);
-                }
-                super::file_input::Accepted::MmControl(call) => {
-                    return call.resume(self, signal.pid, target);
-                }
-                super::file_input::Accepted::Ioctl(call) => {
-                    return call.resume(self, memory, signal.pid, target);
-                }
-                super::file_input::Accepted::UringSetup(mut call) => {
-                    return match call.progress(memory) {
-                        Ok(result) => {
-                            self.urings.setup_completed(&result);
-                            IoAttempt::Complete(result)
-                        }
-                        Err(fault) => self.park_input(
-                            super::file_input::Accepted::UringSetup(call),
-                            fault,
-                            number,
-                            args,
-                            signal.pid,
-                            target,
-                        ),
-                    };
-                }
-                super::file_input::Accepted::Pair(mut pair) => {
-                    return match pair.progress(memory) {
-                        Ok(result) => IoAttempt::Complete(result),
-                        Err(fault) => self.park_input(
-                            super::file_input::Accepted::Pair(pair),
-                            fault,
-                            number,
-                            args,
-                            signal.pid,
-                            target,
-                        ),
-                    };
-                }
-            };
-            let (result, fault) = input.read(number, args, memory, &mut self.scratch.borrow_mut());
-            if let Some(fault) = fault {
-                return self.park_file_input(input, fault, number, args, signal.pid, target);
-            }
-            return match result {
-                Ok((command, output)) => {
-                    let work = trames_vfs::FileWork::new(&input.paths, input.file, command);
-                    self.submit_file_work(work, output, number, args, memory, signal.pid, target)
-                }
-                Err(error) => self.complete(number, args, Err(error)),
-            };
-        }
-        if let Some(copy) = &pending.copyout {
-            let (value, signal_owner) = {
-                let mut slot = copy.lock().unwrap();
-                let Some(copy) = slot.as_mut() else {
-                    // This receipt already completed or was cancelled. It is
-                    // not another syscall and cannot account a replacement FD.
-                    return IoAttempt::Complete(Err(Errno(4)));
-                };
-                let value = copy.progress(memory);
-                let signal_owner = copy.signal_owner;
-                if value.is_ok() {
-                    // Completion consumes the original receipt. Cloned stale
-                    // handles cannot publish the result or its effects twice.
-                    slot.take();
-                }
-                (value, signal_owner)
-            };
-            return match value {
-                Ok(value) => Self::copyout_value(signal_owner, value),
-                Err(fault) => self.park_copyout(pending, fault, number, args, signal, target),
-            };
-        }
         let waiting = pending
             .waiting
             .as_ref()
             .and_then(|w| w.lock().unwrap().take());
         let outcome = if let Some(work) = waiting {
             if !work.ready() {
-                return self.park_file(pending, work, number, args, signal, target);
+                return self.park_file(pending, work, number, args, signal);
             }
             if work.host_work() {
                 pending.result.begin();
@@ -1516,7 +1445,7 @@ impl DirectSyscalls {
         };
         match outcome {
             Some(trames_vfs::FileOutcome::Waiting(work)) => {
-                self.park_file(pending, work, number, args, signal, target)
+                self.park_file(pending, work, number, args, signal)
             }
             Some(trames_vfs::FileOutcome::Complete(reply)) => {
                 if let Some(open) = self.fifo_reply(number, &reply) {
@@ -1539,9 +1468,9 @@ impl DirectSyscalls {
                 }))
             }
             Some(trames_vfs::FileOutcome::Layout(work)) => {
-                self.queue_layout(work, pending, number, args, signal, subscriptions, target)
+                self.queue_layout(work, pending, number, args, signal, subscriptions)
             }
-            None => self.wait_file(pending, number, args, signal, subscriptions, target),
+            None => self.wait_file(pending, number, args, signal, subscriptions),
         }
     }
     fn park_file_input(
@@ -1561,88 +1490,6 @@ impl DirectSyscalls {
             pid,
             target,
         )
-    }
-    pub(super) fn park_byte_page(
-        &self,
-        file: RetainedByte,
-        fault: trames_memory::PageFault,
-        number: u32,
-        args: [u64; 6],
-        pid: u32,
-        target: &Weak<dyn IoWake>,
-    ) -> IoAttempt {
-        self.park_input(
-            super::file_input::Accepted::Byte(file),
-            fault,
-            number,
-            args,
-            pid,
-            target,
-        )
-    }
-    pub(super) fn park_socket_page(
-        &self,
-        call: RetainedSocket,
-        fault: trames_memory::PageFault,
-        pid: u32,
-        target: &Weak<dyn IoWake>,
-    ) -> IoAttempt {
-        let number = call.number;
-        let args = call.args;
-        self.park_input(
-            super::file_input::Accepted::Socket(call),
-            fault,
-            number,
-            args,
-            pid,
-            target,
-        )
-    }
-    pub(super) fn park_event_page(
-        &self,
-        call: Arc<crate::RetainedWait>,
-        fault: trames_memory::PageFault,
-        pid: u32,
-        target: &Weak<dyn IoWake>,
-    ) -> IoAttempt {
-        let (number, args) = (call.number, call.args);
-        let attempt = self.park_input(
-            super::file_input::Accepted::EventWait(call.clone()),
-            fault,
-            number,
-            args,
-            pid,
-            target,
-        );
-        let IoAttempt::Blocked(mut pending) = attempt else {
-            unreachable!("accepted event output page")
-        };
-        pending.retained_poll = Some(call);
-        IoAttempt::Blocked(pending)
-    }
-    pub(super) fn park_event_resource(
-        &self,
-        call: Arc<crate::RetainedWait>,
-        blocked: trames_vfs::EpollBlocked,
-        pid: u32,
-        target: &Weak<dyn IoWake>,
-    ) -> IoAttempt {
-        let signal = IoSignal::new(pid, target.clone());
-        let subscriptions = vec![blocked.subscribe(&signal)];
-        let (number, args) = (call.number, call.args);
-        let attempt = self.park_resource_input(
-            super::file_input::Accepted::EventWait(call.clone()),
-            number,
-            args,
-            signal,
-            subscriptions,
-            target,
-        );
-        let IoAttempt::Blocked(mut pending) = attempt else {
-            unreachable!("original epoll admission wait")
-        };
-        pending.retained_poll = Some(call);
-        IoAttempt::Blocked(pending)
     }
     /// A caught signal may finish a partial receive's msg_len/timeout copies.
     /// Preserve that original completion if its final user output faults.
@@ -1758,10 +1605,13 @@ impl DirectSyscalls {
         pid: u32,
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
-        let mut pending = FilePending::new(Arc::default(), FileOutput::None, input.file());
-        pending.input = Some(Arc::new(Slot::new(Some(input))));
-        let signal = IoSignal::new(pid, target.clone());
-        self.park_copyout(pending, fault, number, args, signal, target)
+        self.park_original(
+            IoCall::new(number, args, None, TaskCopy::input(input)),
+            &fault.wait,
+            accepted::Interlock::Copy,
+            pid,
+            target,
+        )
     }
     pub(super) fn prepare_input(
         &self,
@@ -1801,11 +1651,11 @@ impl DirectSyscalls {
         args: [u64; 6],
         signal: Arc<IoSignal>,
         subscriptions: Vec<IoSubscription>,
-        target: &Weak<dyn IoWake>,
+        reason: accepted::Interlock,
     ) -> IoAttempt {
-        let mut pending = FilePending::new(Arc::default(), FileOutput::None, input.file());
-        pending.input = Some(Arc::new(Slot::new(Some(input))));
-        self.wait_file(pending, number, args, signal, subscriptions, target)
+        let mut call = IoCall::new(number, args, None, TaskCopy::input(input));
+        call.held.interlock = reason;
+        self.park(Parked::new(call, signal, subscriptions))
     }
     pub(super) fn invoke_path_input(
         &self,
@@ -1870,7 +1720,6 @@ impl DirectSyscalls {
             }
         }
     }
-    #[allow(clippy::too_many_arguments)] // Accepted file and original result/wake context.
     fn queue_layout(
         &self,
         work: trames_vfs::FileWork,
@@ -1879,7 +1728,6 @@ impl DirectSyscalls {
         args: [u64; 6],
         signal: Arc<IoSignal>,
         subscriptions: Vec<IoSubscription>,
-        target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
         signal.reset();
         let fallback = match &self.file_layouts {
@@ -1887,7 +1735,7 @@ impl DirectSyscalls {
             None => Err(work),
         };
         match fallback {
-            Ok(()) => self.wait_file(pending, number, args, signal, subscriptions, target),
+            Ok(()) => self.wait_file(pending, number, args, signal, subscriptions),
             Err(work) => IoAttempt::FileCheckpoint(FileCheckpoint::new(FileBoundary::Layout {
                 work,
                 output: pending.output,
@@ -1901,33 +1749,12 @@ impl DirectSyscalls {
         args: [u64; 6],
         signal: Arc<IoSignal>,
         subscriptions: Vec<IoSubscription>,
-        target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
-        self.park(Parked {
-            process_vm: None,
-            binder: None,
-            aio: None,
-            operand: None,
-            number,
-            args,
-            deadline: None,
+        self.park(Parked::new(
+            IoCall::new(number, args, None, IoRequest::File(pending)),
             signal,
-            retained_socket: None,
-            native_tcp: None,
-            resource_deadline: None,
-            retained_poll: None,
-            epoll_revision: None,
-            terminal_job: false,
-            _subscriptions: subscriptions,
-            tcp_interest: None,
-            #[cfg(not(target_os = "none"))]
-            socket_subscriptions: Vec::new(),
-            uring: None,
-            poll_uring: None,
-            file: Some(pending),
-            fifo_open: None,
-            target: target.clone(),
-        })
+            subscriptions,
+        ))
     }
     fn park_file(
         &self,
@@ -1936,7 +1763,6 @@ impl DirectSyscalls {
         number: u32,
         args: [u64; 6],
         signal: Arc<IoSignal>,
-        target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
         signal.reset();
         let wait = match work.wait_sources(&signal) {
@@ -1972,29 +1798,14 @@ impl DirectSyscalls {
             .lock()
             .unwrap() = Some(work);
         self.park(Parked {
-            process_vm: None,
-            binder: None,
-            aio: None,
-            operand: None,
-            number,
-            args,
-            deadline: None,
-            signal,
-            retained_socket: None,
-            native_tcp: None,
             resource_deadline: wait.deadline,
-            retained_poll: None,
-            epoll_revision: None,
-            terminal_job: false,
-            _subscriptions: subscriptions,
-            tcp_interest: None,
             #[cfg(not(target_os = "none"))]
             socket_subscriptions: native,
-            uring: None,
-            poll_uring: None,
-            file: Some(pending),
-            fifo_open: None,
-            target: target.clone(),
+            ..Parked::new(
+                IoCall::new(number, args, None, IoRequest::File(pending)),
+                signal,
+                subscriptions,
+            )
         })
     }
     pub fn start_retained_file(
@@ -2252,10 +2063,10 @@ impl DirectSyscalls {
                 (Some(file), target)
             }
             trames_vfs::FileAccess::Full(target) => {
-                if let Some(result) = self.read_zero_file(&target, number, a, memory) {
-                    return Some(result);
+                if let Some(copy) = self.read_zero_file(&target, number, a, memory) {
+                    return self.finish_file_copyout(number, a, copy, memory);
                 }
-                (None, Some(target))
+                (None, target)
             }
             trames_vfs::FileAccess::Descriptor(target) => {
                 let (imported, pending) = self.import_file_input(
@@ -2287,31 +2098,15 @@ impl DirectSyscalls {
                 return self.finish_file_reply(number, a, reply, output, memory);
             }
         };
-        let regular = fast.is_some() || target.as_ref().is_some_and(|file| file.regular_file());
-        let unsigned = target.as_ref().is_some_and(|file| file.unsigned_offsets());
-        let (imported, pending) = if let Some(target) = &target {
-            self.import_file_input(
-                || self.paths.as_ref().unwrap().retain_context(),
-                target,
-                number,
-                a,
-                memory,
-                regular,
-                unsigned,
-            )
-        } else {
-            (
-                import(
-                    number,
-                    a,
-                    memory,
-                    &mut self.scratch.borrow_mut(),
-                    regular,
-                    unsigned,
-                ),
-                None,
-            )
-        };
+        let (imported, pending) = self.import_file_input(
+            || self.paths.as_ref().unwrap().retain_context(),
+            &target,
+            number,
+            a,
+            memory,
+            fast.is_some() || target.regular_file(),
+            target.unsigned_offsets(),
+        );
         if let Some((input, fault)) = pending {
             self.file_prepared.replace(Some(PreparedFileCall {
                 number,
@@ -2373,7 +2168,7 @@ impl DirectSyscalls {
                 memory,
             );
         }
-        self.prepare_file_fallback(number, a, target?, command, output, memory)
+        self.prepare_file_fallback(number, a, target, command, output, memory)
     }
 }
 

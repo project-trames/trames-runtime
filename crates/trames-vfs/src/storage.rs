@@ -615,7 +615,7 @@ impl FileData {
     }
     pub(super) fn memory(bytes: Vec<u8>) -> Self {
         Self::Plain(crate::file_data::PlainFile::new(
-            crate::file_data::Bytes::Memory(bytes),
+            crate::file_data::Bytes::Memory(bytes, None),
         ))
     }
     pub(super) fn disk(data: DiskObject) -> Self {
@@ -1914,7 +1914,7 @@ impl Vfs {
     pub(super) fn ram_file(quota: &Arc<file_accounting::FileQuota>) -> Result<FileData> {
         if quota.tmpfs {
             Ok(FileData::Plain(file_data::PlainFile::new(
-                file_data::Bytes::Tmpfs(Box::new(tmpfs::SparseFile::new(quota)?)),
+                file_data::Bytes::Tmpfs(Box::new(tmpfs::SparseFile::new(quota)?), None),
             )))
         } else {
             Ok(FileData::memory(Vec::new()))

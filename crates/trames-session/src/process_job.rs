@@ -539,7 +539,7 @@ fn filtered_tty_control_adoption_retains_original_fd_after_close_and_reuse() {
         [slave as u64, 0x5402, 0x1300, 0, 0, 0],
         &mut CapturedOutput::default(),
     );
-    assert!(child.byte_wait.is_some());
+    assert!(child.io.waiting().is_some());
     child.linux.vfs.close(slave).unwrap();
     assert_eq!(child.linux.vfs.eventfd(99, 0).unwrap(), slave);
     pair.terminal.borrow_mut().foreground = JOB_PID;
@@ -598,8 +598,8 @@ fn serial_background_write_and_ioctl_waits_wake_on_ignored_continue() {
             args,
             &mut CapturedOutput::default(),
         );
-        assert!(child.byte_wait.is_some());
-        assert!(!child.byte_wait.as_ref().unwrap().signal.ready());
+        assert!(child.io.waiting().is_some());
+        assert!(!child.io.waiting().unwrap().signal.ready());
         assert!(child.signals.io.lifecycle().consume_stop(22, || child
             .signals
             .io
@@ -612,7 +612,7 @@ fn serial_background_write_and_ioctl_waits_wake_on_ignored_continue() {
             routes(&root).send(&root.signals.io, 129, [u64::from(JOB_PID), 18, 0, 0, 0, 0]),
             Some(Ok(0))
         );
-        assert!(child.byte_wait.as_ref().unwrap().signal.ready());
+        assert!(child.io.waiting().unwrap().signal.ready());
         k.call(
             JOB_PID,
             &mut child,
@@ -624,6 +624,6 @@ fn serial_background_write_and_ioctl_waits_wake_on_ignored_continue() {
             crate::profile::argument(&*child.cpu, 0),
             u64::from(number == 64)
         );
-        assert!(child.byte_wait.is_none());
+        assert!(child.io.waiting().is_none());
     }
 }

@@ -190,9 +190,6 @@ impl<C: Cpu> Kernel<C> {
             body.linux.cancel_uring(&mut body.memory, task)
         };
         Self::clear_exit_resources(p);
-        p.pending_open = None;
-        p.poll_deadline = None;
-        p.socket_deadline = None;
         p.linux.vfs.unshare_descriptors();
         p.linux.vfs.close_exec();
         let credentials = runtime.linux.vfs.credentials.clone();
@@ -274,7 +271,7 @@ impl<C: Cpu> Kernel<C> {
 
                 t.signals.io.exit();
                 t.signals.io.kernel_stack.retire();
-                Self::cancel_native_task(&t);
+                Self::cancel_native_task(&mut t);
                 {
                     let task = &mut *t;
                     task.linux.cancel_uring(&mut task.memory, id)
@@ -1233,7 +1230,7 @@ mod tests {
                             assert_eq!(release.write(b"x"), Ok(1));
                             released = true;
                         }
-                        if stopped == epoch.active_slots().count_ones() {
+                        if stopped == epoch.active_slots().count() {
                             break;
                         }
                     }

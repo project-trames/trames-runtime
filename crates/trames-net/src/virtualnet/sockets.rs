@@ -30,7 +30,10 @@ impl Socket {
         &self,
         signal: &Arc<trames_shared::IoSignal>,
     ) -> Option<trames_shared::IoSubscription> {
-        let mut fabric = self.network.0.fabric.0.borrow_mut();
+        let mut fabric = match self.network.0.fabric.0.borrow_on(signal) {
+            Ok(fabric) => fabric,
+            Err(wait) => return Some(wait),
+        };
         let node = fabric.nodes.get_mut(&self.network.0.key)?;
         let mut state = self.state.borrow_mut();
         let source = match state.connection {
@@ -66,12 +69,17 @@ impl Socket {
         if self.kind != 2 {
             return None;
         }
-        if let Some(source) = self.state.borrow().udp_readable.clone() {
-            return Some(source.subscribe(signal));
-        }
-        let mut fabric = self.network.0.fabric.0.borrow_mut();
+        let mut fabric = match self.network.0.fabric.0.borrow_on(signal) {
+            Ok(fabric) => fabric,
+            Err(wait) => return Some(wait),
+        };
         let node = fabric.nodes.get_mut(&self.network.0.key)?;
         let mut state = self.state.borrow_mut();
+        if let Some(source) = state.udp_readable.clone() {
+            drop(state);
+            drop(fabric);
+            return Some(source.subscribe(signal));
+        }
         let source = state
             .udp_readable
             .get_or_insert_with(Default::default)

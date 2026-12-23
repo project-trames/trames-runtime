@@ -1282,7 +1282,7 @@ impl CpuMemory for View {
         self.mm().async_faults_possible()
     }
     fn numa_mode_at(&self, address: u64) -> u32 {
-        self.nodes.at(address)
+        self.mm().numa_mode_at(address)
     }
     fn range_locked(&self, address: u64, length: u64) -> bool {
         self.mm()

@@ -434,7 +434,7 @@ impl Vfs {
             return epoch;
         }
         if let Some(end) = &o.pipe {
-            return end.data.lock().unwrap().io_epoch;
+            return end.data.lock().io_epoch;
         }
         if let Some(local) = &o.local {
             return local.poll_epoch();

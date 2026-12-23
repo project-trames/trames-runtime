@@ -396,10 +396,10 @@ impl Linux {
             memory.write(a[1], &bytes).map_err(|_| Errno(14))?;
             return Ok(bytes.len() as u64);
         }
-        if let Some(result) = self.vfs.read_zero_device(fd, |signals| {
-            Self::copy_device_zeroes(63, a, memory, signals)
-        }) {
-            return result;
+        if let Some(position) = self.vfs.read_zero_device(fd) {
+            return crate::direct::file::FileCopyout::zeroes(63, a, position, memory)
+                .progress(memory)
+                .unwrap_or(Err(Errno(14)));
         }
         if self.vfs.fd_kind(fd)? == FdKind::Socket {
             if let Some(socket) = self.vfs.local_socket(fd)?.filter(|s| s.kind() != 1) {
@@ -407,83 +407,6 @@ impl Linux {
             }
         }
         Self::read_transport(a, memory, |count| self.read_bytes(fd, count, io))
-    }
-    /// Zero-producing character devices have no payload to stage in a host Vec.
-    /// Import all vector descriptors before any write (the table may alias output).
-    /// Guest page writes preserve COW, backing-file effects and partial faults.
-    pub(crate) fn copy_device_zeroes(
-        number: u32,
-        a: [u64; 6],
-        memory: &mut impl CpuMemory,
-        signals: Option<&dyn trames_vfs::SignalReader>,
-    ) -> Result<u64> {
-        if matches!(number, 67 | 69) && a[3] > i64::MAX as u64 {
-            if number == 67 {
-                Self::read_parameters(a, memory)?;
-            }
-            return Err(Errno(22));
-        }
-        let scalar;
-        let mut vectors;
-        let parts = if matches!(number, 63 | 67) {
-            let n = a[2].min(Vfs::MAX_RW_COUNT);
-            if a[1] > ADDRESS_LIMIT || n > ADDRESS_LIMIT - a[1] {
-                return Err(Errno(14));
-            }
-            memory
-                .check_user_range(a[1], n as usize)
-                .map_err(|_| Errno(14))?;
-            scalar = [(a[1], n)];
-            &scalar[..]
-        } else {
-            if a[2] > 1024 {
-                return Err(Errno(22));
-            }
-            Self::check(memory, a[1], a[2] as usize * 16, Access::Read)?;
-            vectors = Self::io_parts(a[2] as usize)?;
-            let mut remaining = Vfs::MAX_RW_COUNT;
-            for i in 0..a[2] {
-                let (base, len) = Self::iovec_at(memory, a[1] + 16 * i)?;
-                if len > i64::MAX as u64 {
-                    return Err(Errno(22));
-                }
-                if base > ADDRESS_LIMIT || len > ADDRESS_LIMIT - base {
-                    return Err(Errno(14));
-                }
-                memory
-                    .check_user_range(base, len as usize)
-                    .map_err(|_| Errno(14))?;
-                let take = remaining.min(len);
-                remaining -= take;
-                vectors.push((base, take));
-            }
-            &vectors[..]
-        };
-        const ZERO: [u8; PAGE_SIZE as usize] = [0; PAGE_SIZE as usize];
-        let mut total = 0;
-        let mut next_signal_check = 65536;
-        for &(mut address, mut remaining) in parts {
-            while remaining != 0 {
-                let take = remaining.min(PAGE_SIZE - address % PAGE_SIZE);
-                if memory.write(address, &ZERO[..take as usize]).is_err() {
-                    return if total == 0 {
-                        Err(Errno(14))
-                    } else {
-                        Ok(total)
-                    };
-                }
-                total += take;
-                address += take;
-                remaining -= take;
-                if total >= next_signal_check {
-                    if signals.is_some_and(|s| s.interrupted()) {
-                        return Ok(total);
-                    }
-                    next_signal_check = total + 65536;
-                }
-            }
-        }
-        Ok(total)
     }
     pub(crate) fn iovec_at(memory: &impl CpuMemory, at: u64) -> Result<(u64, u64)> {
         let v = memory.read_array::<16>(at).map_err(|_| Errno(14))?;
@@ -598,10 +521,10 @@ impl Linux {
         {
             return Self::local_network_vfs(&mut self.vfs, &socket, 65, a, memory);
         }
-        if let Some(result) = self.vfs.read_zero_device(a[0] as u32, |signals| {
-            Self::copy_device_zeroes(65, a, memory, signals)
-        }) {
-            return result;
+        if let Some(position) = self.vfs.read_zero_device(a[0] as u32) {
+            return crate::direct::file::FileCopyout::zeroes(65, a, position, memory)
+                .progress(memory)
+                .unwrap_or(Err(Errno(14)));
         }
         let records = self.vfs.readv_records(a[0] as u32)?;
         Self::readv_transport_mode(a, memory, records, |count| {
@@ -737,10 +660,10 @@ impl Linux {
     ) -> Result<u64> {
         let regular = self.vfs.regular_file_fd(a[0] as u32)?;
         if !write && !regular {
-            if let Some(result) = self.vfs.read_zero_device(a[0] as u32, |signals| {
-                Self::copy_device_zeroes(67, a, memory, signals)
-            }) {
-                return result;
+            if let Some(position) = self.vfs.read_zero_device(a[0] as u32) {
+                return crate::direct::file::FileCopyout::zeroes(67, a, position, memory)
+                    .progress(memory)
+                    .unwrap_or(Err(Errno(14)));
             }
         }
         let access = if write { Access::Read } else { Access::Write };
@@ -1011,10 +934,10 @@ impl Linux {
             return Err(Errno(22));
         }
         if !write && !regular {
-            if let Some(result) = self.vfs.read_zero_device(a[0] as u32, |signals| {
-                Self::copy_device_zeroes(69, a, memory, signals)
-            }) {
-                return result;
+            if let Some(position) = self.vfs.read_zero_device(a[0] as u32) {
+                return crate::direct::file::FileCopyout::zeroes(69, a, position, memory)
+                    .progress(memory)
+                    .unwrap_or(Err(Errno(14)));
             }
         }
         let (parts, total) = if regular {
@@ -1989,10 +1912,9 @@ impl Linux {
         if number == 93 || number == 94 {
             if number == 94 {
                 self.task_copies.clear();
-                for call in self.ioctl_calls.values() {
+                for call in core::mem::take(&mut self.ioctl_calls).into_values() {
                     call.cancel();
                 }
-                self.ioctl_calls.clear();
             } else {
                 self.task_copies.remove(&task);
                 if let Some(call) = self.ioctl_calls.remove(&task) {

@@ -1340,7 +1340,7 @@ mod tests {
                 assert_eq!(epoch.runnable.len(), 2);
                 epoch.inspect_ready(&q, |j| assert!(j.domain.as_ref().unwrap().interrupted()));
             }
-            assert!(epoch.additional_slots(1, 4).next().is_none());
+            assert!(epoch.additional_slots(1.into(), 4).next().is_none());
             assert!(!epoch.idle());
             let (send, receive) = std::sync::mpsc::channel();
             let worker_epoch = epoch.clone();
@@ -1701,8 +1701,8 @@ mod tests {
     fn slice_extension_rechecks_competitors_deadlines_domain_and_control() {
         use trames_engine::SliceControl;
         let epoch = Epoch::new(Arc::new(Control::new(10000)));
-        epoch.active_slots.store(1, Ordering::Relaxed);
-        epoch.running_slots.store(1, Ordering::Relaxed);
+        seed_slots(&epoch.active_slots, 1, Ordering::Relaxed);
+        seed_slots(&epoch.running_slots, 1, Ordering::Relaxed);
         let original = domain(7);
         let allowed = || true;
         let slice = super::super::mm_pause::Slice {
@@ -1735,9 +1735,9 @@ mod tests {
         let now = Instant::now();
         epoch.publish_deadline(Some(now));
         assert_eq!(slice.maintenance_deadline(), Some(now));
-        epoch.active_slots.store(3, Ordering::Release);
+        seed_slots(&epoch.active_slots, 3, Ordering::Release);
         assert_eq!(slice.maintenance_deadline(), None);
-        epoch.active_slots.store(1, Ordering::Release);
+        seed_slots(&epoch.active_slots, 1, Ordering::Release);
         assert!(
             !slice.can_extend_slice(),
             "due maintenance wins at the quantum boundary"
@@ -1765,11 +1765,11 @@ mod tests {
             q.domains.take(false).unwrap()
         };
         dispatch_exits(exits);
-        checkpoint.jobs[0].affinity = 2;
+        checkpoint.jobs[0].affinity = 2.into();
         epoch.restore_checkpoint(checkpoint, true);
         let view = Box::new(second.parallel_view(&mut registry).unwrap());
         let mut peer = job(2, view, &epoch);
-        peer.affinity = 1;
+        peer.affinity = 1.into();
         epoch.add(peer);
 
         let peer = epoch.take(0).unwrap();

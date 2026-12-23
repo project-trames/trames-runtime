@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A bounded IP fabric. Only the trusted gateway opens native sockets.
 use crate::dns;
-use crate::shared_state::FabricState;
-use crate::shared_state::{Cell, State as SharedState};
+use crate::shared_state::{Cell, FabricMember, FabricState};
 use crate::socket_quota::{Quota, Reservation};
 use core::ops::Deref;
 use trames_shared::prelude::*;
@@ -387,7 +386,10 @@ pub(super) struct SocketMeta {
     family: u32,
     protocol: u8,
     kind: u32,
-    state: SharedState<State>,
+    // Protocol callbacks and application operations edit the same socket
+    // under its actual fabric. A registry observer can outlive Socket and
+    // retains the gate, never a second socket or a close callback.
+    state: FabricMember<Inner, State>,
     mark: Cell<u32>,
     uid: Cell<u32>,
     route_device: Cell<u32>,
@@ -2194,7 +2196,7 @@ impl Network {
                 family,
                 kind,
                 protocol,
-                state: SharedState::new(state),
+                state: self.0.fabric.0.member(state),
                 mark: Cell::new(0),
                 uid: Cell::new(0),
                 route_device: Cell::new(0),

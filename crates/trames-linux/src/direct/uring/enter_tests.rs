@@ -548,10 +548,12 @@ fn canceled_parameter_copy_invalidates_old_page_wait_without_submitting_later_sq
     else {
         panic!("parameter page follows accepted submission");
     };
+    let old = Arc::downgrade(&wait.signal);
+    assert_eq!(wait.uring_input_submitted(), Some(1));
     wait.cancel_copies();
     add(&mut memory, &ring, sqe(0, 0, 102));
     page.finish();
-    assert_eq!(result(source.resume(wait, &mut memory)), Err(Errno(4)));
+    assert!(old.upgrade().is_none());
     assert_eq!(ring.state.lock().unwrap().queue.head, 1);
     assert_eq!(cq(&mut memory, &ring), (101, 0));
 }

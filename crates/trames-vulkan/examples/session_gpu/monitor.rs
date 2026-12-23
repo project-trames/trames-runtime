@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Opt-in monitor adapter. Device addresses are chosen by the monitor.
-use std::sync::{atomic::Ordering, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 use trames_shared::{display_wire as wire, IoSignal, IoWake};
 use trames_vulkan::{
     transport::{GuestRam, Lane, Packet, Service, HEADER, VERSION},
@@ -174,12 +177,21 @@ pub unsafe extern "C" fn session_gpu_memory(
             drained: Default::default(),
         })),
         base: std::sync::RwLock::new(Some(ram.expose_provenance())),
-        size,
+        size: AtomicUsize::new(size),
         floor,
     });
     device.service.ram = Some(mem.clone());
     device.ram = Some(mem);
     1
+}
+/// # Safety
+/// The monitor has already extended the same contiguous host reservation
+/// through this offset. All earlier pages and DMA leases remain valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn session_gpu_extend(device: &Monitor, end: usize) {
+    if let Some(memory) = &device.ram {
+        memory.size.fetch_max(end, Ordering::Release);
+    }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn session_gpu_lane() -> *mut Lane {
@@ -226,7 +238,9 @@ impl Monitor {
         let server = trames_wayland::Server::new()?;
         let base_addr = ram.expose_provenance();
         let ram = if let Some(existing) = &self.ram {
-            if existing.size != size || *existing.base.read().unwrap() != Some(base_addr) {
+            if existing.size.load(Ordering::Acquire) != size
+                || *existing.base.read().unwrap() != Some(base_addr)
+            {
                 return Err(std::io::ErrorKind::InvalidInput.into());
             }
             existing.clone()
@@ -234,7 +248,7 @@ impl Monitor {
             let mem = Arc::new(Ram {
                 pins: None,
                 base: std::sync::RwLock::new(Some(base_addr)),
-                size,
+                size: AtomicUsize::new(size),
                 floor: 0,
             });
             self.ram = Some(mem.clone());
@@ -328,7 +342,7 @@ impl Drop for Pin {
 struct Ram {
     pins: Option<Arc<Pins>>,
     base: std::sync::RwLock<Option<usize>>,
-    size: usize,
+    size: AtomicUsize,
     floor: usize,
 }
 impl GuestRam for Ram {
@@ -361,7 +375,7 @@ impl GuestRam for Ram {
         let granule = trames_memory::host_mapping_granule();
         if token == 0
             || start < self.floor
-            || end > self.size
+            || end > self.size.load(Ordering::Acquire)
             || len == 0
             || !address.is_multiple_of(granule)
             || !len.is_multiple_of(granule)
@@ -398,7 +412,7 @@ impl GuestRam for Ram {
         if start < self.floor
             || start
                 .checked_add(dst.len())
-                .is_none_or(|end| end > self.size)
+                .is_none_or(|end| end > self.size.load(Ordering::Acquire))
         {
             return false;
         }
@@ -422,7 +436,7 @@ impl GuestRam for Ram {
         if start < self.floor
             || start
                 .checked_add(src.len())
-                .is_none_or(|end| end > self.size)
+                .is_none_or(|end| end > self.size.load(Ordering::Acquire))
         {
             return false;
         }
@@ -442,7 +456,7 @@ impl GuestRam for Ram {
 }
 impl trames_wayland::device::Memory for Ram {
     fn capacity(&self) -> usize {
-        self.size
+        self.size.load(Ordering::Acquire)
     }
     fn read_pages(
         &self,
@@ -463,7 +477,10 @@ impl trames_wayland::device::Memory for Ram {
             while n < dst.len() && pages.get((offset + n) / 4096).copied() == start.checked_add(n) {
                 n += 4096.min(dst.len() - n);
             }
-            if start.checked_add(n).is_none_or(|end| end > self.size) {
+            if start
+                .checked_add(n)
+                .is_none_or(|end| end > self.size.load(Ordering::Acquire))
+            {
                 return Err(std::io::ErrorKind::InvalidData.into());
             }
             // SAFETY: the read lease prevents VM teardown. The guest retains
@@ -662,7 +679,7 @@ mod event_tests {
         let ram = Ram {
             base: std::sync::RwLock::new(Some(address)),
             floor: n,
-            size: n * 4,
+            size: AtomicUsize::new(n * 4),
             pins: Some(pins.clone()),
         };
         assert!(ram.pin_buffer(1, n as u64, n).is_none());
@@ -696,7 +713,7 @@ mod event_tests {
         let ram = Ram {
             pins: None,
             base: std::sync::RwLock::new(Some(storage.as_mut_ptr().expose_provenance())),
-            size: storage.len(),
+            size: AtomicUsize::new(storage.len()),
             floor: 4096,
         };
         assert!(!ram.write_range(0, b"nope"));

@@ -283,7 +283,7 @@ mod tests {
         ) else {
             panic!("the original conflicting lock must park")
         };
-        assert!(wait.record_request().is_some());
+        assert!(wait.held.record().is_some());
         drop(wait);
         let missing = crate::DirectSyscalls::default()
             .with_resources(linux.vfs.descriptor_factory())

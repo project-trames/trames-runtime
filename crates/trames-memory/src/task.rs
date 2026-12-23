@@ -94,7 +94,6 @@ impl Drop for TaskUse {
 pub struct TaskMemory {
     mm: Arc<Mm>,
     pub(super) stack_limits: Option<Arc<regions::MemoryPolicy>>,
-    pub(super) nodes: vma_policy::NodePolicies,
     pub(super) va_limit: u64,
     pub(super) image: (u64, u64),
     users: TaskUse,
@@ -104,7 +103,6 @@ impl Clone for TaskMemory {
         Self {
             mm: self.mm.clone(),
             stack_limits: self.stack_limits.clone(),
-            nodes: self.nodes.clone(),
             va_limit: self.va_limit,
             image: self.image,
             users: self.users.clone(),
@@ -133,7 +131,6 @@ impl TaskMemory {
         Self {
             mm: origin.mm.clone(),
             stack_limits: None,
-            nodes: origin.vma_policy.nodes.clone(),
             va_limit: memory.va_limit(),
             image: (origin.code_identity, origin.code_revision),
             users: TaskUse::new(origin.task_users.get_or_init(Default::default)),

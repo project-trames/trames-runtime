@@ -2273,7 +2273,6 @@ impl Anonymous {
         account: &Arc<Account>,
         view: Option<&pressure::ForkView>,
         layout: &mut region_layout::RegionLayout,
-        policy: &mut vma_policy::Policy,
     ) -> Result<Self, MemoryError> {
         let mut child = Self::default();
         for (&a, range) in &self.ranges {
@@ -2284,7 +2283,6 @@ impl Anonymous {
                 // Exclude the VMA at construction. Unmapping a copy would
                 // close the parent's device while it is still in use.
                 layout.replace(a, range.end, None);
-                policy.remove(a, range.end);
                 continue;
             }
             let mut page = range.template.page.clone();

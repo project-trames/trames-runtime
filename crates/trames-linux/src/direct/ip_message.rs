@@ -665,14 +665,15 @@ mod tests {
         else {
             panic!("original stream receive waits for its remaining low-water mark")
         };
-        let original = wait.retained_socket.as_ref().unwrap();
+        let original = wait.call.held.socket().unwrap();
         m.unmap(0x3000, PAGE_SIZE).unwrap();
         let page = crate::direct::file::copyout_tests::install(&mut m, 0x3000);
         assert_eq!(original.interrupted(&mut m), Some(Err(Errno(14))));
         let pending = direct
             .interrupted_page(None, Some(original), None, 243, args, 7, &wake)
             .expect("interrupted copy has its own original page continuation");
-        assert!(!pending.file_pending().unwrap().interruptible());
+        assert_eq!(pending.interruptible_file_wait(), Some(false));
+        assert!(pending.held.socket().is_some() && pending.file_pending_ref().is_none());
         drop(wait);
         vfs.close(peer).unwrap();
         assert_eq!(vfs.eventfd(72, 0).unwrap(), peer);

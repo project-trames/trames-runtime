@@ -6,6 +6,7 @@ use trames_shared::ResourceWait;
 
 pub(super) struct Physical {
     root: Arc<MemoryCgroup>,
+    grow: trames_shared::Published<Arc<dyn Fn(usize) -> bool + Send + Sync>>,
     // Children already admitted but not yet issued their first execution
     // view. They compete for the same physical heap as page faults.
     fork_views: AtomicUsize,
@@ -20,6 +21,7 @@ impl Physical {
     pub(super) fn new() -> Self {
         Self {
             root: MemoryCgroup::new(None),
+            grow: trames_shared::Published::new(),
             fork_views: AtomicUsize::new(0),
             active: AtomicBool::new(false),
             retry_below: AtomicUsize::new(usize::MAX),
@@ -36,6 +38,9 @@ impl Physical {
     }
     pub(super) fn available(&self, free: usize) -> usize {
         free.saturating_sub(self.fork_views.load(Ordering::Relaxed))
+    }
+    fn extend(&self, missing: usize) -> bool {
+        missing != 0 && self.grow.get().is_some_and(|grow| grow(missing))
     }
 }
 
@@ -164,6 +169,14 @@ impl Memory {
     }
 }
 impl MemoryPressure {
+    /// A physical provider can acquire another hardware grant. Its reply
+    /// never admits a task by itself. Recheck the live source, including
+    /// fork reservations and pages consumed by competing tasks.
+    pub fn bind_growth(&self, grow: Arc<dyn Fn(usize) -> bool + Send + Sync>) {
+        if let Some(zone) = &self.physical {
+            let _ = zone.grow.set(grow);
+        }
+    }
     fn check_growth(self: &Arc<Self>, publishing: bool) -> Result<(), MemoryError> {
         let Some(zone) = &self.physical else {
             return Ok(());
@@ -186,6 +199,10 @@ impl MemoryPressure {
             let _pass = Pass(self.clone());
             zone.root
                 .reclaim(high.saturating_add(pending).saturating_sub(info.free));
+            let free = zone.available(self.memory().free);
+            if free < floor {
+                zone.extend(high.saturating_sub(free));
+            }
         }
         if zone.available(self.memory().free) < floor {
             return Err(MemoryError::Limit);
@@ -277,6 +294,9 @@ impl PressureTask {
                 return Err(PageWait::resource(resource).fault(0));
             }
             after = zone.available(self.domain.memory().free);
+            if after < min && zone.extend(high.saturating_sub(after)) {
+                after = zone.available(self.domain.memory().free);
+            }
             // No repeated full walk for every first touch on an unreclaimable
             // working set. Retry on further depletion or a new low crossing.
             let next = if after > min {
@@ -367,6 +387,22 @@ mod tests {
             panic!("physical wait")
         };
         fault.wait
+    }
+
+    #[test]
+    fn a_real_grant_must_arrive_before_admitting_the_original_task() {
+        let (free, domain, _actor) = setup();
+        free.store(0, Ordering::Relaxed);
+        domain.bind_growth(Arc::new(|_| true));
+        assert!(matches!(domain.check_growth(true), Err(MemoryError::Limit)));
+        let (free, domain, _actor) = setup();
+        free.store(0, Ordering::Relaxed);
+        domain.bind_growth(Arc::new(move |bytes| {
+            free.store(bytes, Ordering::Relaxed);
+            true
+        }));
+        domain.check_growth(true).unwrap();
+        assert!(domain.memory().free > 0);
     }
 
     fn parent_in(domain: &Arc<MemoryPressure>) -> Memory {

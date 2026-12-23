@@ -12,14 +12,14 @@ use trames_vfs::{DirectFds, Errno};
 use trames_vfs::{IoSignal, IoSubscription, IoWake};
 mod accepted;
 mod suspension;
+use suspension::WaitSlot;
 pub use suspension::{DetachedIo, PendingIo};
-use suspension::{Operand, WaitSlot};
 mod aio;
 mod binder;
 #[cfg(test)]
 mod binder_copy_tests;
 mod byte_read;
-pub use accepted::{IoCall, IoResources};
+pub use accepted::{IoCall, IoRequest, IoResources};
 mod event_input;
 pub(crate) mod file;
 pub(crate) mod file_input;
@@ -107,19 +107,10 @@ fn subscribe_tcp(
 /// A stopped syscall, not a re-executed SVC. Subscriptions do not retain guest
 /// FD table entries or count as additional pipe endpoints.
 pub struct Parked {
-    process_vm: Option<Box<process_vm::Copy>>,
-    pub binder: Option<RetainedBinder>,
-    pub aio: Option<RetainedAio>,
-    operand: Option<Operand>,
-    pub number: u32,
-    pub args: [u64; 6],
-    pub deadline: Option<Instant>,
+    pub call: IoCall,
     pub signal: Arc<IoSignal>,
-    pub retained_socket: Option<RetainedSocket>,
-    // The original TCP lease outlives the current wake subscriptions.
-    native_tcp: Option<trames_vfs::DirectTcpFd>,
+    process_vm: Option<Box<process_vm::Copy>>,
     resource_deadline: Option<Instant>,
-    pub retained_poll: Option<Arc<crate::RetainedWait>>,
     epoll_revision: Option<u64>,
     terminal_job: bool,
     _subscriptions: Vec<IoSubscription>,
@@ -128,9 +119,35 @@ pub struct Parked {
     socket_subscriptions: Vec<trames_vfs::HostSubscription>,
     uring: Option<Box<uring::Wait>>,
     poll_uring: Option<Box<uring::PollWait>>,
-    target: Weak<dyn IoWake>,
-    file: Option<FilePending>,
-    fifo_open: Option<trames_vfs::FifoOpen>,
+}
+impl Parked {
+    fn new(call: IoCall, signal: Arc<IoSignal>, subscriptions: Vec<IoSubscription>) -> Self {
+        Self {
+            call,
+            signal,
+            process_vm: None,
+            resource_deadline: None,
+            epoll_revision: None,
+            terminal_job: false,
+            _subscriptions: subscriptions,
+            tcp_interest: None,
+            #[cfg(not(target_os = "none"))]
+            socket_subscriptions: Vec::new(),
+            uring: None,
+            poll_uring: None,
+        }
+    }
+}
+impl core::ops::Deref for Parked {
+    type Target = IoCall;
+    fn deref(&self) -> &IoCall {
+        &self.call
+    }
+}
+impl core::ops::DerefMut for Parked {
+    fn deref_mut(&mut self) -> &mut IoCall {
+        &mut self.call
+    }
 }
 /// Authority accepted for one byte syscall. The complete OFD lease, rather
 /// than its numeric table slot or a copied pipe counter, owns the endpoint.
@@ -157,6 +174,17 @@ struct PipeWrite {
     written: usize,
 }
 impl RetainedByte {
+    fn try_data(
+        &self,
+        run: impl FnOnce() -> Option<Result<u64, Errno>>,
+    ) -> Result<Option<Result<u64, Errno>>, Arc<trames_memory::PageWait>> {
+        if self.fd.is_pipe() || self.fd.is_pty() || self.fd.is_unix() {
+            trames_vfs::byte_attempt(run)
+        } else {
+            Ok(run())
+        }
+    }
+
     fn cancel_read_copy(&self) {
         match &self.operation {
             ByteOperation::Read(read) => {
@@ -281,33 +309,16 @@ impl RetainedByte {
     }
 }
 impl Parked {
-    /// Invalidate accepted copy/control receipts before replacing task state.
-    pub fn cancel_copies(&self) {
-        if let Some(file) = self.retained_byte() {
-            file.cancel_read_copy();
-        }
-        if let Some(call) = &self.binder {
-            call.cancel();
-        }
-        if let Some(call) = &self.aio {
-            call.cancel();
-        }
-        if let Some(call) = self.uring_enter() {
-            call.cancel();
-        }
-        if let Some(file) = &self.file {
-            file.cancel_import();
-        }
-    }
     pub fn is_binder(&self) -> bool {
-        self.binder.is_some()
+        self.call.held.binder().is_some()
     }
     #[cfg(not(target_os = "none"))]
     pub fn native_wait_fds(&self) -> Vec<trames_vfs::HostFd> {
         let mut fds = self
-            .retained_byte()
+            .held
+            .byte()
             .map_or_else(Vec::new, |file| file.fd.native_wait_fds());
-        if let Some(file) = &self.file {
+        if let Some(file) = self.call.held.file() {
             fds.extend(file.native_wait_fds());
         }
         fds
@@ -340,56 +351,61 @@ impl Parked {
             .is_some_and(|copy| copy.page().is_some())
     }
     pub fn notification_external(&self) -> bool {
-        if self.process_page() {
+        if self.held.copy_wait() || self.process_page() {
             return true;
         }
         // Native file jobs notify the existing source target directly. Joined
         // execution must park on that notification, rather than sleep/poll.
-        self.binder
-            .as_ref()
+        self.call
+            .held
+            .binder()
             .is_some_and(|binder| binder.copy_fault().is_some())
-            || !self.terminal_job && self.file.as_ref().is_some_and(|p| !p.interruptible())
+            || !self.terminal_job && self.call.held.file().is_some_and(|p| !p.interruptible())
             || self
                 ._subscriptions
                 .iter()
                 .any(|s| s.notification_external())
     }
     pub fn file_pending_ref(&self) -> Option<&FilePending> {
-        self.file.as_ref()
+        self.call.held.file()
     }
     pub fn file_pending(&self) -> Option<FilePending> {
-        self.file.clone()
+        self.call.held.file().cloned()
     }
     /// A FIFO rendezvous remains interruptible before descriptor publication,
     /// independently of submitted native file work and its copyout lifetime.
     pub fn interruptible_file_wait(&self) -> Option<bool> {
         // A remote request still owns the transfer while the peer runs.
         // Dropping it to enter a handler could replay an accepted write.
-        if self.process_vm.is_some() {
+        if self.held.interlock == accepted::Interlock::Terminal {
+            return Some(true);
+        }
+        if self.held.interlock != accepted::Interlock::None || self.process_vm.is_some() {
             return Some(false);
         }
-        if let Some(binder) = &self.binder {
+        if let Some(binder) = self.call.held.binder() {
             Some(binder.interruptible())
-        } else if let Some(aio) = &self.aio {
+        } else if let Some(aio) = self.call.held.aio() {
             Some(aio.interruptible())
-        } else if self.fifo_open.is_some() || self.terminal_job {
+        } else if self.call.held.fifo_open().is_some() || self.terminal_job {
             Some(true)
         } else {
-            self.file.as_ref().map(FilePending::interruptible)
+            self.call.held.file().map(FilePending::interruptible)
         }
     }
     pub fn external_wait(&self) -> bool {
-        if self.process_page() {
+        if self.held.copy_wait() || self.process_page() {
             return true;
         }
         if self
-            .binder
-            .as_ref()
+            .call
+            .held
+            .binder()
             .is_some_and(|binder| binder.copy_fault().is_some())
         {
             return true;
         }
-        if !self.terminal_job && self.file.as_ref().is_some_and(|p| !p.interruptible())
+        if !self.terminal_job && self.call.held.file().is_some_and(|p| !p.interruptible())
             || DirectSyscalls::aio_call(self.number)
         {
             return true;
@@ -398,8 +414,9 @@ impl Parked {
         let external = self.tcp_interest.is_some()
             || !self.socket_subscriptions.is_empty()
             || self
-                .file
-                .as_ref()
+                .call
+                .held
+                .file()
                 .is_some_and(|file| !file.native_wait_fds().is_empty());
         #[cfg(target_os = "none")]
         let external = self
@@ -408,20 +425,29 @@ impl Parked {
             .is_some_and(|tcp| tcp.ready.external());
         external
             || self
-                .retained_socket
-                .as_ref()
+                .call
+                .held
+                .socket()
                 .is_some_and(RetainedSocket::external_wait)
             || self._subscriptions.iter().any(|s| s.external())
             || self.uring.as_ref().is_some_and(|w| w.external())
             || self.poll_uring.as_ref().is_some_and(|w| w.external())
     }
     pub fn wake_deadline(&self) -> Option<Instant> {
+        if self.held.interlock != accepted::Interlock::None {
+            return self
+                ._subscriptions
+                .iter()
+                .filter_map(IoSubscription::deadline)
+                .min();
+        }
         [
             // An accepted wait can be parked on a copy fault or resource
             // lock. Only its active timeout may wake the scheduler.
             self.deadline.and_then(|deadline| {
-                self.retained_poll
-                    .as_ref()
+                self.call
+                    .held
+                    .poll()
                     .map_or(Some(deadline), |w| w.host_deadline())
             }),
             self.resource_deadline,
@@ -972,7 +998,7 @@ impl DirectSyscalls {
                     args,
                     signal,
                     subscriptions,
-                    target,
+                    accepted::Interlock::Admission,
                 )
             }
             result => {
@@ -1035,10 +1061,9 @@ impl DirectSyscalls {
         self.resources.is_some()
             && (matches!(number, 211 | 212 | 243 | 269)
                 || matches!(number, 63..=66 | 206 | 207)
-                    && self
-                        .descriptors
-                        .get(fd)
-                        .is_some_and(|fd| fd.is_unix() && fd.local_kind() != 1))
+                    && self.descriptors.get(fd).is_some_and(|fd| {
+                        fd.is_unix() && (matches!(number, 206 | 207) || fd.local_kind() != 1)
+                    }))
     }
     pub fn invoke_socket_control(
         &self,
@@ -1555,11 +1580,7 @@ impl DirectSyscalls {
                 .lock_context
                 .as_ref()
                 .is_some_and(trames_vfs::RecordLockContext::supports_waits)
-                && (self.resources.is_some()
-                    || self
-                        .files
-                        .get(args[0] as u32)
-                        .is_some_and(|file| file.shared_file().is_some()));
+                && (self.resources.is_some() || self.files.get(args[0] as u32).is_some());
         }
         if number == 426 {
             return self.urings.available();
@@ -1718,29 +1739,19 @@ impl DirectSyscalls {
         };
         self.try_armed(
             Parked {
-                process_vm: None,
-                binder: None,
-                aio: None,
-                operand: None,
-                number,
-                args,
-                deadline,
-                signal,
-                native_tcp: original.take(),
-                retained_socket: None,
-                resource_deadline: None,
-                epoll_revision: None,
-                retained_poll: None,
-                terminal_job: false,
-                _subscriptions: Vec::new(),
-                #[cfg(not(target_os = "none"))]
-                socket_subscriptions: Vec::new(),
                 tcp_interest: Some(subscription),
-                uring: None,
-                poll_uring: None,
-                file: None,
-                fifo_open: None,
-                target: target.clone(),
+                ..Parked::new(
+                    IoCall::new(
+                        number,
+                        args,
+                        deadline,
+                        original
+                            .take()
+                            .map_or(IoRequest::None, IoRequest::NativeTcp),
+                    ),
+                    signal,
+                    Vec::new(),
+                )
             },
             memory,
         )
@@ -1757,10 +1768,9 @@ impl DirectSyscalls {
             return None;
         }
         if matches!(number, 63 | 65 | 67 | 69) {
-            if let Some(result) = fd.read_zero_device(|| {
-                Linux::copy_device_zeroes(number, args, memory, self.signal_reader.as_deref())
-            }) {
-                return Some(result);
+            if let Some(position) = fd.read_zero_device(self.signal_reader.as_ref()) {
+                let copy = file::FileCopyout::zeroes(number, args, position, memory);
+                return self.finish_file_copyout(number, args, copy, memory);
             }
         }
         if matches!(number, 67..=70) && fd.is_pty() {
@@ -1805,7 +1815,9 @@ impl DirectSyscalls {
         }
         // Addressed packet calls bind their target/input once at the retained
         // entry, before any queue effect, rather than probing then re-resolving.
-        if fd.is_unix() && fd.local_kind() != 1 && matches!(number, 63..=66 | 206 | 207)
+        if fd.is_unix()
+            && (fd.local_kind() != 1 && matches!(number, 63..=66)
+                || matches!(number, 206 | 207) && self.resources.is_some())
             || fd.is_addressed_datagram() && matches!(number, 211 | 212)
             || matches!(number, 243 | 269)
         {
@@ -2070,25 +2082,32 @@ impl DirectSyscalls {
     ) -> IoAttempt {
         let result = if result == Err(Errno(11)) {
             pending
-                .retained_byte()
+                .held
+                .byte()
                 .and_then(|file| file.interrupted(memory))
                 .unwrap_or(result)
         } else {
             result
         };
-        let result = if let Some(wait) = &pending.retained_poll {
+        let result = if let Some(wait) = pending.call.held.poll() {
             wait.finish(memory, result)
         } else {
             result
         };
         if let Some((wait, fault)) = pending
-            .retained_poll
-            .as_ref()
+            .call
+            .held
+            .poll()
             .and_then(|wait| Some((wait, wait.take_fault()?)))
         {
-            return self.park_event_page(wait.clone(), fault, pending.signal.pid, &pending.target);
+            return self.park_event_page(
+                wait.clone(),
+                fault,
+                pending.signal.pid,
+                pending.signal.wake_target(),
+            );
         }
-        if let Some(file) = pending.retained_byte() {
+        if let Some(file) = pending.held.byte() {
             if let Some(fault) = file.take_input_fault() {
                 return self.park_byte_page(
                     file.clone(),
@@ -2096,13 +2115,13 @@ impl DirectSyscalls {
                     pending.number,
                     pending.args,
                     pending.signal.pid,
-                    &pending.target,
+                    pending.signal.wake_target(),
                 );
             }
         }
-        if pending.native_tcp.is_some() {
+        if pending.call.held.native_tcp().is_some() {
             self.complete_tcp(result)
-        } else if let Some(file) = pending.retained_byte() {
+        } else if let Some(file) = pending.held.byte() {
             self.complete_byte(file, result)
         } else {
             self.complete(pending.number, pending.args, result)
@@ -2140,7 +2159,7 @@ impl DirectSyscalls {
         if number == 227 {
             return self.start_memory_sync(args, memory, pid, target);
         }
-        if number == 29 && self.file_prepared(number, args) {
+        if self.file_prepared(number, args) {
             return self.start_prepared_file(number, args, memory, pid, target);
         }
         if number == 29 && (memory.async_faults_possible() || self.retained_ioctl(args)) {
@@ -2183,9 +2202,6 @@ impl DirectSyscalls {
                     saved_deadline,
                 ));
             }
-        }
-        if let Some(attempt) = self.start_prepared_file(number, args, memory, pid, target) {
-            return Some(attempt);
         }
         if let Some(file) = self.retain_byte(number, args) {
             return Some(match file {
@@ -2309,29 +2325,17 @@ impl DirectSyscalls {
         };
         Some(self.try_armed(
             Parked {
-                process_vm: None,
-                binder: None,
-                aio: None,
-                operand: None,
-                number,
-                args,
-                deadline,
-                signal,
-                epoll_revision: None,
-                retained_poll: None,
-                resource_deadline: None,
-                retained_socket: None,
-                native_tcp,
-                terminal_job: false,
-                _subscriptions: subscriptions,
-                #[cfg(not(target_os = "none"))]
-                socket_subscriptions: Vec::new(),
                 tcp_interest,
-                uring: None,
-                poll_uring: None,
-                file: None,
-                fifo_open: None,
-                target: target.clone(),
+                ..Parked::new(
+                    IoCall::new(
+                        number,
+                        args,
+                        deadline,
+                        native_tcp.map_or(IoRequest::None, IoRequest::NativeTcp),
+                    ),
+                    signal,
+                    subscriptions,
+                )
             },
             memory,
         ))
@@ -2476,29 +2480,8 @@ impl DirectSyscalls {
         let signal = IoSignal::new(pid, target.clone());
         let subscriptions = wait.subscribe(&signal);
         Parked {
-            process_vm: None,
-            binder: None,
-            aio: None,
-            operand: None,
-            number: wait.number,
-            args: wait.args,
-            deadline: wait.deadline,
-            signal,
-            retained_poll: Some(wait),
             epoll_revision: revision,
-            retained_socket: None,
-            native_tcp: None,
-            resource_deadline: None,
-            terminal_job: false,
-            _subscriptions: subscriptions,
-            #[cfg(not(target_os = "none"))]
-            socket_subscriptions: Vec::new(),
-            tcp_interest: None,
-            uring: None,
-            poll_uring: None,
-            file: None,
-            fifo_open: None,
-            target: target.clone(),
+            ..Parked::new(IoCall::from_wait(wait), signal, subscriptions)
         }
     }
     /// Full original ring bodies and caller-context graph binding use the same
@@ -2604,20 +2587,6 @@ impl DirectSyscalls {
             .map(Ok)
             .or_else(|| self.retain_byte(number, args))?;
         Some(match retained {
-            Ok(file)
-                if file.fd.is_unix()
-                    && file.fd.local_kind() != 1
-                    && file.message().is_none()
-                    && matches!(file.operation, ByteOperation::Plain) =>
-            {
-                match self.prepare_packet_byte(&file, number, args, memory) {
-                    Some(Ok(file)) => {
-                        self.start_byte(file, number, args, memory, pid, target, false)
-                    }
-                    Some(Err(error)) => self.complete_byte(&file, Err(error)),
-                    None => IoAttempt::ByteCheckpoint(Box::new(file)),
-                }
-            }
             Ok(file) => self.start_byte(file, number, args, memory, pid, target, false),
             Err(error) => self.complete(number, args, Err(error)),
         })
@@ -2631,19 +2600,6 @@ impl DirectSyscalls {
         pid: u32,
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
-        if file.fd.is_unix()
-            && file.fd.local_kind() != 1
-            && file.message().is_none()
-            && matches!(file.operation, ByteOperation::Plain)
-        {
-            return match self.prepare_packet_byte(&file, number, args, memory) {
-                Some(Ok(prepared)) => {
-                    self.start_byte(prepared, number, args, memory, pid, target, true)
-                }
-                Some(Err(error)) => self.complete_byte(&file, Err(error)),
-                None => IoAttempt::ByteCheckpoint(Box::new(file)),
-            };
-        }
         self.start_byte(file, number, args, memory, pid, target, true)
     }
     #[allow(clippy::too_many_arguments)]
@@ -2657,6 +2613,21 @@ impl DirectSyscalls {
         target: &Weak<dyn IoWake>,
         checkpoint_pipe: bool,
     ) -> IoAttempt {
+        // A retained stream recvfrom has the same destination, flags and
+        // replay rules as a packet receive. Import before touching the queue.
+        let file = if matches!(file.operation, ByteOperation::Plain)
+            && file.fd.is_unix()
+            && (file.fd.local_kind() != 1
+                || matches!(number, 206 | 207) && self.resources.is_some())
+        {
+            match self.prepare_packet_byte(&file, number, args, memory) {
+                Some(Ok(prepared)) => prepared,
+                Some(Err(error)) => return self.complete_byte(&file, Err(error)),
+                None => return IoAttempt::ByteCheckpoint(Box::new(file)),
+            }
+        } else {
+            file
+        };
         self.start_byte_in(
             file,
             number,
@@ -2667,6 +2638,16 @@ impl DirectSyscalls {
             checkpoint_pipe,
             None,
         )
+    }
+    fn try_data(
+        &self,
+        file: &RetainedByte,
+        number: u32,
+        args: [u64; 6],
+        memory: &mut impl CpuMemory,
+        original_paths: Option<&trames_vfs::Vfs>,
+    ) -> Result<Option<Result<u64, Errno>>, Arc<trames_memory::PageWait>> {
+        file.try_data(|| self.transfer_retained(file, number, args, memory, original_paths))
     }
     #[allow(clippy::too_many_arguments)]
     fn start_byte_in(
@@ -2681,9 +2662,15 @@ impl DirectSyscalls {
         original_paths: Option<&trames_vfs::Vfs>,
     ) -> IoAttempt {
         let mut file = file;
+        if matches!(number, 63 | 65 | 67 | 69 | 286) {
+            if let Some(position) = file.fd.read_zero_device(self.signal_reader.as_ref()) {
+                let copy = file::FileCopyout::zeroes(number, args, position, memory);
+                self.completed.set(self.completed.get() + 1);
+                return self.deliver_copyout(copy, number, args, memory, pid, target);
+            }
+        }
         if memory.async_faults_possible()
             && matches!(number, 63 | 65 | 286)
-            && !file.fd.is_zero_device()
             && matches!(
                 file.operation,
                 ByteOperation::Plain | ByteOperation::Signal(_) | ByteOperation::Tcp(_)
@@ -2756,11 +2743,24 @@ impl DirectSyscalls {
                 Ok(write) => write,
                 Err(error) => return self.complete_byte(&file, Err(error)),
             };
-            let result = write.progress(&file.fd, memory, &mut self.scratch.borrow_mut());
-            if result == Err(Errno(11)) {
+            let result = trames_vfs::byte_attempt(|| {
+                Some(write.progress(&file.fd, memory, &mut self.scratch.borrow_mut()))
+            });
+            if matches!(result, Err(_) | Ok(Some(Err(Errno(11))))) {
                 file.operation = ByteOperation::Stream(Arc::new(write));
             }
-            Some(result)
+            match result {
+                Ok(value) => value,
+                Err(wait) => {
+                    return self.park_original(
+                        IoCall::new(number, args, None, IoRequest::Byte(file)),
+                        &wait,
+                        accepted::Interlock::Admission,
+                        pid,
+                        target,
+                    )
+                }
+            }
         } else if let Some(tcp) = match &file.operation {
             ByteOperation::Tcp(tcp) if StreamWrite::accepts_tcp(tcp, number) => Some(tcp.clone()),
             _ => None,
@@ -2791,7 +2791,18 @@ impl DirectSyscalls {
             }
             Some(result)
         } else {
-            self.transfer_retained(&file, number, args, memory, original_paths)
+            match self.try_data(&file, number, args, memory, original_paths) {
+                Ok(result) => result,
+                Err(wait) => {
+                    return self.park_original(
+                        IoCall::new(number, args, None, IoRequest::Byte(file)),
+                        &wait,
+                        accepted::Interlock::Admission,
+                        pid,
+                        target,
+                    )
+                }
+            }
         };
         if let Some(fault) = file.take_input_fault() {
             return self.park_byte_page(file, fault, number, args, pid, target);
@@ -2840,31 +2851,11 @@ impl DirectSyscalls {
             .accepted_deadline()
             .unwrap_or_else(|| file.socket_deadline(number));
         self.resume_inner_in(
-            Parked {
-                process_vm: None,
-                binder: None,
-                aio: None,
-                operand: Some(Operand::Byte(file)),
-                number,
-                args,
-                deadline,
+            Parked::new(
+                IoCall::new(number, args, deadline, IoRequest::Byte(file)),
                 signal,
-                retained_socket: None,
-                native_tcp: None,
-                resource_deadline: None,
-                epoll_revision: None,
-                retained_poll: None,
-                terminal_job: false,
-                _subscriptions: subscriptions,
-                #[cfg(not(target_os = "none"))]
-                socket_subscriptions: Vec::new(),
-                tcp_interest: None,
-                uring: None,
-                poll_uring: None,
-                file: None,
-                fifo_open: None,
-                target: target.clone(),
-            },
+                subscriptions,
+            ),
             memory,
             checkpoint_pipe,
             original_paths,
@@ -2887,31 +2878,11 @@ impl DirectSyscalls {
         let signal = IoSignal::new(pid, target.clone());
         let subscriptions = vec![request.subscribe(&signal)];
         self.try_armed(
-            Parked {
-                process_vm: None,
-                binder: None,
-                aio: None,
-                operand: Some(Operand::Flock(request)),
-                number: 32,
-                args,
-                deadline: None,
+            Parked::new(
+                IoCall::new(32, args, None, IoRequest::Flock(request)),
                 signal,
-                retained_socket: None,
-                native_tcp: None,
-                resource_deadline: None,
-                epoll_revision: None,
-                retained_poll: None,
-                terminal_job: false,
-                _subscriptions: subscriptions,
-                #[cfg(not(target_os = "none"))]
-                socket_subscriptions: Vec::new(),
-                tcp_interest: None,
-                uring: None,
-                poll_uring: None,
-                file: None,
-                fifo_open: None,
-                target: target.clone(),
-            },
+                subscriptions,
+            ),
             memory,
         )
     }
@@ -2932,6 +2903,18 @@ impl DirectSyscalls {
         epoll_scatter(memory, args[1], &events)
     }
     pub fn resume(&self, pending: PendingIo, memory: &mut impl CpuMemory) -> IoAttempt {
+        if pending.held.interlock != accepted::Interlock::None {
+            let pending = self.suspension.resume(pending);
+            drop(pending._subscriptions);
+            return self
+                .rearm(
+                    pending.call,
+                    memory,
+                    pending.signal.pid,
+                    pending.signal.wake_target(),
+                )
+                .expect("accepted resource wait");
+        }
         if pending.uring.is_some() {
             return self.urings.resume(pending, memory);
         }
@@ -2941,7 +2924,10 @@ impl DirectSyscalls {
         self.resume_inner_in(pending, memory, true, None)
     }
     pub fn resume_owned_byte(&self, pending: PendingIo, memory: &mut impl CpuMemory) -> IoAttempt {
-        assert!(pending.retained_byte().is_some());
+        if pending.held.interlock != accepted::Interlock::None {
+            return self.resume(pending, memory);
+        }
+        assert!(pending.held.byte().is_some());
         self.resume_inner_in(self.suspension.resume(pending), memory, false, None)
     }
     fn resume_inner_in(
@@ -2952,57 +2938,63 @@ impl DirectSyscalls {
         original_paths: Option<&trames_vfs::Vfs>,
     ) -> IoAttempt {
         self.terminal_stop.set(false);
-        if let Some(Operand::Message(message)) = pending.operand {
-            return self.start_retained_message(
-                message,
-                memory,
-                pending.signal.pid,
-                &pending.target,
-            );
-        }
-        if pending.process_vm.is_some() {
-            return self.resume_process_vm(pending, memory);
-        }
-        if pending.binder.is_some() {
-            return self.resume_binder(pending, memory);
-        }
-        if pending.fifo_open.is_some() {
-            return self.resume_fifo_open(pending);
-        }
-        if pending.aio.is_some() {
-            return self.start_retained_aio(
-                pending.aio.take().expect("accepted AIO"),
-                memory,
-                pending.signal.pid,
-                &pending.target,
-            );
-        }
-        if pending.retained_socket.is_some() {
-            return self.resume_socket(pending, memory);
-        }
-        if let Some(file) = pending.file.take() {
-            return self.resume_file(
-                file,
-                pending.number,
-                pending.args,
-                pending.signal,
-                pending._subscriptions,
-                memory,
-                &pending.target,
-            );
-        }
-        if pending.uring.is_some() {
-            return self.urings.try_armed(pending, memory);
+        match pending.call.held.request {
+            IoRequest::Message(message) => {
+                return self.start_retained_message(
+                    message,
+                    memory,
+                    pending.signal.pid,
+                    pending.signal.wake_target(),
+                )
+            }
+            IoRequest::Binder(_) => return self.resume_binder(pending, memory),
+            IoRequest::FifoOpen(_) => return self.resume_fifo_open(pending),
+            IoRequest::Aio(aio) => {
+                return self.start_retained_aio(
+                    aio,
+                    memory,
+                    pending.signal.pid,
+                    pending.signal.wake_target(),
+                )
+            }
+            IoRequest::Socket(_) => return self.resume_socket(pending, memory),
+            IoRequest::File(file) => {
+                let target = pending.signal.wake_target().clone();
+                return self.resume_file(
+                    file,
+                    pending.call.number,
+                    pending.call.args,
+                    pending.signal,
+                    pending._subscriptions,
+                    memory,
+                    &target,
+                );
+            }
+            IoRequest::None if pending.process_vm.is_some() => {
+                return self.resume_process_vm(pending, memory)
+            }
+            IoRequest::None if pending.uring.is_some() => {
+                return self.urings.try_armed(pending, memory)
+            }
+            IoRequest::Copy(_) | IoRequest::FileCheckpoint(_) | IoRequest::Uring(_) => {
+                unreachable!("detached operation in a live subscription")
+            }
+            IoRequest::Flock(_)
+            | IoRequest::Record(_)
+            | IoRequest::Byte(_)
+            | IoRequest::NativeTcp(_)
+            | IoRequest::Poll(_)
+            | IoRequest::None => {}
         }
         pending.signal.reset();
-        if let Some(wait) = &pending.retained_poll {
+        if let Some(wait) = pending.call.held.poll() {
             let revision = wait.epoll_revision();
             if pending.epoll_revision != revision {
                 let Some(refreshed) = wait.rearm(&self.descriptors) else {
                     return IoAttempt::WaitCheckpoint(wait.clone());
                 };
                 pending._subscriptions = refreshed.subscribe(&pending.signal);
-                pending.retained_poll = Some(refreshed);
+                pending.call.held.request = IoRequest::Poll(refreshed);
                 pending.poll_uring = None;
                 pending.epoll_revision = revision;
             } else if wait.dynamic_sources() {
@@ -3019,20 +3011,19 @@ impl DirectSyscalls {
             }
         }
 
-        if let Some(request) = pending.flock_request() {
-            return match request.try_lock() {
+        let lock = match &pending.held.request {
+            IoRequest::Flock(request) => Some(request.try_lock()),
+            IoRequest::Record(request) => Some(request.try_lock()),
+            _ => None,
+        };
+        if let Some(lock) = lock {
+            return match lock {
                 Err(Errno(11)) => self.park(pending),
-                result => self.complete(32, pending.args, result.map(|()| 0)),
-            };
-        }
-        if let Some(request) = pending.record_request() {
-            return match request.try_lock() {
-                Err(Errno(11)) => self.park(pending),
-                result => self.complete(25, pending.args, result.map(|()| 0)),
+                result => self.complete(pending.number, pending.args, result.map(|()| 0)),
             };
         }
         if pending.poll_uring.is_none() {
-            let ids = if let Some(poll) = &pending.retained_poll {
+            let ids = if let Some(poll) = pending.call.held.poll() {
                 poll.poll_resources()
             } else if matches!(pending.number, 22 | 441) {
                 self.descriptors
@@ -3049,8 +3040,9 @@ impl DirectSyscalls {
                 Ok(true) => {}
                 Ok(false) => {
                     return pending
-                        .retained_poll
-                        .clone()
+                        .held
+                        .poll()
+                        .cloned()
                         .map_or(IoAttempt::Checkpoint, IoAttempt::WaitCheckpoint);
                 }
                 Err(error) => {
@@ -3068,13 +3060,13 @@ impl DirectSyscalls {
         // A lazy source can become due between that check and parking, then
         // omit past deadlines. Metadata changes during the attempt notify the
         // already-subscribed signal, so no second resource scan is necessary.
-        let resource_deadline = if pending.native_tcp.is_some() {
+        let resource_deadline = if pending.call.held.native_tcp().is_some() {
             None
-        } else if let Some(file) = pending.retained_byte() {
+        } else if let Some(file) = pending.held.byte() {
             file.fd.next_deadline()
         } else if pending.number == 116 {
             None
-        } else if let Some(poll) = &pending.retained_poll {
+        } else if let Some(poll) = pending.call.held.poll() {
             poll.next_deadline()
         } else {
             self.descriptors
@@ -3087,9 +3079,9 @@ impl DirectSyscalls {
             let slot = if pending.number == 212 { 2 } else { 3 };
             pending.args[slot] |= 0x40;
         }
-        let result = if let Some(fd) = &pending.native_tcp {
+        let result = if let Some(fd) = pending.call.held.native_tcp() {
             self.transfer_tcp(fd, pending.number, pending.args, memory)
-        } else if let Some(file) = pending.retained_byte() {
+        } else if let Some(file) = pending.held.byte() {
             if file.fd.local_kind() == 1
                 && matches!(pending.number, 63 | 65)
                 && pending.deadline.is_some_and(|d| Instant::now() >= d)
@@ -3109,11 +3101,22 @@ impl DirectSyscalls {
                 };
                 return self.complete_pending(&pending, result, memory);
             }
-            let Some(result) =
-                self.transfer_retained(file, pending.number, pending.args, memory, original_paths)
-            else {
+            let result =
+                match self.try_data(file, pending.number, pending.args, memory, original_paths) {
+                    Ok(result) => result,
+                    Err(wait) => {
+                        return self.park_original(
+                            pending.call,
+                            &wait,
+                            accepted::Interlock::Admission,
+                            pending.signal.pid,
+                            pending.signal.wake_target(),
+                        )
+                    }
+                };
+            let Some(result) = result else {
                 if let Some(work) = file.take_datagram_work() {
-                    let file = pending.take_retained_byte();
+                    let file = pending.held.take_byte().unwrap();
                     return self.submit_file_work(
                         work,
                         FileOutput::LocalMessage(Box::new(file)),
@@ -3121,13 +3124,13 @@ impl DirectSyscalls {
                         pending.args,
                         memory,
                         pending.signal.pid,
-                        &pending.target,
+                        pending.signal.wake_target(),
                     );
                 }
-                return IoAttempt::ByteCheckpoint(Box::new(pending.take_retained_byte()));
+                return IoAttempt::ByteCheckpoint(Box::new(pending.held.take_byte().unwrap()));
             };
             result
-        } else if let Some(poll) = &pending.retained_poll {
+        } else if let Some(poll) = pending.call.held.poll() {
             poll.check(memory)
         } else if matches!(pending.number, 22 | 441) {
             epoll_buffer(memory, pending.args)
@@ -3138,43 +3141,43 @@ impl DirectSyscalls {
             };
             result
         };
-        if let Some(wait) = pending
-            .retained_poll
-            .as_ref()
-            .filter(|wait| wait.needs_owner())
-        {
+        if let Some(wait) = pending.call.held.poll().filter(|wait| wait.needs_owner()) {
             return IoAttempt::WaitCheckpoint(wait.clone());
         }
-        if let Some(fault) = pending
-            .retained_byte()
-            .and_then(RetainedByte::take_input_fault)
-        {
+        if let Some(fault) = pending.held.byte().and_then(RetainedByte::take_input_fault) {
             return self.park_byte_page(
-                pending.take_retained_byte(),
+                pending.held.take_byte().unwrap(),
                 fault,
                 pending.number,
                 pending.args,
                 pending.signal.pid,
-                &pending.target,
+                pending.signal.wake_target(),
             );
         }
         if let Some((wait, fault)) = pending
-            .retained_poll
-            .as_ref()
+            .call
+            .held
+            .poll()
             .and_then(|wait| Some((wait, wait.take_fault()?)))
         {
-            return self.park_event_page(wait.clone(), fault, pending.signal.pid, &pending.target);
+            return self.park_event_page(
+                wait.clone(),
+                fault,
+                pending.signal.pid,
+                pending.signal.wake_target(),
+            );
         }
         if let Some((wait, blocked)) = pending
-            .retained_poll
-            .as_ref()
+            .call
+            .held
+            .poll()
             .and_then(|wait| Some((wait, wait.blocker()?)))
         {
             return self.park_event_resource(
                 wait.clone(),
                 blocked,
                 pending.signal.pid,
-                &pending.target,
+                pending.signal.wake_target(),
             );
         }
         if self.terminal_stop.get() && !pending.terminal_job {
@@ -3194,9 +3197,9 @@ impl DirectSyscalls {
             Err(Errno(11)) => {
                 if !self.terminal_stop.get()
                     && ((matches!(pending.number, 63..=66 | 206 | 207 | 210..=212 | 243 | 269 | 286 | 287)
-                        && pending.retained_byte().map_or_else(
+                        && pending.held.byte().map_or_else(
                             || {
-                                pending.native_tcp.as_ref().map_or_else(
+                                pending.call.held.native_tcp().map_or_else(
                                     || self.nonblocking(pending.number, pending.args),
                                     |fd| fd.nonblocking(),
                                 )
@@ -3206,7 +3209,7 @@ impl DirectSyscalls {
                         // A poll timeout completes with a final readiness sample and
                         // copyout. If time advanced since check(), its expired wait
                         // rearms immediately. EAGAIN is only final for data I/O.
-                        || pending.retained_poll.is_none()
+                        || pending.call.held.poll().is_none()
                             && !matches!(pending.number, 22 | 441)
                             && pending.deadline.is_some_and(|d| Instant::now() >= d))
                 {
@@ -3226,7 +3229,7 @@ impl DirectSyscalls {
             }
             result => {
                 let result = if checkpoint_pipe {
-                    if let Some(file) = pending.retained_byte() {
+                    if let Some(file) = pending.held.byte() {
                         self.byte_pipe_signal(&file.fd, pending.number, pending.args, result)
                     } else {
                         self.pipe_signal(pending.number, pending.args, result)
@@ -3266,16 +3269,22 @@ impl DirectSyscalls {
                 self.prepare_retained_byte(number, args, file);
                 return None;
             }
-            let result = if StreamWrite::accepts(&file.fd, number, args) {
-                match StreamWrite::new(number, args, memory, self.local_identity) {
-                    Ok(write) => {
-                        write.try_whole(&file.fd, memory, &mut self.scratch.borrow_mut())?
+            // This synchronous probe can be abandoned. Only start_byte_in
+            // owns an outstanding request when the endpoint isn't ready.
+            let result = file
+                .try_data(|| {
+                    if StreamWrite::accepts(&file.fd, number, args) {
+                        match StreamWrite::new(number, args, memory, self.local_identity) {
+                            Ok(write) => {
+                                write.try_whole(&file.fd, memory, &mut self.scratch.borrow_mut())
+                            }
+                            Err(error) => Some(Err(error)),
+                        }
+                    } else {
+                        self.transfer_fd(&file.fd, number, args, memory)
                     }
-                    Err(error) => Err(error),
-                }
-            } else {
-                self.transfer_fd(&file.fd, number, args, memory)?
-            };
+                })
+                .ok()??;
             return match result {
                 Err(Errno(11))
                     if self.terminal_stop.get()

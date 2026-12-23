@@ -49,19 +49,26 @@ high_entry:
     ldr x3, [x0, #136]
     madd x1, x2, x3, x1
     mov sp, x1
+    adrp x1, fault_stacks
+    add x1, x1, :lo12:fault_stacks
+    add x2, x2, #1
+    add x1, x1, x2, lsl #14
+    msr sp_el0, x1
     bl initial_fp
     bl start_session
 
 .p2align 11
 vectors:
-    // Current EL synchronous vectors using SP0 or SPx.
-    .rept 2
-        b .Luaccess_abort
+    // A second exception on the fault stack is never recoverable.
+    .rept 4
+        b unexpected
         .balign 128
-        .rept 3
-            b unexpected
-            .balign 128
-        .endr
+    .endr
+    b .Lkernel_abort
+    .balign 128
+    .rept 3
+        b unexpected
+        .balign 128
     .endr
     b sync_entry
     .balign 128
@@ -175,7 +182,50 @@ trames_put_user:
     mov x0, x2
     ret
 
-.Luaccess_abort:
+.Lkernel_abort:
+    // SP_EL1 can already point at a missing task page. Keep SP_EL0 on a
+    // resident CPU stack outside the user register transfer interval.
+    msr spsel, #0
+    stp x9, x10, [sp, #-16]!
+    mrs x9, far_el1
+    tbz x9, #63, .Lcopy_abort
+    mrs x10, esr_el1
+    ubfx x10, x10, #26, #6
+    cmp x10, #0x25
+    b.ne unexpected
+    mrs x10, esr_el1
+    // Data abort, level 3 translation fault, not a table walk.
+    tbnz x10, #7, unexpected
+    and x10, x10, #63
+    cmp x10, #7
+    b.ne unexpected
+    stp x0, x1, [sp, #-160]!
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x11, [sp, #64]
+    stp x12, x13, [sp, #80]
+    stp x14, x15, [sp, #96]
+    stp x16, x17, [sp, #112]
+    stp x18, x30, [sp, #128]
+    mov x0, x9
+    bl trames_stack_fault
+    cbz x0, unexpected
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldp x8, x11, [sp, #64]
+    ldp x12, x13, [sp, #80]
+    ldp x14, x15, [sp, #96]
+    ldp x16, x17, [sp, #112]
+    ldp x18, x30, [sp, #128]
+    ldp x0, x1, [sp], #160
+    ldp x9, x10, [sp], #16
+    msr spsel, #1
+    eret
+.Lcopy_abort:
+    add sp, sp, #16
+    msr spsel, #1
     // EL1 data abort only. Fail closed for alignment, table walks,
     // external aborts, and faults in a kernel source/destination.
     mrs x9, esr_el1
@@ -251,7 +301,9 @@ leave_vm:
 // Return to the original Rust caller before selecting or parking any task.
 .global enter_el0
 enter_el0:
-    sub sp, sp, #128
+    sub sp, sp, #144
+    mrs x9, sp_el0
+    str x9, [sp,#128]
     stp x19, x20, [sp]
     stp x21, x22, [sp,#16]
     stp x23, x24, [sp,#32]
@@ -293,6 +345,8 @@ save_user:
     ldr x9, [sp,#112]
     mrs x10, sp_el0
     stp x9, x10, [x30,#240]
+    ldr x9, [sp,#128]
+    msr sp_el0, x9
     mrs x9, elr_el1
     str x9, [x30,#256]
     mrs x9, spsr_el1
@@ -316,5 +370,10 @@ save_user:
     ldp x25, x26, [sp,#48]
     ldp x27, x28, [sp,#64]
     ldp x29, x30, [sp,#80]
-    add sp, sp, #128
+    add sp, sp, #144
     ret
+
+.bss
+.balign 4096
+fault_stacks:
+    .zero 16384 * boot_cpus

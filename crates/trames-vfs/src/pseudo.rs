@@ -922,7 +922,7 @@ pub struct ProcessInfo {
     pub processor: u32,
     pub nice: i32,
     pub scheduler: u32,
-    pub affinity: u64,
+    pub affinity: trames_shared::cpu_set::CpuSet,
     pub tgid: u32,
     pub parent: u32,
     pub tracer: u32,
@@ -2645,13 +2645,9 @@ impl Vfs {
                                 .trim_end()
                                 .replace('\n', "_");
                             let name = format!(
-                                "{name}\nCpus_allowed:\t{:08x}\nCpus_allowed_list:\t{}",
-                                p.affinity,
-                                (0..32)
-                                    .filter(|i| p.affinity & (1u64 << i) != 0)
-                                    .map(|i| i.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(",")
+                                "{name}\nCpus_allowed:\t{}\nCpus_allowed_list:\t{}",
+                                p.affinity.hex(r.cpu_count),
+                                p.affinity.list()
                             );
                             let threads = r.processes.iter().filter(|t| t.tgid == p.tgid).count();
                             let mut name = name;

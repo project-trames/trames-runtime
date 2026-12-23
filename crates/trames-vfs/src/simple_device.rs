@@ -55,34 +55,34 @@ pub(super) fn builtin(path: &[u8]) -> Option<(Content, u32)> {
     ))
 }
 impl Vfs {
-    pub fn read_zero_device(
-        &self,
-        fd: u32,
-        copy: impl FnOnce(Option<&dyn SignalReader>) -> Result<u64>,
-    ) -> Option<Result<u64>> {
+    pub fn read_zero_device(&self, fd: u32) -> Option<Result<ReadPosition>> {
         let desc = self.descriptor(fd).ok()?;
         let open = desc.open.borrow().shared.clone();
-        open.read_zero_device(|| copy(self.signal_reader.borrow().as_deref()))
+        open.read_zero_device(self.signal_reader.borrow().as_ref())
     }
 }
 impl SharedOpenDescription {
     pub(super) fn read_zero_device(
-        &self,
-        copy: impl FnOnce() -> Result<u64>,
-    ) -> Option<Result<u64>> {
+        self: &Arc<Self>,
+        signals: Option<&Arc<dyn SignalReader>>,
+    ) -> Option<Result<ReadPosition>> {
         let node = self.node.as_ref()?;
         if !matches!(node.simple_device, Some(Kind::Zero | Kind::Full)) {
             return None;
         }
         let flags = self.flags.get();
-        if !fd_can_read(flags) {
-            return Some(Err(Errno(9)));
-        }
-        let count = copy();
-        if count.as_ref().is_ok_and(|n| *n != 0) {
-            self.record_device_read(node, flags, true);
-        }
-        Some(count)
+        Some(if fd_can_read(flags) {
+            Ok(ReadPosition::zero(self.clone(), flags, signals.cloned()))
+        } else {
+            Err(Errno(9))
+        })
+    }
+    pub(super) fn copied_zeroes(&self, flags: u32) {
+        self.record_device_read(
+            self.node.as_ref().expect("memory-device inode"),
+            flags,
+            true,
+        )
     }
     fn record_device_read(&self, node: &NodeRef, flags: u32, transferred: bool) {
         if flags & O_NOATIME == 0 {

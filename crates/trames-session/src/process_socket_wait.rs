@@ -1065,7 +1065,7 @@ fn accepted_socket_checkpoint_keeps_original_ofd_and_next_svc_uses_new_filter() 
         trames_linux::IoAttempt::SocketCheckpoint(call) => *call,
         _ => panic!("owner target has no host reactor"),
     };
-    p.held_io.socket = Some(call);
+    p.io = Io::detached(IoCall::from_socket(call));
     p.state = State::Blocked(202, args);
     p.linux.vfs.close(fd).unwrap();
     assert_eq!(p.linux.vfs.eventfd(0, 0).unwrap(), fd);
@@ -1089,7 +1089,7 @@ fn accepted_socket_checkpoint_keeps_original_ofd_and_next_svc_uses_new_filter() 
             .unwrap(),
         address
     );
-    assert!(p.held_io.socket.is_none());
+    assert!(p.io.held().socket().is_none());
     assert_eq!(
         p.seccomp.evaluations(),
         evaluations,
@@ -1129,9 +1129,9 @@ fn stopped_socket_wait_retains_ofd_but_signal_releases_it_with_original_restart_
                 &mut trames_linux::CapturedOutput::default(),
             );
             assert!(matches!(p.state, State::Blocked(202, _)));
-            assert!(p.byte_wait.as_ref().unwrap().retained_socket.is_some());
+            assert!(p.io.waiting().unwrap().call.held.socket().is_some());
             assert!(
-                p.fork().byte_wait.is_none(),
+                p.fork().io.waiting().is_none(),
                 "fork must not inherit accepted calls"
             );
             p.linux.vfs.close(fd).unwrap();
@@ -1152,7 +1152,7 @@ fn stopped_socket_wait_retains_ofd_but_signal_releases_it_with_original_restart_
             );
             Kernel::queue_one(1, &mut p, 10, 0);
             assert_eq!(k.deliver(1, &mut p), Ok(true));
-            assert!(p.byte_wait.is_none() && p.held_io.socket.is_none());
+            assert!(p.io.waiting().is_none() && p.io.held().socket().is_none());
             assert!(weak.upgrade().is_none());
             Kernel::sigreturn(&mut p).unwrap();
             assert_eq!(p.cpu.pc, if restart && !timed { pc - 4 } else { pc });
@@ -1288,10 +1288,10 @@ fn filtered_unix_rights_resume_on_one_worker_after_owner_fd_reuse_without_rechec
     let mut p = k.processes.remove(&1).unwrap();
     assert!(matches!(p.state, State::Blocked(212, _)));
     assert!(p
-        .byte_wait
-        .as_ref()
-        .and_then(|w| w.retained_byte())
-        .or(p.held_io.byte.as_ref())
+        .io
+        .waiting()
+        .and_then(|w| w.held.byte())
+        .or(p.io.held().byte())
         .is_some_and(|f| f.local_message_entry().is_some()));
     Kernel::queue_one(1, &mut p, 19, 0);
     assert_eq!(k.deliver(1, &mut p), Ok(true));
@@ -1601,17 +1601,17 @@ fn joined_pty_wait_and_signal_handoff_keep_accepted_endpoints_after_fd_reuse() {
     let mut output = trames_linux::CapturedOutput::default();
     k.call(1, &mut p, 63, read, &mut output);
     assert!(
-        p.byte_wait.is_some(),
+        p.io.waiting().is_some(),
         "ordinary PTY input uses its resource wait"
     );
     p.linux.vfs.close(slave).unwrap();
     assert_eq!(p.linux.vfs.eventfd(99, 0).unwrap(), slave);
     assert_eq!(pair.master_write(b"ok\n").unwrap().0, 3);
-    assert!(p.byte_wait.as_ref().unwrap().signal.ready());
+    assert!(p.io.waiting().unwrap().signal.ready());
     k.call(1, &mut p, 63, read, &mut output);
     assert_eq!(p.cpu.x(0), 3);
     assert_eq!(p.memory.read_array::<3>(0x1100).unwrap(), *b"ok\n");
-    assert!(p.byte_wait.is_none());
+    assert!(p.io.waiting().is_none());
 
     p.memory.write(0x1100, b"\x03").unwrap();
     let write = [master as u64, 0x1100, 1, 0, 0, 0];
@@ -1633,11 +1633,11 @@ fn joined_pty_wait_and_signal_handoff_keep_accepted_endpoints_after_fd_reuse() {
     };
     p.linux.vfs.close(master).unwrap();
     assert_eq!(p.linux.vfs.eventfd(100, 0).unwrap(), master);
-    p.held_io.byte = Some(accepted);
+    p.io = Io::detached(IoCall::from_byte(accepted, 64, write));
     k.call(1, &mut p, 64, write, &mut output);
     assert_eq!(p.cpu.x(0), 1);
     assert!(p.signals.io.process().contains_key(&2));
-    assert!(p.held_io.byte.is_none());
+    assert!(p.io.held().byte().is_none());
     assert!(!pair
         .master_alive
         .load(core::sync::atomic::Ordering::Relaxed));
@@ -2004,7 +2004,7 @@ fn joined_unix_raw_reads_keep_legacy_ancillary_and_original_wait_after_reuse() {
             let mut output = trames_linux::CapturedOutput::default();
             if parked {
                 k.call(1, &mut p, number, args, &mut output);
-                assert!(p.byte_wait.is_some());
+                assert!(p.io.waiting().is_some());
                 p.linux.vfs.close(rx).unwrap();
                 assert_eq!(p.linux.vfs.eventfd(99, 0).unwrap(), rx);
             }
@@ -2019,7 +2019,7 @@ fn joined_unix_raw_reads_keep_legacy_ancillary_and_original_wait_after_reuse() {
             k.call(1, &mut p, number, args, &mut output);
             assert_eq!(p.cpu.x(0), 4, "number={number} parked={parked}");
             assert_eq!(p.memory.read_array::<4>(0x1100).unwrap(), *b"real");
-            assert!(p.byte_wait.is_none());
+            assert!(p.io.waiting().is_none());
             if parked {
                 assert_eq!(p.linux.vfs.read(rx, 8).unwrap(), 99u64.to_le_bytes());
                 assert_ne!(p.linux.vfs.poll(tx, 16) & 16, 0);
@@ -2056,7 +2056,7 @@ fn local_message_resume_uses_the_worker_accepted_ofd_after_membership_reuse() {
         )
         .unwrap()
     {
-        trames_linux::IoAttempt::Blocked(mut wait) => wait.take_retained_byte(),
+        trames_linux::IoAttempt::Blocked(mut wait) => wait.held.take_byte().unwrap(),
         _ => panic!("expected original message wait"),
     };
     let identity = file.ofd_identity();
@@ -2066,8 +2066,8 @@ fn local_message_resume_uses_the_worker_accepted_ofd_after_membership_reuse() {
         .unwrap();
     assert_eq!(p.linux.vfs.eventfd(99, 0).unwrap(), rx);
     let call = crate::run_queue::IoCall::from_byte(file, 212, args);
-    assert!(call.held.byte.as_ref().unwrap().ofd_identity() == identity);
-    p.held_io = call.held;
+    assert!(call.held.byte().unwrap().ofd_identity() == identity);
+    p.io = Io::detached(call);
     p.linux
         .vfs
         .local_socket(tx)
@@ -2085,7 +2085,7 @@ fn local_message_resume_uses_the_worker_accepted_ofd_after_membership_reuse() {
     assert_eq!(p.cpu.x(0), 4);
     assert_eq!(p.memory.read_array::<4>(0x1100).unwrap(), *b"real");
     assert_eq!(p.linux.vfs.read(rx, 8).unwrap(), 99u64.to_le_bytes());
-    assert!(p.held_io.byte.is_none() && p.byte_wait.is_none());
+    assert!(p.io.held().byte().is_none() && p.io.waiting().is_none());
 }
 
 #[test]
@@ -2530,7 +2530,7 @@ fn unix_packet_bytes_messages_and_capacity_waits_run_on_workers_with_one_entry_d
                         let limit = k.instructions + 100_000;
                         assert!(k
                         .parallel_round(&mut trames_linux::CapturedOutput::default(), limit)
-                        .unwrap(), "send={send} filtered={filtered} slots={slots} syscalls={} services={} states={:?}", k.syscalls, k.service_requests, k.processes.iter().map(|(id,p)| (id, match p.state { State::Blocked(n,_) => n, State::Waiting(crate::run_queue::WaitState::Futex{..}) => 98, State::Ready=>0, _=>999 }, p.cpu.x(0), p.cpu.x(8), p.byte_wait.as_ref().map(|w| (w.signal.ready(),w.retained_byte().and_then(|f|f.local_message_entry()).map(|e|e.0))), p.linux.vfs.readable_bytes(rx), p.held_io.byte.as_ref().map(|f| f.local_message_entry()))).collect::<Vec<_>>());
+                        .unwrap(), "send={send} filtered={filtered} slots={slots} syscalls={} services={} states={:?}", k.syscalls, k.service_requests, k.processes.iter().map(|(id,p)| (id, match p.state { State::Blocked(n,_) => n, State::Waiting(crate::run_queue::WaitState::Futex{..}) => 98, State::Ready=>0, _=>999 }, p.cpu.x(0), p.cpu.x(8), p.io.waiting().map(|w| (w.signal.ready(),w.held.byte().and_then(|f|f.local_message_entry()).map(|e|e.0))), p.linux.vfs.readable_bytes(rx), p.io.held().byte().map(|f| f.local_message_entry()))).collect::<Vec<_>>());
                         assert!(Instant::now()<until,"send={send} filtered={filtered} slots={slots}: datagram wait did not progress");
                     }
                     assert_eq!(

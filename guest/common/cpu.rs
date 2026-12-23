@@ -151,7 +151,12 @@ impl Timer {
     }
 }
 #[derive(Default, Clone)]
-pub struct User(pub(crate) State, pub(crate) bool);
+pub struct User {
+    pub(crate) state: State,
+    pub(crate) media: bool,
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) single_step: bool,
+}
 #[path = "address_space.rs"]
 mod address_space;
 #[cfg(session_scatter_probe)]
@@ -184,7 +189,7 @@ impl User {
             engine.active = None;
             engine.active = Some(Active::install(
                 task.mm(),
-                self.0.program_counter(),
+                self.state.program_counter(),
                 &mut engine.resident,
             )?);
         } else {
@@ -193,7 +198,7 @@ impl User {
         }
         let space = engine.active.as_ref().unwrap().space();
         if !engine.resident.try_publish() {
-            let pc = self.0.program_counter();
+            let pc = self.state.program_counter();
             space.publish_explicit(task.mm(), pc)?;
         }
         session::entered();
@@ -222,7 +227,7 @@ impl User {
     }
     fn failed(&self, error: MemoryError) -> SliceOutcome {
         SliceOutcome::Fault(CpuFault::Memory {
-            pc: self.0.program_counter(),
+            pc: self.state.program_counter(),
             error,
         })
     }
@@ -305,29 +310,38 @@ impl Cpu<Abi> for User {
     // separately exclude the final guard page of the amd64 Linux range.
     const VA_LIMIT: u64 = <Abi as trames_execution::GuestAbi>::ADDRESS_LIMIT.next_power_of_two();
     fn new(pc: u64, sp: u64) -> Self {
-        Self(arch::initial_state(pc, sp), false)
+        Self {
+            state: arch::initial_state(pc, sp),
+            media: false,
+            #[cfg(target_arch = "x86_64")]
+            single_step: false,
+        }
     }
     fn sp(&self) -> u64 {
-        self.0.stack_pointer()
+        self.state.stack_pointer()
     }
     fn set_sp(&mut self, v: u64) {
-        self.0.set_stack_pointer(v)
+        self.state.set_stack_pointer(v)
     }
     fn set_pc(&mut self, v: u64) {
-        self.0.set_program_counter(v)
+        self.state.set_program_counter(v)
     }
     fn set_tls(&mut self, v: u64) {
-        self.0.set_thread_pointer(v)
+        self.state.set_thread_pointer(v)
     }
     fn architectural_state(&self) -> State {
-        self.0.clone()
+        self.state.clone()
     }
     fn restore_architectural_state(&mut self, state: &State) {
-        self.0.clone_from(state)
+        self.state.clone_from(state)
     }
     fn set_native_calls(&mut self, _: bool) {}
     fn set_vulkan_calls(&mut self, enabled: bool) {
-        self.1 = enabled;
+        self.media = enabled;
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn set_single_step(&mut self, enabled: bool) {
+        self.single_step = enabled;
     }
     fn clear_exclusive(&mut self) {}
     fn fault_retired(&self) -> u64 {
@@ -383,7 +397,7 @@ impl User {
         #[cfg(session_register_probe)]
         if session::word(108) == 3
             && engine.timer.quantum.is_none()
-            && self.0.program_counter() == session::word(109)
+            && self.state.program_counter() == session::word(109)
         {
             self.damage_vector();
         }

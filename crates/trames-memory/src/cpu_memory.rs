@@ -1273,7 +1273,7 @@ impl CpuMemory for Memory {
         if let Some(shared) = self.owner.shared() {
             return shared.borrow().numa_mode_at(address);
         }
-        self.owner.vma_policy.nodes.at(address)
+        self.owner.mm.numa_mode_at(address)
     }
     fn mapping_owner(&mut self) -> Option<&mut Memory> {
         Some(self)

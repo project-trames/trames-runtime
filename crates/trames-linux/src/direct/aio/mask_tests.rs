@@ -248,7 +248,7 @@ fn pgetevents_output_wait_keeps_mask_until_completion_and_old_snapshot_cannot_re
     else {
         panic!("original event output crosses an actual backing wait");
     };
-    let old = wait.aio.clone().unwrap();
+    let old = wait.call.held.aio().cloned().unwrap();
     assert_eq!(mask.current.load(Relaxed), 8);
     page.finish();
     assert_eq!(value(source.resume(wait, &mut memory)), Ok(1));

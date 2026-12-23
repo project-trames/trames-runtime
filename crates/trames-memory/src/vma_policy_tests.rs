@@ -84,9 +84,11 @@ fn numa_ranges_survive_fork_and_remap_and_exclude_replacement_pages() {
     let p = PAGE_SIZE;
     mm.map(BASE, 4 * p, Permissions::RW).unwrap();
     let old = mm.parallel_view(&mut Default::default()).unwrap();
+    assert_eq!(old.numa_mode_at(BASE), 0);
     mm.bind_numa_policy(BASE, p * 4, 2).unwrap();
     mm.bind_numa_policy(BASE + p, p * 2, 3).unwrap();
-    assert_eq!(old.numa_mode_at(BASE), 0);
+    assert_eq!(old.numa_mode_at(BASE), 2);
+    assert_eq!(old.numa_mode_at(BASE + p), 3);
     drop(old);
     let current = mm.parallel_view(&mut Default::default()).unwrap();
     assert_eq!(current.numa_mode_at(BASE + p), 3);
@@ -108,4 +110,32 @@ fn numa_ranges_survive_fork_and_remap_and_exclude_replacement_pages() {
     mm.bind_numa_policy(dst, 4 * p, 0).unwrap();
     assert_eq!(mm.numa_mode_at(dst), 0);
     assert_eq!(mm.numa_mode_at(dst + 4 * p), 2);
+}
+
+#[test]
+fn retained_native_tasks_follow_the_original_layout_across_policy_and_mapping_edits() {
+    let mut mm = Memory::unprojected(1 << 24);
+    let p = PAGE_SIZE;
+    let dst = BASE * 3;
+    mm.map(BASE, 2 * p, Permissions::RW).unwrap();
+    let task = mm.task_memory().unwrap();
+    let peer = task.clone();
+    assert_eq!(task.numa_mode_at(BASE), 0);
+    mm.bind_numa_policy(BASE, 2 * p, 2).unwrap();
+    mm.bind_numa_policy(BASE + p, p, 3).unwrap();
+    assert_eq!(task.numa_mode_at(BASE), 2);
+    assert_eq!(peer.numa_mode_at(BASE + p), 3);
+    let mut child = mm.try_fork().unwrap();
+    child.bind_numa_policy(BASE, p, 1).unwrap();
+    assert_eq!(task.numa_mode_at(BASE), 2);
+    mm.remap(BASE, 2 * p, dst, 3 * p, false).unwrap();
+    assert_eq!(peer.numa_mode_at(BASE), 0);
+    assert_eq!(task.numa_mode_at(dst), 2);
+    assert_eq!(peer.numa_mode_at(dst + 2 * p), 3);
+    mm.map_fixed(dst, p, Permissions::RW).unwrap();
+    mm.unmap(dst + p, 2 * p).unwrap();
+    assert_eq!(task.numa_mode_at(dst), 0);
+    assert_eq!(peer.numa_mode_at(dst + p), 0);
+    assert_eq!(child.numa_mode_at(BASE), 1);
+    assert_eq!(child.numa_mode_at(BASE + p), 3);
 }

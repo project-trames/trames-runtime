@@ -216,6 +216,7 @@ pub struct VmSizes {
 pub struct RegionLayout {
     pub(super) image: Option<crate::ImageRanges>,
     pub(super) origins: Mappings,
+    pub(super) policy: crate::vma_policy::Policy,
     pub(super) index: trames_shared::intervals::Regions<Permissions>,
     pub(super) revision: u64,
 }
@@ -267,6 +268,7 @@ impl RegionLayout {
     pub(super) fn replace(&mut self, start: u64, end: u64, permissions: Option<Permissions>) {
         if permissions.is_none() {
             self.origins.remove(start, end);
+            self.policy.remove(start, end);
         }
         self.index.replace(start, end, permissions)
     }

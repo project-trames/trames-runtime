@@ -11,36 +11,61 @@ static LIVE_STACKS: AtomicUsize = AtomicUsize::new(0);
 static STACK_BYTES: AtomicUsize = AtomicUsize::new(0);
 static STACK_USED: AtomicUsize = AtomicUsize::new(0);
 static STACKS_RELEASED: AtomicUsize = AtomicUsize::new(0);
+static MOST_BACKING: AtomicUsize = AtomicUsize::new(0);
+static START_BACKING: AtomicUsize = AtomicUsize::new(0);
+const DORMANT: usize = 512;
 
 pub(super) fn prepare_stack(base: usize, bytes: usize) {
-    // SAFETY: the fresh, resident interior is private until admission.
-    unsafe { (base as *mut u8).write_bytes(0xa5, bytes) }
+    prepare_page(base + bytes - PAGE);
     STACK_BYTES.store(bytes, Relaxed);
     LIVE_STACKS.fetch_add(1, Relaxed);
 }
 
+pub(super) fn prepare_page(base: usize) {
+    // SAFETY: the fresh, resident page is private until publication.
+    unsafe { (base as *mut u8).write_bytes(0xa5, PAGE) }
+}
+
 pub(super) fn measure_stack(base: usize, bytes: usize) {
+    let resident = (base..base + bytes)
+        .step_by(PAGE)
+        .filter(|&va| scatter::backing(va).is_some())
+        .count();
+    MOST_BACKING.fetch_max(resident * PAGE, Relaxed);
     // A write watermark, not an SP bound. A dead stack can contain padding
     // with no Rust value. Inspect only the underlying machine words, after
     // the final switch out and before releasing the still-mapped pages.
-    for offset in (0..bytes).step_by(8) {
-        let word: u64;
-        // SAFETY: aligned supervisor RAM, with no remaining concurrent user.
-        unsafe {
-            #[cfg(target_arch = "aarch64")]
-            core::arch::asm!("ldr {}, [{}]", out(reg) word, in(reg) base + offset,
-                options(readonly, nostack, preserves_flags));
-            #[cfg(target_arch = "x86_64")]
-            core::arch::asm!("mov {}, [{}]", out(reg) word, in(reg) base + offset,
-                options(readonly, nostack, preserves_flags));
+    'pages: for page in (0..bytes).step_by(PAGE) {
+        if scatter::backing(base + page).is_none() {
+            continue;
         }
-        if word != 0xa5a5_a5a5_a5a5_a5a5 {
-            STACK_USED.fetch_max(bytes - offset, Relaxed);
-            break;
+        for offset in (page..page + PAGE).step_by(8) {
+            let word: u64;
+            // SAFETY: aligned supervisor RAM, with no remaining concurrent user.
+            unsafe {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("ldr {}, [{}]", out(reg) word, in(reg) base + offset,
+                options(readonly, nostack, preserves_flags));
+                #[cfg(target_arch = "x86_64")]
+                core::arch::asm!("mov {}, [{}]", out(reg) word, in(reg) base + offset,
+                options(readonly, nostack, preserves_flags));
+            }
+            if word != 0xa5a5_a5a5_a5a5_a5a5 {
+                STACK_USED.fetch_max(bytes - offset, Relaxed);
+                break 'pages;
+            }
         }
     }
     STACKS_RELEASED.fetch_add(1, Relaxed);
     assert_ne!(LIVE_STACKS.fetch_sub(1, Relaxed), 0);
+}
+
+pub(crate) fn stack_pressure() -> [u64; 3] {
+    [
+        DORMANT as u64,
+        START_BACKING.load(Relaxed) as u64,
+        MOST_BACKING.load(Relaxed) as u64,
+    ]
 }
 
 pub(crate) fn stack_usage() -> [u64; 4] {
@@ -193,9 +218,29 @@ fn migrate_kernel_stack(cpu: usize) {
     let owner = OWNER.get_or_publish(TaskStack::default);
     static STACK: AtomicUsize = AtomicUsize::new(0);
     if cpu == 0 {
+        assert!(reserve_stacks());
         // A failed stack allocation must not leave held guard leaves.
-        with_pressure(2, &mut || assert!(owner.prepare().is_none()));
-        owner.prepare().expect("resident kernel stack");
+        with_pressure(0, &mut || assert!(owner.prepare().is_none()));
+        // Greater than the whole image if all reserved pages were resident.
+        let tasks: alloc::vec::Vec<_> = (0..DORMANT).map(|_| TaskStack::default()).collect();
+        let before = mapping_stats()[0];
+        for task in &tasks {
+            task.prepare().expect("dormant stack");
+        }
+        let backing = (mapping_stats()[0] - before) * PAGE;
+        assert_eq!(backing, DORMANT * PAGE);
+        START_BACKING.store(backing, Relaxed);
+        drop(tasks);
+        owner.prepare().expect("kernel stack");
+        // Grow the actual stack even when the ordinary frame pool is empty.
+        with_pressure(0, &mut || {
+            owner.run(|| {
+                let row = core::hint::black_box([0x55u8; PAGE * 5]);
+                assert_eq!(core::hint::black_box(&row)[0], 0x55);
+            });
+            assert!(TaskStack::default().prepare().is_none());
+        });
+        assert!(reserve_stacks());
     }
     rendezvous(cpu, 36);
     for turn in 0..CPUS * 2 {

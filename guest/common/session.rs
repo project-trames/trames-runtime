@@ -466,6 +466,7 @@ fn balance_ram() {
         return;
     }
     let elastic = word(48) == 0x5452414d52414d32;
+    arena::growth::balance();
     // SAFETY: aligned, independent host request and Guest reply words in
     // the reserved Session header. The first version has neither field.
     let header = HEADER as *const AtomicU64;
@@ -493,6 +494,9 @@ fn return_ram(address: usize, bytes: usize) -> bool {
     if offset < word(5) {
         return false;
     }
+    transfer_ram(offset, bytes, 0)
+}
+fn transfer_ram(offset: u64, bytes: usize, operation: u64) -> bool {
     let page = if CPUS == 1 {
         HEADER + 4096
     } else {
@@ -502,7 +506,7 @@ fn return_ram(address: usize, bytes: usize) -> bool {
     // key. A synchronous refill can overwrite it only outside this call.
     unsafe {
         let command = (page + 64) as *mut [u64; 3];
-        command.write_volatile([offset, bytes as u64, 0]);
+        command.write_volatile([offset, bytes as u64, operation]);
         time::release_ram();
         command.read_volatile()[2] == 1
     }
@@ -871,6 +875,9 @@ struct Console {
     service: Option<Arc<commands::Service>>,
 }
 impl trames_linux::GuestOutput for Console {
+    fn bind_memory_pressure(&mut self, pressure: Arc<trames_memory::MemoryPressure>) {
+        arena::growth::bind(pressure);
+    }
     fn waits_for_host(&self) -> bool {
         // The launcher may be the only remaining task, asleep on its pipe.
         // Account for the device before the workers can run the idle probe,
@@ -987,6 +994,7 @@ extern "C" fn start_session() -> ! {
         secondary()
     }
     counter::init(time::frequency(), time::counter(), word(1));
+    arena::growth::initialize();
     let range = boot_memory();
     if range.len() < 8192 || !range.start.is_multiple_of(4096) || !range.end.is_multiple_of(4096) {
         finish(0xbad0);
@@ -1013,6 +1021,9 @@ extern "C" fn start_session() -> ! {
     assert!(trames_kernel::hash::initialize(key));
     #[cfg(session_scatter_probe)]
     arena::scatter_probe::run(0);
+    if !arena::reserve_stacks() {
+        finish(0xbad9);
+    }
 
     let board = Resident::new(BOOT_CPUS, Arc::new(Events));
     if CPUS > 1 {
@@ -1176,7 +1187,7 @@ extern "C" fn start_session() -> ! {
             total(|cpu| &cpu.returns),
         ]);
         // 108..110 are register test and CPU feature inputs.
-        #[cfg(session_write_probe)]
+        #[cfg(all(session_write_probe, not(session_scatter_probe)))]
         (HEADER as *mut u64).add(77).cast::<[u64; 3]>().write([
             total(|cpu| &cpu.translations.resumes),
             total(|cpu| &cpu.translations.from_user),
@@ -1202,6 +1213,11 @@ extern "C" fn start_session() -> ! {
                 total(|cpu| &cpu.translations.drains),
             ]);
         }
+        #[cfg(session_scatter_probe)]
+        (HEADER as *mut u64)
+            .add(77)
+            .cast::<[u64; 3]>()
+            .write(arena::scatter_probe::stack_pressure());
         #[cfg(session_scatter_probe)]
         (HEADER as *mut u64)
             .add(112)

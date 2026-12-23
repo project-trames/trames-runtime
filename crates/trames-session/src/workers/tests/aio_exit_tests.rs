@@ -105,11 +105,11 @@ fn fatal_aio_wait_releases_the_only_slot_without_requeueing_exit_or_discarding_o
         source.stats.resumes, 0,
         "fatal exit alone cannot requeue a native wait"
     );
-    let wait = source
+    let mut wait = source
         .io
         .into_retry()
         .expect("original request remains attached to the exiting task");
-    assert!(wait.held.aio.as_ref().unwrap().exit_waiting());
+    assert!(wait.held.aio().unwrap().exit_waiting());
     assert!(!original_wake.ready());
     let (work, result) = disk.0.lock().unwrap().take().unwrap();
     result.complete(work.run());
@@ -117,7 +117,12 @@ fn fatal_aio_wait_releases_the_only_slot_without_requeueing_exit_or_discarding_o
     let direct = trames_linux::DirectSyscalls::new(vfs.direct_descriptors())
         .with_aio(aio, vfs.native_events());
     assert!(matches!(
-        direct.drain_aio_exit(wait.held.aio.unwrap(), &mut memory, 1, &epoch.io_target),
+        direct.drain_aio_exit(
+            wait.held.take_aio().unwrap(),
+            &mut memory,
+            1,
+            &epoch.io_target
+        ),
         trames_linux::IoAttempt::Complete(Ok(1))
     ));
     assert_eq!(memory.read_array::<4>(0x3000).unwrap(), *b"data");

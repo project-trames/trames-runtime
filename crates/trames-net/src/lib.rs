@@ -664,6 +664,10 @@ impl Socket {
             _ => None,
         };
         let enter = || {
+            let _receiver = match &self.backend {
+                SocketBackend::Packet(socket) => Some(socket.admit_on(signal)?),
+                _ => None,
+            };
             #[cfg(target_os = "none")]
             {
                 self.with_resources(signal, control, fabric.is_some(), run)
@@ -700,8 +704,6 @@ impl Socket {
         }
         let view = ns.graph.read_on(signal)?;
         if matches!(self.backend, SocketBackend::Packet(_)) {
-            // Packet handles always belong to the admitted fabric, including
-            // mapped rings and retirement by the protocol driver.
             return Ok(run(self));
         }
         let rules = view.firewall(ns.id());

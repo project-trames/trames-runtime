@@ -184,10 +184,15 @@ static int screen_input(int *readable) {
 #ifdef SESSION_DISK
         // Kind 4 is an absolute number of 2 MiB blocks to return. Zero
         // restores the original grant. No terminal event or stdin byte.
-        if (kind == 4 && screen_ram_target) {
+        // Kind 5 asks for an absolute mapped size, also in 2 MiB blocks.
+        // The paired launcher can only grow within its declared aperture.
+        if ((kind == 4 || kind == 5) && screen_ram_target) {
             static unsigned serial;
             uint64_t bytes = (uint64_t)value << 21;
-            if (ram_ceiling < ram_floor || bytes > ram_ceiling - ram_floor) {
+            size_t ram_ceiling = ram_bound();
+            uint64_t *target = screen_ram_target + (kind == 5 ? 53 - 46 : 0);
+            if (kind == 5 ? bytes <= ram_ceiling || bytes > ram_capacity :
+                ram_ceiling < ram_floor || bytes > ram_ceiling - ram_floor) {
                 have = 0;
                 continue;
             }
@@ -196,18 +201,18 @@ static int screen_input(int *readable) {
 #ifdef SESSION_DISK_STATS
 #ifdef _WIN32
             uint64_t previous = (uint64_t)InterlockedCompareExchange64(
-                (volatile LONG64 *)(screen_ram_target + 1), 0, 0);
+                (volatile LONG64 *)(target + 1), 0, 0);
 #else
-            uint64_t previous = __atomic_load_n(screen_ram_target + 1, __ATOMIC_ACQUIRE);
+            uint64_t previous = __atomic_load_n(target + 1, __ATOMIC_ACQUIRE);
 #endif
             printf("RAM_REQUEST previous=%llu requested=%llu\n",
                    (unsigned long long)previous, (unsigned long long)bytes);
             fflush(stdout);
 #endif
 #ifdef _WIN32
-            InterlockedExchange64((volatile LONG64 *)screen_ram_target, (LONG64)request);
+            InterlockedExchange64((volatile LONG64 *)target, (LONG64)request);
 #else
-            __atomic_store_n(screen_ram_target, request, __ATOMIC_RELEASE);
+            __atomic_store_n(target, request, __ATOMIC_RELEASE);
 #endif
             have = 0;
             progress = 1;

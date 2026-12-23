@@ -105,9 +105,9 @@ fn epoch<const E: bool>(active: u64) -> Arc<Epoch<Fixture<E>>> {
         Arc::new(Control::with_budget(u64::MAX, false)),
         None,
         true,
-        CPU_BITS,
+        u64::BITS as usize,
     );
-    epoch.active_slots.store(active, Ordering::Relaxed);
+    seed_slots(&epoch.active_slots, active, Ordering::Relaxed);
     epoch
 }
 fn job<const E: bool, const LOCAL: bool>(
@@ -178,7 +178,7 @@ fn directed_wait_selection_and_late_delivery_do_not_acquire_control() {
         let e = epoch::<false>(active);
         let mut m = memory();
         let mut a = job(1, &e, &mut m);
-        a.affinity = 1;
+        a.affinity = 1.into();
         let ptr = core::ptr::from_ref(a.as_ref());
         e.add(a);
         let mut a = e.take_with_engine(0, &mut ()).unwrap();
@@ -231,10 +231,10 @@ fn directed_wait_selection_and_late_delivery_do_not_acquire_control() {
         });
         assert_eq!(owner.as_ref().unwrap().stats.resumes, 1);
         let mut b = job(65, &e, &mut m);
-        b.affinity = 1;
+        b.affinity = 1.into();
         e.add(b);
         let mut c = job(129, &e, &mut m);
-        c.affinity = 1;
+        c.affinity = 1.into();
         e.add(c);
         let first = register();
         owner.as_mut().unwrap().waiting = Some(WaitState::Futex {
@@ -307,7 +307,7 @@ fn directed_idle_and_remote_resume_need_no_control_owner() {
         let mut m = memory();
         for pid in 1..=2 {
             let mut task = job(pid, &e, &mut m);
-            task.affinity = 1 << (pid - 1);
+            task.affinity = (1 << (pid - 1)).into();
             e.add(task);
         }
         let mut a = e.take_with_engine(0, &mut ()).unwrap();
@@ -343,7 +343,7 @@ fn directed_idle_and_remote_resume_need_no_control_owner() {
                 epoch.take_turn(0, &mut (), &mut CpuIdle::default(), Some((a, Return::Wait)))
             });
             let until = Instant::now() + Duration::from_secs(2);
-            while e.running() != 2 || e.sleeping_slots.load(Ordering::Acquire) & 1 == 0 {
+            while e.running() != 2 || !e.sleeping_slots.contains(0, Ordering::Acquire) {
                 assert!(Instant::now() < until, "local release required control");
                 std::thread::yield_now();
             }
@@ -399,7 +399,7 @@ fn simultaneous_idle_returns_keep_one_service_owner() {
         let mut m = memory();
         for pid in 1..=2 {
             let mut task = job(pid, &e, &mut m);
-            task.affinity = 1 << (pid - 1);
+            task.affinity = (1 << (pid - 1)).into();
             e.add(task);
         }
         let tasks = [
@@ -490,11 +490,15 @@ fn rotate_one_mm_preserves_original_jobs_and_running_custody() {
             .expect("one local transfer");
     }
     {
-        assert_eq!(e.running().count_ones(), 1);
+        assert_eq!(e.running().count(), 1);
         assert_eq!(e.running(), 1);
         assert_eq!(e.runnable.len(), owners.len() - 1);
         assert_eq!(e.runnable.occupied(), 1);
-        assert_eq!(e.runnable.multiple(), 1);
+        assert_eq!(
+            e.runnable
+                .donors(&e.runnable.occupied(), &Default::default()),
+            1
+        );
     }
     e.park(current, None);
     e.cancel();
@@ -507,7 +511,7 @@ fn affinity_moves_the_running_owner_and_preserves_only_a_real_sibling_admission(
         let mut m = memory();
         for pid in 1..=if sibling { 3 } else { 2 } {
             let mut task = job(pid, &e, &mut m);
-            task.affinity = if pid == 2 { 2 } else { 1 };
+            task.affinity = (if pid == 2 { 2 } else { 1 }).into();
             e.add(task);
         }
         let mut a = e.take_with_engine(0, &mut ()).unwrap();
@@ -515,7 +519,7 @@ fn affinity_moves_the_running_owner_and_preserves_only_a_real_sibling_admission(
         let original = core::ptr::from_ref(a.as_ref());
         let domain = a.domain.clone().unwrap();
         assert_eq!(domain.running(), 2);
-        a.affinity = 2;
+        a.affinity = 2.into();
         let handoff = |task| {
             e.park_local(
                 0,
@@ -583,11 +587,11 @@ fn first_active_cpu_adopts_unreserved_cold_work_even_when_already_occupied() {
     for (pid, home, mask) in [(1, 0, 1), (2, 3, 9), (3, 3, 9), (4, 3, 8), (5, 3, 9)] {
         let mut task = job(pid, &e, &mut m);
         task.stats.worker = home;
-        task.affinity = mask;
+        task.affinity = mask.into();
         e.add(task);
     }
     e.assign(&[(5, 3)]);
-    e.active_slots.store(1, Ordering::Relaxed);
+    seed_slots(&e.active_slots, 1, Ordering::Relaxed);
     e.adopt(0);
     let first = e.take_with_engine(0, &mut ()).unwrap();
     assert_eq!(first.work.pid, 1);
@@ -613,7 +617,7 @@ fn first_active_cpu_adopts_unreserved_cold_work_even_when_already_occupied() {
         .ok()
         .unwrap();
     assert_eq!(third.work.pid, 3);
-    e.active_slots.store(9, Ordering::Relaxed);
+    seed_slots(&e.active_slots, 9, Ordering::Relaxed);
     let reserved = e.take_with_engine(3, &mut ()).unwrap();
     assert_eq!(reserved.work.pid, 5);
     let pinned = e
@@ -634,22 +638,28 @@ fn first_active_cpu_adopts_unreserved_cold_work_even_when_already_occupied() {
 
 #[test]
 fn highest_cpu_can_steal_eligible_work_without_displacing_a_pinned_job() {
-    let high = u64::BITS as usize - 1;
+    let high = 256;
     let mut m = memory();
-    let e = epoch::<false>(1);
+    let e = Epoch::<Fixture<false>>::configured(
+        Arc::new(Control::with_budget(u64::MAX, false)),
+        None,
+        true,
+        high + 1,
+    );
+    e.active_slots.insert(0, Ordering::Relaxed);
     let mut pinned = job(1, &e, &mut m);
-    pinned.affinity = 1;
+    pinned.affinity = 1.into();
     e.add(pinned);
     let mut flexible = job(2, &e, &mut m);
-    flexible.affinity = 1 | (1 << high);
+    flexible.affinity = CpuSet::one(0).union(&CpuSet::one(high));
     e.add(flexible);
     let held = e.take_with_engine(0, &mut ()).unwrap();
     assert_eq!(held.work.pid, 1);
-    e.active_slots.store(1 | (1 << high), Ordering::Relaxed);
+    e.active_slots.insert(high, Ordering::Relaxed);
     let next = e.take_with_engine(high, &mut ()).unwrap();
     assert_eq!(next.work.pid, 2);
     assert_eq!(next.stats.worker, high);
-    assert_eq!(e.running(), 1 | (1 << high));
+    assert_eq!(e.running(), CpuSet::one(0).union(&CpuSet::one(high)));
     e.park(held, None);
     e.park(next, None);
     e.cancel();
@@ -689,23 +699,23 @@ fn broadcast_defers_one_placement_pass_and_rechecks_pause_and_affinity() {
         let mut q = e.queues.lock();
         for pid in 1..=16 {
             let mut task = job(pid, &e, &mut m);
-            task.affinity = 15;
+            task.affinity = 15.into();
             e.ready(&mut q, task, &mut requests);
             assert_eq!(requests.len(), usize::from(pid > 2));
         }
     }
     assert!(matches!(&requests[0], ExecutionRequest::Expand(_)));
     assert_eq!(e.active_slots(), 3);
-    assert_eq!(e.additional_slots(3, 4).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(e.additional_slots(3.into(), 4).collect::<Vec<_>>(), [2, 3]);
     // A policy change before dispatch may withdraw the demand entirely.
-    e.inspect_ready(&e.queues.lock(), |task| task.affinity = 3);
+    e.inspect_ready(&e.queues.lock(), |task| task.affinity = 3.into());
     dispatch_exits(requests);
     assert_eq!(e.active_slots(), 3);
     let mut requests = ExitRequests::default();
     {
         let mut q = e.queues.lock();
         let mut task = job(17, &e, &mut m);
-        task.affinity = 15;
+        task.affinity = 15.into();
         e.ready(&mut q, task, &mut requests);
     }
     assert_eq!(requests.len(), 1);
@@ -721,7 +731,7 @@ fn coverage<const E: bool>() {
     let mut m = memory();
     e.add(job(1, &e, &mut m));
     let busy = e.take_with_engine(0, &mut ()).unwrap();
-    e.sleeping_slots.store(14, Ordering::Release);
+    seed_slots(&e.sleeping_slots, 14, Ordering::Release);
     for pid in 2..=4 {
         e.add(job(pid, &e, &mut m));
         assert!(
@@ -745,9 +755,9 @@ fn pinned_ready_job_requires_its_busy_worker_without_waking_unrelated_sleepers()
     let mut m = memory();
     e.add(job(1, &e, &mut m));
     let _busy = e.take_with_engine(0, &mut ()).unwrap();
-    e.sleeping_slots.store(14, Ordering::Release);
+    seed_slots(&e.sleeping_slots, 14, Ordering::Release);
     let mut pinned = job(2, &e, &mut m);
-    pinned.affinity = 1;
+    pinned.affinity = 1.into();
     e.add(pinned);
     assert!(e.has_ready_for(0));
     assert_eq!(e.wake_traffic[0].load(Ordering::Relaxed), 0);
@@ -768,7 +778,8 @@ fn one_notified_idle_worker_covers_repeated_maintenance_without_io_relay() {
         q.completing = completing;
         // Slot 1 may own host I/O; the next slot may be occupied by a
         // queue-external completion. Neither can cover this maintenance.
-        e.sleeping_slots.store(
+        seed_slots(
+            &e.sleeping_slots,
             31 & !((1 << (1 + usize::from(host_waiting) + completing)) - 1),
             Ordering::Release,
         );
@@ -779,7 +790,7 @@ fn one_notified_idle_worker_covers_repeated_maintenance_without_io_relay() {
         assert_eq!(e.wake_traffic[0].load(Ordering::Relaxed), 1);
         assert_eq!(e.wake_traffic[1].load(Ordering::Relaxed), 0);
         assert_eq!(
-            e.sleeping_slots.load(Ordering::Acquire).count_ones() as usize,
+            e.sleeping_slots.load(Ordering::Acquire).count(),
             3 - usize::from(host_waiting) - completing
         );
         events.disarm();
@@ -793,7 +804,7 @@ fn an_already_timely_sleeper_covers_a_later_deadline() {
     let _busy = e.take_with_engine(0, &mut ()).unwrap();
     let mut q = e.queues.lock();
     let deadline = Instant::now() + Duration::from_secs(1);
-    e.sleeping_slots.store(6, Ordering::Release);
+    seed_slots(&e.sleeping_slots, 6, Ordering::Release);
     q.sleep_deadlines[1] = Some(deadline);
     // Slot 2 has no timeout, but slot 1 already services this timer on time.
     e.publish_deadline(Some(deadline));
@@ -855,7 +866,7 @@ fn incomplete_checkpoint_does_not_wake_idle_workers_or_unarmed_host_io() {
         let mut q = e.queues.lock();
         q.host_waiting = true;
         events.arm();
-        e.sleeping_slots.store(8, Ordering::Release);
+        seed_slots(&e.sleeping_slots, 8, Ordering::Release);
     }
     e.checkpoint(first, SliceOutcome::Syscall { instructions: 0 });
     assert_eq!(
@@ -891,7 +902,7 @@ fn only_external_timers_hold_interrupt_handles_and_enter_the_host_deadline_loop(
             true,
             2,
         );
-        local.active_slots.store(active, Ordering::Relaxed);
+        seed_slots(&local.active_slots, active, Ordering::Relaxed);
         assert!(local.preemption_slots.is_none());
         let interrupt = Arc::new(Interrupt::default());
         let observer = Arc::downgrade(&interrupt);
@@ -902,7 +913,7 @@ fn only_external_timers_hold_interrupt_handles_and_enter_the_host_deadline_loop(
         local.add(job(1, &local, &mut m));
         let first = local.take_with_engine(0, &mut ()).unwrap();
         let mut next = job(2, &local, &mut m);
-        next.affinity = 1;
+        next.affinity = 1.into();
         local.add(next);
         assert!(local.has_ready_for(0));
         // The already locked queue cannot be part of the external wait.
@@ -930,7 +941,7 @@ fn resident_mapping_kick_uses_the_original_lease_and_cannot_cancel_a_successor()
         true,
         2,
     );
-    e.active_slots.store(3, Ordering::Relaxed);
+    seed_slots(&e.active_slots, 3, Ordering::Relaxed);
     let mut first = memory();
     let mut other = memory();
     e.add(job(1, &e, &mut first));

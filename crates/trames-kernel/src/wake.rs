@@ -3,14 +3,14 @@
 //! withdraws those sleep registrations under the same scheduler guard.
 mod binding;
 pub mod idle;
-use crate::placement::cover;
+use crate::placement::{cover, CpuSet};
 pub use binding::Binding;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub struct Capacity {
-    pub active: u64,
-    pub running: u64,
-    pub sleeping: u64,
+    pub active: CpuSet,
+    pub running: CpuSet,
+    pub sleeping: CpuSet,
     /// Executors completing work outside the queue, excluding the event waiter.
     pub completing: usize,
     pub waiting_for_events: bool,
@@ -28,7 +28,7 @@ pub struct Demand {
 #[derive(Default, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct Plan {
-    pub slots: u64,
+    pub slots: CpuSet,
     pub interrupt_wait: bool,
 }
 
@@ -39,16 +39,16 @@ impl Capacity {
     pub fn plan(
         &self,
         stopped: bool,
-        ready: impl ExactSizeIterator<Item = (u64, usize)>,
+        ready: impl ExactSizeIterator<Item = (CpuSet, usize)>,
         hints: impl FnOnce() -> Demand,
     ) -> Plan {
         if stopped {
             return Plan {
-                slots: self.sleeping,
+                slots: self.sleeping.clone(),
                 interrupt_wait: self.waiting_for_events,
             };
         }
-        let coverage = cover(ready, self.sleeping, 0);
+        let coverage = cover(ready, self.sleeping.clone(), CpuSet::default());
         let mut result = Plan {
             slots: coverage.assigned,
             interrupt_wait: self.waiting_for_events && coverage.unmatched,
@@ -58,7 +58,11 @@ impl Capacity {
         {
             return result;
         }
-        let available = (self.active & !self.running & !self.sleeping).count_ones() as usize;
+        let available = self
+            .active
+            .without(&self.running)
+            .without(&self.sleeping)
+            .count();
         if available > self.completing + usize::from(self.waiting_for_events) {
             return result;
         }
@@ -69,7 +73,7 @@ impl Capacity {
                 || demand.external && !self.waiting_for_events
                 || demand.idle_probe)
         {
-            result.slots = self.sleeping.isolate_lowest_one();
+            result.slots = CpuSet::one(self.sleeping.first().unwrap());
         } else if self.waiting_for_events && (demand.maintenance_due || demand.earlier_event) {
             result.interrupt_wait = true;
         }

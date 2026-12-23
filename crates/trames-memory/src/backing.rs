@@ -1295,11 +1295,20 @@ impl Memory {
         if let Some(shared) = self.owner.shared() {
             return shared.borrow().mapping_dumpable(address);
         }
-        !self.owner.vma_policy.nodump.contains(address)
-            && self
-                .mapping_attributes(address)
-                .and_then(|p| p.backing.as_ref())
-                .is_none_or(|b| b.object.dumpable())
+        !self
+            .owner
+            .mm
+            .region_layout
+            .read()
+            .policy
+            .nodump
+            .contains(address)
+            && self.backing_dumpable(address)
+    }
+    pub(super) fn backing_dumpable(&self, address: u64) -> bool {
+        self.mapping_attributes(address)
+            .and_then(|p| p.backing.as_ref())
+            .is_none_or(|b| b.object.dumpable())
     }
     pub fn map_backed(
         &mut self,
@@ -1687,14 +1696,13 @@ impl Memory {
         source.try_resolve(old)?;
         let source = source.object;
         self.flush_before_edit()?;
-        let origins = self
-            .owner
-            .mm
-            .region_layout
-            .read()
-            .origins
-            .moved(old, PAGE_SIZE, new, len);
-        let policy = self.owner.vma_policy.moved(old, PAGE_SIZE, new, len);
+        let (origins, policy) = {
+            let layout = self.owner.mm.region_layout.read();
+            (
+                layout.origins.moved(old, PAGE_SIZE, new, len),
+                layout.policy.moved(old, PAGE_SIZE, new, len),
+            )
+        };
         let locks = self.owner.mm.locks.moved(old, PAGE_SIZE, new, len);
         let attachments = self.owner.attachments.moved(old, PAGE_SIZE, new, len);
         if source.linear_mapping() {
@@ -1702,9 +1710,11 @@ impl Memory {
         } else {
             self.map_backed(new, source.pages(len)?, true, permissions, false)?;
         }
-        self.publish_layout(|layout| layout.origins.extend(origins));
+        self.publish_layout(|layout| {
+            layout.origins.extend(origins);
+            layout.policy.extend(policy);
+        });
         self.owner.attachments.0.extend(attachments);
-        self.owner.vma_policy.extend(policy);
         self.owner.mm.locks.finish_move(new, len, new, len, locks);
         Ok(())
     }
@@ -1732,14 +1742,13 @@ impl Memory {
             self.check_mapping_boundary(new + new_len)?;
         }
         self.flush_before_edit()?;
-        let origins = self
-            .owner
-            .mm
-            .region_layout
-            .read()
-            .origins
-            .moved(old, old_len, new, new_len);
-        let policy = self.owner.vma_policy.moved(old, old_len, new, new_len);
+        let (origins, policy) = {
+            let layout = self.owner.mm.region_layout.read();
+            (
+                layout.origins.moved(old, old_len, new, new_len),
+                layout.policy.moved(old, old_len, new, new_len),
+            )
+        };
         let moved_locks = self.owner.mm.locks.moved(old, old_len, new, new_len);
         let moved = self.owner.attachments.moved(old, old_len, new, new_len);
         let callback = if old != new {
@@ -1750,14 +1759,10 @@ impl Memory {
             None
         };
         let restore = callback.as_ref().map(|_| {
+            let layout = self.owner.mm.region_layout.read();
             (
-                self.owner
-                    .mm
-                    .region_layout
-                    .read()
-                    .origins
-                    .moved(old, old_len, old, new_len),
-                self.owner.vma_policy.moved(old, old_len, old, new_len),
+                layout.origins.moved(old, old_len, old, new_len),
+                layout.policy.moved(old, old_len, old, new_len),
                 self.owner.attachments.moved(old, old_len, old, new_len),
                 self.owner.mm.locks.moved(old, old_len, old, new_len),
             )
@@ -1787,8 +1792,10 @@ impl Memory {
                 // surviving source pages, preserving that same failure boundary.
                 self.remap_inner(new, new_len, old, new_len, false)?;
                 let (origins, policy, attachments, locks) = restore.unwrap();
-                self.publish_layout(|layout| layout.origins.extend(origins));
-                self.owner.vma_policy.extend(policy);
+                self.publish_layout(|layout| {
+                    layout.origins.extend(origins);
+                    layout.policy.extend(policy);
+                });
                 self.owner.attachments.0.extend(attachments);
                 self.owner
                     .mm
@@ -1797,15 +1804,17 @@ impl Memory {
                 return Err(error);
             }
         }
-        self.publish_layout(|layout| layout.origins.extend(origins));
+        self.publish_layout(|layout| {
+            layout.origins.extend(origins);
+            layout.policy.remove(old, old + old_len);
+            layout.policy.remove(new, new + new_len);
+            layout.policy.extend(policy);
+        });
         self.owner.attachments.0.extend(moved);
         self.owner
             .mm
             .locks
             .finish_move(old, old_len, new, new_len, moved_locks);
-        self.owner.vma_policy.remove(old, old + old_len);
-        self.owner.vma_policy.remove(new, new + new_len);
-        self.owner.vma_policy.extend(policy);
         Ok(())
     }
     fn install_moved_page(&mut self, base: u64, mut page: Page) {

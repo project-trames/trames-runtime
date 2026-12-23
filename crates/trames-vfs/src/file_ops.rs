@@ -405,7 +405,7 @@ impl Vfs {
             if !end.read {
                 return Err(Errno(9));
             }
-            return end.data.lock().unwrap().read(count);
+            return end.data.for_io()?.read(count);
         }
         let node = o.data_node().ok_or(Errno(9))?;
         let n = node.borrow();
@@ -488,8 +488,7 @@ impl Vfs {
             }
             return end
                 .data
-                .lock()
-                .unwrap()
+                .for_io()?
                 .write_mode(bytes, o.flags.get() & O_DIRECT != 0);
         }
         drop(o);

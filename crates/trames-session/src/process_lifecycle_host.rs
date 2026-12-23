@@ -574,7 +574,7 @@ mod tests {
         epoch.stop();
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut stopped = 0;
-        while stopped < epoch.active_slots().count_ones() {
+        while stopped < epoch.active_slots().count() {
             match k
                 .workers
                 .event_timeout(deadline.saturating_duration_since(Instant::now()))

@@ -605,6 +605,34 @@ mod tests {
     }
 
     #[test]
+    fn joined_cow_withdraws_the_parent_leaves_once_even_after_repeated_fork() {
+        for (offset, pages) in [(8, 1), (PAGE_SIZE - 1, 2)] {
+            let mut parent = Memory::unprojected(1 << 24);
+            let installed = parent
+                .get_or_init_execution_state(|| Ok(Arc::new(Installed::default())))
+                .unwrap();
+            let base = 0x10000;
+            parent.map(base, 3 * PAGE_SIZE, Permissions::RW).unwrap();
+            let at = base + offset;
+            parent.write_array(at, [1, 1]).unwrap();
+            parent.prepare_hardware().unwrap();
+            for n in 1..=2u8 {
+                let child = parent.try_fork().unwrap();
+                parent.prepare_hardware().unwrap();
+                parent.write_array(at, [n + 1, n + 1]).unwrap();
+                expect(
+                    &mut parent,
+                    &installed,
+                    core::slice::from_ref(&(base..base + pages * PAGE_SIZE)),
+                );
+                assert_eq!(child.read_array::<2>(at).unwrap(), [n, n]);
+                assert_eq!(parent.read_array::<2>(at).unwrap(), [n + 1, n + 1]);
+                parent.write(at, &[n + 1, n + 1]).unwrap();
+                expect(&mut parent, &installed, &[]);
+            }
+        }
+    }
+    #[test]
     fn root_read_excludes_edits_without_an_execution_cache() {
         let mut m = Memory::unprojected(1 << 24);
         m.prepare_hardware().unwrap();

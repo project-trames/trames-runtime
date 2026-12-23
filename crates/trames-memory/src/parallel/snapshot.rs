@@ -462,12 +462,7 @@ impl Memory {
         if registry.metrics.incremental_updates.is_multiple_of(256) {
             registry.shared.prune();
         }
-        let view = View::new(
-            &self.owner.mm,
-            cache.snapshot.clone(),
-            publication,
-            self.owner.vma_policy.nodes.clone(),
-        );
+        let view = View::new(&self.owner.mm, cache.snapshot.clone(), publication);
         self.owner.software_cache = Some(cache);
         Some(view)
     }

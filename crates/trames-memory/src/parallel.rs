@@ -771,7 +771,6 @@ pub struct View {
     fastmem: bool,
     raw_enabled: bool,
     stack_limits: Option<Arc<regions::MemoryPolicy>>,
-    nodes: vma_policy::NodePolicies,
     publication: Option<Arc<layout::Publication>>,
     // Cold borrowed metadata survives row collisions until the mutable scope
     // boundary. Hot rows own their exact anonymous Frames, not the whole mm.
@@ -786,7 +785,6 @@ impl Clone for View {
             self.mm.as_ref().expect("live mm"),
             self.snapshot.clone(),
             self.publication.clone(),
-            self.nodes.clone(),
             self.operands.is_some(),
         );
         view.stack_limits.clone_from(&self.stack_limits);
@@ -828,17 +826,15 @@ impl View {
         mm: &Arc<Mm>,
         snapshot: Arc<Snapshot>,
         publication: Option<Arc<layout::Publication>>,
-        nodes: vma_policy::NodePolicies,
     ) -> Self {
         // The backing format alone does not grant CPU execution rights.
         let software = !snapshot.fastmem();
-        Self::from_mapping(mm, snapshot, publication, nodes, software)
+        Self::from_mapping(mm, snapshot, publication, software)
     }
     fn from_mapping(
         mm: &Arc<Mm>,
         snapshot: Arc<Snapshot>,
         publication: Option<Arc<layout::Publication>>,
-        nodes: vma_policy::NodePolicies,
         software: bool,
     ) -> Self {
         snapshot.users.count.fetch_add(1, Ordering::Relaxed);
@@ -847,7 +843,6 @@ impl View {
             stack_limits: None,
             mm: Some(mm.clone()),
             snapshot,
-            nodes,
             publication,
             private_mode: PrivateMode::Guarded,
             fastmem: false,

@@ -326,7 +326,6 @@ impl Memory {
             &self.owner.mm,
             cache.snapshot.clone(),
             self.owner.mm.layout_publication.load(),
-            self.owner.vma_policy.nodes.clone(),
         ))
     }
     /// Park a byte operation performed by the owner of a stopped mm. An
@@ -465,12 +464,7 @@ impl Memory {
                 && !self.owner.edits.sparse
             {
                 registry.metrics.cache_hits += 1;
-                return Some(View::new(
-                    &self.owner.mm,
-                    c.snapshot.clone(),
-                    publication,
-                    self.owner.vma_policy.nodes.clone(),
-                ));
+                return Some(View::new(&self.owner.mm, c.snapshot.clone(), publication));
             }
         }
         // Data-only coordinator writes reuse the immutable mapping table and
@@ -512,12 +506,7 @@ impl Memory {
                 frame.refresh_content_metadata(page);
             }
             cache.source_revision = self.owner.revision;
-            let view = View::new(
-                &self.owner.mm,
-                cache.snapshot.clone(),
-                publication,
-                self.owner.vma_policy.nodes.clone(),
-            );
+            let view = View::new(&self.owner.mm, cache.snapshot.clone(), publication);
             self.owner.software_cache = Some(cache);
             return Some(view);
         }
@@ -649,12 +638,7 @@ impl Memory {
                 page.translation_dirty = false;
             }
         }
-        Some(View::new(
-            &original.mm,
-            snapshot,
-            publication,
-            original.vma_policy.nodes.clone(),
-        ))
+        Some(View::new(&original.mm, snapshot, publication))
     }
     /// This mm's joined CPUs publish dirty metadata and persistence/code hooks.
     /// Isolated providers may retain live other-mm users of canonical storage.

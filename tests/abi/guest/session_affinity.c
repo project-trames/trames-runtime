@@ -71,10 +71,20 @@ int main(void) {
     struct mask allowed = {0};
     long size = call(123, 0, sizeof allowed, &allowed);
     check(size > 0 && (word)size <= sizeof allowed);
-    for (unsigned i = 0; i < 8 * size && count < 4; ++i) {
-        if ((allowed.bits[i / 64] >> (i % 64)) & 1) cpus[count++] = i;
+    for (unsigned i = 0; i < 8 * size; ++i) {
+        if (!((allowed.bits[i / 64] >> (i % 64)) & 1)) continue;
+        // Include the last eligible CPU on wide systems, even when all
+        // low CPUs are also available. Exercise both remote and local moves.
+        if (count < 4) cpus[count++] = i;
+        else cpus[3] = i;
     }
     check(count >= 2);
+    if (cpus[count - 1] >= 64) {
+        word low;
+        check(call(123, 0, sizeof low, &low) == -22);
+        pin(0, cpus[count - 1]);
+        verify_cpu(cpus[count - 1]);
+    }
     pin(0, cpus[0]);
     verify_cpu(cpus[0]);
     long tid = spawn(0x210f00, stack + sizeof stack, 0, 0, &joined, 0);

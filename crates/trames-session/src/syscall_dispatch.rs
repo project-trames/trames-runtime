@@ -1586,7 +1586,7 @@ fn execute_user<C: Cpu>(
                 outcome = None;
             }
             IoAttempt::Blocked(wait) => {
-                if let Some(poll) = &wait.retained_poll {
+                if let Some(poll) = wait.call.held.poll() {
                     snapshot.begin_wait_mask(poll);
                 }
                 job.io = Io::Armed(wait);

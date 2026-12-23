@@ -1009,28 +1009,6 @@ impl UringSnapshot {
         let signal = IoSignal::new(pid, target.clone());
         self.try_armed(
             Parked {
-                process_vm: None,
-                binder: None,
-                aio: None,
-                operand: None,
-                number: 426,
-                args,
-                deadline,
-                signal,
-                resource_deadline: None,
-                retained_socket: None,
-                native_tcp: None,
-                epoll_revision: None,
-                retained_poll: None,
-                terminal_job: false,
-                _subscriptions: Vec::new(),
-                #[cfg(not(target_os = "none"))]
-                socket_subscriptions: Vec::new(),
-                tcp_interest: None,
-                poll_uring: None,
-                file: None,
-                fifo_open: None,
-                target: target.clone(),
                 uring: Some(Box::new(Wait {
                     ring,
                     actor: self.actor().clone(),
@@ -1039,6 +1017,11 @@ impl UringSnapshot {
                     sources: wait::WaitSources::default(),
                     control: control.map_or_else(Default::default, trames_shared::Published::from),
                 })),
+                ..Parked::new(
+                    IoCall::new(426, args, deadline, IoRequest::None),
+                    signal,
+                    Vec::new(),
+                )
             },
             memory,
         )
@@ -1090,8 +1073,8 @@ impl UringSnapshot {
             .waits
             .get(&wait.task)
             .copied()
-            .unwrap_or((0, pending.deadline));
-        let minimum = (pending.args[2] as u32).min(wait.ring.cq_entries);
+            .unwrap_or((0, pending.call.deadline));
+        let minimum = (pending.call.args[2] as u32).min(wait.ring.cq_entries);
         let count = state.queue.tail.wrapping_sub(wait.ring.load_queue(64));
         let completed = if let Some(control) = wait.control.get() {
             match control.poll(count, minimum, state.queue.timeout_completions) {
@@ -1102,7 +1085,7 @@ impl UringSnapshot {
                     None
                 }
             }
-        } else if pending.args[3] & 1 == 0 || count >= minimum {
+        } else if pending.call.args[3] & 1 == 0 || count >= minimum {
             Some(Ok(submitted as u64))
         } else if deadline.is_some_and(|d| Instant::now() >= d) {
             Some(if submitted != 0 || count != 0 {
@@ -1113,7 +1096,7 @@ impl UringSnapshot {
         } else {
             None
         };
-        pending.deadline = deadline;
+        pending.call.deadline = deadline;
         if completed.is_some() {
             state.waits.remove(&wait.task);
         }

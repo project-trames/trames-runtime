@@ -5,11 +5,8 @@
 //! Later donations use sparse, fixed-depth arrays indexed by page number.
 //! Only the donating CPU adds segments. Published nodes and pools are stable.
 
-extern crate alloc;
-
-use self::alloc::{alloc::alloc_zeroed, boxed::Box, vec::Vec};
-use super::{Acquire, AtomicPtr, Layout, Pool, Relaxed, Release, PAGE};
-use core::ptr::{null_mut, NonNull};
+use super::{Acquire, AtomicPtr, Pool, Relaxed, Release, PAGE, WORD};
+use core::ptr::null_mut;
 
 const BITS: u32 = 9;
 const WIDTH: usize = 1 << BITS;
@@ -26,16 +23,55 @@ std::thread_local! {
     pub(super) static BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
-impl Node {
-    fn allocate() -> Option<Box<Self>> {
+// At most one root and two partial boundaries at each lower level.
+// Directory pages are permanent raw claims. Mark them outside the range
+// of descriptors that can be exported or returned to the monitor.
+const MAX_NODES: usize = (1 + 2 * (TOP / BITS)) as usize;
+pub(super) const DIRECTORY: u16 = u16::MAX - 1;
+const _: () = assert!(core::mem::size_of::<Node>() == PAGE);
+struct Pending<'a> {
+    source: &'a Pool,
+    pages: [Option<(&'a Pool, usize)>; MAX_NODES],
+    len: usize,
+}
+impl Pending<'_> {
+    fn reserve(&mut self) -> Option<()> {
         #[cfg(test)]
         BUDGET.with(|left| left.get().checked_sub(1).map(|n| left.set(n)))?;
-        // SAFETY: an all-zero atomic pointer array contains only nulls.
-        // Initialize directly in its allocation, off the vCPU stack.
-        let raw = unsafe { alloc_zeroed(Layout::new::<Self>()) };
-        NonNull::new(raw.cast()).map(|p| unsafe { Box::from_raw(p.as_ptr()) })
+        // Even a completely exhausted arena can admit a new grant. Only
+        // tiny donations can need additional space in an older pool.
+        let mut pool = self.source;
+        let page = loop {
+            if let Some(page) = pool.single(false) {
+                break page;
+            }
+            // SAFETY: the donor is the unique publisher. Previous pools
+            // remain valid until the entire arena is retired.
+            pool = unsafe { pool.next.as_ref()? };
+        };
+        self.pages[self.len] = Some((pool, page));
+        self.len += 1;
+        Some(())
     }
+    fn take(&mut self) -> *mut Node {
+        self.len -= 1;
+        let (pool, page) = self.pages[self.len].take().unwrap();
+        let address = (pool.base + page * PAGE) as *mut Node;
+        pool.group(page / WORD).state[page % WORD].store(DIRECTORY, Relaxed);
+        // SAFETY: single() owns a page, all zeroes represent null links.
+        unsafe { address.write_bytes(0, 1) };
+        address
+    }
+}
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        for (pool, page) in self.pages[..self.len].iter().flatten() {
+            pool.release(*page, 1);
+        }
+    }
+}
 
+impl Node {
     // The range is in local page numbers for this node, inclusive. Reserve
     // missing arrays without changing a single published pointer. If allocation
     // fails all unpublished nodes are dropped and the donor keeps its grant.
@@ -44,11 +80,10 @@ impl Node {
         first: usize,
         last: usize,
         shift: u32,
-        spare: &mut Vec<Box<Self>>,
+        spare: &mut Pending<'_>,
     ) -> Option<()> {
         if here.is_none() {
-            spare.try_reserve(1).ok()?;
-            spare.push(Self::allocate()?);
+            spare.reserve()?;
         }
         if shift != 0 {
             let mask = (1 << shift) - 1;
@@ -76,14 +111,10 @@ impl Node {
         last: usize,
         shift: u32,
         pool: *mut Pool,
-        spare: &mut Vec<Box<Self>>,
+        spare: &mut Pending<'_>,
     ) {
         let old = link.load(Relaxed).cast::<Self>();
-        let raw = if old.is_null() {
-            Box::into_raw(spare.pop().expect("reserved directory"))
-        } else {
-            old
-        };
+        let raw = if old.is_null() { spare.take() } else { old };
         // SAFETY: initialized here or published by an earlier donation.
         let node = unsafe { &*raw };
         if shift == 0 {
@@ -107,19 +138,6 @@ impl Node {
         }
         if old.is_null() {
             link.store(raw.cast(), Release);
-        }
-    }
-
-    #[cfg(test)]
-    unsafe fn destroy(raw: *mut Self, shift: u32) {
-        if !raw.is_null() && raw.addr() & WHOLE == 0 {
-            // SAFETY: test Arena is exclusive, one Box per directory link.
-            let node = unsafe { Box::from_raw(raw) };
-            if shift != 0 {
-                for child in &node.0 {
-                    unsafe { Self::destroy(child.load(Relaxed).cast(), shift - BITS) }
-                }
-            }
         }
     }
 }
@@ -154,12 +172,16 @@ impl Index {
         let pool = unsafe { &*raw };
         let first = pool.base / PAGE;
         let last = first + pool.pages - 1;
-        let mut spare = Vec::new();
+        let mut spare = Pending {
+            source: pool,
+            pages: [None; MAX_NODES],
+            len: 0,
+        };
         // SAFETY: only donations initialize links and nodes never move.
         let root = unsafe { self.other.load(Relaxed).cast::<Node>().as_ref() };
         Node::reserve(root, first, last, TOP, &mut spare)?;
         Node::publish(&self.other, first, last, TOP, raw, &mut spare);
-        debug_assert!(spare.is_empty());
+        debug_assert_eq!(spare.len, 0);
         Some(())
     }
 
@@ -192,14 +214,5 @@ impl Index {
             }
             shift -= BITS;
         }
-    }
-}
-
-#[cfg(test)]
-impl Drop for Index {
-    fn drop(&mut self) {
-        // SAFETY: no readers can outlive the test arena. Pools belong to
-        // their donors so only the directory arrays need disposal.
-        unsafe { Node::destroy(self.other.load(Relaxed).cast(), TOP) }
     }
 }

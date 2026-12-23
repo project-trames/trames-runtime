@@ -164,14 +164,13 @@ fn native_backend_failure_drains_source_read_poll_and_uring_without_owner_replay
             // executors rejected after closure owe no completion event.
             let active = epoch.active_slots();
             assert_ne!(active, 0);
-            let mut stopped = 0u64;
+            let mut stopped = trames_shared::cpu_set::CpuSet::default();
             while stopped != active {
                 match k.workers.event_timeout(Duration::from_secs(5)).unwrap() {
                     Some(crate::workers::Event::EpochStopped(slot)) => {
-                        let bit = 1 << slot;
-                        assert_ne!(active & bit, 0, "unregistered CPU returned");
-                        assert_eq!(stopped & bit, 0, "CPU returned twice");
-                        stopped |= bit;
+                        assert!(active.contains(slot), "unregistered CPU returned");
+                        assert!(!stopped.contains(slot), "CPU returned twice");
+                        stopped.insert(slot);
                     }
                     _ => panic!("host error must stop actors without owner work: mode={mode}"),
                 }

@@ -16,10 +16,10 @@ use core::{
     },
 };
 
-// The single-CPU board runs with interrupts masked and never switches
-// execution slots inside GlobalAlloc. It can apply the same transitions
-// using plain loads and stores. Any board that can start a secondary,
-// including all concurrent unit tests, uses the shared operations.
+// Slab metadata and caches are only touched by normal execution. A
+// supervisor stack fault can interrupt even a single CPU inside the
+// allocator. Its only allocation path is a raw page claim, so page bits
+// and accounting always use indivisible updates, independently of SMP.
 #[cfg(not(test))]
 use super::PARALLEL_HEAP;
 #[cfg(test)]
@@ -49,14 +49,7 @@ fn clear_bits(word: &AtomicU64, bits: u64) -> u64 {
 
 #[inline]
 fn account(counter: &AtomicUsize, bytes: usize) -> usize {
-    let old = if PARALLEL_HEAP {
-        counter.fetch_add(bytes, Relaxed)
-    } else {
-        let old = counter.load(Relaxed);
-        counter.store(old.wrapping_add(bytes), Relaxed);
-        old
-    };
-    old.wrapping_add(bytes)
+    counter.fetch_add(bytes, Relaxed).wrapping_add(bytes)
 }
 
 const PAGE: usize = 4096;
@@ -105,6 +98,8 @@ type Slots = [AtomicU64; PAGE / MIN / WORD];
 type Available = [AtomicU64; CLASSES];
 #[path = "elastic.rs"]
 mod elastic;
+#[path = "growth.rs"]
+pub(crate) mod growth;
 #[path = "arena_index.rs"]
 mod index;
 #[path = "ram.rs"]
@@ -424,7 +419,7 @@ impl Pool {
                     self.clear(start, at);
                     return Err(at / WORD * WORD + conflict.trailing_zeros() as usize);
                 }
-                match replace!(word, live, live | bits, Acquire) {
+                match word.compare_exchange_weak(live, live | bits, Acquire, Relaxed) {
                     Ok(_) => break,
                     Err(new) => live = new,
                 }
@@ -438,7 +433,7 @@ impl Pool {
         while at < end {
             let stop = (at / WORD * WORD + WORD).min(end);
             let bits = mask(at, stop);
-            let old = clear_bits(&self.group(at / WORD).pages, bits);
+            let old = self.group(at / WORD).pages.fetch_and(!bits, Release);
             debug_assert_eq!(old & bits, bits);
             at = stop;
         }
@@ -472,7 +467,7 @@ impl Pool {
                 } else {
                     free.trailing_zeros()
                 };
-                match replace!(word, live, live | (1 << slot), Acquire) {
+                match word.compare_exchange_weak(live, live | (1 << slot), Acquire, Relaxed) {
                     Ok(_) => {
                         if cursor.load(Relaxed) != group {
                             cursor.store(group, Relaxed);
@@ -685,7 +680,7 @@ impl Pool {
                     free ^= bit;
                     got += 1;
                 }
-                match replace!(word, live, live | pick, Acquire) {
+                match word.compare_exchange_weak(live, live | pick, Acquire, Relaxed) {
                     Ok(_) => {
                         *group_hint = if live | pick == valid {
                             group.checked_sub(1).unwrap_or(groups - 1)
@@ -934,7 +929,7 @@ impl Pool {
     }
     fn release_group_mask(&self, group: usize, bits: u64, n: usize) {
         account(&self.reserved, (n * PAGE).wrapping_neg());
-        let old = clear_bits(&self.group(group).pages, bits);
+        let old = self.group(group).pages.fetch_and(!bits, Release);
         debug_assert_eq!(old & bits, bits);
         self.returns.note(
             group * WORD + bits.trailing_zeros() as usize,
@@ -982,6 +977,8 @@ impl Pool {
 #[cfg(not(test))]
 #[path = "scatter.rs"]
 mod scatter;
+#[cfg(not(test))]
+pub(super) use scatter::reserve_stacks;
 
 struct Arena {
     collector: elastic::Collector,
@@ -1004,7 +1001,7 @@ impl Arena {
             releases: AtomicU64::new(0),
         }
     }
-    // SAFETY: the boot owner serializes donation, independently of all
+    // SAFETY: the grant owner serializes donation, independently of all
     // readers. The new grant is exclusive, and never unmapped or replaced.
     unsafe fn add(&self, range: Range<usize>) -> bool {
         unsafe { self.donate(range, false) }
@@ -1074,20 +1071,9 @@ impl Arena {
     // allocation. Carry the signed balance through zero until both flush.
     // The direct map and all outstanding local batches fit in isize.
     fn adjust(&self, delta: isize) {
-        let balance = if PARALLEL_HEAP {
-            self.used.fetch_add(delta, Relaxed) + delta
-        } else {
-            let value = self.used.load(Relaxed) + delta;
-            self.used.store(value, Relaxed);
-            value
-        };
-        let used = balance.max(0) as usize;
+        let used = (self.used.fetch_add(delta, Relaxed) + delta).max(0) as usize;
         if delta > 0 && used > self.peak.load(Relaxed) {
-            if PARALLEL_HEAP {
-                self.peak.fetch_max(used, Relaxed);
-            } else {
-                self.peak.store(used, Relaxed);
-            }
+            self.peak.fetch_max(used, Relaxed);
         }
     }
     fn prepare(&self) {
@@ -1372,9 +1358,19 @@ unsafe impl GlobalAlloc for Arena {
         #[cfg(not(test))]
         {
             let cpu = super::trames_guest_cpu();
-            // SAFETY: exclusive per-CPU cache with interrupts masked in supervisor mode.
-            let cache = unsafe { &mut *CACHES[cpu].0.get() };
-            return self.alloc_cached(layout, cache, cpu);
+            // End the cache borrow before requesting any new physical
+            // backing. A concurrent donor never blocks a CPU on its I/O.
+            let attempt = || {
+                // SAFETY: CPU-private, supervisor interrupts masked. Stack
+                // faults use raw page claims and cannot touch this cache.
+                self.alloc_cached(layout, unsafe { &mut *CACHES[cpu].0.get() }, cpu)
+            };
+            let ptr = attempt();
+            return if ptr.is_null() && growth::shortage(layout.size()) {
+                attempt()
+            } else {
+                ptr
+            };
         }
         #[cfg(test)]
         {

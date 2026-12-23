@@ -19,13 +19,13 @@ mod windows;
 #[cfg(windows)]
 use windows::Context;
 
-// Hosted maps reserve address space and fault in only touched pages. Keep
-// debug frames within the existing worker stack budget. Guest backing must
-// already be resident when the kernel has to recover a user page fault.
+// Both reserve stable virtual space with a guard at each end. Hosted
+// debug frames need the existing worker budget. Guest takes supervisor
+// translation faults on an independent exception stack.
 #[cfg(feature = "hosted")]
 const RESERVE: usize = 8 << 20;
 #[cfg(not(feature = "hosted"))]
-const RESERVE: usize = 256 << 10;
+pub const RESERVE: usize = 256 << 10;
 
 type Start = unsafe fn(&Machine, *mut ());
 struct Machine {

@@ -49,13 +49,13 @@ impl SoloEnter {
             SoloWait::Io(wait) => wait
                 .uring_enter()
                 .map(|call| call.submitted())
-                .or_else(|| wait.file_pending()?.uring_input_submitted())
+                .or_else(|| wait.uring_input_submitted())
                 .unwrap_or(0),
             SoloWait::Checkpoint(call) => call.uring_submitted().unwrap_or(0),
         }
     }
-    fn cancel(&self) {
-        match &self.wait {
+    fn cancel(self) {
+        match self.wait {
             SoloWait::Io(wait) => wait.cancel_copies(),
             SoloWait::Checkpoint(call) => call.cancel(),
         }
@@ -313,7 +313,7 @@ impl Linux {
                 let submitted = wait
                     .uring_enter()
                     .map(|call| call.submitted())
-                    .or_else(|| wait.file_pending()?.uring_input_submitted())
+                    .or_else(|| wait.uring_input_submitted())
                     .unwrap_or(saved.unwrap_or(0));
                 (submitted, SoloWait::Io(wait))
             }

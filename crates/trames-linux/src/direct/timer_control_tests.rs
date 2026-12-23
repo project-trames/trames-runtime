@@ -87,7 +87,8 @@ fn set_effect_and_old_snapshot_are_not_replayed_by_output_fault_or_fd_reuse() {
     assert_eq!(original.update(None).0, Duration::from_secs(11));
     assert_eq!(memory.read_u64(0x2ff0).unwrap(), 7);
     let wait = parked(&source, 86, args, &mut memory, &wake);
-    let old = wait.file_pending().unwrap();
+    assert!(wait.held.task_operand() && wait.file_pending_ref().is_none());
+    let old = Arc::downgrade(&wait.signal);
     memory.write(0x2ff0, &99u64.to_le_bytes()).unwrap();
     spec(&mut memory, 0x1100, 88, 1);
     vfs.timerfd_set(fd, Duration::from_secs(23), None).unwrap();
@@ -102,9 +103,9 @@ fn set_effect_and_old_snapshot_are_not_replayed_by_output_fault_or_fd_reuse() {
         vfs.timerfd_get(fd).unwrap(),
         (Duration::ZERO, Duration::ZERO)
     );
-    assert_eq!(
-        value(source.start_retained_file(old, 86, args, &mut memory, 1, &Arc::downgrade(&wake))),
-        Err(Errno(4))
+    assert!(
+        old.upgrade().is_none(),
+        "a retired wake must not own the task operand"
     );
     assert_eq!(source.timer_completed(), 1);
 }
@@ -179,20 +180,13 @@ fn cancellation_retires_original_input_and_output_without_reexecuting_timer_upda
         };
         assert_eq!(source.invoke(86, args, &mut memory), None);
         let wait = parked(&source, 86, args, &mut memory, &wake);
-        let old = wait.file_pending().unwrap();
+        assert!(wait.held.task_operand() && wait.file_pending_ref().is_none());
+        let old = Arc::downgrade(&wait.signal);
         wait.cancel_copies();
         page.finish();
-        assert_eq!(value(source.resume(wait, &mut memory)), Err(Errno(4)));
-        assert_eq!(
-            value(source.start_retained_file(
-                old,
-                86,
-                args,
-                &mut memory,
-                1,
-                &Arc::downgrade(&wake)
-            )),
-            Err(Errno(4))
+        assert!(
+            old.upgrade().is_none(),
+            "a retired wake must not own the task operand"
         );
         assert_eq!(
             vfs.timerfd_get(fd).unwrap().0,

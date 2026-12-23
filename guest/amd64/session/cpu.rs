@@ -17,7 +17,7 @@ use trames_execution::{
     X86_64Abi, X86_64Exception, X86_64Features, X86_64RegisterFile, X86_64Registers,
     X86_64UserState,
 };
-use trames_kernel::signal::x86_64::{classify_trap, Exception};
+use trames_kernel::signal::x86_64::{classify_trap, return_exception, Exception};
 use trames_memory::{HardwareFault, HardwareStorage, MemoryError};
 pub const FEATURES: X86_64Features = X86_64Features;
 pub const NAMES: &str = "fpu tsc msr pae cx8 cmov mmx fxsr sse sse2 syscall nx lm";
@@ -144,19 +144,19 @@ pub(super) fn refresh(va: u64) {
 impl X86_64RegisterFile for User {
     #[inline(always)]
     fn general_registers(&self) -> &X86_64Registers {
-        &self.0.regs
+        &self.state.regs
     }
     #[inline(always)]
     fn general_registers_mut(&mut self) -> &mut X86_64Registers {
-        &mut self.0.regs
+        &mut self.state.regs
     }
     #[inline(always)]
     fn original_syscall(&self) -> u64 {
-        self.0.orig_rax
+        self.state.orig_rax
     }
     #[inline(always)]
     fn set_original_syscall(&mut self, number: u64) {
-        self.0.orig_rax = number;
+        self.state.orig_rax = number;
     }
 }
 
@@ -236,36 +236,41 @@ impl User {
         timer: &mut Timer,
         control: &impl trames_engine::SliceControl,
     ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
-        let state = &mut self.0;
+        let state = &mut self.state;
         if state.avx.is_some() != avx() {
             return Ok(SliceOutcome::Fault(CpuFault::Host(
                 "incompatible AVX state".into(),
             )));
         }
-        if !canonical(state.regs.rip)
-            || !canonical(state.regs.rsp)
+        let protection = !canonical(state.regs.rip)
             || !user_selector(state.fs_selector)
             || !user_selector(state.gs_selector)
             || !state.fp.valid()
             || state.fs_base >= 1 << 47
-            || state.gs_base >= 1 << 47
-        {
-            return Ok(SliceOutcome::Fault(CpuFault::Exception(X86_64Exception {
-                pc: state.regs.rip,
-                vector: 13,
-                error_code: 0,
-                address: None,
-                signal: 11,
-                code: 128,
-            })));
+            || state.gs_base >= 1 << 47;
+        if protection || !canonical(state.regs.rsp) {
+            let vector = if protection { 13 } else { 12 };
+            return Ok(SliceOutcome::Fault(CpuFault::Exception(return_exception(
+                state, vector,
+            ))));
         }
         let cpu = index();
         load_tls(cpu, state);
+        // TF requested by ptrace belongs to this run, not to the user
+        // checkpoint. Keep it through internal page repairs and interrupts.
+        const TF: u64 = 1 << 8;
+        let injected = self.single_step && state.regs.rflags & TF == 0;
+        if injected {
+            state.regs.rflags |= TF;
+        }
         let outcome = self.resume(task, space, timer, control);
+        if injected {
+            self.state.regs.rflags &= !TF;
+        }
         // A segment load by the task can reset the hidden base even
         // when the selector value appears unchanged. Capture once on
         // return to Session, never for internal hardware page repairs.
-        let state = &mut self.0;
+        let state = &mut self.state;
         (state.fs_selector, state.gs_selector) = selectors();
         state.fs_base = read_base(0xc0000100);
         state.gs_base = read_base(0xc0000102);
@@ -280,7 +285,7 @@ impl User {
         timer: &mut Timer,
         control: &impl trames_engine::SliceControl,
     ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
-        let state = &mut self.0;
+        let state = &mut self.state;
         loop {
             let mut trap = [0; 4];
             let ymm = state
@@ -290,7 +295,7 @@ impl User {
             // SAFETY: the aligned FXSAVE64 prefix and optional unaligned
             // YMM bank are disjoint and exclusively owned until return.
             unsafe { enter_user(&mut state.regs, state.fp.0.as_mut_ptr(), &mut trap, ymm) }
-            if trap[0] == 6 && self.1 {
+            if trap[0] == 6 && self.media {
                 if let Some(call) = Self::media_call(state, task)? {
                     return Ok(call);
                 }
@@ -375,14 +380,14 @@ impl User {
 #[cfg(session_register_probe)]
 impl User {
     pub(super) fn damage_vector(&mut self) {
-        if let Some(avx) = self.0.avx.as_mut() {
+        if let Some(avx) = self.state.avx.as_mut() {
             // Upper 64 bits of YMM14 in the 256-byte YMM_Hi128 bank.
             let offset = 14 * 16 + 8;
             avx.0[offset..offset + 8].fill(0);
         } else {
             // Low half of XMM14 in the FXSAVE64 legacy region.
             let offset = 160 + 14 * 16;
-            self.0.fp.0[offset..offset + 8].fill(0);
+            self.state.fp.0[offset..offset + 8].fill(0);
         }
     }
 }

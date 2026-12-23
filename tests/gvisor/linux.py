@@ -21,7 +21,7 @@ import time
 from chunks import Progress, xml_rows
 from integrity import audit
 from run import (PEER_SUITES, SINGLE_CASE_SUITES, TRACEE_WAIT, UPSTREAM_WAIT_TIMEOUTS, classify,
-                 digest, execute, guest_binary, guest_wrapper, save, suite_flags)
+                 digest, execute, guest_binary, guest_wrapper, reference_nofile, save, suite_flags)
 
 HERE = Path(__file__).resolve().parent
 
@@ -87,7 +87,9 @@ def main():
         fingerprint.update(str(path.relative_to(rootfs)).encode()+b'\0')
         if path.is_symlink(): fingerprint.update(os.readlink(path).encode())
         elif path.is_file(): fingerprint.update(bytes.fromhex(digest(path)))
-    plan = dict(tool_sha256={name: digest(HERE/name) for name in
+    import resource
+    plan = dict(nofile_soft=reference_nofile({'nofile': resource.getrlimit(resource.RLIMIT_NOFILE)}),
+                tool_sha256={name: digest(HERE/name) for name in
                     [Path(__file__).name,'run.py','chunks.py','integrity.py','compare.py','native-sandbox.sh']},
                 retry_failed_from=str(a.retry_failed_from.resolve()) if a.retry_failed_from else None,
                 rootfs_sha256=fingerprint.hexdigest(), test_on_gvisor=a.test_on_gvisor,
@@ -138,7 +140,7 @@ def main():
                     '/opt/gvisor/'+suite+'_test',*suite_flags(suite),'--gtest_color=no',
                     '--gtest_filter='+':'.join(cases),'--gtest_output=xml:/results/'+xml.name]
             else:
-                wrapper = guest_wrapper(suite,pid2=True,test_on_gvisor=a.test_on_gvisor,mount_fusectl=True)
+                wrapper = guest_wrapper(suite,pid2=True,nofile=plan['nofile_soft'],test_on_gvisor=a.test_on_gvisor,mount_fusectl=True)
                 # The CLI owns a native PTY for this suite; propagate an inherited fd.
                 if suite == 'host_pty': wrapper='exec 3<&0; export TEST_HOST_PTY_FD=3; '+wrapper
                 command = [str(a.runner.resolve()),'run','--cpus',str(a.cpus),'--memory-mib',str(a.memory_mib),

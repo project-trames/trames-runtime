@@ -193,7 +193,7 @@ mod mapping {
     pub(super) struct Mapping(usize);
     impl Mapping {
         pub(super) fn allocate() -> Option<Self> {
-            // SAFETY: board maps private, resident supervisor pages. Zero
+            // SAFETY: board reserves a private guarded supervisor range. Zero
             // reports admission failure without retaining a partial run.
             let base = unsafe { trames_kernel_stack_allocate(RESERVE) };
             (base != 0).then(|| Self(base))

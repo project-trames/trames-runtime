@@ -120,7 +120,7 @@ mod tests {
                     .unwrap_err();
                 let pending = blocked(
                     &direct,
-                    direct.socket_pending(call, signal.clone(), &wake),
+                    direct.socket_pending(call, signal.clone()),
                     binding,
                 );
                 let ring = || {
@@ -146,7 +146,7 @@ mod tests {
         assert!(signal.ready() && early.0.ready() && resumed.ready() && late.ready());
         vfs.close(fd).unwrap();
         assert_eq!(vfs.socket(2, 2, 0).unwrap(), fd);
-        let turn = pending.retained_socket.as_ref().unwrap().turn().unwrap();
+        let turn = pending.call.held.socket().unwrap().turn().unwrap();
         assert!(Arc::ptr_eq(&socket, &turn.socket));
         assert!(turn.enter(&signal, || ()).is_ok());
     }

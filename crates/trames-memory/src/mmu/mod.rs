@@ -598,7 +598,7 @@ impl Memory {
         }
         #[cfg(not(any(feature = "software-execution", test)))]
         self.materialize_descriptors(address, len);
-        if self.materialize_zero(address, len)? {
+        if self.prepare_joined_store(address, len)? {
             self.invalidate_translations();
         }
         #[cfg(any(feature = "software-execution", test))]

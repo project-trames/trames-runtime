@@ -183,13 +183,13 @@ impl<C: Cpu> Lifecycle<C> {
         // An imported retry owns its original ABI, deadline and OFD. Never
         // rediscover an accepted descriptor from a potentially reused number.
         let retry = job.io.take_retry();
-        let source = retry.as_ref().and_then(|call| call.held.byte.clone());
-        let socket = retry.as_ref().and_then(|call| call.held.socket.clone());
+        let source = retry.as_ref().and_then(|call| call.held.byte().cloned());
+        let socket = retry.as_ref().and_then(|call| call.held.socket().cloned());
         let mut packet_unix = source.as_ref().is_some_and(|file| file.packet_unix());
         let attempt = if let Some(mut call) = retry {
-            if let Some(file) = call.held.file_checkpoint {
+            if let Some(file) = call.held.take_file_checkpoint() {
                 Some(self.file_boundary_user(epoch, job, p, file, number, args))
-            } else if let Some(file) = call.held.file {
+            } else if let Some(file) = call.held.take_file() {
                 Some(snapshot.direct.start_retained_file(
                     file,
                     number,
@@ -198,7 +198,7 @@ impl<C: Cpu> Lifecycle<C> {
                     job.work.pid,
                     &epoch.io_target,
                 ))
-            } else if let Some(socket) = call.held.socket {
+            } else if let Some(socket) = call.held.take_socket() {
                 Some(snapshot.direct.retry_owned_socket_vfs(
                     socket,
                     &mut p.linux.vfs,
@@ -206,7 +206,7 @@ impl<C: Cpu> Lifecycle<C> {
                     job.work.pid,
                     &epoch.io_target,
                 ))
-            } else if let Some(file) = call.held.byte {
+            } else if let Some(file) = call.held.take_byte() {
                 if file.is_unix() {
                     snapshot.direct.start_local_transfer(
                         Some(file),
@@ -235,7 +235,7 @@ impl<C: Cpu> Lifecycle<C> {
             } else {
                 snapshot
                     .direct
-                    .rearm(&mut call, &mut *p.memory, job.work.pid, &epoch.io_target)
+                    .rearm(call, &mut *p.memory, job.work.pid, &epoch.io_target)
             }
         } else {
             snapshot
@@ -295,7 +295,7 @@ impl<C: Cpu> Lifecycle<C> {
             }
             Some(IoAttempt::Complete(value)) => value,
             Some(IoAttempt::Blocked(wait)) => {
-                if let Some(poll) = &wait.retained_poll {
+                if let Some(poll) = wait.call.held.poll() {
                     snapshot.begin_wait_mask(poll);
                 }
                 job.io = crate::run_queue::Io::Armed(wait);
@@ -313,7 +313,7 @@ impl<C: Cpu> Lifecycle<C> {
                 match attempt {
                     IoAttempt::Complete(value) => value,
                     IoAttempt::Blocked(wait) => {
-                        if let Some(poll) = &wait.retained_poll {
+                        if let Some(poll) = wait.call.held.poll() {
                             snapshot.begin_wait_mask(poll);
                         }
                         job.io = crate::run_queue::Io::Armed(wait);

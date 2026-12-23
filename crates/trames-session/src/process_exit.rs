@@ -243,13 +243,12 @@ impl<C: Cpu> Kernel<C> {
             return Ok(());
         }
         C::bind_access(view.as_mut().unwrap());
-        if let Some(call) = p
-            .held_io
-            .aio
-            .as_ref()
-            .or_else(|| p.byte_wait.as_ref()?.aio.as_ref())
-            .filter(|call| call.must_finish_on_exit())
-            .cloned()
+        if let Some(call) =
+            p.io.held()
+                .aio()
+                .or_else(|| p.io.waiting()?.held.aio())
+                .filter(|call| call.must_finish_on_exit())
+                .cloned()
         {
             let target: Arc<dyn trames_vfs::IoWake> = Arc::new(Wake {
                 events: self.workers.events(),
@@ -273,13 +272,11 @@ impl<C: Cpu> Kernel<C> {
                     p.signals.io.io.complete(number, args[3], result);
                     p.cpu
                         .set_syscall_result(result.unwrap_or_else(super::error));
-                    p.held_io.aio = None;
-                    p.byte_wait = None;
+                    p.io = Io::Idle;
                 }
                 trames_linux::IoAttempt::Blocked(wait) => {
                     let signal = wait.signal.clone();
-                    p.held_io.aio = None;
-                    p.byte_wait = Some(wait);
+                    p.io = Io::Armed(wait);
                     self.exits.waits.insert(
                         pid,
                         Wait {
@@ -320,7 +317,7 @@ impl<C: Cpu> Kernel<C> {
             p.linux.vfs.release_process_locks();
             self.timers.clear_process(p.tgid, false);
         }
-        Self::cancel_native_task(&p);
+        Self::cancel_native_task(&mut p);
         {
             let task = &mut *p;
             task.linux.cancel_uring(&mut task.memory, pid)
@@ -410,7 +407,7 @@ impl<C: Cpu> Kernel<C> {
                     // A terminating cold peer is not runnable while its actual
                     // mm completes. Its IoTask stays live until resources retire.
                     if !p.aio_must_finish_on_exit() {
-                        Self::cancel_native_task(&p);
+                        Self::cancel_native_task(&mut p);
                     }
                     p.state = State::Zombie(status);
                     drop(p);
@@ -496,8 +493,7 @@ mod tests {
             else {
                 panic!("original pipe request");
             };
-            child.held_io.aio = None;
-            child.byte_wait = Some(wait);
+            child.io = Io::Armed(wait);
             child.state = State::Blocked(2, args);
             let family = child.family.clone();
             if group {

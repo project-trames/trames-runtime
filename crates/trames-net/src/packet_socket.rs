@@ -2,12 +2,8 @@
 //! AF_PACKET on guest-owned IP-fabric links. Native host sockets are not taps.
 use crate::*;
 use alloc::{collections::VecDeque, sync::Weak};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-#[cfg(not(target_os = "none"))]
-use parking_lot::Mutex;
-#[cfg(target_os = "none")]
-use trames_shared::sync::Mutex;
-use trames_shared::{collections::CatalogMap, state::Catalog};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use trames_shared::{collections::CatalogMap, state::Catalog, Custody, IoSignal, IoSubscription};
 
 #[derive(Default)]
 pub(crate) struct Hub {
@@ -62,7 +58,7 @@ impl Hub {
                 .as_mut()
                 .is_some_and(|ring| ring.retire_due(now, losing))
             {
-                s.epoch = s.epoch.wrapping_add(1);
+                r.epoch.fetch_add(1, Relaxed);
                 wakes.push(r.readiness.clone());
             }
         }
@@ -164,7 +160,10 @@ impl Hub {
             if device.kind == DeviceKind::Loopback {
                 source[8..10].copy_from_slice(&772u16.to_le_bytes());
             }
-            let queue_room = state.bytes + length <= state.buffer && state.queue.len() < 1024;
+            // Charge the queue entry as well as the captured bytes. A short
+            // snaplen must not create unaccounted metadata or hit a packet limit.
+            let charge = size_of::<Queued>() + length;
+            let queue_room = charge <= state.buffer.saturating_sub(state.bytes);
             let copy = state.copy_thresh != 0 && queue_room;
             let losing = state.dropped != 0;
             let mut readable = true;
@@ -190,7 +189,7 @@ impl Hub {
                     crate::packet_ring::Delivery::Full => {
                         state.dropped = state.dropped.wrapping_add(1);
                         if before.is_some() && readable {
-                            state.epoch = state.epoch.wrapping_add(1);
+                            socket.epoch.fetch_add(1, Relaxed);
                             wakes.push(socket.readiness.clone());
                         }
                         continue;
@@ -206,30 +205,31 @@ impl Hub {
             };
             state.packets = state.packets.wrapping_add(1);
             if enqueue {
-                state.bytes += length;
+                state.bytes += charge;
                 let stamp = trames_shared::time::unix_nanos();
                 state
                     .queue
                     .push_back((bytes[..length].to_vec(), source, stamp));
             }
             if readable {
-                state.epoch = state.epoch.wrapping_add(1);
+                socket.epoch.fetch_add(1, Relaxed);
                 wakes.push(socket.readiness.clone());
             }
         }
     }
 }
-struct State {
+type Queued = (Vec<u8>, [u8; 20], u64);
+
+pub(super) struct State {
     memberships: alloc::collections::BTreeMap<(u32, u16, [u8; 6]), u32>,
     index: u32,
     protocol: u16,
-    queue: VecDeque<(Vec<u8>, [u8; 20], u64)>,
+    queue: VecDeque<Queued>,
     last_packet_ns: Option<u64>,
     bytes: usize,
     buffer: usize,
     send_buffer: usize,
     linger: Option<Duration>,
-    epoch: u64,
     filter: Option<crate::socket_filter::Program>,
     locked: bool,
     ignore_outgoing: bool,
@@ -243,22 +243,26 @@ struct State {
 pub(crate) struct Receiver {
     hub: Arc<Hub>,
     kind: u32,
-    state: Mutex<State>,
+    state: Custody<State>,
+    epoch: AtomicU64,
     readiness: Arc<trames_shared::Readiness>,
     protocol_changed: Arc<trames_shared::Readiness>,
 }
 impl Receiver {
-    fn state_guard(&self) -> impl core::ops::DerefMut<Target = State> + '_ {
-        #[cfg(not(target_os = "none"))]
-        {
-            self.state.lock()
-        }
-        #[cfg(target_os = "none")]
-        {
-            self.state
-                .lock()
-                .expect("packet receiver requires network admission")
-        }
+    // Packet taps, ring mappings and block retirement can reach the same
+    // receiver outside the socket syscall. Reserve it after the fabric,
+    // before any effect. A miss releases both earlier admissions on return.
+    pub(super) fn admit_on(
+        &self,
+        signal: &Arc<IoSignal>,
+    ) -> core::result::Result<trames_shared::Admission<State>, IoSubscription> {
+        self.state.admit_on(signal)
+    }
+
+    // A task already owns admission. A synchronous observer holds only this
+    // receiver's state, never across a graph lookup, callback or wait.
+    fn state_guard(&self) -> trames_shared::CustodyWrite<'_, State> {
+        self.state.borrow_mut_control()
     }
 }
 pub(super) struct Socket {
@@ -311,7 +315,8 @@ impl Socket {
             receiver: Arc::new(Receiver {
                 hub: hub.clone(),
                 kind,
-                state: Mutex::new(State {
+                epoch: AtomicU64::new(0),
+                state: Custody::new(State {
                     memberships: Default::default(),
                     index: 0,
                     protocol,
@@ -321,7 +326,6 @@ impl Socket {
                     buffer: MAX_BUFFER,
                     send_buffer: MAX_BUFFER,
                     linger: None,
-                    epoch: 0,
                     filter: None,
                     locked: false,
                     ignore_outgoing: false,
@@ -483,7 +487,7 @@ impl Socket {
         };
         s.last_packet_ns = Some(stamp);
         if flags & MSG_PEEK == 0 {
-            s.bytes -= s.queue.pop_front().unwrap().0.len();
+            s.bytes -= size_of::<Queued>() + s.queue.pop_front().unwrap().0.len();
         }
         Ok(result)
     }
@@ -520,7 +524,7 @@ impl Socket {
             .map(|s| s.fabric().next_wait())
     }
     pub fn poll_epoch(&self) -> [u64; 2] {
-        [self.state_guard().epoch, 0]
+        [self.epoch.load(Relaxed), 0]
     }
     pub fn subscribe(&self, s: &Arc<trames_shared::IoSignal>) -> trames_shared::IoSubscription {
         self.readiness.subscribe(s)
@@ -712,10 +716,7 @@ impl Drop for Socket {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        #[cfg(not(target_os = "none"))]
-        let state = self.state.get_mut();
-        #[cfg(target_os = "none")]
-        let state = self.state.get_mut().unwrap();
+        let state = self.state.borrow();
         if state.version == 2 && state.ring.is_some() {
             self.hub.block_rings.fetch_sub(1, Relaxed);
         }
@@ -724,6 +725,76 @@ impl Drop for Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_busy_packet_observer_defers_both_socket_turns_until_release() {
+        struct Wake;
+        impl trames_shared::IoWake for Wake {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+        }
+        let network = Network::managed_uplink(NetworkMode::Loopback).unwrap();
+        let socket = network.socket(17, 2, 0x0800u16.to_be() as u32).unwrap();
+        let SocketBackend::Packet(packet) = &socket.backend else {
+            unreachable!()
+        };
+        let target: Arc<dyn trames_shared::IoWake> = Arc::new(Wake);
+        let data = IoSignal::new(1, Arc::downgrade(&target));
+        let control = IoSignal::new(2, Arc::downgrade(&target));
+        let held = packet.state_guard();
+        let subscriptions = std::thread::scope(|tasks| {
+            tasks
+                .spawn(|| {
+                    let receive = socket
+                        .with_data(&data, |_| panic!("receive ran"))
+                        .unwrap_err();
+                    let edit = socket
+                        .with_control(&control, |_| panic!("edit ran"))
+                        .unwrap_err();
+                    assert_eq!(packet.poll_epoch(), [0, 0]);
+                    (receive, edit)
+                })
+                .join()
+                .unwrap()
+        });
+        assert!(!data.ready() && !control.ready());
+        drop(held);
+        assert!(data.ready() && control.ready());
+        drop(subscriptions);
+        assert!(matches!(
+            socket.with_control(&IoSignal::new(3, Arc::downgrade(&target)), |_| {
+                packet.set_option(263, 10, 2)
+            }),
+            Ok(Ok(()))
+        ));
+        assert_eq!(packet.get_option(263, 10).unwrap(), 2);
+    }
+
+    #[test]
+    fn receive_budget_tracks_bytes_and_entries_through_peek_and_dequeue() {
+        let network = Network::managed_uplink(NetworkMode::Loopback).unwrap();
+        let socket = Socket::new(network.1.clone(), 2, 3u16.to_be() as u32).unwrap();
+        let link = network
+            .1
+            .graph
+            .read()
+            .unwrap()
+            .device(network.namespace_id(), 1)
+            .unwrap();
+        let frame = crate::ethernet::Frame::build([0; 6], [0; 6], 0x0800, b"test");
+        let mut wakes = Vec::new();
+        let charge = size_of::<Queued>() + frame.0.len() - 14;
+        socket.state_guard().buffer = charge * 1025;
+        for _ in 0..1026 {
+            socket.hub.observe_wire(&link, &frame, false, &mut wakes);
+        }
+        assert_eq!(socket.state_guard().queue.len(), 1025);
+        assert_eq!(socket.state_guard().dropped, 1);
+        socket.recv(2, MSG_PEEK).unwrap();
+        assert_eq!(socket.state_guard().bytes, 1025 * charge);
+        socket.recv(2, 0).unwrap();
+        assert_eq!(socket.state_guard().bytes, 1024 * charge);
+        socket.hub.observe_wire(&link, &frame, false, &mut wakes);
+        assert_eq!(socket.state_guard().queue.len(), 1025);
+    }
     #[test]
     fn final_packet_close_retires_membership_before_a_pinned_observer_finishes() {
         let network = Network::managed_uplink(NetworkMode::Loopback).unwrap();

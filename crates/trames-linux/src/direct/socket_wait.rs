@@ -840,39 +840,19 @@ impl DirectSyscalls {
         IoAttempt::Complete(result)
     }
     fn socket_wait(&self, call: RetainedSocket, pid: u32, target: &Weak<dyn IoWake>) -> Parked {
-        self.socket_pending(call, IoSignal::new(pid, target.clone()), target)
+        self.socket_pending(call, IoSignal::new(pid, target.clone()))
     }
-    fn socket_pending(
-        &self,
-        call: RetainedSocket,
-        signal: Arc<IoSignal>,
-        target: &Weak<dyn IoWake>,
-    ) -> Parked {
-        Parked {
-            process_vm: None,
-            binder: None,
-            aio: None,
-            operand: None,
-            number: call.number,
-            args: call.args,
-            deadline: call.deadline,
+    fn socket_pending(&self, call: RetainedSocket, signal: Arc<IoSignal>) -> Parked {
+        Parked::new(
+            IoCall::new(
+                call.number,
+                call.args,
+                call.deadline,
+                IoRequest::Socket(call),
+            ),
             signal,
-            retained_socket: Some(call),
-            native_tcp: None,
-            retained_poll: None,
-            resource_deadline: None,
-            epoll_revision: None,
-            terminal_job: false,
-            _subscriptions: Vec::new(),
-            #[cfg(not(target_os = "none"))]
-            socket_subscriptions: Vec::new(),
-            tcp_interest: None,
-            uring: None,
-            poll_uring: None,
-            file: None,
-            fifo_open: None,
-            target: target.clone(),
-        }
+            Vec::new(),
+        )
     }
     fn first_socket_attempt(
         &self,
@@ -887,7 +867,7 @@ impl DirectSyscalls {
             match turn.enter(&signal, || call.attempt(memory, self.paths.as_ref())) {
                 Ok(result) => result,
                 Err(binding) => {
-                    let pending = self.socket_pending(call, signal, target);
+                    let pending = self.socket_pending(call, signal);
                     return core::ops::ControlFlow::Break(admission::blocked(
                         self, pending, binding,
                     ));
@@ -927,7 +907,7 @@ impl DirectSyscalls {
         self.resume_socket(pending, memory)
     }
     fn arm_socket(&self, pending: &mut Parked) -> trames_shared::io::Result<bool> {
-        let call = pending.retained_socket.as_ref().unwrap();
+        let call = pending.call.held.socket().unwrap();
         if let Control::Unix {
             socket, connection, ..
         } = &call.socket
@@ -977,7 +957,7 @@ impl DirectSyscalls {
     pub(super) fn resume_socket(&self, pending: Parked, memory: &mut impl CpuMemory) -> IoAttempt {
         pending.signal.reset();
         #[cfg(target_os = "none")]
-        if let Some(turn) = pending.retained_socket.as_ref().unwrap().turn() {
+        if let Some(turn) = pending.call.held.socket().unwrap().turn() {
             // Subscribe and perform the deciding retry under the same
             // admission. Release every permit before returning to the executor.
             let signal = pending.signal.clone();
@@ -996,7 +976,7 @@ impl DirectSyscalls {
             Ok(true) => {}
             Ok(false) => {
                 return IoAttempt::SocketCheckpoint(Box::new(
-                    pending.retained_socket.take().unwrap(),
+                    pending.call.held.take_socket().unwrap(),
                 ))
             }
             Err(error) => {
@@ -1009,34 +989,36 @@ impl DirectSyscalls {
         self.retry_socket(pending, memory)
     }
     fn retry_socket(&self, mut pending: Parked, memory: &mut impl CpuMemory) -> IoAttempt {
-        let call = pending.retained_socket.as_mut().unwrap();
+        let IoRequest::Socket(call) = &mut pending.call.held.request else {
+            unreachable!()
+        };
         let Some(result) = call.attempt(memory, self.paths.as_ref()) else {
             return self.socket_path_work(
-                pending.retained_socket.take().unwrap(),
+                pending.call.held.take_socket().unwrap(),
                 memory,
                 pending.signal.pid,
-                &pending.target,
+                pending.signal.wake_target(),
             );
         };
         if let Some(fault) = call.take_fault() {
             return self.park_socket_page(
-                pending.retained_socket.take().unwrap(),
+                pending.call.held.take_socket().unwrap(),
                 fault,
                 pending.signal.pid,
-                &pending.target,
+                pending.signal.wake_target(),
             );
         }
         if call.pipe_signal() {
-            IoAttempt::SocketCheckpoint(Box::new(pending.retained_socket.take().unwrap()))
+            IoAttempt::SocketCheckpoint(Box::new(pending.call.held.take_socket().unwrap()))
         } else if call.waits(&result) {
             self.park(pending)
         } else {
             self.finish_socket_attempt(
-                pending.retained_socket.take().unwrap(),
+                pending.call.held.take_socket().unwrap(),
                 result,
                 memory,
                 pending.signal.pid,
-                &pending.target,
+                pending.signal.wake_target(),
             )
         }
     }
@@ -1277,7 +1259,7 @@ mod tests {
                 )
                 .unwrap(),
         );
-        let call = wait.retained_socket.clone().unwrap();
+        let call = wait.call.held.socket().cloned().unwrap();
         drop(wait);
         drop(old_target);
         let files = v.shared_files();
@@ -1378,7 +1360,7 @@ mod tests {
                 .unwrap(),
         );
         let deadline = wait.deadline;
-        let call = wait.retained_socket.clone().unwrap();
+        let call = wait.call.held.socket().cloned().unwrap();
         drop(wait);
         v.close(fd).unwrap();
         assert_eq!(v.eventfd(0, 0).unwrap(), fd);

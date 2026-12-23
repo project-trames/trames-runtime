@@ -72,7 +72,6 @@ impl Parked {
     pub fn rebind_transfer(&mut self, tid: u32, wake: &Weak<dyn IoWake>) {
         let Some(copy) = &self.process_vm else { return };
         self._subscriptions.clear();
-        self.target = wake.clone();
         self.signal = IoSignal::new(tid, wake.clone());
         let ready = copy
             .request()
@@ -107,28 +106,11 @@ impl DirectSyscalls {
         };
         let mut pending = Parked {
             process_vm: Some(Box::new(copy)),
-            number,
-            args,
-            signal: IoSignal::new(tid, wake.clone()),
-            target: wake.clone(),
-            binder: None,
-            aio: None,
-            operand: None,
-            deadline: None,
-            retained_socket: None,
-            native_tcp: None,
-            resource_deadline: None,
-            retained_poll: None,
-            epoll_revision: None,
-            terminal_job: false,
-            _subscriptions: Vec::new(),
-            tcp_interest: None,
-            #[cfg(not(target_os = "none"))]
-            socket_subscriptions: Vec::new(),
-            uring: None,
-            poll_uring: None,
-            file: None,
-            fifo_open: None,
+            ..Parked::new(
+                IoCall::new(number, args, None, IoRequest::None),
+                IoSignal::new(tid, wake.clone()),
+                Vec::new(),
+            )
         };
         if subscribe_page(&mut pending) {
             return self.park(pending);

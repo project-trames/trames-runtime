@@ -843,6 +843,44 @@ fn pseudo_views_do_not_enter_the_manifest_or_consume_disk_quota() {
     assert_eq!(v.stat_at(AT_FDCWD, b"/proc/1/status"), Err(Errno(2)));
 }
 #[test]
+fn archive_and_tmpfs_inodes_share_capability_lifetime() {
+    let mut v = Vfs::default();
+    v.mkdir_at(AT_FDCWD, b"/tmp", 0o755).unwrap();
+    v.mount(None, b"/tmp", Some(b"tmpfs"), 0, None).unwrap();
+    let mut record = [0u8; 20];
+    record[..4].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+    for path in [b"/file".as_slice(), b"/tmp/file"] {
+        let fd = v.open_at(AT_FDCWD, path, 0x42, 0o755).unwrap();
+        let alias = v.dup(fd, 0, false).unwrap();
+        let set = |v: &mut Vfs, flags| {
+            v.set_xattr(fd as i32, None, true, file_caps::NAME, Some(&record), flags)
+        };
+        let get = |v: &Vfs| v.get_xattr(alias as i32, None, true, file_caps::NAME);
+        for action in 0..4 {
+            assert_eq!(set(&mut v, 2), Err(Errno(61)));
+            set(&mut v, 1).unwrap();
+            assert_eq!(set(&mut v, 1), Err(Errno(17)));
+            set(&mut v, 2).unwrap();
+            assert_eq!(v.write(alias, &[]), Ok(0));
+            assert_eq!(get(&v).unwrap(), record);
+            match action {
+                0 => v.chown_fd(fd, 0, 0).unwrap(),
+                1 => {
+                    v.write(fd, b"x").unwrap();
+                }
+                2 => v.truncate_fd(alias, 1).unwrap(),
+                _ => v
+                    .set_xattr(alias as i32, None, true, file_caps::NAME, None, 0)
+                    .unwrap(),
+            }
+            assert_eq!(get(&v), Err(Errno(61)));
+        }
+        v.close(fd).unwrap();
+        v.close(alias).unwrap();
+    }
+}
+
+#[test]
 fn omitted_chown_matches_linux_owner_group_mode_and_capability_matrix() {
     let mut v = Vfs::default();
     v.mkdir_at(AT_FDCWD, b"/tmp", 0o755).unwrap();

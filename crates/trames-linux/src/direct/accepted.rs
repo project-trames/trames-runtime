@@ -1,84 +1,181 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The accepted Linux operation outlives an executor's wake subscriptions.
-//! Moving its authority must neither reopen an fd nor restart guest import.
+//! An accepted Linux operation outlives the executor's wake subscriptions.
+//! The same call is moved through sleep, interruption and executor withdrawal.
 use super::*;
 
-/// Unbound request for delivery or notification rearm. Cross-mm copies keep
-/// their live PendingIo, including any outstanding remote transaction.
 #[derive(Default)]
 pub struct IoCall {
     pub number: u32,
     pub args: [u64; 6],
     pub deadline: Option<Instant>,
-    pub flock: Option<trames_vfs::FlockRequest>,
     pub held: IoResources,
 }
 
-/// Moves between the task and the active call. Descriptors are pinned by
-/// these original objects; the numeric ABI belongs to the current caller.
+/// Operation and externally observable completion policy. An interlock
+/// describes an accepted user copy or admission, never a synthetic file job.
+#[derive(Default, Clone, Copy, Eq, PartialEq)]
+pub(super) enum Interlock {
+    #[default]
+    None,
+    Copy,
+    Admission,
+    Terminal,
+}
 #[derive(Default)]
 pub struct IoResources {
-    pub binder: Option<crate::RetainedBinder>,
-    pub aio: Option<crate::RetainedAio>,
-    pub message: Option<crate::RetainedMessage>,
-    pub record: Option<trames_vfs::RecordWait>,
-    pub byte: Option<crate::RetainedByte>,
-    pub socket: Option<crate::RetainedSocket>,
-    pub native_tcp: Option<trames_vfs::DirectTcpFd>,
-    pub fifo_open: Option<trames_vfs::FifoOpen>,
-    pub poll: Option<Arc<crate::RetainedWait>>,
-    pub uring: Option<crate::UringEnter>,
-    pub file: Option<crate::FilePending>,
-    pub file_checkpoint: Option<crate::FileCheckpoint>,
+    pub request: IoRequest,
+    pub(super) interlock: Interlock,
 }
-impl IoCall {
-    pub fn from_wait(wait: Arc<crate::RetainedWait>) -> Self {
-        Self {
-            number: wait.number,
-            args: wait.args,
-            deadline: wait.deadline,
-            held: IoResources {
-                poll: Some(wait),
-                ..Default::default()
-            },
-            ..Default::default()
+
+#[derive(Default)]
+pub enum IoRequest {
+    #[default]
+    None,
+    Poll(Arc<crate::RetainedWait>),
+    Byte(RetainedByte),
+    Message(RetainedMessage),
+    Flock(trames_vfs::FlockRequest),
+    Record(trames_vfs::RecordWait),
+    Socket(RetainedSocket),
+    NativeTcp(trames_vfs::DirectTcpFd),
+    FifoOpen(trames_vfs::FifoOpen),
+    Binder(RetainedBinder),
+    Aio(RetainedAio),
+    Uring(UringEnter),
+    Copy(Box<file::TaskCopy>),
+    File(FilePending),
+    FileCheckpoint(FileCheckpoint),
+}
+
+macro_rules! access {
+    ($kind:ident, $ty:ty, $borrow:ident, $take:ident) => {
+        pub fn $borrow(&self) -> Option<&$ty> {
+            match &self.request {
+                IoRequest::$kind(value) => Some(value),
+                _ => None,
+            }
+        }
+        pub fn $take(&mut self) -> Option<$ty> {
+            if !matches!(self.request, IoRequest::$kind(_)) {
+                return None;
+            }
+            let IoRequest::$kind(value) = core::mem::take(&mut self.request) else {
+                unreachable!()
+            };
+            Some(value)
+        }
+    };
+}
+impl IoResources {
+    pub const EMPTY: Self = Self {
+        request: IoRequest::None,
+        interlock: Interlock::None,
+    };
+    access!(Poll, Arc<crate::RetainedWait>, poll, take_poll);
+    access!(Byte, RetainedByte, byte, take_byte);
+    access!(Message, RetainedMessage, message, take_message);
+    access!(Flock, trames_vfs::FlockRequest, flock, take_flock);
+    access!(Record, trames_vfs::RecordWait, record, take_record);
+    access!(Socket, RetainedSocket, socket, take_socket);
+    access!(
+        NativeTcp,
+        trames_vfs::DirectTcpFd,
+        native_tcp,
+        take_native_tcp
+    );
+    access!(FifoOpen, trames_vfs::FifoOpen, fifo_open, take_fifo_open);
+    access!(Binder, RetainedBinder, binder, take_binder);
+    access!(Aio, RetainedAio, aio, take_aio);
+    access!(Uring, UringEnter, uring, take_uring);
+    access!(File, FilePending, file, take_file);
+    access!(
+        FileCheckpoint,
+        FileCheckpoint,
+        file_checkpoint,
+        take_file_checkpoint
+    );
+
+    pub fn poll_mut(&mut self) -> Option<&mut Arc<crate::RetainedWait>> {
+        if let IoRequest::Poll(wait) = &mut self.request {
+            Some(wait)
+        } else {
+            None
         }
     }
-    pub fn from_file_checkpoint(file: crate::FileCheckpoint, number: u32, args: [u64; 6]) -> Self {
-        Self {
-            number,
-            args,
-            held: IoResources {
-                file_checkpoint: Some(file),
-                ..Default::default()
-            },
-            ..Default::default()
+    pub fn file_mut(&mut self) -> Option<&mut FilePending> {
+        match &mut self.request {
+            IoRequest::File(file) => Some(file),
+            _ => None,
         }
     }
 
-    pub fn from_byte(file: crate::RetainedByte, number: u32, args: [u64; 6]) -> Self {
-        let (number, args) = file.local_message_entry().unwrap_or((number, args));
+    pub fn cancel(self) {
+        match &self.request {
+            IoRequest::Byte(file) => file.cancel_read_copy(),
+            IoRequest::Binder(call) => call.cancel(),
+            IoRequest::Aio(call) => call.cancel(),
+            IoRequest::Uring(call) => call.cancel(),
+            IoRequest::File(file) => file.cancel_import(),
+            IoRequest::FileCheckpoint(call) => call.cancel(),
+            _ => {}
+        }
+    }
+}
+impl From<IoRequest> for IoResources {
+    fn from(request: IoRequest) -> Self {
+        Self {
+            request,
+            ..Self::default()
+        }
+    }
+}
+impl IoCall {
+    pub fn new(number: u32, args: [u64; 6], deadline: Option<Instant>, request: IoRequest) -> Self {
         Self {
             number,
             args,
-            held: IoResources {
-                byte: Some(file),
-                ..Default::default()
-            },
-            ..Default::default()
+            deadline,
+            held: IoResources::from(request),
         }
     }
-    pub fn from_socket(call: crate::RetainedSocket) -> Self {
-        Self {
-            number: call.number,
-            args: call.args,
-            deadline: call.deadline,
-            held: IoResources {
-                socket: Some(call),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
+    pub fn from_wait(wait: Arc<crate::RetainedWait>) -> Self {
+        Self::new(wait.number, wait.args, wait.deadline, IoRequest::Poll(wait))
+    }
+    pub fn from_file_checkpoint(file: FileCheckpoint, number: u32, args: [u64; 6]) -> Self {
+        Self::new(number, args, None, IoRequest::FileCheckpoint(file))
+    }
+    pub fn from_byte(file: RetainedByte, number: u32, args: [u64; 6]) -> Self {
+        let (number, args) = file.local_message_entry().unwrap_or((number, args));
+        Self::new(number, args, None, IoRequest::Byte(file))
+    }
+    pub fn from_socket(call: RetainedSocket) -> Self {
+        Self::new(
+            call.number,
+            call.args,
+            call.deadline,
+            IoRequest::Socket(call),
+        )
+    }
+    pub fn copying(&self) -> bool {
+        self.held.copying()
+    }
+}
+impl IoResources {
+    pub(super) fn copy_wait(&self) -> bool {
+        matches!(self.interlock, Interlock::Copy | Interlock::Admission)
+    }
+    pub fn task_operand(&self) -> bool {
+        self.interlock != Interlock::None || matches!(self.request, IoRequest::Copy(_))
+    }
+    pub fn copying(&self) -> bool {
+        self.copy_wait()
+            || match &self.request {
+                IoRequest::FileCheckpoint(_) => true,
+                IoRequest::File(file) => !file.interruptible(),
+                IoRequest::Binder(call) => !call.interruptible(),
+                IoRequest::Aio(call) => !call.interruptible(),
+                _ => false,
+            }
     }
 }
 impl From<PendingIo> for IoCall {
@@ -87,63 +184,47 @@ impl From<PendingIo> for IoCall {
     }
 }
 impl From<Parked> for IoCall {
-    fn from(io: Parked) -> Self {
+    fn from(mut io: Parked) -> Self {
         assert!(
             !io.process_transfer(),
             "process copy requires its original request"
         );
-        let mut call = Self {
-            number: io.number,
-            args: io.args,
-            deadline: io.deadline,
-            held: IoResources {
-                uring: io.uring_enter(),
-                native_tcp: io.native_tcp,
-                fifo_open: io.fifo_open,
-                binder: io.binder,
-                socket: io.retained_socket,
-                poll: io.retained_poll,
-                file: io.file,
-                aio: io.aio,
-                ..Default::default()
-            },
-            flock: None,
-        };
-        match io.operand {
-            Some(Operand::Record(request)) => call.held.record = Some(request),
-            Some(Operand::Byte(file)) => call.held.byte = Some(file),
-            Some(Operand::Message(message)) => call.held.message = Some(message),
-            Some(Operand::Flock(request)) => call.flock = Some(request),
-            None => (),
+        // An active ring keeps its execution cursor in the original wait map.
+        // Detach it only when that executor actually goes away.
+        if let Some(enter) = io.uring_enter() {
+            io.call.held.request = IoRequest::Uring(enter);
         }
-        call
-    }
-}
-impl IoCall {
-    pub fn copying(&self) -> bool {
-        self.held.file_checkpoint.is_some()
-            || self
-                .held
-                .file
-                .as_ref()
-                .is_some_and(|file| !file.interruptible())
-            || self
-                .held
-                .binder
-                .as_ref()
-                .is_some_and(|call| !call.interruptible())
-            || self
-                .held
-                .aio
-                .as_ref()
-                .is_some_and(|call| !call.interruptible())
+        io.call
     }
 }
 
 impl DirectSyscalls {
-    /// Rearm an accepted call against this executor. An accepted file or
-    /// socket must travel with any further original-resource checkpoint.
+    /// Consume the only accepted call. A source transition can return an
+    /// original TCP lease to its caller when native event binding is absent.
+    pub fn resume_detached(
+        &self,
+        saved: DetachedIo,
+        memory: &mut impl CpuMemory,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> (IoAttempt, Option<DetachedIo>) {
+        let mut call = saved.into_source(self);
+        let result = self
+            .rearm_inner(&mut call, memory, pid, target)
+            .expect("admitted I/O retry");
+        let keep = matches!(result, IoAttempt::Checkpoint) && call.held.native_tcp().is_some();
+        (result, keep.then(|| self.retain_call(call)))
+    }
     pub fn rearm(
+        &self,
+        mut call: IoCall,
+        memory: &mut impl CpuMemory,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> Option<IoAttempt> {
+        self.rearm_inner(&mut call, memory, pid, target)
+    }
+    fn rearm_inner(
         &self,
         call: &mut IoCall,
         memory: &mut impl CpuMemory,
@@ -151,44 +232,40 @@ impl DirectSyscalls {
         target: &Weak<dyn IoWake>,
     ) -> Option<IoAttempt> {
         let (number, args, deadline) = (call.number, call.args, call.deadline);
-        Some(if let Some(message) = call.held.message.take() {
-            self.start_retained_message(message, memory, pid, target)
-        } else if let Some(binder) = call.held.binder.take() {
-            self.start_retained_binder(binder, memory, pid, target)
-        } else if let Some(open) = call.held.fifo_open.take() {
-            self.start_fifo_open(open, number, args, pid, target)
-        } else if let Some(aio) = call.held.aio.take() {
-            self.start_retained_aio(aio, memory, pid, target)
-        } else if let Some(file) = call.held.file.take() {
-            self.start_retained_file(file, number, args, memory, pid, target)
-        } else if let Some(file) = call.held.file_checkpoint.take() {
-            IoAttempt::FileCheckpoint(file)
-        } else if let Some(uring) = call.held.uring.take() {
-            self.start_retained_uring(uring, args, memory, pid, target)
-        } else if let Some(socket) = call.held.socket.take() {
-            self.start_retained_socket(socket, memory, pid, target)
-        } else if let Some(request) = call.flock.take() {
-            self.start_flock(request, args, memory, pid, target)
-        } else if let Some(request) = call.held.record.take() {
-            self.start_record_wait(request, args, memory, pid, target)
-        } else if let Some(file) = call.held.byte.take() {
-            self.start_retained_byte(file, number, args, memory, pid, target)
-        } else if let Some(wait) = call.held.poll.take() {
-            self.start_retained_poll(wait, args, memory, pid, target, deadline)
-        } else if call.held.native_tcp.is_some() {
-            // This file already carries the accepted transport lease and
-            // live status flags. The numeric fd can refer to a different OFD.
-            self.start_tcp(
-                &mut call.held.native_tcp,
-                number,
-                args,
-                memory,
-                pid,
-                target,
-                deadline,
-            )
-        } else {
-            return self.start(number, args, memory, pid, target, deadline);
+        call.held.interlock = Interlock::None;
+        Some(match core::mem::take(&mut call.held.request) {
+            IoRequest::Message(m) => self.start_retained_message(m, memory, pid, target),
+            IoRequest::Binder(b) => self.start_retained_binder(b, memory, pid, target),
+            IoRequest::FifoOpen(open) => self.start_fifo_open(open, number, args, pid, target),
+            IoRequest::Aio(aio) => self.start_retained_aio(aio, memory, pid, target),
+            IoRequest::Copy(copy) => self.resume_copy(*copy, number, args, memory, pid, target),
+            IoRequest::File(file) => {
+                self.start_retained_file(file, number, args, memory, pid, target)
+            }
+            IoRequest::FileCheckpoint(file) => IoAttempt::FileCheckpoint(file),
+            IoRequest::Uring(uring) => self.start_retained_uring(uring, args, memory, pid, target),
+            IoRequest::Socket(socket) => self.start_retained_socket(socket, memory, pid, target),
+            IoRequest::Flock(request) => self.start_flock(request, args, memory, pid, target),
+            IoRequest::Record(request) => {
+                self.start_record_wait(request, args, memory, pid, target)
+            }
+            IoRequest::Byte(file) => {
+                self.start_retained_byte(file, number, args, memory, pid, target)
+            }
+            IoRequest::NativeTcp(fd) => {
+                // A checkpoint may still need the original lease after fd reuse.
+                let mut original = Some(fd);
+                let result =
+                    self.start_tcp(&mut original, number, args, memory, pid, target, deadline);
+                if let Some(fd) = original {
+                    call.held.request = IoRequest::NativeTcp(fd);
+                }
+                result
+            }
+            IoRequest::Poll(wait) => {
+                self.start_retained_poll(wait, args, memory, pid, target, deadline)
+            }
+            IoRequest::None => return self.start(number, args, memory, pid, target, deadline),
         })
     }
 }

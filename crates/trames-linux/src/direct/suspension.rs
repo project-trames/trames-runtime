@@ -2,7 +2,7 @@
 //! One allocation travels with an actual suspended operation. Disarming a
 //! wait for migration releases its subscriptions in place. The new source
 //! may reuse the same storage if it has to re-arm the accepted operation.
-use super::{DirectSyscalls, IoAttempt, IoCall, Parked};
+use super::*;
 use alloc::boxed::Box;
 use core::{
     cell::Cell,
@@ -23,66 +23,41 @@ pub struct PendingIo(Box<State>);
 /// copies remain armed and never acquire this representation.
 pub struct DetachedIo(Box<State>);
 
-/// A synchronous Linux call retains its original operands on the task stack.
-/// The queue sees its wake sources and the independently observable parts
-/// (signal policy, FUSE interrupt, deadlines and submitted requests). It never
-/// needs to borrow this frame. The direct embedding and async interfaces keep
-/// using the same accepted operation, without requiring a scheduler.
-pub(super) enum Operand {
-    Byte(super::RetainedByte),
-    Message(super::RetainedMessage),
-    Flock(trames_vfs::FlockRequest),
-    Record(trames_vfs::RecordWait),
-}
-
-impl Parked {
-    pub fn retained_byte(&self) -> Option<&super::RetainedByte> {
-        match &self.operand {
-            Some(Operand::Byte(file)) => Some(file),
-            _ => None,
-        }
-    }
-    pub fn take_retained_byte(&mut self) -> super::RetainedByte {
-        let Some(Operand::Byte(file)) = self.operand.take() else {
-            unreachable!()
-        };
-        file
-    }
-    pub fn retained_message(&self) -> Option<&super::RetainedMessage> {
-        match &self.operand {
-            Some(Operand::Message(message)) => Some(message),
-            _ => None,
-        }
-    }
-    pub fn flock_request(&self) -> Option<&trames_vfs::FlockRequest> {
-        match &self.operand {
-            Some(Operand::Flock(request)) => Some(request),
-            _ => None,
-        }
-    }
-    pub(crate) fn record_request(&self) -> Option<&trames_vfs::RecordWait> {
-        match &self.operand {
-            Some(Operand::Record(request)) => Some(request),
-            _ => None,
-        }
-    }
-}
 impl PendingIo {
+    /// Cancelling takes the only live call. No stale task can resume the
+    /// operand. Independent submissions still need explicit cancellation.
+    pub fn cancel_copies(self) {
+        let wait = self.detach();
+        if let Some(call) = wait.uring_enter() {
+            call.cancel();
+        }
+        wait.call.held.cancel();
+    }
+    /// Only synchronous operands are private to this sleeping frame. The
+    /// queue can still inspect accepted transfers, deadlines and completions.
     pub fn suspend_task(&mut self) -> impl FnOnce(Option<&mut Self>) + Send + 'static + use<> {
-        // Independent file completion can outlive us. Keep only the original
-        // output destination on the stack while its request remains visible.
-        let operand = self.operand.take();
+        let request = &mut self.held.request;
+        let local = match request {
+            IoRequest::Copy(_)
+            | IoRequest::Byte(_)
+            | IoRequest::Message(_)
+            | IoRequest::Flock(_)
+            | IoRequest::Record(_) => Some(core::mem::take(request)),
+            _ => None,
+        };
         let output = self
-            .file
-            .as_mut()
+            .held
+            .file_mut()
             .map(|file| core::mem::replace(&mut file.output, super::FileOutput::None));
         move |next| {
             if let Some(wait) = next {
-                wait.operand = operand;
-                if let Some(output) = output {
-                    wait.file.as_mut().expect("original file wait").output = output;
+                if let Some(op) = local {
+                    wait.held.request = op;
                 }
-            } else if let Some(Operand::Byte(file)) = operand {
+                if let Some(output) = output {
+                    wait.held.file_mut().expect("original file wait").output = output;
+                }
+            } else if let Some(IoRequest::Byte(file)) = local {
                 file.cancel_read_copy();
             }
         }
@@ -184,3 +159,86 @@ impl DirectSyscalls {
 }
 
 const _: () = assert!(core::mem::size_of::<IoAttempt>() <= 4 * core::mem::size_of::<u64>());
+
+impl DirectSyscalls {
+    /// A failed data loan must not be exposed as EAGAIN, including on an
+    /// O_NONBLOCK file. Subscribe to that owner, then recheck availability.
+    /// On wake re-arm the accepted operation on its own OFD. Only that retry
+    /// can decide whether there is a genuine pipe/socket wait.
+    pub(super) fn park_original(
+        &self,
+        mut call: IoCall,
+        wait: &trames_memory::PageWait,
+        reason: accepted::Interlock,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> IoAttempt {
+        let signal = IoSignal::new(pid, target.clone());
+        let subscriptions = wait.subscribe(&signal);
+        if wait.ready() {
+            signal.notify();
+        }
+        call.held.interlock = reason;
+        self.park(Parked::new(call, signal, subscriptions))
+    }
+    pub(super) fn park_byte_page(
+        &self,
+        file: RetainedByte,
+        fault: trames_memory::PageFault,
+        number: u32,
+        args: [u64; 6],
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> IoAttempt {
+        self.park_original(
+            IoCall::new(number, args, None, IoRequest::Byte(file)),
+            &fault.wait,
+            accepted::Interlock::Copy,
+            pid,
+            target,
+        )
+    }
+    pub(super) fn park_socket_page(
+        &self,
+        call: RetainedSocket,
+        fault: trames_memory::PageFault,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> IoAttempt {
+        self.park_original(
+            IoCall::from_socket(call),
+            &fault.wait,
+            accepted::Interlock::Copy,
+            pid,
+            target,
+        )
+    }
+    pub(super) fn park_event_page(
+        &self,
+        call: Arc<crate::RetainedWait>,
+        fault: trames_memory::PageFault,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> IoAttempt {
+        self.park_original(
+            IoCall::from_wait(call),
+            &fault.wait,
+            accepted::Interlock::Copy,
+            pid,
+            target,
+        )
+    }
+    pub(super) fn park_event_resource(
+        &self,
+        call: Arc<crate::RetainedWait>,
+        blocked: trames_vfs::EpollBlocked,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> IoAttempt {
+        let signal = IoSignal::new(pid, target.clone());
+        let subscriptions = vec![blocked.subscribe(&signal)];
+        let mut call = IoCall::from_wait(call);
+        call.held.interlock = accepted::Interlock::Admission;
+        self.park(Parked::new(call, signal, subscriptions))
+    }
+}

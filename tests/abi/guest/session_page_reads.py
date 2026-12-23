@@ -29,11 +29,11 @@ def disk_requests(report, fresh):
 def grant_input(kernel, directory):
     from arm_session import launch, pack, sized
 
-    boot = pack(kernel, b'', 512 << 20)
+    boot = pack(kernel, b'', 512 << 20, max_memory=576 << 20)
     (directory / 'grant.ram').write_bytes(boot)
     cpus, = struct.unpack_from('<Q', boot, 0x100000 + 16 * 8)
     script = ('set -e; echo grant-ready; '
-              'for step in small repeat release; do read reply; test "$reply" = "$step"; '
+              'for step in small repeat release grow further; do read reply; test "$reply" = "$step"; '
               'sleep 0.05; echo "done-$step"; done; '
               'cmp /bin/busybox /root/busybox; echo grant-ok; exit 37')
     command = launch(b'', ['/bin/sh', '-c', script], ['PATH=/bin:/usr/bin'], b'', reopen=True)
@@ -72,10 +72,11 @@ def grants(monitor, directory, disk):
                 peer.close()
                 # A request beyond the aperture cannot change the grant or
                 # consume a byte of the next terminal message.
-                terminal.sendall(struct.pack('!BI', 4, 0xffffffff))
-                for step, blocks in [(b'small', 4), (b'repeat', 4), (b'release', 0)]:
+                terminal.sendall(struct.pack('!BIBI', 4, 0xffffffff, 5, 289))
+                for step, kind, blocks in [(b'small', 4, 4), (b'repeat', 4, 4), (b'release', 4, 0),
+                                           (b'grow', 5, 272), (b'further', 5, 288)]:
                     line = step + b'\r'
-                    terminal.sendall(struct.pack('!BIBI', 4, blocks, 0, len(line)) + line)
+                    terminal.sendall(struct.pack('!BIBI', kind, blocks, 0, len(line)) + line)
                     receive(b'done-' + step)
                 receive(b'grant-ok')
                 proc.wait(timeout=10)
@@ -88,8 +89,11 @@ def grants(monitor, directory, disk):
     observed = re.findall(rb'RAM_REQUEST previous=(\d+) requested=(\d+)', report)
     disk_requests(report, False)
     loan = str(4 << 21).encode()
+    original, middle, last = [str(mib << 20).encode() for mib in (512, 544, 576)]
+    extent = b'RAM_EXTENT initial=%s capacity=%s mapped=%s published=%s' % (original, last, last, last)
     if (proc.returncode or b'CAPTURE 37 0 0' not in report
-            or observed != [(b'0', loan), (loan, loan), (loan, b'0')]
+            or observed != [(b'0', loan), (loan, loan), (loan, b'0'), (original, middle), (middle, last)]
+            or extent not in report
             or b'RAM_GRANT requested=0 accepted=0' not in report):
         raise RuntimeError(('physical grant', observed, report[-256:]))
 

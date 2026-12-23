@@ -90,7 +90,7 @@ pub struct IoSignal {
     pub pid: u32,
     // A routing hint for the task's own signal only. The target queue must
     // still match this exact Arc before withdrawing a runnable task.
-    ready_cpu: core::sync::atomic::AtomicU8,
+    ready_cpu: core::sync::atomic::AtomicUsize,
     // Running and queued ownership are distinct. Only task control
     // changes (signals, affinity) interrupt a running slice.
     #[cfg(any(target_os = "none", test))]
@@ -105,14 +105,17 @@ struct ExclusiveWake {
     ready: Box<dyn Fn() -> bool + Send + Sync>,
 }
 impl IoSignal {
+    pub fn wake_target(&self) -> &Weak<dyn IoWake> {
+        &self.target
+    }
     pub fn publish_queue(&self, cpu: Option<usize>) {
         self.ready_cpu
-            .store(cpu.map_or(u8::MAX, |slot| slot as u8), Ordering::Relaxed);
+            .store(cpu.unwrap_or(usize::MAX), Ordering::Relaxed);
     }
     /// The CPU is changing ownership without the epoch lock. Pair with
     /// notify_affinity before sampling the task's effective mask again.
     pub fn begin_rotation(&self, cpu: usize) {
-        self.ready_cpu.swap(cpu as u8, Ordering::Acquire);
+        self.ready_cpu.swap(cpu, Ordering::Acquire);
     }
     /// An already runnable task may still have an outstanding ordinary
     /// notification. A change to its legal CPUs cannot coalesce with that
@@ -168,7 +171,7 @@ impl IoSignal {
     }
     pub fn ready_cpu(&self) -> Option<usize> {
         let slot = self.ready_cpu.load(Ordering::Relaxed);
-        (slot != u8::MAX).then_some(slot as usize)
+        (slot != usize::MAX).then_some(slot)
     }
     /// A missing embedding capability differs from a failed native backend.
     #[cfg(feature = "hosted")]
@@ -190,7 +193,7 @@ impl IoSignal {
     pub fn new(pid: u32, target: Weak<dyn IoWake>) -> Arc<Self> {
         Arc::new(Self {
             pid,
-            ready_cpu: core::sync::atomic::AtomicU8::new(u8::MAX),
+            ready_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
             #[cfg(any(target_os = "none", test))]
             executing: AtomicUsize::new(usize::MAX),
             fired: AtomicBool::new(false),
@@ -208,7 +211,7 @@ impl IoSignal {
     ) -> Arc<Self> {
         Arc::new(Self {
             pid: parent.pid,
-            ready_cpu: core::sync::atomic::AtomicU8::new(u8::MAX),
+            ready_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
             #[cfg(any(target_os = "none", test))]
             executing: AtomicUsize::new(usize::MAX),
             fired: AtomicBool::new(false),

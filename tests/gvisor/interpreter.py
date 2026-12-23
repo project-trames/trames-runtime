@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from run import classify, digest, execute, guest_binary, guest_terminal, guest_wrapper, save, suite_flags, watchdog
+from run import classify, digest, execute, guest_binary, guest_executables, guest_terminal, guest_wrapper, reference_nofile, save, suite_flags, watchdog
 
 
 def main():
@@ -73,12 +73,13 @@ def main():
     binaries = args.binaries.resolve()
     runfiles = [path for path in sorted((binaries / 'runfiles').rglob('*')) if path.is_file()]
     plan.update(
-        suites=suites, executor=args.executor, network=args.network, process_context='pid2',
+        nofile_soft=reference_nofile(plan), suites=suites, executor=args.executor, network=args.network, process_context='pid2',
         cpus=args.cpus, timeout=args.timeout, fresh_store=True,
         writable_sysfs_fixture=any(s['name'] in ('mount', 'rename') for s in suites),
         runtime_sha256=digest(args.runner), rootfs_sha256=digest(args.rootfs),
         runfiles_sha256={str(p.relative_to(binaries)): digest(p) for p in runfiles},
     )
+    executables = guest_executables(plan, binaries)
     if args.test_on_gvisor:
         plan['upstream_userspace_abi'] = True
     if args.mount_fusectl and any(s['name'] == 'fuse' for s in suites):
@@ -104,11 +105,8 @@ def main():
         imports = []
         for entry in args.exec_file:
             imports += ['--exec-file', entry]
-        for path in runfiles:
+        for path in runfiles + executables:
             imports += ['--exec-file', f'/opt/gvisor/{path.relative_to(binaries)}={path}']
-        for suite in suites:
-            binary = suite['name'] + '_test'
-            imports += ['--exec-file', f'/opt/gvisor/{binary}={binaries / binary}']
         setup = [*command, '--storage', str(seed), '--rootfs', str(args.rootfs.resolve()),
                  *imports, '--guest', '--', '/bin/true']
         code, timed, _ = execute(setup, logs / 'setup.stdout', logs / 'setup.stderr', 180)
@@ -117,7 +115,7 @@ def main():
 
         if args.chunk_size > 1:
             from interpreter_chunks import run
-            rows = run(args, output, suites, command, seed)
+            rows = run(args, output, suites, command, seed, plan['nofile_soft'])
             counts = dict(collections.Counter(row['status'] for row in rows))
             save(output / 'summary.json', dict(platform='interpreter', cases=len(rows), counts=counts))
             print(json.dumps(counts), flush=True)
@@ -137,7 +135,7 @@ def main():
                     shutil.copytree(seed, storage)
                 try:
                     terminal, wrapper = guest_terminal(name, guest_wrapper(
-                        name, pid2=True, test_on_gvisor=args.test_on_gvisor,
+                        name, pid2=True, nofile=plan['nofile_soft'], test_on_gvisor=args.test_on_gvisor,
                         mount_fusectl=args.mount_fusectl))
                     argv = [
                         *command, *(['--pty'] if terminal == '--pty' else []),

@@ -28,18 +28,30 @@ fn attach(heap: &Arena, grant: &Grant) -> usize {
 fn empty(heap: &Arena) {
     assert_eq!(heap.used.load(Relaxed), 0);
     assert_eq!(heap.requests.load(Relaxed), heap.releases.load(Relaxed));
-    assert_eq!(heap.usage().1, 0);
+    let mut directories = 0;
     for pool in heap.pools() {
         for index in 0..pool.pages.div_ceil(WORD) {
             let group = pool.group(index);
-            assert_eq!(group.pages.load(Relaxed), 0);
-            assert!(group.state.iter().all(|s| s.load(Relaxed) == 0));
+            let mut kept = 0;
+            for (bit, state) in group.state.iter().enumerate() {
+                match state.load(Relaxed) {
+                    index::DIRECTORY => {
+                        let va = pool.base + (index * WORD + bit) * PAGE;
+                        assert!(heap.frame_at(va).is_none());
+                        kept |= 1 << bit;
+                        directories += PAGE;
+                    }
+                    other => assert_eq!(other, 0),
+                }
+            }
+            assert_eq!(group.pages.load(Relaxed), kept);
             for class in 0..CLASSES {
                 assert_eq!(group.partial[class].load(Relaxed), 0);
                 assert_eq!(pool.summary(index / WORD, class).load(Relaxed), 0);
             }
         }
     }
+    assert_eq!(heap.usage().1, directories);
 }
 #[test]
 fn donated_ranges_and_invalid_grants() {
@@ -1130,4 +1142,32 @@ fn cross_cpu_release_before_allocation_flush_never_wraps_peak() {
     assert_eq!(heap.peak.load(Relaxed), 4096);
     heap.adjust(-4096);
     empty(&heap);
+}
+
+#[test]
+fn new_grant_funds_its_own_lookup_after_all_earlier_pages_are_taken() {
+    let grants = [
+        Grant::new(2 << 20),
+        Grant::new(2 << 20),
+        Grant::new(2 << 20),
+    ];
+    let arena = Arena::new();
+    for grant in &grants[..2] {
+        attach(&arena, grant);
+        let pool = arena.pools().next().unwrap();
+        pool.claim(0, pool.pages).unwrap();
+    }
+    let (total, reserved) = arena.usage();
+    assert_eq!(total, reserved);
+    attach(&arena, &grants[2]);
+    let pool = arena.pools().next().unwrap();
+    assert!(pool.reserved.load(Relaxed) > 0);
+    let page = pool.single(true).unwrap();
+    let addr = pool.base + page * PAGE;
+    assert_eq!(arena.frame_at(addr).unwrap().direct(), addr);
+    pool.release(page, 1);
+    for prior in arena.pools().skip(1) {
+        prior.release(0, prior.pages);
+    }
+    empty(&arena);
 }

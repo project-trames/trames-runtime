@@ -106,6 +106,49 @@ files = {name: production((crates / 'trames-vfs/src' / name).read_text())
 args = dict(dispatch=dispatch, workers=workers, cold=cold, queue=queue, local=local,
             direct=direct, futex=futex, files=files)
 task_contract(**args)
+
+# A user page miss keeps its original operand. Only independently executing
+# work may create a service receipt. Moving an armed request must also retire
+# the old notification target.
+def operand_contract(direct, accepted, suspension, files):
+    parked = direct.split('struct Parked {', 1)[1].split('}', 1)[0]
+    assert 'call: IoCall' in parked
+    assert not re.search(r'\b(?:args|number|held|target|byte|message|poll|socket|file|binder|aio):', parked)
+    resources = accepted.split('struct IoResources {', 1)[1].split('}', 1)[0]
+    assert 'request: IoRequest' in resources and 'Option<' not in resources
+    assert 'pub enum IoRequest {' in accepted
+    receipt = files.split('struct FilePending {', 1)[1].split('}', 1)[0]
+    assert not re.search(r'\b(?:input|copyout|FileCopyout|Accepted)\b', receipt)
+    for name in ('park_input', 'deliver_copyout', 'park_resource_input'):
+        body = files.split('fn ' + name + '(', 1)[1].split('\n    }', 1)[0]
+        assert 'TaskCopy::' in body and 'FilePending' not in body and 'FileResult' not in body
+    sleep = suspension.split('fn suspend_task(', 1)[1].split('move |next|', 1)[0]
+    for op in ('Copy', 'Byte', 'Message', 'Flock', 'Record'):
+        assert 'IoRequest::' + op + '(' in sleep
+    assert not re.search(r'IoRequest::(?:Aio|Uring|Binder)\(', sleep)
+    assert 'fn cancel_copies(self)' in suspension
+
+operands = [direct] + [production((crates / 'trames-linux/src/direct' / name).read_text())
+                       for name in ('accepted.rs', 'suspension.rs', 'file.rs')]
+operand_contract(*operands)
+for idx, marker, value in (
+    (0, 'call: IoCall', 'call: IoCall, target: Weak<dyn IoWake>'),
+    (1, 'request: IoRequest', 'request: IoRequest, byte: Option<RetainedByte>'),
+    (2, 'IoRequest::Copy(', 'IoRequest::Aio('),
+    (2, 'fn cancel_copies(self)', 'fn cancel_copies(&self)'),
+    (3, 'struct FilePending {', 'struct FilePending { input: Option<Accepted>,'),
+    (3, 'fn park_input(', 'fn park_input( FilePending::new('),
+    (3, 'fn deliver_copyout(', 'fn deliver_copyout( FileResult::default('),
+):
+    modified = operands.copy()
+    modified[idx] = modified[idx].replace(marker, value)
+    try:
+        operand_contract(*modified)
+    except AssertionError:
+        continue
+    raise AssertionError('duplicate I/O ownership accepted: ' + value)
+print('Single-owner I/O and cancellation verified with 7 negative controls')
+
 # Exercise the rejection paths using in-memory copies, never the working tree.
 for field, damaged in (
     ('dispatch', dispatch.replace('struct Step {', 'struct Step { io: Option<PendingIo>,')),
@@ -225,9 +268,15 @@ print(f'Original registrations, execution and migration verified with {len(damag
 
 process = production((source / 'process.rs').read_text())
 # Execution and cold return must use the same accepted request and mask.
-def ownership(process, admission, handler, queue, parked):
+def ownership(process, admission, returned, handler, queue, parked):
     state = process.split('enum State {', 1)[1].split('pub(super) struct Continuation', 1)[0]
-    assert 'Waiting(WaitState)' in state and 'use crate::run_queue::WaitState;' in process
+    assert 'Waiting(WaitState)' in state and re.search(r'use crate::run_queue::(?:\{[^}]*\b)?WaitState\b', process)
+    task = process.split('struct Process<C: Cpu> {', 1)[1].split('\n}', 1)[0]
+    assert re.search(r'\bio:\s*Io,', task)
+    assert not re.search(r'\b(?:held_io|byte_wait|pending_open|flock_wait|poll_deadline|socket_deadline|file_entry)\s*:', task)
+    assert 'job.io = core::mem::take(&mut p.io).close()' in admission
+    assert 'p.io = core::mem::take(&mut done.io)' in returned
+    assert not re.search(r'retain_worker_flock|take_io_call|\.into_call\(', admission + returned)
     assert not re.search(r'Wait::prepare\(|ChildWait::new\(', admission)
     assert not re.search(r'\b(?:Futex|Child|Signal|Page|Completion|Sigwait|PidfdWait|Suspend)\s*[(\{,]', state)
     assert 'State::Waiting(wait) => wait' in admission
@@ -240,22 +289,29 @@ def ownership(process, admission, handler, queue, parked):
         assert not re.search(r'self\.slots\.(insert|remove)\(', body)
 
 sources = dict(process=process, admission=production((source / 'process_dispatch.rs').read_text()),
+               returned=production((source / 'process_return.rs').read_text()),
                handler=production((source / 'worker_syscalls.rs').read_text()), queue=queue,
                parked=production((crates / 'trames-kernel/src/parked.rs').read_text()))
 ownership(**sources)
-for key, old, bad in [
+ownership_damages = [
         ('process', 'enum State {', 'enum State { Futex { },'),
+        ('process', 'io: Io,', 'io: Io, byte_wait: Option<PendingIo>,'),
+        ('process', 'io: Io,', 'held_io: IoResources,'),
+        ('admission', 'core::mem::take(&mut p.io).close()', 'p.take_io_call(number, args)'),
+        ('returned', 'core::mem::take(&mut done.io)', 'done.io.clone()'),
+        ('returned', '', 'p.retain_worker_flock(call)'),
         ('admission', 'State::Waiting(wait) => wait', 'State::Waiting(wait) => reimport(wait)'),
         ('admission', '', 'ChildWait::new(Wait::prepare(pid, 260, args))'),
         ('handler', '', 'saved_wait_mask: Cell<Option<u64>>,'),
         ('queue', '', 'members: BTreeSet<u32>,'),
-        ('parked', 'pub fn remove(', 'pub fn remove(self.slots.remove(')]:
+        ('parked', 'pub fn remove(', 'pub fn remove(self.slots.remove(')]
+for key, old, bad in ownership_damages:
     try:
         ownership(**{**sources, key: sources[key].replace(old, bad, 1)})
     except AssertionError:
         continue
     raise AssertionError('duplicate task state accepted in ' + key)
-print('Task ownership verified: one accepted wait and 6 negative controls')
+print(f'Task ownership verified: one accepted wait and {len(ownership_damages)} negative controls')
 
 # The same entry and suspension contract applies to every engine. Source
 # checks catch bypasses which a successful single-CPU round trip can miss.

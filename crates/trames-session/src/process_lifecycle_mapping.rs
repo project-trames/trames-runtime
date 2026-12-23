@@ -224,10 +224,10 @@ impl<C: Cpu> Lifecycle<C> {
                         // or installed slots before an asynchronous memory fault.
                         | crate::structural::Memory::Register { .. }
                     ) {
-                        let attempt = if let Some(call) = job.io.take_retry() {
+                        let attempt = if let Some(mut call) = job.io.take_retry() {
                             let file = call
                                 .held
-                                .file_checkpoint
+                                .take_file_checkpoint()
                                 .expect("accepted mapping checkpoint");
                             let original_args = args(&*p.cpu);
                             self.file_boundary(epoch, job, p, file, number, original_args)

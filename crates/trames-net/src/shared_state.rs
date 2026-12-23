@@ -153,11 +153,12 @@ pub(crate) trait AfterUnlock {
     }
     fn take_notifications(&mut self) -> Vec<alloc::sync::Arc<trames_shared::Readiness>>;
 }
-struct Body<T> {
+pub(crate) struct Body<T> {
     value: T,
     scoped: bool,
 }
 pub(crate) struct FabricState<T: AfterUnlock>(Custody<Body<T>>);
+pub(crate) type FabricMember<T, U> = trames_shared::CustodyMember<Body<T>, U>;
 impl<T: AfterUnlock> Clone for FabricState<T> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
@@ -225,6 +226,9 @@ impl<T: AfterUnlock> FabricState<T> {
             value,
             scoped: false,
         }))
+    }
+    pub fn member<U>(&self, value: U) -> FabricMember<T, U> {
+        self.0.member(value)
     }
     pub fn same(&self, other: &Self) -> bool {
         self.0.same(&other.0)

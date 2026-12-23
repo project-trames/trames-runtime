@@ -3,7 +3,7 @@
 //! behind these handles. Admitted mutations use actual shared Files/OFD ownership.
 use super::*;
 use crate::readiness::Readiness;
-use trames_shared::sync::{ControlMutex, LockResult, MutexGuard};
+use trames_shared::{Custody, CustodyWrite};
 
 /// A retained event object for native asynchronous completions. It carries no
 /// guest descriptor-table borrow or guest pointer, and does not resolve a reused FD.
@@ -132,18 +132,18 @@ pub(super) struct PipeResource {
     pub(super) notification: bool,
     // Close, poll and nonblocking queue updates can race on different
     // CPUs. Stream transfers keep reservations, never this guard, over I/O.
-    data: ControlMutex<PipeData>,
+    data: Custody<PipeData>,
     pub(super) readiness: Arc<Readiness>,
 }
 pub(super) struct PipeGuard<'a> {
-    guard: Option<MutexGuard<'a, PipeData>>,
+    guard: Option<CustodyWrite<'a, PipeData>>,
     source: &'a PipeResource,
     before: [u64; 2],
 }
 impl PipeResource {
     #[cfg(test)]
     pub(super) fn unlocked(&self) -> bool {
-        self.data.try_lock().is_ok()
+        self.data.available()
     }
     pub fn new() -> Self {
         Self::with_data(PipeData::new())
@@ -151,12 +151,12 @@ impl PipeResource {
     pub(super) fn with_data(data: PipeData) -> Self {
         Self {
             notification: data.notification(),
-            data: ControlMutex::new(data),
+            data: Custody::new(data),
             readiness: Arc::default(),
         }
     }
     pub(super) fn key_event<T>(&self, call: impl FnOnce(&mut PipeData) -> T) -> Option<T> {
-        let mut data = self.data.lock().unwrap();
+        let mut data = self.data.borrow_mut_control();
         if !data.notification() {
             return None;
         }
@@ -169,22 +169,19 @@ impl PipeResource {
         }
         Some(result)
     }
-    pub fn lock<'a>(&'a self) -> LockResult<PipeGuard<'a>> {
-        let wrap = |guard: MutexGuard<'a, PipeData>| {
-            let before = guard.io_epoch;
-            PipeGuard {
-                guard: Some(guard),
-                source: self,
-                before,
-            }
-        };
-        match self.data.lock() {
-            Ok(guard) => Ok(wrap(guard)),
-            #[cfg(not(target_os = "none"))]
-            Err(error) => Err(std::sync::PoisonError::new(wrap(error.into_inner()))),
-            #[cfg(target_os = "none")]
-            Err(busy) => Err(busy),
+    fn guard<'a>(&'a self, guard: CustodyWrite<'a, PipeData>) -> PipeGuard<'a> {
+        let before = guard.io_epoch;
+        PipeGuard {
+            guard: Some(guard),
+            source: self,
+            before,
         }
+    }
+    pub fn lock(&self) -> PipeGuard<'_> {
+        self.guard(self.data.borrow_mut_control())
+    }
+    pub fn for_io(&self) -> Result<PipeGuard<'_>> {
+        crate::resource_io::data(&self.data).map(|data| self.guard(data))
     }
 }
 impl core::ops::Deref for PipeGuard<'_> {
@@ -1313,7 +1310,7 @@ impl DirectFd {
         match &self.resource {
             ByteResource::Unix { data, side } => data.readable_bytes(*side),
             ByteResource::UnixDatagram(data) => data.readable_bytes(0),
-            ByteResource::Pipe { data, .. } => data.lock().unwrap().available(),
+            ByteResource::Pipe { data, .. } => data.lock().available(),
             ByteResource::Pty { data, master } => data.readable_bytes(*master),
             ByteResource::Inotify(queue) => queue.available(),
             _ => unreachable!("readable byte resource"),
@@ -1392,7 +1389,7 @@ impl DirectFd {
                 write,
                 initial_write_epoch,
             } => {
-                let data = data.lock().unwrap();
+                let data = data.lock();
                 (
                     data.poll(*read, *write, *initial_write_epoch, events),
                     data.io_epoch,
@@ -1480,11 +1477,14 @@ impl DirectFd {
             ByteResource::SimpleDevice(simple_device::Kind::Zero | simple_device::Kind::Full)
         )
     }
-    pub fn read_zero_device(&self, copy: impl FnOnce() -> Result<u64>) -> Option<Result<u64>> {
+    pub fn read_zero_device(
+        &self,
+        signals: Option<&Arc<dyn SignalReader>>,
+    ) -> Option<Result<ReadPosition>> {
         if !self.is_zero_device() {
             return None;
         }
-        self._file.as_ref()?.open.read_zero_device(copy)
+        self._file.as_ref()?.open.read_zero_device(signals)
     }
     pub fn is_simple_device(&self) -> bool {
         matches!(self.resource, ByteResource::SimpleDevice(_))
@@ -1744,7 +1744,7 @@ impl DirectFd {
                 if !read {
                     return Some(Err(Errno(9)));
                 }
-                data.lock().unwrap().read(count)
+                data.for_io().and_then(|mut data| data.read(count))
             }
             ByteResource::Unix { .. } | ByteResource::UnixDatagram(_) => {
                 unreachable!("handled Unix receive")
@@ -1880,8 +1880,7 @@ impl DirectFd {
                 if !write {
                     return Err(Errno(9));
                 }
-                data.lock()
-                    .unwrap()
+                data.for_io()?
                     .write_mode(bytes, self.status.get() & O_DIRECT != 0)
             }
         }
@@ -2845,6 +2844,28 @@ mod tests {
     }
 
     #[test]
+    fn pipe_admission_never_exposes_busy_as_nonblocking_eagain() {
+        let mut vfs = Vfs::default();
+        let [read, write] = vfs.pipe(O_NONBLOCK).unwrap();
+        let direct = vfs.direct_descriptors();
+        let writer = direct.get(write).unwrap();
+        let reader = direct.get(read).unwrap();
+        let ByteResource::Pipe { data, .. } = &writer.resource else {
+            unreachable!()
+        };
+        let held = data.lock();
+        let attempt = || crate::byte_attempt(|| Some(writer.write(b"hello").map(|n| n as u64)));
+        let pending = attempt().unwrap_err();
+        let recv =
+            crate::byte_attempt(|| Some(reader.read(8).map(|b| b.len() as u64))).unwrap_err();
+        assert!(!pending.ready() && !recv.ready());
+        drop(held);
+        assert!(pending.ready() && recv.ready());
+        assert!(matches!(attempt(), Ok(Some(Ok(5)))));
+        assert_eq!(reader.read(8).unwrap(), b"hello");
+        assert_eq!(reader.read(8), Err(Errno(11)));
+    }
+    #[test]
     fn resource_locks_are_independent_and_pipe_buf_rules_match() {
         let mut vfs = Vfs::default();
         let [_, first] = vfs.pipe(O_NONBLOCK).unwrap();
@@ -2853,7 +2874,7 @@ mod tests {
         let ByteResource::Pipe { data, .. } = &direct.get(first).unwrap().resource else {
             unreachable!()
         };
-        let held = data.lock().unwrap();
+        let held = data.lock();
         thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
             let end = direct.get(write).unwrap();

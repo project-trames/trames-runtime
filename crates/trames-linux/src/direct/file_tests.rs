@@ -1051,15 +1051,15 @@ fn sendfile_and_splice_order_offset_import_fdget_and_committed_writeback() {
             assert_eq!(v.memfd_create(b"other", 0), Ok(src));
             v.write(src, b"new").unwrap();
             if cancel {
+                let registration = Arc::downgrade(&pending.signal);
                 pending.cancel_copies();
-            }
-            m.read_wait.finish();
-            let next = d.resume(pending, &mut m);
-            if cancel {
-                assert!(matches!(next, IoAttempt::Complete(Err(Errno(4)))));
+                m.read_wait.finish();
+                assert!(registration.upgrade().is_none());
                 assert_eq!(v.read(r, 8), Err(Errno(11)));
                 continue;
             }
+            m.read_wait.finish();
+            let next = d.resume(pending, &mut m);
             let writing = page_block(next);
             assert_eq!(
                 v.read(r, 8).unwrap(),
@@ -1138,19 +1138,19 @@ fn interrupted_sendfile_finishes_only_the_pending_offset_store() {
     else {
         panic!("full destination")
     };
-    let mut pending = wait.file_pending().unwrap();
-    assert!(pending.interruptible());
-    assert!(matches!(pending.interrupted(&mut m), Some(Err(_))));
-    assert!(!pending.interruptible());
+    assert!(wait.held.file().unwrap().interruptible());
+    let mut pending = IoCall::from(wait).held;
+    assert!(matches!(pending.interrupt_file(&mut m), Some(Err(_))));
+    assert!(pending.file().is_none() && pending.task_operand());
     v.read(read, 65536).unwrap();
     m.memory.write_array(0x3000, 9u64.to_le_bytes()).unwrap();
     m.write_wait.finish();
     assert!(matches!(
-        pending.interrupted(&mut m),
+        pending.interrupt_file(&mut m),
         Some(Ok(Err(Errno(4))))
     ));
     assert_eq!(m.memory.read_u64(0x3000), Ok(0));
-    assert!(pending.interrupted(&mut m).is_none());
+    assert!(pending.interrupt_file(&mut m).is_none());
     v.close(write).unwrap();
     assert!(v.read(read, 3).unwrap().is_empty());
 }

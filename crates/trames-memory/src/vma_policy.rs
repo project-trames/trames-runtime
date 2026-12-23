@@ -6,15 +6,11 @@ use super::*;
 mod tests;
 
 pub(super) use trames_shared::intervals::Ranges;
-/// Most address spaces never bind a range. Fork and worker views share the
-/// immutable table until the original mm edits placement metadata.
+/// Cloning a layout for a fork shares the cold table until either mm edits it.
+/// Execution handles observe the original layout, including policy-only edits.
 #[derive(Clone, Default)]
 pub(super) struct NodePolicies(Option<Arc<BTreeMap<u32, Ranges>>>);
 impl NodePolicies {
-    pub(super) fn overlaps(&self, start: u64, end: u64) -> bool {
-        self.ranges()
-            .any(|(_, ranges)| ranges.pieces(start, end).next().is_some())
-    }
     fn ranges(&self) -> impl Iterator<Item = (&u32, &Ranges)> {
         self.0.iter().flat_map(|policies| policies.iter())
     }
@@ -101,6 +97,11 @@ impl Policy {
         }
     }
 }
+impl Mm {
+    pub(super) fn numa_mode_at(&self, address: u64) -> u32 {
+        self.region_layout.read().policy.nodes.at(address)
+    }
+}
 impl Memory {
     pub fn bind_numa_policy(&mut self, start: u64, len: u64, mode: u32) -> Result<(), MemoryError> {
         if let Some(shared) = self.owner.shared() {
@@ -112,10 +113,12 @@ impl Memory {
         } else if self.is_free(start, len) {
             return Err(MemoryError::Unmapped(start));
         }
-        self.owner.vma_policy.nodes.remove(start, end);
-        if mode != 0 {
-            self.owner.vma_policy.nodes.insert(mode, start, end);
-        }
+        self.owner.mm.region_layout.edit(|layout| {
+            layout.policy.nodes.remove(start, end);
+            if mode != 0 {
+                layout.policy.nodes.insert(mode, start, end);
+            }
+        });
         Ok(())
     }
     /// A single-node guest already uses node zero as the home of every bound
@@ -125,7 +128,10 @@ impl Memory {
             return shared.borrow().numa_modes_in(start, end);
         }
         self.owner
-            .vma_policy
+            .mm
+            .region_layout
+            .read()
+            .policy
             .nodes
             .ranges()
             .filter_map(|(&m, r)| r.pieces(start, end).next().map(|_| m))
@@ -146,15 +152,21 @@ impl Memory {
         {
             return Err(MemoryError::InvalidRange);
         }
-        match advice {
-            16 => self.owner.vma_policy.nodump.insert(address, end),
-            17 => self.owner.vma_policy.nodump.remove(address, end),
-            10 => self.owner.vma_policy.nofork.insert(address, end),
-            11 => self.owner.vma_policy.nofork.remove(address, end),
-            18 => self.owner.vma_policy.wipe.insert(address, end),
-            19 => self.owner.vma_policy.wipe.remove(address, end),
-            _ => return Err(MemoryError::InvalidRange),
+        if !matches!(advice, 10 | 11 | 16..=19) {
+            return Err(MemoryError::InvalidRange);
         }
+        self.owner.mm.region_layout.edit(|layout| {
+            let ranges = match advice {
+                10 | 11 => &mut layout.policy.nofork,
+                16 | 17 => &mut layout.policy.nodump,
+                _ => &mut layout.policy.wipe,
+            };
+            if advice & 1 == 0 {
+                ranges.insert(address, end);
+            } else {
+                ranges.remove(address, end);
+            }
+        });
         Ok(())
     }
     pub(super) fn apply_fork_policy(&mut self, source: &Policy) -> Result<(), MemoryError> {

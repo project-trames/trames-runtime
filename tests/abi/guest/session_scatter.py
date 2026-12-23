@@ -22,18 +22,25 @@ def verify(data, *, amd64=None):
     mapped, unmapped, tables = map(int, row.groups())
     if mapped != unmapped or mapped < 2 * 513 * (8 * 4 + 1) or not tables:
         raise ValueError(('incomplete fragmentation test', row.groups()))
+    frames = re.search(rb'^STACK_FRAMES dormant=(\d+) initial=(\d+) peak=(\d+)$', header, re.M)
+    if not frames:
+        raise ValueError('missing kernel stack resident pages')
+    dormant, initial, peak = map(int, frames.groups())
     # Even if every successful request uses fresh VA, it needs at most
     # two new leaf tables. Allow the failed full-grant request and parent
     # directories as well. Repeatedly losing a race must not populate
     # gigabytes of empty tables for this small workload.
-    if tables > 2 * (mapped // 513) + 128 // 2 + 2:
+    # Each dormant stack reserves 64 interior pages and two guards.
+    if tables > 2 * (mapped // 513) + 128 // 2 + 2 + (66 * dormant + 511) // 512:
         raise ValueError(('excessive page-table growth', row.groups()))
     stack = re.search(rb'^TASK_STACK bytes=(\d+) written=(\d+) released=(\d+)$', header, re.M)
     if not stack:
         raise ValueError('missing task stack diagnostics')
     capacity, written, released = map(int, stack.groups())
-    if not 0 < written < capacity or released < 2:
+    if not 0 < written < capacity or released < dormant + 2:
         raise ValueError(('task stack coverage', stack.groups()))
+    if dormant * capacity < 128 << 20 or initial != dormant * 4096 or not 4096 < peak < capacity:
+        raise ValueError(('task stack residency', frames.groups()))
     if amd64 is not None:
         hits, aliases = re.findall(rb'^TLB .* hits=(\d+) .* aliases=(\d+) ', header, re.M)[0]
         if not int(hits) or bool(int(aliases)) != amd64:

@@ -94,8 +94,11 @@ impl FileTarget {
         self.position_command(command) && self.0.open.file_position.busy()
     }
 
-    pub fn read_zero_device(&self, copy: impl FnOnce() -> Result<u64>) -> Option<Result<u64>> {
-        self.0.open.read_zero_device(copy)
+    pub fn read_zero_device(
+        &self,
+        signals: Option<&Arc<dyn SignalReader>>,
+    ) -> Option<Result<ReadPosition>> {
+        self.0.open.read_zero_device(signals)
     }
 
     pub fn unsigned_offsets(&self) -> bool {

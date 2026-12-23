@@ -3,6 +3,54 @@ use super::*;
 use std::sync::Barrier;
 
 #[test]
+fn transport_observers_join_the_original_admission_before_accessing_socket_state() {
+    struct Wake;
+    impl trames_shared::IoWake for Wake {
+        fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {}
+    }
+    let owner: Arc<dyn trames_shared::IoWake> = Arc::new(Wake);
+    let holder = trames_shared::IoSignal::new(1, Arc::downgrade(&owner));
+    let fabric = Fabric::new().unwrap();
+    let net = Network::virtual_network(&fabric, 2, NetworkMode::Loopback).unwrap();
+    for kind in [1, 2] {
+        let waiting = trames_shared::IoSignal::new(2, Arc::downgrade(&owner));
+        let socket = net.socket(2, kind, 0).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        if kind == 1 {
+            socket.listen(2).unwrap();
+        }
+        // Both first subscription and reuse of an existing UDP source
+        // must release the executor if another CPU is driving packets.
+        for _ in 0..2 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let deferred = fabric
+                    .with_admission(&holder, || {
+                        let tx = &tx;
+                        let waiting = &waiting;
+                        let socket = &socket;
+                        scope.spawn(move || {
+                            tx.send(socket.subscribe_io_ready(waiting, true)).unwrap();
+                        });
+                        let wait = rx
+                            .recv_timeout(core::time::Duration::from_secs(2))
+                            .unwrap()
+                            .unwrap();
+                        assert!(!waiting.ready());
+                        wait
+                    })
+                    .ok()
+                    .unwrap();
+                assert!(waiting.ready());
+                drop(deferred);
+                waiting.reset();
+                drop(socket.subscribe_io_ready(&waiting, true).unwrap());
+            });
+        }
+    }
+}
+
+#[test]
 fn revision_observers_do_not_contend_with_packet_processing_or_bypass_control_admission() {
     struct Wake;
     impl trames_shared::IoWake for Wake {

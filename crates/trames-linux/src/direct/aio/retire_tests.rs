@@ -165,7 +165,7 @@ fn final_context_teardown_wakes_original_pipe_caller_and_finishes_on_its_existin
     assert!(completed.0.lock().unwrap().is_empty());
     assert!(matches!(
         source.drain_aio_exit(
-            wait.detach().aio.unwrap(),
+            wait.detach().held.take_aio().unwrap(),
             &mut memory,
             1,
             &Arc::downgrade(&wake)

@@ -212,7 +212,7 @@ fn a_retired_aio_snapshot_does_not_keep_a_deleted_resource_group_alive() {
                 .start(4, [id, 1, 1, 0x2000, 0, 0], &mut memory, 1, &target, None)
                 .unwrap(),
         );
-        let snapshot = wait.aio.clone().unwrap();
+        let snapshot = wait.call.held.aio().cloned().unwrap();
         write(&mut v, b"/sys/fs/cgroup/b/cgroup.procs", b"1");
         v.unlink_at(-100, b"/sys/fs/cgroup/a", true).unwrap();
         assert!(text(&mut v, b"/sys/fs/cgroup/cgroup.stat").contains("nr_dying_descendants 1\n"));

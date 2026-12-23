@@ -53,7 +53,7 @@ fn sleeping(epoch: &TestEpoch, slots: usize) {
     let mask = (1u64 << slots) - 1;
     let until = Instant::now() + Duration::from_secs(2);
     let mut q = epoch.queues.lock();
-    while epoch.sleeping_slots.load(Ordering::Acquire) & mask != mask {
+    while epoch.sleeping_slots.local_word(0) & mask != mask {
         let left = until.saturating_duration_since(Instant::now());
         assert!(!left.is_zero(), "workers did not register their waits");
         epoch.changed.wait_for(&mut q, left);
@@ -178,7 +178,7 @@ fn new_ready_admission_wakes_already_active_idle_slots() {
         sleeping(&epoch, slots);
         for slot in 0..slots {
             let mut j = job(slot as u32 + 1, &epoch);
-            j.affinity = 1 << slot;
+            j.affinity = (1 << slot).into();
             epoch.add(j);
         }
         let until = Instant::now() + Duration::from_secs(1);

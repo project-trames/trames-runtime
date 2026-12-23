@@ -16,38 +16,19 @@ pub(super) fn publish<C: Cpu>(
     p.trace = core::mem::take(&mut done.trace);
     p.entry = core::mem::take(&mut done.entry);
     p.signals.finish_io();
-    let (transfer, mut call) = match core::mem::take(&mut done.io) {
-        crate::run_queue::Io::Armed(wait) => (Some(wait), None),
-        crate::run_queue::Io::Idle => (None, None),
-        crate::run_queue::Io::Retry(call) => (None, Some(call.into_call())),
-    };
-    p.retain_worker_flock(call.as_mut());
-    p.file_entry = call
-        .as_ref()
-        .filter(|call| call.held.file.is_some() || call.held.file_checkpoint.is_some())
-        .map(|call| (p.cpu.program_counter(), call.number, call.args));
     p.state = if let Some(compile) = done.gpu_pending.take() {
         State::Gpu {
             retired: true,
             compile,
             instructions,
         }
-    } else if let Some(wait) = transfer {
-        let state = State::Blocked(wait.number, wait.args);
-        p.byte_wait = Some(wait);
+    } else if let Some(call) = done.io.call() {
+        let state = State::Blocked(call.number, call.args);
+        p.io = core::mem::take(&mut done.io);
+        #[cfg(all(test, trames_interpreter_conformance))]
+        p.serial_entry();
         state
-    } else if let Some(call) = call {
-        p.held_io = call.held;
-        if matches!(call.number, 63..=66 | 202 | 203 | 242) {
-            p.socket_deadline = call.deadline;
-        } else {
-            p.poll_deadline = call.deadline;
-        }
-        State::Blocked(call.number, call.args)
     } else {
-        if !matches!(done.waiting, Some(crate::run_queue::WaitState::OwnerEvent)) {
-            p.poll_deadline = None;
-        }
         done.waiting.take().map_or(State::Ready, |w| match w {
             crate::run_queue::WaitState::Custody(_) | crate::run_queue::WaitState::Cgroup(_) => {
                 State::Ready

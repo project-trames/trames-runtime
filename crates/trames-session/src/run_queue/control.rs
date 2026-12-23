@@ -18,6 +18,38 @@ impl Io {
     pub fn detached(call: impl Into<trames_linux::DetachedIo>) -> Self {
         Self::Retry(call.into())
     }
+    pub fn call(&self) -> Option<&IoCall> {
+        match self {
+            Self::Armed(wait) => Some(&wait.call),
+            Self::Retry(call) => Some(call),
+            Self::Idle => None,
+        }
+    }
+    /// An armed enter belongs to the ring's wait map. A closed epoch
+    /// carries its original control in the detached call instead.
+    pub fn uring(&self) -> Option<trames_linux::UringEnter> {
+        match self {
+            Self::Armed(wait) => wait.uring_enter(),
+            Self::Retry(call) => call.held.uring().cloned(),
+            Self::Idle => None,
+        }
+    }
+    pub fn held(&self) -> &trames_linux::IoResources {
+        self.call()
+            .map_or(&trames_linux::IoResources::EMPTY, |call| &call.held)
+    }
+    #[cfg(all(test, trames_interpreter_conformance))]
+    pub fn extract<T>(
+        &mut self,
+        take: fn(&mut trames_linux::IoResources) -> Option<T>,
+    ) -> Option<T> {
+        let mut call = self.take_retry()?;
+        let value = take(&mut call.held);
+        if value.is_none() {
+            *self = Self::detached(call);
+        }
+        value
+    }
     pub fn active(&self) -> bool {
         !matches!(self, Self::Idle)
     }
@@ -57,11 +89,11 @@ impl Io {
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn take_wait(&mut self) -> Option<PendingIo> {
-        match core::mem::take(self) {
-            Self::Armed(wait) => Some(wait),
-            Self::Idle => None,
-            Self::Retry(_) => panic!("expected an armed operation"),
-        }
+        self.waiting()?;
+        let Self::Armed(wait) = core::mem::take(self) else {
+            unreachable!()
+        };
+        Some(wait)
     }
     /// A normal wake consumes the live request in place. Only a change of
     /// executor needs to rebuild subscriptions from a detached call.
@@ -76,15 +108,11 @@ impl Io {
             Self::Idle => unreachable!("idle job has no I/O"),
             Self::Armed(wait) => (wait.number, wait.args, source.resume(wait, memory)),
             Self::Retry(saved) => {
-                let mut call = saved.into_source(source);
-                let (number, args) = (call.number, call.args);
-                let result = source
-                    .rearm(&mut call, memory, pid, target.expect("new I/O binding"))
-                    .expect("admitted I/O retry");
-                if matches!(result, trames_linux::IoAttempt::Checkpoint)
-                    && call.held.native_tcp.is_some()
-                {
-                    *self = Self::Retry(source.retain_call(call));
+                let (number, args) = (saved.number, saved.args);
+                let (result, retry) =
+                    source.resume_detached(saved, memory, pid, target.expect("new I/O binding"));
+                if let Some(call) = retry {
+                    *self = Self::Retry(call);
                 }
                 (number, args, result)
             }
@@ -98,6 +126,13 @@ impl Io {
             Self::Retry(call) => Io::Retry(call),
         }
     }
+    pub fn cancel(&mut self) {
+        match core::mem::take(self) {
+            Self::Armed(wait) => wait.cancel_copies(),
+            Self::Retry(call) => call.into_call().held.cancel(),
+            Self::Idle => {}
+        }
+    }
     pub fn interrupt(&mut self) -> Option<IoCall> {
         match core::mem::take(self) {
             Self::Idle => None,
@@ -109,7 +144,7 @@ impl Io {
         match self {
             Self::Idle => None,
             Self::Armed(io) => io.file_pending_ref(),
-            Self::Retry(call) => call.held.file.as_ref(),
+            Self::Retry(call) => call.held.file(),
         }
     }
 

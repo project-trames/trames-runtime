@@ -234,11 +234,14 @@ impl Group {
     pub fn affinity(
         &self,
         task: &Arc<IoTask>,
-        mask: u64,
+        mask: impl Into<crate::placement::CpuSet>,
     ) -> Option<Arc<crate::completion::Completion>> {
-        let migration = task
-            .execution
-            .migrate(|| task.scheduling.replace_affinity(mask), Arc::default)?;
+        let mut mask = Some(mask.into());
+        let migration = task.execution.migrate(
+            || task.scheduling.exchange_affinity(&mut mask),
+            Arc::default,
+        )?;
+        drop(mask);
         if let Some(target) = migration.target {
             target.request_exit();
         }

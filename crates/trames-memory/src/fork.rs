@@ -98,16 +98,18 @@ impl Memory {
         let mut cow_parents = Slots::new();
         let mut excluded = BTreeSet::new();
         let mut wiped = BTreeSet::new();
-        if !self.owner.vma_policy.nofork.is_empty() || !self.owner.vma_policy.wipe.is_empty() {
+        let mut layout = self.owner.mm.region_layout.read().clone();
+        let policy = layout.policy.clone();
+        if !policy.nofork.is_empty() || !policy.wipe.is_empty() {
             for (i, (&base, &frame)) in self.owner.pages.iter().enumerate() {
                 if i.is_multiple_of(BATCH) {
                     if let Some(v) = &view {
                         v.check()?;
                     }
                 }
-                if self.owner.vma_policy.nofork.contains(base) {
+                if policy.nofork.contains(base) {
                     excluded.insert(frame);
-                } else if self.owner.vma_policy.wipe.contains(base) {
+                } else if policy.wipe.contains(base) {
                     wiped.insert(frame);
                 }
             }
@@ -158,12 +160,10 @@ impl Memory {
         for &slot in self.owner.free_frames.iter() {
             free_frames.try_push(slot)?;
         }
-        let mut layout = self.owner.mm.region_layout.read().clone();
-        let mut vma_policy = self.owner.vma_policy.clone();
-        let anonymous =
-            self.owner
-                .anonymous
-                .try_fork(&account, view.as_ref(), &mut layout, &mut vma_policy)?;
+        let anonymous = self
+            .owner
+            .anonymous
+            .try_fork(&account, view.as_ref(), &mut layout)?;
         let child = Original {
             providers: Default::default(),
             mm: try_arc(Mm::new(
@@ -182,7 +182,6 @@ impl Memory {
             anonymous_retired: Vec::new(),
             retiring_layouts: Default::default(),
             attachments: Default::default(),
-            vma_policy,
             future_lock: None,
             frames: slots::Pages::from_table(frames)?,
             free_frames,
@@ -246,9 +245,7 @@ impl Memory {
             .into_iter()
             .enumerate()
         {
-            if self.owner.vma_policy.nofork.contains(base)
-                || self.owner.vma_policy.wipe.contains(base)
-            {
+            if policy.nofork.contains(base) || policy.wipe.contains(base) {
                 continue;
             }
             if i.is_multiple_of(BATCH) {
@@ -368,11 +365,8 @@ impl Memory {
                 cloned.owner.frames.len() + projected,
             )?;
         }
-        cloned.apply_fork_policy(&self.owner.vma_policy)?;
-        cloned.owner.attachments = self
-            .owner
-            .attachments
-            .fork(&self.owner.vma_policy.nofork, pid);
+        cloned.apply_fork_policy(&policy)?;
+        cloned.owner.attachments = self.owner.attachments.fork(&policy.nofork, pid);
         if let Some(v) = &view {
             v.check()?;
         }

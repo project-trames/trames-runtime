@@ -9,7 +9,7 @@ pub struct DirectFile {
     data: Arc<PlainFile>,
     position: Arc<FilePosition>,
     prepared: PreparedFile,
-    file: Option<SharedFd>,
+    file: SharedFd,
     unlimited: bool,
 }
 /// Joined admission records policy and weak resource identities once. Promoting
@@ -53,33 +53,34 @@ struct FileAuthority {
     data: alloc::sync::Weak<PlainFile>,
     position: alloc::sync::Weak<FilePosition>,
     origin: OfdIdentity,
-    flock: alloc::sync::Weak<flock::Owner>,
     device: u64,
     flags: u32,
     status: StatusFlags,
-    notification: alloc::sync::Weak<FileClose>,
     write_error: Option<Errno>,
     unlimited: bool,
     mount_flags: Option<Arc<mounts::MountFlags>>,
 }
 impl PreparedFile {
-    fn accept(&self, file: Option<SharedFd>) -> Option<DirectFile> {
-        let mut accepted = self.promote()?;
-        if let Some(file) = file {
-            accepted.file = Some(file);
-        }
-        Some(accepted)
-    }
     fn promote(&self) -> Option<DirectFile> {
-        // A prepared cache is weak. Actual admission retains the original OFD,
-        // including close/OFD-lock lifetime, even for a joined owner projection.
-        let file = SharedFd::new(self.0.original.upgrade()?);
-        Some(DirectFile {
-            data: self.0.data.upgrade()?,
-            position: self.0.position.upgrade()?,
-            prepared: self.clone(),
-            file: Some(file),
+        self.clone()
+            .bind(SharedFd::new(self.0.original.upgrade()?))
+            .ok()
+    }
+    fn bind(self, file: SharedFd) -> core::result::Result<DirectFile, SharedFd> {
+        // A cached policy is weak. Carry the already accepted OFD through
+        // both success and fallback, without reacquiring it by number.
+        let Some(data) = self.0.data.upgrade() else {
+            return Err(file);
+        };
+        let Some(position) = self.0.position.upgrade() else {
+            return Err(file);
+        };
+        Ok(DirectFile {
+            data,
+            position,
             unlimited: self.0.unlimited,
+            prepared: self,
+            file,
         })
     }
     /// io_uring's accepted/fixed file may outlive its original numeric slot.
@@ -88,11 +89,7 @@ impl PreparedFile {
         if !self.0.origin.matches(&open.shared) {
             return None;
         }
-        let shared = match &file.0.open {
-            OpenHandle::Shared(open) => Some(SharedFd::new(open.clone())),
-            OpenHandle::Owner(_) => None,
-        };
-        self.accept(shared)
+        self.clone().bind(SharedFd::new(open.shared.clone())).ok()
     }
 }
 #[derive(Clone, Default)]
@@ -143,35 +140,22 @@ impl DirectFiles {
     }
     pub fn resolve(&self, fd: u32) -> Option<FileAccess> {
         if let Some(result) = self.2.as_ref().and_then(|files| files.lookup(fd)) {
-            let file = result.ok()?;
-            if let Some(prepared) = self.1.get(&file.identity()) {
-                return prepared.accept(Some(file)).map(FileAccess::Fast);
-            }
-            if let Some(publication) = &self.3 {
-                if let Some(published) = file.open.file_authority.get() {
-                    if published.epoch.as_ptr() == Arc::as_ptr(&publication.epoch) {
-                        if let Some(mut fast) = published.prepared.accept(Some(file.clone())) {
-                            fast.prepared.2 = publication.writer.clone();
-                            fast.unlimited = publication.unlimited;
-                            fast.prepared.1 = publication.limit.clone();
-                            return Some(FileAccess::Fast(fast));
-                        }
-                    }
-                }
-            }
-            return file.file_target().map(FileAccess::Full);
+            return match self.accept_or_return(result.ok()?) {
+                Ok(fast) => Some(FileAccess::Fast(fast)),
+                Err(file) => file.file_target().map(FileAccess::Full),
+            };
         }
         self.0
             .get(fd as usize)?
             .as_ref()?
-            .accept(None)
+            .promote()
             .map(FileAccess::Fast)
     }
     pub fn get(&self, fd: u32) -> Option<DirectFile> {
         if let Some(result) = self.2.as_ref().and_then(|files| files.lookup(fd)) {
             return self.accept(result.ok()?);
         }
-        self.0.get(fd as usize)?.as_ref()?.accept(None)
+        self.0.get(fd as usize)?.as_ref()?.promote()
     }
     /// Resolve prepared authority for an already accepted shared lookup.
     /// Do not look up its numeric FD again while constructing a request.
@@ -196,10 +180,7 @@ impl DirectFiles {
             }
             (&published.prepared, Some(publication))
         };
-        let Some(mut accepted) = prepared.promote() else {
-            return Err(file);
-        };
-        accepted.file = Some(file);
+        let mut accepted = prepared.clone().bind(file)?;
         if let Some(publication) = publication {
             accepted.prepared.2 = publication.writer.clone();
             accepted.unlimited = publication.unlimited;
@@ -340,7 +321,6 @@ impl FileEpoch {
             return None;
         }
         let node = Vfs::ordinary_file(o, false)?;
-        let flock = o.flock_capability();
         let n = node.try_borrow()?;
         let Content::File(storage::FileData::Plain(data)) = &n.content else {
             return None;
@@ -350,11 +330,6 @@ impl FileEpoch {
         }
         let data = data.clone();
         data.activate(n.file_metadata_snapshot());
-        let notification = o
-            .notification
-            .as_ref()
-            .map(Arc::downgrade)
-            .unwrap_or_default();
         let device = n.stat_device(o.mount.as_ref());
         let write_error = Vfs::pseudo_immutable_node(&n).err();
         let prepared = PreparedFile(
@@ -363,11 +338,9 @@ impl FileEpoch {
                 data: Arc::downgrade(&data),
                 position: Arc::downgrade(&o.file_position),
                 origin: OfdIdentity::new(&o.shared),
-                flock,
                 device,
                 flags: o.flags.get(),
                 status: o.flags.clone(),
-                notification,
                 write_error,
                 unlimited,
                 mount_flags: o.mount.as_ref().map(|m| m.flags.clone()),
@@ -385,18 +358,18 @@ impl DirectFile {
     pub fn output_resources(&self, result: &Result<FileValue>) -> FileResources {
         let mut resources = FileResources::default();
         if FileResources::needed(result) {
-            resources.retain_file(self.file.clone());
+            resources.retain_file(Some(self.file.clone()));
         }
         resources
     }
     fn try_position(&self) -> Option<file_data::PositionGuard<'_>> {
         self.position.try_acquire()
     }
-    pub fn target(&self) -> Option<FileTarget> {
-        self.file.clone().map(FileTarget)
+    pub fn target(&self) -> FileTarget {
+        FileTarget(self.file.clone())
     }
 
-    pub fn shared_file(&self) -> Option<SharedFd> {
+    pub fn shared_file(&self) -> SharedFd {
         self.file.clone()
     }
     /// Accepted flock keeps the same full OFD as this file operation.
@@ -404,19 +377,11 @@ impl DirectFile {
         self.flock_request(operation)?.try_lock()
     }
     pub fn flock_request(&self, operation: u32) -> Result<FlockRequest> {
-        flock::validate(operation)?;
-        Ok(
-            FlockRequest::new(self.prepared.0.flock.upgrade().ok_or(Errno(9))?, operation)
-                .with_file(self.file.clone()),
-        )
+        FlockRequest::new(self.file.clone(), operation)
     }
 
     fn notify_io(&self, mask: u32) {
-        if let Some(file) = &self.file {
-            if let Some(lease) = &file.open.notification {
-                lease.path_event(mask);
-            }
-        } else if let Some(lease) = self.prepared.0.notification.upgrade() {
+        if let Some(lease) = &self.file.open.notification {
             lease.path_event(mask);
         }
     }
@@ -505,7 +470,7 @@ impl DirectFile {
                 return None;
             }
             let mut state = self.try_position()?;
-            match crate::read_reply::FileRead::begin_locked(self.file.as_ref()?, &mut state) {
+            match crate::read_reply::FileRead::begin_locked(&self.file, &mut state) {
                 Ok(position) => Some(position),
                 Err(Errno(11)) => return None,
                 Err(error) => return Some(Err(error)),
@@ -584,10 +549,7 @@ impl DirectFile {
         if result.is_ok_and(|n| n != 0) {
             let writer = &self.prepared.2;
             self.data.modified(matches!(writer, Writer::Fsetid), |gid| {
-                let mount = self
-                    .file
-                    .as_ref()
-                    .and_then(|file| file.open.mount_resource.get());
+                let mount = self.file.open.mount_resource.get();
                 writer.in_group(mount.map_or(gid, |mount| {
                     mounts::idmap::Ids::from_mount(&mount.identity).visible(true, gid)
                 }))
@@ -623,10 +585,7 @@ impl DirectFile {
         if let Some(result) = self.data.host_stat() {
             return result.map(Into::into);
         }
-        let file = self
-            .file
-            .as_ref()
-            .expect("accepted ordinary file owns its OFD");
+        let file = &self.file;
         let inode = file
             .open
             .node
@@ -899,7 +858,7 @@ mod tests {
         let files = epoch.capture(&v, true);
         let accepted = files.get(fd).unwrap();
         let request = accepted.flock_request(6).unwrap();
-        assert!(request.retains_file());
+        assert!(request.same_owner(&v.retain_flock(fd, 6).unwrap()));
         request.try_lock().unwrap();
         v.unlink_at(AT_FDCWD, b"/data", false).unwrap();
         v.close(fd).unwrap();
@@ -1052,7 +1011,7 @@ mod tests {
                             Some(result) => result.unwrap(),
                             None => owned_read_bytes(FileWork::run_inline(
                                 &paths,
-                                file.target().unwrap(),
+                                file.target(),
                                 FileCommand::Read {
                                     count: 8,
                                     offset: None,

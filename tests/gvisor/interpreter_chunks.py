@@ -8,7 +8,7 @@ from chunks import Progress, xml_rows
 from run import TRACEE_WAIT, SINGLE_CASE_SUITES, classify, execute, guest_binary, guest_terminal, guest_wrapper, save, suite_flags, watchdog
 
 
-def run(args, output, suites, command, seed):
+def run(args, output, suites, command, seed, nofile):
     rows = []
     serial = 0
     single = set(SINGLE_CASE_SUITES)
@@ -52,7 +52,7 @@ def run(args, output, suites, command, seed):
         stdout = xml.with_suffix('.stdout')
         stderr = xml.with_suffix('.stderr')
         terminal, wrapper = guest_terminal(suite, guest_wrapper(
-            suite, pid2=True, test_on_gvisor=args.test_on_gvisor, mount_fusectl=args.mount_fusectl))
+            suite, pid2=True, nofile=nofile, test_on_gvisor=args.test_on_gvisor, mount_fusectl=args.mount_fusectl))
         argv = [*command, *(['--pty'] if terminal == '--pty' else []), '--storage', str(storage),
                 '--export', f'{guest_xml}={xml}', '--guest', '--', '/bin/sh', '-ec', wrapper,
                 'trames-gvisor', work, *guest_binary(suite), *suite_flags(suite), '--gtest_color=no',

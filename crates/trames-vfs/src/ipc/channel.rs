@@ -5,7 +5,7 @@ use super::super::*;
 use super::shared_rights::{QueuedRights, SharedRights};
 use crate::readiness::Readiness;
 use trames_net::local_channel::{self, DEFAULT_BUFFER};
-use trames_shared::sync::ControlMutex;
+use trames_shared::{Custody, CustodyWrite};
 
 pub(super) struct SenderReady(Arc<Readiness>);
 impl local_channel::SenderWake for SenderReady {
@@ -52,7 +52,7 @@ pub(crate) struct Resource {
     kind: u32,
     // Serialize only this endpoint pair's synchronous queue transitions.
     // Peer notification, rights retirement and Linux waits run outside.
-    data: ControlMutex<Data>,
+    data: Custody<Data>,
     pub readiness: Arc<Readiness>,
     datagram_budget: Option<Arc<DatagramBudget>>,
 }
@@ -77,13 +77,15 @@ impl Resource {
             }),
             ends: Default::default(),
             kind,
-            data: ControlMutex::new(Data::new(kind, connected, DEFAULT_BUFFER)),
+            data: Custody::new(Data::new(kind, connected, DEFAULT_BUFFER)),
             readiness,
         })
     }
     // Notifications must leave the channel lock before entering the run queue.
     fn change<T>(&self, f: impl FnOnce(&mut Data) -> T) -> T {
-        let mut data = self.data.lock().unwrap();
+        self.update(self.data.borrow_mut_control(), f)
+    }
+    fn update<T>(&self, mut data: CustodyWrite<'_, Data>, f: impl FnOnce(&mut Data) -> T) -> T {
         let before = data.epochs();
         let result = f(&mut data);
         let changed = before != data.epochs();
@@ -94,26 +96,26 @@ impl Resource {
         result
     }
     pub fn readable_bytes(&self, side: usize) -> usize {
-        self.data.lock().unwrap().readable_bytes(side)
+        self.data.borrow_mut_control().readable_bytes(side)
     }
     pub fn set_passcred(&self, side: usize, enabled: bool) {
-        self.data.lock().unwrap().set_passcred(side, enabled);
+        self.data.borrow_mut_control().set_passcred(side, enabled);
     }
     pub fn set_timestamp(&self, side: usize, mode: u32) {
-        self.data.lock().unwrap().set_timestamp(side, mode);
+        self.data.borrow_mut_control().set_timestamp(side, mode);
     }
     pub fn set_low_water(&self, side: usize, value: u32) {
-        self.data.lock().unwrap().set_low_water(side, value);
+        self.data.borrow_mut_control().set_low_water(side, value);
     }
     pub fn low_water(&self, side: usize) -> u32 {
-        self.data.lock().unwrap().low_water(side)
+        self.data.borrow_mut_control().low_water(side)
     }
     pub fn buffer_size(&self, side: usize, receive: bool) -> usize {
-        self.data.lock().unwrap().buffer_size(side, receive)
+        self.data.borrow_mut_control().buffer_size(side, receive)
     }
     pub(super) fn inherit_options(&self, side: usize, original: &Resource, from: usize) {
-        let values = original.data.lock().unwrap().options(from);
-        self.data.lock().unwrap().inherit_options(side, values);
+        let values = original.data.borrow_mut_control().options(from);
+        self.data.borrow_mut_control().inherit_options(side, values);
     }
     pub(super) fn set_buffer_unnotified(&self, side: usize, option: u32, value: u32) {
         let receive = matches!(option, 8 | 33);
@@ -123,7 +125,9 @@ impl Resource {
                 budget.set_limit_unnotified(bytes);
             }
         }
-        self.data.lock().unwrap().set_buffer(side, receive, bytes);
+        self.data
+            .borrow_mut_control()
+            .set_buffer(side, receive, bytes);
     }
     pub fn shutdown(&self, side: usize, how: u32) -> Result<()> {
         self.change(|data| data.shutdown(side, how))
@@ -140,13 +144,11 @@ impl Resource {
         drop(packets); // Final close and owning-graph retirement run outside Data.
     }
     pub(super) fn take_error(&self, side: usize) -> u32 {
-        self.data.lock().unwrap().take_error(side)
+        self.data.borrow_mut_control().take_error(side)
     }
     pub fn send_check(&self, side: usize, flags: u32) -> Result<()> {
         local_channel::check_send_flags(flags).map_err(|e| Errno(e.0))?;
-        self.data
-            .lock()
-            .unwrap()
+        crate::resource_io::data(&self.data)?
             .send_check(side)
             .map_err(|e| Errno(e.0))
     }
@@ -209,14 +211,13 @@ impl Resource {
     }
     pub(super) fn check_datagram_send(&self, length: usize) -> Result<()> {
         self.data
-            .lock()
-            .unwrap()
+            .borrow_mut_control()
             .check_datagram_send(length)
             .map_err(|e| Errno(e.0))
     }
     pub fn outgoing_bytes(&self, side: usize) -> usize {
         self.datagram_budget.as_ref().map_or_else(
-            || self.data.lock().unwrap().outgoing_bytes(side),
+            || self.data.borrow_mut_control().outgoing_bytes(side),
             |budget| budget.used(),
         )
     }
@@ -268,7 +269,7 @@ impl Resource {
         mut source: Option<Arc<DatagramSource>>,
     ) -> Result<usize> {
         debug_assert!(local_channel::check_send_flags(flags).is_ok());
-        self.change(|data| {
+        self.update(crate::resource_io::data(&self.data)?, |data| {
             data.send::<ADDRESSED, WHOLE>(
                 side,
                 bytes,
@@ -353,13 +354,18 @@ impl Resource {
         if let Err(e) = local_channel::check_receive(self.kind, count, flags, PIPE_CAPACITY) {
             return Some(Err(Errno(e.0)));
         }
-        let (result, retired) =
-            self.change(|data| data.receive::<ADDRESSED>(side, count, flags, ancillary, message));
+        let data = match crate::resource_io::data(&self.data) {
+            Ok(data) => data,
+            Err(error) => return Some(Err(error)),
+        };
+        let (result, retired) = self.update(data, |data| {
+            data.receive::<ADDRESSED>(side, count, flags, ancillary, message)
+        });
         drop(retired);
         result.map(|result| result.map(Into::into).map_err(|e| Errno(e.0)))
     }
     pub fn poll(&self, side: usize, events: u16) -> (u16, [u64; 2]) {
-        let data = self.data.lock().unwrap();
+        let data = self.data.borrow_mut_control();
 
         let budget = self.datagram_budget.as_ref().map(|b| b.snapshot());
         data.poll(side, events, budget)
@@ -369,6 +375,34 @@ impl Resource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unix_admission_wakes_without_resending() {
+        for kind in [1, 2, 5] {
+            let socket = Resource::new(kind, true);
+            let held = socket.data.borrow_mut_control();
+            let attempt = || {
+                crate::byte_attempt(|| {
+                    Some(
+                        socket
+                            .send_credentials(0, b"hi", 0x40, None)
+                            .map(|n| n as u64),
+                    )
+                })
+            };
+            let check =
+                crate::byte_attempt(|| Some(socket.send_check(0, 0).map(|_| 0))).unwrap_err();
+            let send = attempt().unwrap_err();
+            let read =
+                crate::byte_attempt(|| socket.recv(1, 8, 0, true).map(|result| result.map(|_| 0)))
+                    .unwrap_err();
+            assert!(!check.ready() && !send.ready() && !read.ready());
+            drop(held);
+            assert!(check.ready() && send.ready() && read.ready());
+            assert!(matches!(attempt(), Ok(Some(Ok(2)))));
+            assert_eq!(socket.recv(1, 8, 0, true).unwrap().unwrap().data, b"hi");
+            assert!(matches!(socket.recv(1, 8, 0, true), Some(Err(Errno(11)))));
+        }
+    }
     #[test]
     fn local_socket_limits_follow_shared_linux_options_and_keep_peer_independence() {
         for kind in [1, 2, 5] {

@@ -766,7 +766,7 @@ mod tests {
         let files = epoch.capture(&parent, true);
         let file = parent
             .record_lock_context(1)
-            .file(fd, files.get(fd).unwrap().shared_file().unwrap())
+            .file(fd, files.get(fd).unwrap().shared_file())
             .unwrap();
         let request = file.normalize(1, 0, 4, 8).unwrap();
         let other = RecordLock {

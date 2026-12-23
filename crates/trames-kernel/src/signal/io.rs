@@ -306,13 +306,16 @@ impl IoTask {
     pub fn lifecycle(&self) -> &Arc<crate::task_control::Group> {
         self.lifecycle.get_or_publish(Arc::default)
     }
-    pub fn cpuset(&self) -> u64 {
-        self.cgroup().map_or(u64::MAX, trames_vfs::CgroupTask::cpus)
+    pub fn cpuset(&self) -> Option<crate::placement::CpuSet> {
+        self.cgroup().and_then(trames_vfs::CgroupTask::cpus)
     }
-    pub fn effective_affinity(&self) -> u64 {
-        let cpus = self.cpuset();
-        let mask = self.scheduling.affinity() & cpus;
-        if mask == 0 {
+    pub fn effective_affinity(&self) -> crate::placement::CpuSet {
+        let requested = self.scheduling.affinity();
+        let Some(cpus) = self.cpuset() else {
+            return requested;
+        };
+        let mask = requested.intersection(&cpus);
+        if mask.is_empty() {
             cpus
         } else {
             mask

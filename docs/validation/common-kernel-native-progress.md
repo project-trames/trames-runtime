@@ -1,10 +1,10 @@
 # 通用内核全阶段进度
 
-**R2bh · [任务内核栈与文件写回寿命](common-kernel-r2bh-20261222.md)** · R2bg · [任务迁移、设备事务与内存归还](common-kernel-r2bg-20261222.md) · [R2bf 未绑定唤醒与退出交接](common-kernel-r2bf-20261222.md) · [R2be futex 竞争、取消与退出](common-kernel-r2be-20261222.md) · [R2bd 任务等待与设备完成](common-kernel-r2bd-20261222.md) · [R2bc 旧板删除与执行通知](common-kernel-r2bc-20261222.md) · [R2bb 任务执行切换与删除清单](common-kernel-r2bb-20261222.md) · [R2ba 文件传输](common-kernel-r2ba-20261222.md) · [R2az 的记录锁和 Firefox 退出](common-kernel-r2az-20261222.md) · [R2ay 的交接和设备计时](common-kernel-r2ay-20261222.md) · [R2ax 的在途授权与设备回包](common-kernel-mm-lifetime-20261221.md#18-r2ax-在途授权与设备回包) · [R2av](common-kernel-native-mm-cut-20261221.md) · [R2aw 的验证矩阵](common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证) · [交接数据与缺口](common-kernel-mm-lifetime-20261221.md#16-交接成本删项与剩余风险) · [切换计划](../roadmap/common-kernel-mm-lifetime-20261221.md)。
+**R2bi · [任务栈驻留、等待与硬件现场](common-kernel-r2bi-20261223.md)** · [R2bh 任务内核栈与文件写回寿命](common-kernel-r2bh-20261222.md) · R2bg · [任务迁移、设备事务与内存归还](common-kernel-r2bg-20261222.md) · [R2bf 未绑定唤醒与退出交接](common-kernel-r2bf-20261222.md) · [R2be futex 竞争、取消与退出](common-kernel-r2be-20261222.md) · [R2bd 任务等待与设备完成](common-kernel-r2bd-20261222.md) · [R2bc 旧板删除与执行通知](common-kernel-r2bc-20261222.md) · [R2bb 任务执行切换与删除清单](common-kernel-r2bb-20261222.md) · [R2ba 文件传输](common-kernel-r2ba-20261222.md) · [R2az 的记录锁和 Firefox 退出](common-kernel-r2az-20261222.md) · [R2ay 的交接和设备计时](common-kernel-r2ay-20261222.md) · [R2ax 的在途授权与设备回包](common-kernel-mm-lifetime-20261221.md#18-r2ax-在途授权与设备回包) · [R2av](common-kernel-native-mm-cut-20261221.md) · [R2aw 的验证矩阵](common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证) · [交接数据与缺口](common-kernel-mm-lifetime-20261221.md#16-交接成本删项与剩余风险) · [切换计划](../roadmap/common-kernel-mm-lifetime-20261221.md)。
 
 每次交接先重读[完整计划](../roadmap/common-kernel-native-execution-20261220.md)，按[阶段复审](../roadmap/common-kernel-native-execution-20261220.md#阶段复审)逐行核对。此表只保留当前结论和证据入口。历史记录由 Git 及各批报告保留。
 
-**R2bh · Hosted 和 Guest 由同一线程对象持有和切换内核栈。** [执行计划](../roadmap/common-kernel-task-execution-20261222.md#栈现场与后端边界)规定栈的分配、调度与回收。调度器仍保留每执行槽的栈。性能工作暂停，默认部署为 Hosted，R7 未放行。
+**R2bi · Hosted 与 Guest 共用原任务，Guest 内核栈按需驻留。** [执行计划](../roadmap/common-kernel-task-execution-20261222.md#栈现场与后端边界)规定栈的分配、调度与回收。调度器仍保留每执行槽的栈。性能工作暂停，默认部署为 Hosted，R7 未放行。
 
 ## 阶段状态
 
@@ -21,6 +21,8 @@
 
 ## 最近一次全计划复审
 
+2026-12-23，[R2bi](common-kernel-r2bi-20261223.md)复查 R1 到 R6。已接纳的调用保留原对象和数据进度，私有页复制撤销旧 PTE，修正 amd64 返回异常与单步。任务栈按需驻留，CPU 集合和物理扩展按配置与授权处理。[gVisor 回放](common-kernel-r2bi-20261223/gvisor.csv)覆盖首轮及逐组复测。Guest HVF 的八项 TCP 短时限超时仍单列，跨版本累计结果不替代 R7。
+
 2026-12-22，[R2bh](common-kernel-r2bh-20261222.md)复核每线程栈。R1、R4、R5 共同使用原任务的运行权、上下文和登记。R2、R3 继续使用原 mm 和真实用户访问，文件写回不延长可写映射。R6 保留独立设备请求，移除同步文件调用在本地制造的完成通知。[候选 50](common-kernel-r2bh-20261222/correctness.csv)在 HVF、KVM、WHPX 上的单核和四核用例合计 120/120，临时磁盘、重开与内存归还共 9/9。R0 基本运行继续满足，R7 未放行。
 
 2026-12-22，[R2bg](common-kernel-r2bg-20261222.md)沿用 R0、R3、R5 的双 ISA 入口及原 mm。R1 和 R4 收回线程运行状态、检查点与迁移，R2 在原授权内归还及重新接纳，R6 处理写回、事务和取消。[候选 45](common-kernel-r2bg-20261222/correctness.csv)三端 75 项通过，另有九次真实磁盘启动。R7 未放行。
@@ -33,7 +35,7 @@
 
 2026-12-22，按总计划、常驻 mm 和执行计划核对 R1–R6，集中处理迁移及删除。[候选 34 和 35](common-kernel-r2bb-20261222.md)含三端正式、诊断回放及最后子进程清理后的定向回放。[逐项记录](common-kernel-r2bb-20261222/correctness.csv)给出输入、镜像和结果。R7 尚未放行。兼容性数据按实际输入计数，未重跑浏览器或进行调优。
 
-**下一项。** 审查仍持有调度器或原任务元数据的控制等待及未迁移的显式恢复状态。先区分能否交还执行槽和哪些外部请求必须独立存续，再处理这些边界。保留设备重置、授权上限、CPU 拓扑和产品验收缺口。
+**下一项。** 审查仍持有调度器或原任务元数据的控制等待及未迁移的显式恢复状态。先区分能否交还执行槽和哪些外部请求必须独立存续，再处理这些边界。保留设备重置、物理授权耗尽、异构 CPU 拓扑、网络时限差异和产品验收缺口。
 
 ### 先前候选和历史对照
 

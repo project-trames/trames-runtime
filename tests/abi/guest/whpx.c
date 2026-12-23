@@ -155,7 +155,7 @@ static DWORD WINAPI execute(void *arg) {
         } else
 #endif
         if (session && io->PortNumber == 0xfb) {
-            if (io->Rax != 1 || !ram_release(p->provider->ram, p->index)) { p->hr = E_FAIL; return 1; }
+            if (io->Rax != 1 || !ram_transfer(p->provider->ram, p->index)) { p->hr = E_FAIL; return 1; }
         } else if (p->pause ? io->PortNumber != 0xf5 || io->Rax != (0x4d355000u | p->index)
                      : session ? io->Rax != 1 || !replenish(p->provider->ram, p->index)
                      : !handle_extent(p->provider, (UINT32)io->Rax)) {
@@ -278,7 +278,8 @@ int main(int argc, char **argv) {
 #endif
     size_t size = session ? session_size(image, DIRECT_LIMIT) : RAM;
     if (!size) return 2;
-    void *ram = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void *ram = VirtualAlloc(NULL, session ? ram_capacity : size, MEM_RESERVE, PAGE_READWRITE);
+    if (!ram || !VirtualAlloc(ram, size, MEM_COMMIT, PAGE_READWRITE)) return 2;
     if (!ram || (session ? !load_session(ram, image, size) :
         fread(ram, 1, RAM, image) != RAM || fgetc(image) != EOF || ferror(image))) return 2;
     fclose(image);
@@ -384,7 +385,7 @@ int main(int argc, char **argv) {
 #ifdef SESSION_SAMPLE
     if (session && !start_sampling(vm, count)) return 2;
 #endif
-    if (session) ram_enable(ram, size);
+    if (session) ram_enable(ram, size, (uintptr_t)vm);
     struct stamp start = sample();
     for (UINT32 i = 1; i < count; ++i) {
         peers[i] = CreateThread(NULL, 0, execute, &cpus[i], 0, NULL);
@@ -502,7 +503,7 @@ int main(int argc, char **argv) {
         CHECK(WHvDeleteVirtualProcessor(vm, i));
     }
     CHECK(WHvDeletePartition(vm));
-    int status = session ? capture_session(ram, size, result, end.wall-start.wall) : 0;
+    int status = session ? capture_session(ram, ram_bound(), result, end.wall-start.wall) : 0;
     VirtualFree(ram, 0, MEM_RELEASE);
     if (session) return status;
     if ((result >> 8) == 0x4d3500) return (int)(result & 255);

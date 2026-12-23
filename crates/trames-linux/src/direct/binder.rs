@@ -176,31 +176,11 @@ impl DirectSyscalls {
         let subscriptions = call.subscribe(&signal);
         let args = call.args;
         self.resume_binder(
-            Parked {
-                aio: None,
-                operand: None,
-                process_vm: None,
-                binder: Some(call),
-                number: 29,
-                args,
-                deadline: None,
+            Parked::new(
+                IoCall::new(29, args, None, IoRequest::Binder(call)),
                 signal,
-                retained_socket: None,
-                native_tcp: None,
-                resource_deadline: None,
-                retained_poll: None,
-                epoll_revision: None,
-                terminal_job: false,
-                _subscriptions: subscriptions,
-                tcp_interest: None,
-                #[cfg(not(target_os = "none"))]
-                socket_subscriptions: Vec::new(),
-                uring: None,
-                poll_uring: None,
-                target: target.clone(),
-                file: None,
-                fifo_open: None,
-            },
+                subscriptions,
+            ),
             memory,
         )
     }
@@ -210,7 +190,7 @@ impl DirectSyscalls {
         memory: &mut impl CpuMemory,
     ) -> IoAttempt {
         pending.signal.reset();
-        let call = pending.binder.as_ref().unwrap();
+        let call = pending.call.held.binder().unwrap();
         match call.progress(memory, false) {
             Some(result) => self.complete(29, pending.args, result),
             None => {
