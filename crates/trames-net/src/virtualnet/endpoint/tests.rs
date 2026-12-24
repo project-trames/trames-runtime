@@ -31,6 +31,29 @@ fn wait(g: &EthernetGateway) {
 }
 
 #[test]
+fn wildcard_publications_own_only_the_requested_address_family() {
+    for kind in [1, 2] {
+        for first_v6 in [true, false] {
+            let mut g = EthernetGateway::new(2, NetworkMode::Full).unwrap();
+            let mut hosts = [
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+            ];
+            if first_v6 {
+                hosts.swap(0, 1);
+            }
+            let first = g.publish(hosts[0], 9000, kind).unwrap();
+            hosts[1].set_port(first.port());
+            let second = g.publish(hosts[1], 9000, kind).unwrap();
+            assert_eq!(second, hosts[1]);
+            g.unpublish(first, kind).unwrap();
+            assert!(g.publish(second, 9000, kind).is_err());
+            g.unpublish(second, kind).unwrap();
+        }
+    }
+}
+
+#[test]
 fn node_grant_does_not_change_socket_ownership_on_other_fabrics() {
     for mode in [NetworkMode::Off, NetworkMode::Loopback] {
         assert!(matches!(EthernetGateway::new(2, mode), Err(NetError(13))));

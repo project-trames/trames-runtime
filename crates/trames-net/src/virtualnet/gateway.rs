@@ -461,6 +461,11 @@ impl Gateway {
             kind,
             if kind == 1 { 6 } else { 17 },
         )?;
+        // Each publication names a single address family and a same-family
+        // Guest endpoint. An IPv6 wildcard must not claim the IPv4 port.
+        if host.is_ipv6() {
+            native.set_option(41, 26, 1)?; // IPPROTO_IPV6, IPV6_V6ONLY
+        }
         // Unix permits a restart after accepted connections entered TIME_WAIT.
         // Winsock SO_REUSEADDR also admits a second live listener, breaking
         // ownership of the published endpoint and rollback on bind failure.
