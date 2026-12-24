@@ -161,6 +161,7 @@ pub use mapped::MappingFile;
 mod memfd;
 pub use memfd::MemfdParameters;
 mod mounts;
+pub use mounts::admin::{MountCopy, MountCopySource};
 pub use mounts::fd::{MountAttributes, MountFdCall};
 pub use mounts::idmap::MountIdmap;
 pub use mounts::query::{MountQuery, MountQueryKind, UNIQUE_MOUNT_ID_BASE};

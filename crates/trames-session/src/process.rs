@@ -69,7 +69,7 @@ use trames_kernel::placement::assign_cpus;
 #[cfg(all(test, trames_interpreter_conformance))]
 pub(crate) use trames_kernel::signal::UNBLOCKABLE;
 #[path = "process_birth.rs"]
-mod birth;
+pub(crate) mod birth;
 #[path = "process_caps.rs"]
 mod caps;
 #[path = "process_compat.rs"]

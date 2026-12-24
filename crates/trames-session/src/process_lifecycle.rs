@@ -635,9 +635,9 @@ impl<C: Cpu> Lifecycle<C> {
                 job.complete_checkpoint();
                 continue;
             }
-            let Some(_outcome) = job.take_checkpoint() else {
+            if job.checkpoint().is_none() {
                 continue;
-            };
+            }
             let task = job
                 .work
                 .task
@@ -646,6 +646,7 @@ impl<C: Cpu> Lifecycle<C> {
                 .clone();
             let p = &mut *task.write();
             if p.signals.io.lifecycle().termination().is_some() {
+                job.complete_checkpoint();
                 continue;
             }
             assert!(matches!(
@@ -654,10 +655,20 @@ impl<C: Cpu> Lifecycle<C> {
             ));
             let current = p.signals.io.clone();
             current.kernel_stack.run(|| {
-                let execution = ExecutionTime::begin(p, slot);
                 p.linux.vfs.sync_task_namespaces();
                 p.linux.vfs.set_process_context(job.work.pid);
                 p.linux.vfs.set_lock_owner(p.tgid);
+                // A concurrent mount is not a Linux task limit. Park before
+                // consuming the accepted entry or making any child visible.
+                let admitted = match birth::Birth::admit_entry(p, job, || route.target()) {
+                    Ok(result) => result,
+                    Err(wait) => {
+                        *pending_image = Some(wait);
+                        return;
+                    }
+                };
+                let execution = ExecutionTime::begin(p, slot);
+                job.take_checkpoint().expect("admitted clone");
                 job.work.cpu.transfer_to(&mut p.cpu);
                 p.state = State::Ready;
                 let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
@@ -665,12 +676,7 @@ impl<C: Cpu> Lifecycle<C> {
                 // reevaluate it or replay a policy action during the custody handoff.
                 job.entry.decision.take();
                 p.signals.finish_io();
-                match self.birth.clone_entry(
-                    job.work.pid,
-                    p,
-                    crate::profile::number(&*p.cpu),
-                    args(&*p.cpu),
-                ) {
+                match admitted.and_then(|plan| self.birth.birth(job.work.pid, p, plan)) {
                     Ok(child) => {
                         let id = child.id;
                         let value = child.value;
@@ -706,6 +712,9 @@ impl<C: Cpu> Lifecycle<C> {
                 job.stats.syscalls += 1;
                 execution.syscall(job, report);
             });
+            if pending_image.is_some() {
+                break;
+            }
         }
         drop(policy_permits);
         let began = Instant::now();
@@ -713,6 +722,10 @@ impl<C: Cpu> Lifecycle<C> {
         // survives a backing-layout wait or cancellation with every child/image
         // already represented; no completed structural syscall can be replayed.
         self.capture_created(epoch, checkpoint, created);
+        if pending_image.is_some() {
+            checkpoint.source_retry = true;
+            return Ok(true);
+        }
         let members = checkpoint.access_members();
         let Some(mut views) = dispatch::attach_tasks(
             &self.tasks,

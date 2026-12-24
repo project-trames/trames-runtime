@@ -6,7 +6,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::profile::GuestAbi;
 use trames_execution::CloneRegisters;
-#[cfg(not(feature = "guest-amd64"))]
 use trames_execution::SyscallEntry;
 use trames_kernel::clone::CloneFor;
 
@@ -26,6 +25,18 @@ impl<C: Cpu> CloneRegisters for ChildRegisters<'_, C> {
     fn set_child_tls(&mut self, tls: u64) {
         self.0.set_tls(tls);
     }
+}
+
+/// Own the imported clone3 arguments and cgroup reference across admission.
+/// No task slot, PID, address space or mount permit is retained while parked.
+pub(crate) struct Prepared {
+    plan: trames_kernel::clone::BirthPlan<GuestAbi>,
+    destination: Option<trames_vfs::CgroupDestination>,
+}
+
+pub(super) struct Admitted {
+    prepared: Prepared,
+    mounts: Option<trames_vfs::MountCopy>,
 }
 
 pub(super) struct Child<C: Cpu> {
@@ -303,8 +314,51 @@ impl<C: Cpu> Birth<C> {
         }
         Ok(())
     }
-    /// Import clone3 once, then use the same original-task birth transaction as
-    /// clone. No guest pointer or partially published child survives validation.
+    /// Never re-read a clone3 buffer or resolve its cgroup fd after parking.
+    /// The outer error defers this checkpoint. Only the inner error goes to Linux.
+    pub(super) fn admit_entry(
+        p: &mut Process<C>,
+        job: &mut crate::run_queue::Job<C>,
+        mut target: impl FnMut() -> alloc::sync::Weak<dyn trames_shared::IoWake>,
+    ) -> Result<Result<Admitted, Errno>, tasks::AdmissionWait> {
+        let prepared = match job.entry.import.take().map(|entry| *entry) {
+            Some(crate::PendingEntry::Clone(plan)) => plan,
+            None => match Self::import(p, job.work.cpu.captured_syscall(0)) {
+                Ok(plan) => plan,
+                Err(error) => return Ok(Err(error)),
+            },
+            _ => unreachable!("clone entry owns its import"),
+        };
+        let mounts = if prepared.plan.new_mounts {
+            let source = match p.linux.vfs.mount_copy_source() {
+                Ok(source) => source,
+                Err(error) => return Ok(Err(error)),
+            };
+            match tasks::obtain(
+                || source.try_enter(),
+                |signal| vec![source.subscribe(signal)],
+                &mut target,
+                job.work.pid,
+            ) {
+                Ok(permit) => Some(permit),
+                Err(wait) => {
+                    job.entry.import = Some(Box::new(crate::PendingEntry::Clone(prepared)));
+                    return Err(wait);
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Ok(Admitted { prepared, mounts }))
+    }
+
+    fn import(p: &mut Process<C>, entry: SyscallEntry<GuestAbi>) -> Result<Prepared, Errno> {
+        let request = CloneFor::import(entry, &mut p.memory)
+            .expect("task birth entry must be clone/clone3")?;
+        Self::prepare(p, request)
+    }
+
+    #[cfg(all(test, trames_interpreter_conformance))]
     pub(super) fn clone_entry(
         &self,
         pid: u32,
@@ -312,17 +366,8 @@ impl<C: Cpu> Birth<C> {
         number: u32,
         a: [u64; 6],
     ) -> Result<Child<C>, Errno> {
-        // Entry policy/tracing already ran on the original task. The importer
-        // consumes arguments only; these unused PCs never escape to policy.
-        #[cfg(not(feature = "guest-amd64"))]
-        let entry = SyscallEntry::<GuestAbi>::new(number as u64, a, 0, 0);
-        #[cfg(feature = "guest-amd64")]
-        let _ = (number, a);
-        #[cfg(feature = "guest-amd64")]
-        let entry = p.cpu.captured_syscall(0);
-        let request = CloneFor::import(entry, &mut p.memory)
-            .expect("task birth entry must be clone/clone3")?;
-        self.birth(pid, p, request)
+        let plan = Self::import(p, SyscallEntry::new(number as u64, a, 0, 0))?;
+        self.clone_test(pid, p, plan)
     }
 
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -340,21 +385,37 @@ impl<C: Cpu> Birth<C> {
             child_tid: a[4],
         })
         .map_err(Errno)?;
-        self.birth(pid, p, request)
+        let plan = Self::prepare(p, request)?;
+        self.clone_test(pid, p, plan)
     }
 
-    fn birth(
+    #[cfg(all(test, trames_interpreter_conformance))]
+    fn clone_test(
         &self,
         pid: u32,
         p: &mut Process<C>,
-        request: CloneFor<GuestAbi>,
+        prepared: Prepared,
     ) -> Result<Child<C>, Errno> {
+        let mounts = if prepared.plan.new_mounts {
+            Some(
+                p.linux
+                    .vfs
+                    .mount_copy_source()?
+                    .try_enter()
+                    .expect("uncontended test namespace"),
+            )
+        } else {
+            None
+        };
+        self.birth(pid, p, Admitted { prepared, mounts })
+    }
+
+    fn prepare(p: &Process<C>, request: CloneFor<GuestAbi>) -> Result<Prepared, Errno> {
         let vfs = &p.linux.vfs;
         let destination = request
             .cgroup
             .map(|fd| vfs.clone_cgroup_destination(fd))
             .transpose()?;
-        let target = destination.as_ref();
         let plan = request
             .admit(
                 || vfs.pid_namespace().id() == vfs.pid_children_namespace().id(),
@@ -365,6 +426,20 @@ impl<C: Cpu> Birth<C> {
                 },
             )
             .map_err(Errno)?;
+        Ok(Prepared { plan, destination })
+    }
+
+    pub(super) fn birth(
+        &self,
+        pid: u32,
+        p: &mut Process<C>,
+        admitted: Admitted,
+    ) -> Result<Child<C>, Errno> {
+        let Admitted {
+            prepared: Prepared { plan, destination },
+            mounts,
+        } = admitted;
+        let target = destination.as_ref();
         let threaded = plan.threaded;
         let shared_vm = plan.share_vm;
         let slot = self.reserve_task(&p.linux.vfs)?;
@@ -407,7 +482,9 @@ impl<C: Cpu> Birth<C> {
             child.linux.vfs.unshare_uts()?;
         }
         if plan.new_mounts {
-            child.linux.vfs.unshare_mounts()?;
+            mounts
+                .expect("admitted mount namespace copy")
+                .apply(&mut child.linux.vfs)?;
         }
         if plan.new_net {
             child.linux.vfs.unshare_net()?;
@@ -617,6 +694,78 @@ mod tests {
             Err(Errno(22))
         ));
         assert_eq!(birth.ids.created(), created);
+    }
+
+    #[test]
+    fn mount_contention_parks_before_birth_and_preserves_clone3_input() {
+        use crate::workers::{Control, Work};
+        use trames_shared::{IoSignal, IoWake};
+        struct Wake;
+        impl IoWake for Wake {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+        }
+        let wake: Arc<dyn IoWake> = Arc::new(Wake);
+        let kernel = super::super::tests::kernel();
+        let mut parent = super::super::tests::admitted_process(&kernel);
+        kernel.publish_task(1, &parent);
+        let birth = Birth::capture(&kernel);
+        let created = birth.ids.created();
+        let source = parent.linux.vfs.mount_copy_source().unwrap();
+        let busy = source.try_enter().unwrap();
+        parent.memory.write(0x1000, &[0; 88]).unwrap();
+        parent
+            .memory
+            .write_array(0x1000, (trames_vfs::CLONE_NEWNS as u64).to_le_bytes())
+            .unwrap();
+        let mut cpu = trames_cpu::Cpu::new(0x4000, 0x9000);
+        cpu.set_x(8, 435);
+        cpu.set_x(0, 0x1000);
+        cpu.set_x(1, 88);
+        let mut job = crate::run_queue::Job::new(
+            Work {
+                task: None,
+                pid: 1,
+                cpu: cpu.into(),
+                memory: None,
+                control: Arc::new(Control::new(10000)),
+                syscalls: None,
+                trace: Default::default(),
+                gpu: None,
+                audio: None,
+            },
+            1,
+            0,
+            None,
+        );
+        let wait = Birth::admit_entry(&mut parent, &mut job, || Arc::downgrade(&wake))
+            .err()
+            .expect("busy namespace");
+        assert!(!wait.ready());
+        assert_eq!(birth.ids.created(), created);
+        // A peer may overwrite the original userspace argument during the wait.
+        parent
+            .memory
+            .write_array(0x1000, u64::MAX.to_le_bytes())
+            .unwrap();
+        drop(busy);
+        assert!(wait.ready());
+        let admitted = Birth::admit_entry(&mut parent, &mut job, || panic!("already released"))
+            .ok()
+            .unwrap()
+            .unwrap();
+        assert!(job.entry.import.is_none());
+        assert!(source.try_enter().is_none());
+        let child = birth.birth(1, &mut parent, admitted).unwrap();
+        assert_eq!(birth.ids.created(), created + 1);
+        let _parent_write = source.try_enter().unwrap();
+        assert!(child
+            .process
+            .linux
+            .vfs
+            .mount_copy_source()
+            .unwrap()
+            .try_enter()
+            .is_some());
     }
 
     #[test]

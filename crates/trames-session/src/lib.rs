@@ -46,6 +46,7 @@ mod registers;
 /// A task can be suspended inside at most one accepted syscall. The
 /// ordinary resident path does not allocate a continuation.
 pub(crate) enum PendingEntry {
+    Clone(crate::process::birth::Prepared),
     Exec(Option<crate::process::exec::Input>),
     Futex(crate::futex_entry::Call),
     Sleep(trames_kernel::clock::sleep::Sleep),

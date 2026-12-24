@@ -56,6 +56,10 @@ if changed:
 ''')
 common = ['--offline', '--manifest-path', str(out / 'Cargo.toml')]
 if changed or not (out / 'Cargo.lock').exists():
-    subprocess.run(['cargo', 'generate-lockfile', *common], cwd=root, check=True)
+    # Seed the standalone harness with the exact Runtime dependency versions.
+    # Generating a fresh lock can reject pinned versions in an offline index.
+    (out / 'Cargo.lock').write_bytes((root / 'Cargo.lock').read_bytes())
+    subprocess.run(['cargo', 'tree', '--depth', '0', *common],
+                   cwd=root, stdout=subprocess.DEVNULL, check=True)
 for selected in args.filter or ['process::birth::tests']:
     subprocess.run(['cargo', 'test', '--locked', *common, '--lib', selected], cwd=root, check=True)

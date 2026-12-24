@@ -42,6 +42,39 @@ impl Admin {
     }
 }
 
+/// The same transaction domain used by mount, propagation and unshare.
+/// Only the short-lived permit, never a namespace borrow, enters task birth.
+pub struct MountCopySource(Arc<Admin>);
+pub struct MountCopy(Permit);
+
+impl Vfs {
+    pub fn mount_copy_source(&self) -> Result<MountCopySource> {
+        self.mount_admin().map(MountCopySource)
+    }
+}
+
+impl MountCopySource {
+    pub fn try_enter(&self) -> Option<MountCopy> {
+        self.0.try_enter().map(MountCopy)
+    }
+    pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
+        self.0.subscribe(signal)
+    }
+}
+
+impl MountCopy {
+    /// Check the child's credentials after CLONE_NEWUSER has taken effect.
+    pub fn apply(self, child: &mut Vfs) -> Result<()> {
+        if !child.credentials.has_local_cap(capabilities::SYS_ADMIN) {
+            return Err(Errno(1));
+        }
+        if !Arc::ptr_eq(&child.mount_admin()?.transaction, &self.0.gate()) {
+            return Err(Errno(22));
+        }
+        child.unshare_mounts_locked()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -96,7 +96,7 @@ impl AdmissionWait {
                 .is_some_and(|deadline| deadline <= Instant::now())
     }
 }
-fn obtain<T>(
+pub(super) fn obtain<T>(
     acquire: impl FnMut() -> Option<T>,
     subscribe: impl FnOnce(&Arc<trames_shared::IoSignal>) -> Vec<trames_shared::IoSubscription>,
     target: &mut impl FnMut() -> alloc::sync::Weak<dyn trames_shared::IoWake>,
