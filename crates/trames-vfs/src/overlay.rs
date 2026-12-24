@@ -310,6 +310,11 @@ struct Entry {
     node: alloc::sync::Weak<Inode>,
     metadata: Metadata,
 }
+impl Entry {
+    fn matches(&self, node: &NodeRef) -> bool {
+        self.node.as_ptr() == Arc::as_ptr(node)
+    }
+}
 fn snapshot(paths: &Tree) -> BTreeMap<Vec<u8>, Entry> {
     paths
         .iter()
@@ -791,10 +796,9 @@ impl Overlay {
         let mut dirty = self.copying.dirty();
         let mut changed = BTreeSet::new();
         for (p, n) in &fs.paths {
-            let modified = baseline.get(p).is_none_or(|e| {
-                e.node.upgrade().is_none_or(|old| !Arc::ptr_eq(&old, n))
-                    || e.metadata != Metadata::of(&n.borrow())
-            });
+            let modified = baseline
+                .get(p)
+                .is_none_or(|e| !e.matches(n) || e.metadata != Metadata::of(&n.borrow()));
             if modified || dirty.contains(&pointer(n)) {
                 changed.insert(p.clone());
             }
@@ -894,11 +898,9 @@ impl Overlay {
         }
         for p in &changed {
             let n = fs.paths.get(p).ok_or(Errno(5))?;
-            if baseline.get(p).is_some_and(|e| {
-                e.node.upgrade().is_some_and(|old| {
-                    !Arc::ptr_eq(&old, n) && matches!(old.borrow().content, Content::Directory)
-                })
-            }) {
+            let previous = baseline.get(p);
+            let rebound = previous.is_none_or(|e| !e.matches(n));
+            if rebound && previous.is_some_and(|e| e.metadata.mode & 0o170000 == 0o040000) {
                 let at = key(p);
                 paths.retain(|path, _| !below(path, &at));
             }
@@ -906,9 +908,7 @@ impl Overlay {
             // children after remount; ordinary copy-up keeps directory merging.
             if matches!(n.borrow().content, Content::Directory)
                 && self.lower.borrow().contains_key(p)
-                && baseline
-                    .get(p)
-                    .is_none_or(|e| e.node.upgrade().is_none_or(|old| !Arc::ptr_eq(&old, n)))
+                && rebound
             {
                 let name = self.attr_name(b"opaque");
                 let old = n.borrow_mut().xattrs.insert(name.clone(), b"y".to_vec());
@@ -932,7 +932,12 @@ impl Overlay {
             } else {
                 n.clone()
             };
-            paths.insert(key(p), published);
+            // A retained mount can still observe ctime changes after a rename
+            // in the upper filesystem. Metadata follows the inode. Only a
+            // namespace edit or a fresh copy-up may publish a name.
+            if rebound || dirty.contains(&pointer(n)) {
+                paths.insert(key(p), published);
+            }
         }
         // Only changed dentries can affect link counts or orphan state.
         // Never write-lock unrelated inodes in the backing filesystem.
@@ -2397,6 +2402,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v.mount(None, b"/merged", None, 32, None), Err(Errno(30)));
+    }
+    #[test]
+    fn retained_overlay_metadata_does_not_republish_an_old_upper_name() {
+        let path = std::env::temp_dir().join(format!(
+            "trames-overlay-retained-name-{}",
+            std::process::id()
+        ));
+        let mut v = Vfs::open_disk(&path, DiskOptions::default()).unwrap();
+        dirs(&mut v);
+        write(&mut v, b"/upper/item", b"old");
+        mount(&mut v);
+        let fd = v.open_at(AT_FDCWD, b"/merged/item", 0, 0).unwrap();
+        v.umount(b"/merged", 2).unwrap();
+        v.rename_at(AT_FDCWD, b"/upper/item", AT_FDCWD, b"/upper/kept", 0)
+            .unwrap();
+        v.chmod_fd(fd, 0o600).unwrap();
+        v.sync().unwrap();
+        assert_eq!(v.stat_at(AT_FDCWD, b"/upper/item"), Err(Errno(2)));
+        write(&mut v, b"/upper/item", b"replacement");
+        v.chmod_fd(fd, 0o640).unwrap();
+        v.close(fd).unwrap();
+        v.sync().unwrap();
+        drop(v);
+        let mut v = Vfs::open_disk(&path, DiskOptions::default()).unwrap();
+        mount(&mut v);
+        assert_eq!(read(&mut v, b"/merged/item"), b"replacement");
+        assert_eq!(read(&mut v, b"/merged/kept"), b"old");
+        let stat = v.stat_at(AT_FDCWD, b"/merged/kept").unwrap();
+        assert_eq!(stat[16..20], 0o100640u32.to_le_bytes());
+        assert_eq!(stat[20..24], 1u32.to_le_bytes());
+        drop(v);
+        std::fs::remove_dir_all(path).unwrap();
     }
     #[test]
     fn retained_overlay_upper_does_not_resurrect_deleted_or_replaced_layer_paths() {
