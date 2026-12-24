@@ -898,6 +898,8 @@ mod tests {
             v.close(fd).unwrap();
             assert_eq!(v.eventfd(11, 0).unwrap(), fd);
             account.wait.finish();
+            assert!(work.ready());
+            assert!(!work.interruptible_wait());
             let FileOutcome::Layout(work) = work.run() else {
                 panic!("a parked resize must reacquire original layout authority");
             };

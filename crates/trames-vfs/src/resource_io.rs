@@ -158,10 +158,18 @@ pub(super) fn data<T: Send + 'static>(
 pub fn byte_attempt(
     run: impl FnOnce() -> Option<crate::Result<u64>>,
 ) -> core::result::Result<Option<crate::Result<u64>>, Arc<PageWait>> {
+    resource_attempt(|| run().transpose()).map(Result::transpose)
+}
+
+/// Keep the original wait when admission failed before an operation committed.
+/// A real EAGAIN without a registered wait stays a Linux error.
+pub fn resource_attempt<T>(
+    run: impl FnOnce() -> crate::Result<T>,
+) -> core::result::Result<crate::Result<T>, Arc<PageWait>> {
     let scope = Scope::enter();
     let result = run();
     if let Some(wait) = scope.finish() {
-        if matches!(result, Some(Err(Errno(11)))) {
+        if matches!(result, Err(Errno(11))) {
             return Err(wait.wait);
         }
     }

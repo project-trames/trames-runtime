@@ -114,11 +114,37 @@ fn dormant_and_socket_owned_tables_follow_hook_and_socket_lifetimes() {
     unrelated.bind_bytes(&address, 1).unwrap();
     drop(unrelated);
     assert!(!allows(&ns, 3));
-    drop(owner);
+    // A packet read already in progress cannot force every unrelated
+    // netfilter socket to acquire the rules writer on final close.
+    let other = Socket::new(ns.clone(), None, 3, 12).unwrap();
+    let mut second = address;
+    second[4..8].copy_from_slice(&2u32.to_le_bytes());
+    other.bind_bytes(&second, 2).unwrap();
+    let packet = shared.read().unwrap();
+    let generation = packet.generation;
+    drop(other);
+    assert_eq!(packet.generation, generation);
+    let reuse = Socket::new(ns.clone(), None, 3, 12).unwrap();
+    reuse.bind_bytes(&second, 2).unwrap();
+    drop(reuse);
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let close = scope.spawn(move || {
+            tx.send(()).unwrap();
+            drop(owner);
+        });
+        rx.recv().unwrap();
+        let early = Socket::new(ns.clone(), None, 3, 12).unwrap();
+        assert_eq!(early.bind_bytes(&address, 1), Err(NetError(98)));
+        assert!(packet.tables.values().any(|t| t.owner == Some(1)));
+        drop(packet);
+        close.join().unwrap();
+    });
     let replacement = Socket::new(ns.clone(), None, 3, 12).unwrap();
     replacement.bind_bytes(&address, 1).unwrap();
     assert!(shared.has_rules() && allows(&ns, 3));
     let rules = shared.read().unwrap();
+    assert_eq!(rules.generation, generation + 1);
     assert_eq!(rules.tables.len(), 1);
     assert!(rules.tables.contains_key(&(2, "keep".into())));
 }

@@ -126,6 +126,11 @@ pub(super) fn encode(
     let mut cursor = position.acquire()?;
     let first = if numbered {
         entries.partition_point(|e| e.0 < cursor.value)
+    } else if let Some(after) = &cursor.directory_after {
+        // A recursive removal can delete an entire returned buffer before
+        // the next getdents. Resume by name in the live ordered set, not by
+        // the shrinking ordinal. Dot entries precede all ordinary names.
+        2 + entries[2..].partition_point(|e| e.1.as_slice() <= after.as_ref())
     } else {
         (cursor.value as usize).min(entries.len())
     };
@@ -139,7 +144,7 @@ pub(super) fn encode(
             }
             break;
         }
-        next = cookie + 1;
+        next = if numbered { cookie + 1 } else { next + 1 };
         let start = out.len();
         out.resize(start + size, 0);
         out[start..start + 8].copy_from_slice(&inode.to_le_bytes());
@@ -162,6 +167,13 @@ pub(super) fn encode(
             }
             next = u64::from_le_bytes(out[start + 8..start + 16].try_into().unwrap());
             start = end;
+        }
+    }
+    if !numbered && next != cursor.value {
+        // Partial copyout commits only the last successfully copied entry.
+        let last = first + (next - cursor.value) as usize - 1;
+        if last >= 2 {
+            cursor.directory_after = Some(core::mem::take(&mut entries[last].1).into_boxed_slice());
         }
     }
     cursor.value = next;

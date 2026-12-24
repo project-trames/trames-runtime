@@ -242,7 +242,7 @@ use core::{
 pub use file_actor::{FileActorScope, FileActorSnapshot};
 pub use linux_namespace::{NamespaceProjection, PidfdNamespaces, SharedNamespaceSnapshot};
 pub use pseudo::{FdInfo, ProcessInfo, RuntimeInfo};
-pub use resource_io::byte_attempt;
+pub use resource_io::{byte_attempt, resource_attempt};
 // Resource lifetime changes invalidate cached epoll/direct capabilities.
 // Mutable OFD status is shared separately and needs no cache invalidation.
 static FD_FLAGS_REVISION: AtomicU64 = AtomicU64::new(0);
@@ -1212,7 +1212,12 @@ impl Vfs {
             credentials: self.credentials.clone(),
             namei_policy: self.namei_policy.clone(),
             task_limit: self.task_limit.clone(),
-            pseudo: if observing {
+            // A live source fills runtime for one reader and one lookup.
+            // Keep it in the same ownership domain as source_observed, even
+            // on fork, CLONE_FILES and the deferred exec path. The resolver
+            // projection shares the inode cache, source and global controls.
+            // Static embedders still publish one shared runtime snapshot.
+            pseudo: if observing || self.pseudo.borrow().source.is_some() {
                 self.resolver_pseudo()
             } else {
                 self.pseudo.clone()

@@ -738,11 +738,17 @@ impl FileWork {
         self.fuse_signal_request().is_some()
     }
     pub fn interruptible_wait(&self) -> bool {
-        // Completion can race a signal before the original cursor collects it.
-        if self
-            .write
-            .as_ref()
-            .is_some_and(|write| !write.interruptible())
+        // A ready device reply still belongs to its original transaction.
+        // A signal between wake and collection must not discard a sync,
+        // resize or create, or report EINTR for an already committed change.
+        if self.sync.is_some()
+            || self.sync_targets.is_some()
+            || self.mutation.is_some()
+            || matches!(self.continuation.as_deref(), Some(Continuation::Open(_)))
+            || self
+                .write
+                .as_ref()
+                .is_some_and(|write| !write.interruptible())
         {
             return false;
         }
@@ -759,12 +765,10 @@ impl FileWork {
             .is_some_and(|wait| !wait.ready())
             && self.fuse_request().is_none()
         {
-            return self.sync.is_none()
-                && self.mutation.is_none()
-                && !self
-                    .command
-                    .transfer_io(transfer_io::Io::retained)
-                    .unwrap_or(false);
+            return !self
+                .command
+                .transfer_io(transfer_io::Io::retained)
+                .unwrap_or(false);
         }
         // These are original inode/OFD mutex transactions. Caught handlers
         // cannot cross their retained operation and replay its source inputs.

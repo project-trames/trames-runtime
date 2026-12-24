@@ -1877,7 +1877,15 @@ impl Request {
                     input.bytes = Some(bytes);
                     continue;
                 }
-                let mut credentials = self.vfs.exec_credentials(self.file.as_ref().unwrap())?;
+                // File capability lookup reads the same byte authority that
+                // a concurrent first mapping converts. Keep the accepted file,
+                // text lease and prepared ELF input through that transition.
+                let mut credentials = match trames_vfs::resource_attempt(|| {
+                    self.vfs.exec_credentials(self.file.as_ref().unwrap())
+                }) {
+                    Ok(result) => result?,
+                    Err(wait) => return Ok(Some(wait)),
+                };
                 self.options.memory_limits.validate().map_err(image_error)?;
                 let interpreter = bytes
                     .interpreter::<crate::profile::GuestAbi>()

@@ -14,8 +14,10 @@ impl trames_elf::Source for Source {
         &self,
         offset: u64,
     ) -> Result<Option<Arc<dyn trames_memory::PageBacking>>, ElfError> {
-        self.read
-            .mapping(offset)
+        // Installing the first file mapping can wait for direct inode
+        // readers. Let the ELF cursor resume this segment with the same OFD.
+        trames_vfs::resource_attempt(|| self.read.mapping(offset))
+            .map_err(|wait| ElfError::Memory(wait.fault(offset)))?
             .map_err(|e| ElfError::Interpreter(e.0))
     }
 

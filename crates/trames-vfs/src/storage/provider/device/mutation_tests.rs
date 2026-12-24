@@ -172,13 +172,24 @@ fn write(bytes: Vec<u8>) -> FileCommand {
 }
 fn drain(board: &Board, mut result: FileOutcome) -> (u64, Vec<u64>) {
     let mut ops = Vec::new();
+    let mut interruptible = Vec::new();
     while let FileOutcome::Waiting(work) = result {
         let op = board.first().expect("a typed device wait");
         assert!(ops.len() < 64, "re-issued operation {ops:?}");
+        let submitted = work.interruptible_wait();
         board.complete(op, Ok(usize::MAX));
         ops.push(op);
         assert!(work.ready());
+        let completed = work.interruptible_wait();
+        if submitted || completed {
+            interruptible.push((op, submitted, completed));
+        }
         result = work.run();
+    }
+    // Drain all replies before failing so teardown never waits on this mock.
+    if !interruptible.is_empty() {
+        board.active.store(false, Relaxed);
+        panic!("interruptible device ops (op, submitted, completed): {interruptible:?}");
     }
     (count(result), ops)
 }

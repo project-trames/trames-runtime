@@ -143,14 +143,17 @@ impl Default for Ruleset {
 /// takes the original rules transaction. It publishes no packet/guest bytes.
 #[derive(Default)]
 pub(crate) struct Firewall {
-    rules: trames_shared::sync::RwLock<Ruleset>,
+    // Last socket close is synchronous and has no syscall continuation.
+    // Use the same admission domain as resumable packet and netlink work,
+    // with a release notification for a contended metadata transaction.
+    rules: trames_shared::sync::ControlRwLock<Ruleset>,
     active: core::sync::atomic::AtomicBool,
 }
 impl From<Ruleset> for Firewall {
     fn from(rules: Ruleset) -> Self {
         Self {
             active: core::sync::atomic::AtomicBool::new(rules.has_rules()),
-            rules: trames_shared::sync::RwLock::new(rules),
+            rules: trames_shared::sync::ControlRwLock::new(rules),
         }
     }
 }
@@ -174,6 +177,20 @@ impl Firewall {
         self.rules.read_on(signal)
     }
     pub(super) fn release_port(&self, port: u32) {
+        // The last socket reference is gone and the namespace keeps this
+        // port reserved until return. No new owner can appear in the gap
+        // between the lookup and the exclusive transaction. Most sockets
+        // own nothing and can close alongside active packet readers.
+        if !self
+            .rules
+            .read()
+            .unwrap()
+            .tables
+            .values()
+            .any(|t| t.owner == Some(port))
+        {
+            return;
+        }
         let mut rules = self.rules.write().unwrap();
         let before = rules.tables.len();
         rules.tables.retain(|_, t| t.owner != Some(port));

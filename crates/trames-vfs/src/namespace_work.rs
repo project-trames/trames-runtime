@@ -953,10 +953,14 @@ impl NamespaceWork {
         }
     }
     pub(super) fn interruptible_wait(&self) -> bool {
-        // Local bind waits for internal socket/filesystem exclusion, not for
-        // peer I/O. A caught handler cannot turn that transaction into EINTR.
-        // Keep daemon-backed pathname interruption on its existing FUSE path.
-        self.capabilities.is_none()
+        // Mount administration and local bind wait for internal exclusion.
+        // A caught signal cannot turn lock contention into EINTR, including
+        // after wakeup but before execute() tries to acquire the permit again.
+        // Keep a submitted storage operation through reply collection, even
+        // if its wait has fired. A subsequent FUSE request has its own rules.
+        self.waiting.is_none()
+            && self.capabilities.is_none()
+            && matches!(self.creation, storage::Creation::Vacant)
             && (!matches!(self.call, NamespaceCall::LocalBind { .. })
                 || self.fuse_request().is_some())
     }

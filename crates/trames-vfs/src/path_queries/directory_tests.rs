@@ -14,6 +14,43 @@ fn names(bytes: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 #[test]
+fn removing_returned_entries_does_not_skip_the_next_directory_buffer() {
+    let mut v = Vfs::default();
+    v.mkdir_at(AT_FDCWD, b"/dir", 0o755).unwrap();
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        v.import_file(format!("/dir/{name}").as_bytes(), vec![])
+            .unwrap();
+    }
+    let fd = v.open_at(AT_FDCWD, b"/dir", O_DIRECTORY, 0).unwrap();
+    let alias = v.dup(fd, 0, false).unwrap();
+    assert_eq!(names(&v.getdents(fd, 48).unwrap()).len(), 2);
+    let partial = v
+        .getdents_to(fd, 96, |offset, bytes| {
+            if offset + bytes.len() > 48 {
+                Err(Errno(14))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+    assert_eq!(names(&partial), [b"a", b"b"]);
+    for name in names(&partial) {
+        v.unlink_at(fd as i32, &name, false).unwrap();
+    }
+    assert_eq!(v.seek(alias, 0, 1), Ok(4));
+    assert_eq!(names(&v.getdents(alias, 48).unwrap()), [b"c", b"d"]);
+    v.unlink_at(fd as i32, b"c", false).unwrap();
+    v.unlink_at(fd as i32, b"d", false).unwrap();
+    assert_eq!(names(&v.getdents(fd, 48).unwrap()), [b"e", b"f"]);
+    assert!(v.getdents(fd, 48).unwrap().is_empty());
+    assert_eq!(v.seek(alias, 0, 0), Ok(0));
+    assert_eq!(
+        names(&v.getdents(fd, 96).unwrap()),
+        [b".".as_slice(), b"..", b"e", b"f"]
+    );
+}
+
+#[test]
 fn workers_aliases_and_fork_advance_one_original_directory_cursor() {
     let mut owner = Vfs::default();
     owner.mkdir_at(AT_FDCWD, b"/dir", 0o755).unwrap();

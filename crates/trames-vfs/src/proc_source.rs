@@ -1586,6 +1586,60 @@ mod tests {
         );
     }
     #[test]
+    fn interleaved_exec_lookups_keep_their_own_proc_reader() {
+        struct Source([Arc<ProcessView>; 2]);
+        impl ProcSource for Source {
+            fn observe(&self, query: ProcQuery<'_>) -> RuntimeInfo {
+                RuntimeInfo {
+                    processes: self.0[query.reader as usize - 1]
+                        .observe(query.demand)
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                }
+            }
+        }
+        let mut first = Vfs::default();
+        first.set_process_context(1);
+        first.import_file(b"/program", b"ELF".to_vec()).unwrap();
+        first.chmod_at(AT_FDCWD, b"/program", 0o755).unwrap();
+        let image = first.executable_file_at(AT_FDCWD, b"/program", 0).unwrap();
+        let fd = first.open_at(AT_FDCWD, b"/program", 0, 0).unwrap();
+        let source = Arc::new(Source(Default::default()));
+        first.set_proc_source(source.clone());
+        let mut second = first.clone_with_files(true);
+        second.set_process_context(2);
+        for (index, task) in [&first, &second].into_iter().enumerate() {
+            let pid = index as u32 + 1;
+            source.0[index].publish(
+                &ProcessInfo {
+                    pid,
+                    tgid: pid,
+                    executable_file: Some(Arc::downgrade(&image)),
+                    ..Default::default()
+                },
+                task.proc_resources(),
+            );
+        }
+        // Stop each deferred exec between observing its target and following
+        // the magic link. Interleave deterministically without racing threads.
+        let a = first.clone();
+        let b = second.clone();
+        for suffix in [format!("fd/{fd}"), "exe".to_string()] {
+            let path = |pid| ResolvedPath::from(format!("/proc/{pid}/{suffix}").into_bytes());
+            a.begin_proc_query();
+            b.begin_proc_query();
+            a.refresh_proc_source(&path(1)).unwrap();
+            b.refresh_proc_source(&path(2)).unwrap();
+            for (reader, pid) in [(&a, 1), (&b, 2)] {
+                let link = path(pid);
+                reader.refresh_proc_source(&link).unwrap();
+                let file = reader.proc_magic_node_normalized(&link).unwrap().unwrap();
+                assert_eq!(file.label, b"/program");
+            }
+        }
+    }
+    #[test]
     fn source_resolver_reads_current_executable_and_fd_identity_through_real_proc_mounts() {
         struct Source(Arc<ProcessView>);
         impl ProcSource for Source {

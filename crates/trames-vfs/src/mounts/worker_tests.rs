@@ -171,6 +171,7 @@ fn busy_namespace_waits_on_original_resource_and_cancellation_has_no_effects() {
     };
     assert!(work.waiting());
     assert!(!work.ready());
+    assert!(!work.interruptible_wait());
     let wake = Arc::new(Wake(AtomicUsize::new(0)));
     let target: Arc<dyn IoWake> = wake.clone();
     let signal = IoSignal::new(1, Arc::downgrade(&target));
@@ -179,6 +180,7 @@ fn busy_namespace_waits_on_original_resource_and_cancellation_has_no_effects() {
     assert_eq!(finish(&other.path_queries(), mount(b"/a", None, 0)), Ok(0));
     drop(lease);
     assert!(work.ready());
+    assert!(!work.interruptible_wait());
     assert!(wake.0.load(Ordering::Relaxed) > 0);
     let FileOutcome::Complete(reply) = work.run() else {
         panic!("ready namespace")
@@ -189,6 +191,7 @@ fn busy_namespace_waits_on_original_resource_and_cancellation_has_no_effects() {
     let NamespaceAttempt::Retained(cancelled) = worker.namespace_attempt(unmount(b"/a", 0)) else {
         panic!("busy original namespace")
     };
+    assert!(!cancelled.interruptible_wait());
     drop(cancelled);
     drop(lease);
     assert_ne!(

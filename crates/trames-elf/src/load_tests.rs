@@ -75,6 +75,50 @@ fn sparse_metadata_preserves_absolute_offsets_and_rejects_short_reads() {
     }
 }
 #[test]
+fn first_mapping_wait_keeps_the_accepted_elf_and_resumes_the_same_segment() {
+    struct File {
+        wait: Arc<PageWait>,
+        read_header: bool,
+    }
+    impl Source for File {
+        fn read(&mut self, range: core::ops::Range<usize>) -> Result<Vec<u8>, ElfError> {
+            assert_eq!(range, 0..PAGE_SIZE as usize);
+            assert!(!self.read_header, "reopened prepared input");
+            self.read_header = true;
+            Ok(image(1, false, false))
+        }
+        fn mapping(
+            &self,
+            offset: u64,
+        ) -> Result<Option<Arc<dyn trames_memory::PageBacking>>, ElfError> {
+            assert_eq!(offset, 0);
+            if !self.wait.ready() {
+                return Err(self.wait.fault(offset).into());
+            }
+            Ok(None)
+        }
+    }
+    let wait = Arc::new(PageWait::default());
+    let mut input = Input::file(
+        PAGE_SIZE as usize,
+        File {
+            wait: wait.clone(),
+            read_header: false,
+        },
+    )
+    .unwrap();
+    input.prepare::<Aarch64Abi>().unwrap();
+    let mut loader =
+        Loader::from_inputs(input, 4096, None, None, trames_memory::ADDRESS_LIMIT).unwrap();
+    assert!(loader.run().unwrap().is_none());
+    assert!(Arc::ptr_eq(loader.wait().unwrap(), &wait));
+    assert!(loader.run().unwrap().is_none());
+    wait.finish();
+    let loaded = loader.run().unwrap().unwrap();
+    assert_eq!(loaded.memory.read_array::<1>(0x1000 + 300).unwrap(), [41]);
+}
+
+#[test]
 fn main_and_interpreter_mapping_resume_original_pages_and_owner_after_migration() {
     for interpreted in [false, true] {
         let group = MemoryCgroup::new(None);

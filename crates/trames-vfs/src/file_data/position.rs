@@ -5,7 +5,7 @@ use crate::{
     operation::{Gate, Permit},
     Errno, Result,
 };
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicU64, Ordering};
 use trames_kernel_files::PositionState;
 pub(crate) use trames_kernel_files::Seek;
@@ -20,6 +20,7 @@ pub(crate) struct FilePosition {
 #[derive(Default)]
 struct Cursor {
     position: PositionState,
+    directory_after: Option<Box<[u8]>>,
     active: bool,
     // Allocated only when a synchronous owner actually obstructs a caller.
     wait: Option<Permit>,
@@ -30,11 +31,14 @@ struct Cursor {
 pub(crate) struct PositionGuard<'a> {
     owner: &'a FilePosition,
     state: PositionState,
+    pub(crate) directory_after: Option<Box<[u8]>>,
 }
 impl PositionGuard<'_> {
     pub fn seek(&mut self, kind: Seek, length: u64, offset: i64, whence: u32) -> Result<u64> {
         use trames_kernel_files::SeekError::*;
-        self.state
+        let before = self.state.value;
+        let after = self
+            .state
             .seek(kind, length, offset, whence)
             .map_err(|error| {
                 Errno(match error {
@@ -42,7 +46,11 @@ impl PositionGuard<'_> {
                     Invalid => 22,
                     NoExtent => 6,
                 })
-            })
+            })?;
+        if before != after {
+            self.directory_after = None;
+        }
+        Ok(after)
     }
 }
 /// A synchronous write has changed data, but has not yet returned success.
@@ -87,6 +95,7 @@ impl Drop for PositionGuard<'_> {
                 .committed
                 .store(position.value, Ordering::Relaxed);
             cursor.position = position;
+            cursor.directory_after = self.directory_after.take();
             cursor.active = false;
             (cursor.wait.take(), !cursor.position.pending())
         });
@@ -177,6 +186,7 @@ impl FilePosition {
         Ok(PositionGuard {
             owner: self,
             state: core::mem::take(&mut cursor.position),
+            directory_after: cursor.directory_after.take(),
         })
     }
     pub fn try_acquire(&self) -> Option<PositionGuard<'_>> {
