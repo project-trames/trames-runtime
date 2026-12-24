@@ -5,7 +5,7 @@
 use crate::environment::{memory_mib, Init, Manifest, NetworkMode, ResolvedLogin, Result};
 use std::{
     io::{self, IsTerminal, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 use trames_vfs::Vfs;
@@ -25,6 +25,15 @@ pub struct Foreground<'a> {
     memory: Option<u64>,
     argv: &'a [String],
     desktop: Option<Desktop>,
+}
+
+struct Launch {
+    systemd: bool,
+    cpus: usize,
+    memory: u64,
+    monitor: PathBuf,
+    image: PathBuf,
+    grant: Vec<u8>,
 }
 
 struct Desktop {
@@ -199,6 +208,77 @@ impl<'a> Foreground<'a> {
         }
     }
 
+    /// Check the same resource limits, host grants and installed images as
+    /// launch, without acquiring the live store or displacing its owner.
+    pub fn check_service(
+        &self,
+        config: &Manifest,
+        directory: &Path,
+        available: usize,
+    ) -> Result<()> {
+        if !self.service {
+            return Err("expected a resident service".into());
+        }
+        self.prepare(config, directory, available).map(drop)
+    }
+
+    fn prepare(&self, config: &Manifest, directory: &Path, available: usize) -> Result<Launch> {
+        config.validate()?;
+        let systemd = self.service && config.boot.mode == Init::Systemd;
+        if config.environment.kind != crate::boot::Target::Linux
+            || !(systemd || config.boot.mode == Init::Shell)
+        {
+            return Err("Guest requires a Linux environment. Use env start for systemd".into());
+        }
+        let (cpus, memory) = self.profile(config, available)?;
+        let mut endpoints = std::collections::BTreeSet::new();
+        for port in &self.ports {
+            if !endpoints.insert((&port.protocol, port.host)) {
+                return Err("duplicate Guest publication".into());
+            }
+        }
+        let root = std::env::current_exe()?
+            .parent()
+            .ok_or("missing executable directory")?
+            .join("kernel");
+        let monitor = root.join(format!("trames-monitor{}", std::env::consts::EXE_SUFFIX));
+        // Apple validates everything under Contents/MacOS as executable code.
+        // The monitor is signed there. The immutable RAM files are resources.
+        #[cfg(target_os = "macos")]
+        let root = match root.parent() {
+            Some(bin) if bin.ends_with("Contents/MacOS") => bin
+                .parent()
+                .expect("bundle contents")
+                .join("Resources/kernel"),
+            _ => root,
+        };
+        // Preserve the original OS error and distinguish owner-side failures
+        // from monitor diagnostics without logging the launch record.
+        let failed = |stage: &str| {
+            let _ = writeln!(io::stderr(), "Guest failed while {stage}");
+        };
+        let grant = self
+            .devices(config, directory)
+            .inspect_err(|_| failed("preparing device grants"))?;
+        let image = grants::template(&root, cpus, memory, !grant.is_empty())?;
+        if !monitor.is_file() || !image.is_file() {
+            return Err(format!(
+                "Guest deployment requires {} and {}",
+                monitor.display(),
+                image.display()
+            )
+            .into());
+        }
+        Ok(Launch {
+            systemd,
+            cpus,
+            memory,
+            monitor,
+            image,
+            grant,
+        })
+    }
+
     pub fn pty(&self) -> bool {
         self.pty
     }
@@ -234,46 +314,17 @@ impl<'a> Foreground<'a> {
         size: (u16, u16),
         forward: impl FnOnce(trames_platform::local_net::UnixStream) -> io::Result<()>,
     ) -> Result<u8> {
-        config.validate()?;
-        let systemd = self.service && config.boot.mode == Init::Systemd;
-        if config.environment.kind != crate::boot::Target::Linux
-            || !(systemd || config.boot.mode == Init::Shell)
-        {
-            return Err("Guest requires a Linux environment. Use env start for systemd".into());
-        }
-        let (cpus, memory) = self.profile(config, available)?;
-        let root = std::env::current_exe()?
-            .parent()
-            .ok_or("missing executable directory")?
-            .join("kernel");
-        let monitor = root.join(format!("trames-monitor{}", std::env::consts::EXE_SUFFIX));
-        // Apple validates everything under Contents/MacOS as executable code.
-        // The monitor is signed there. The immutable RAM files are resources.
-        #[cfg(target_os = "macos")]
-        let root = match root.parent() {
-            Some(bin) if bin.ends_with("Contents/MacOS") => bin
-                .parent()
-                .expect("bundle contents")
-                .join("Resources/kernel"),
-            _ => root,
-        };
-        // Preserve the original OS error and distinguish owner-side failures
-        // from monitor diagnostics without logging the launch record.
+        let Launch {
+            systemd,
+            cpus,
+            memory,
+            monitor,
+            image,
+            grant,
+        } = self.prepare(config, directory, available)?;
         let failed = |stage: &str| {
             let _ = writeln!(io::stderr(), "Guest failed while {stage}");
         };
-        let grant = self
-            .devices(config, directory)
-            .inspect_err(|_| failed("preparing device grants"))?;
-        let image = grants::template(&root, cpus, memory, !grant.is_empty())?;
-        if !monitor.is_file() || !image.is_file() {
-            return Err(format!(
-                "Guest deployment requires {} and {}",
-                monitor.display(),
-                image.display()
-            )
-            .into());
-        }
         let login = config.resolve_login(&mut vfs);
         if !login.user_found && login.user != "root" {
             return Err("configured login user does not exist in the guest".into());
