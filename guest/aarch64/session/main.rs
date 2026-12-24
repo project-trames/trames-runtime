@@ -61,7 +61,11 @@ mod time {
         // The isolated redistributor window can grow independently
         // of RAM, the kernel stacks and the monitor endpoint.
         let base = if CPUS == 1 { 0x120000 } else { 1 << 46 };
-        gic::local(DIRECT as usize + base, CPUS, affinity(cpu));
+        gic::local(
+            DIRECT as usize + base,
+            session::active_cpus(),
+            affinity(cpu),
+        );
     }
     fn affinity(cpu: usize) -> usize {
         // One 16-bit SGI target list per Aff1 cluster.

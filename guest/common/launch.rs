@@ -180,6 +180,7 @@ pub(super) fn load(
         }
         shell::prepare_hostname(&mut vfs)?;
     }
+    disk::attach_exports(&mut vfs)?;
     // The shell and system manager install /run at different stages.
     let (uid, gid) = login.map_or((0, 0), |(uid, gid, _, _)| (uid, gid));
     if !manager {

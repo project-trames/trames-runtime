@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Per-CPU windows are synchronous. Dedicated coherent buffers use
 //! independently retained whole RAM pages until the driver's last release.
-use super::{time, trames_guest_cpu, word, CPUS, DIRECT, LOW};
+use super::{active_cpus, time, trames_guest_cpu, word, DIRECT, LOW};
 use alloc::{sync::Arc, vec::Vec};
 use trames_shared::{display_wire as wire, Published};
 use trames_vulkan::transport::{Channel, Connector, Packet, HEADER, VERSION};
@@ -206,7 +206,7 @@ pub(super) fn attach() -> Option<Arc<Connector>> {
     } else {
         word(5)
     };
-    let end = start.checked_add(stride.checked_mul(CPUS as u64)?)?;
+    let end = start.checked_add(stride.checked_mul(active_cpus() as u64)?)?;
     let ring = word(40);
     let region_end = if ring != 0 {
         if ring != end {

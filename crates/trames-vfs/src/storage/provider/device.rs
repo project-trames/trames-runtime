@@ -151,7 +151,20 @@ pub struct Request {
     key: Encoded,
     target: Encoded,
 }
+// A separate device class shares only the synchronous transfer window.
+// Handles are indices into the monitor's immutable per-launch export list.
+const EXPORT: u64 = 0x54524d5346533031;
 impl Request {
+    pub fn export(index: u64, opcode: u32, node: u64, length: usize) -> Self {
+        Self {
+            handle: index,
+            args: [opcode.into(), node, length as u64],
+            ..Self::new(EXPORT)
+        }
+    }
+    pub fn export_args(&self) -> Option<(u64, [u64; 3])> {
+        (self.op == EXPORT).then_some((self.handle, self.args))
+    }
     #[cfg(test)]
     pub(crate) fn reopens_object(&self) -> bool {
         matches!(self.op, OPEN | READ_ONCE | WRITE_ONCE | SYNC_ONCE)

@@ -205,3 +205,61 @@ fn device_wait_distinguishes_ordinary_kicks_from_cpu_exit() {
         assert_eq!(target.recv(&mut [0]).unwrap(), 1);
     }
 }
+
+#[test]
+fn host_alias_requires_explicit_grant_and_dies_with_the_endpoint() {
+    let mut outbound = EthernetGateway::new(2, NetworkMode::Outbound).unwrap();
+    assert_eq!(outbound.host_services(), Err(NetError(13)));
+    let mut host = EthernetGateway::new(2, NetworkMode::Full).unwrap();
+    host.host_services().unwrap();
+    let peer = client();
+    let IpAddr::V4(alias) = HOST_V4 else {
+        unreachable!()
+    };
+    let packet = datagram(
+        v4(2),
+        alias,
+        41111,
+        peer.local_addr().unwrap().port(),
+        b"host",
+    );
+    host.ingress(&Frame::build(host.mac, ROUTER, 0x0800, &packet));
+    host.poll();
+    let mut out = [0; 8];
+    let (n, _) = peer.recv_from(&mut out).unwrap();
+    assert_eq!(&out[..n], b"host");
+    drop(host);
+    assert!(!outbound
+        .network
+        .0
+        .fabric
+        .0
+        .borrow()
+        .gateway
+        .mappings
+        .contains_key(&HOST_V4));
+    let fresh = EthernetGateway::new(2, NetworkMode::Full).unwrap();
+    assert!(!fresh
+        .network
+        .0
+        .fabric
+        .0
+        .borrow()
+        .gateway
+        .mappings
+        .contains_key(&HOST_V6));
+}
+
+#[test]
+fn publication_has_one_live_owner_and_releases_the_port_on_drop() {
+    for kind in [1, 2] {
+        let mut first = EthernetGateway::new(2, NetworkMode::Full).unwrap();
+        let mut second = EthernetGateway::new(2, NetworkMode::Full).unwrap();
+        let addr = first
+            .publish((Ipv4Addr::LOCALHOST, 0).into(), 8080, kind)
+            .unwrap();
+        assert!(second.publish(addr, 8081, kind).is_err());
+        drop(first);
+        assert_eq!(second.publish(addr, 8081, kind).unwrap(), addr);
+    }
+}

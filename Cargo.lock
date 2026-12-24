@@ -1256,6 +1256,7 @@ version = "1.3.0"
 dependencies = [
  "libc",
  "parking_lot",
+ "serde_json",
  "sha2",
  "trames-bridge",
  "trames-graphics",
@@ -1265,6 +1266,7 @@ dependencies = [
  "trames-platform",
  "trames-shared",
  "trames-wayland",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

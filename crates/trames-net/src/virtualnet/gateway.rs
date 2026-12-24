@@ -461,9 +461,13 @@ impl Gateway {
             kind,
             if kind == 1 { 6 } else { 17 },
         )?;
+        // Unix permits a restart after accepted connections entered TIME_WAIT.
+        // Winsock SO_REUSEADDR also admits a second live listener, breaking
+        // ownership of the published endpoint and rollback on bind failure.
+        #[cfg(not(windows))]
         if kind == 1 {
             native.set_option(1, 2, 1)?;
-        } // SO_REUSEADDR: restart after accepted TCP flows.
+        }
         native.bind(host)?;
         if kind == 1 {
             native.listen(self.ports.settings.listen_backlog(u32::MAX))?;
@@ -1173,6 +1177,13 @@ impl Gateway {
         };
         let local = if q.name == "gateway.trames" {
             Some(vec![v4(1).into(), v6(1).into()])
+        } else if q.name == "host.trames" {
+            Some(
+                [HOST_V4, HOST_V6]
+                    .into_iter()
+                    .filter(|ip| self.mappings.get(ip).is_some_and(IpAddr::is_loopback))
+                    .collect(),
+            )
         } else if q.name == "localhost" {
             Some(vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()])
         } else if let Some(id) = q

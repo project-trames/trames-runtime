@@ -82,7 +82,16 @@ pub(super) const CPUS: usize = {
     assert!(n > 0);
     n
 };
-const BOOT_CPUS: NonZeroUsize = NonZeroUsize::new(CPUS).unwrap();
+// CPUS is the linked capacity (CPU banks, bootstrap stacks and tables).
+// Only the monitor's active prefix owns devices, scheduler slots and IPIs.
+#[inline]
+pub(super) fn active_cpus() -> usize {
+    if CPUS == 1 {
+        1
+    } else {
+        word(16) as usize
+    }
+}
 const PARALLEL_HEAP: bool = CPUS > 1;
 const ZEROED_HEAP: bool = true;
 
@@ -337,7 +346,7 @@ pub(crate) fn was_exec_kicked() -> bool {
 /// If the target is in kernel mode (will check pending/ready before entry) or was
 /// already kicked for this user entry, skip the IPI.
 pub(crate) fn kick_user(cpu: usize, mapping: bool) {
-    if CPUS == 1 || cpu == trames_guest_cpu() || cpu >= CPUS {
+    if CPUS == 1 || cpu == trames_guest_cpu() || cpu >= active_cpus() {
         return;
     }
     let slot = &LOCAL[cpu].exec_state;
@@ -387,7 +396,7 @@ pub(crate) fn cover_tickless_wake() {
 }
 /// Send at most one coalesced IPI to a remote CPU currently in tickless-alone mode.
 pub(crate) fn kick_tickless(cpu: usize) {
-    if CPUS == 1 || cpu == trames_guest_cpu() || cpu >= CPUS {
+    if CPUS == 1 || cpu == trames_guest_cpu() || cpu >= active_cpus() {
         return;
     }
     if LOCAL[cpu]
@@ -859,7 +868,7 @@ fn secondary() -> ! {
     #[cfg(session_exit_bench)]
     exit_bench::secondary();
     use core::sync::atomic::Ordering::AcqRel;
-    if ONLINE.fetch_add(1, AcqRel) + 1 == CPUS && ARRIVAL.notify() {
+    if ONLINE.fetch_add(1, AcqRel) + 1 == active_cpus() && ARRIVAL.notify() {
         interrupt(0);
     }
     let board = loop {
@@ -1040,13 +1049,15 @@ extern "C" fn start_session() -> ! {
         finish(0xbad9);
     }
 
-    let board = Resident::new(BOOT_CPUS, Arc::new(Events));
+    let count = active_cpus();
+    assert!((1..=CPUS).contains(&count));
+    let board = Resident::new(NonZeroUsize::new(count).unwrap(), Arc::new(Events));
     if CPUS > 1 {
-        while ONLINE.load(core::sync::atomic::Ordering::Acquire) != CPUS {
+        while ONLINE.load(core::sync::atomic::Ordering::Acquire) != count {
             let _ = ARRIVAL.wait(|| time::sleep(0));
         }
         assert!(BOARD.set(board.clone()).is_ok());
-        for cpu in 1..CPUS {
+        for cpu in 1..count {
             interrupt(cpu);
         }
     }

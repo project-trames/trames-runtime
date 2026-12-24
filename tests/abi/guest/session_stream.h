@@ -185,7 +185,7 @@ static void net_open(void *ram) {
     if (!net_enabled()) return;
 #ifdef SESSION_DISK
     if (net_outbound) {
-        net_owner = session_net_open();
+        net_owner = session_net_open(disk_device);
         if (!net_owner) net_invalid("gateway initialization");
         net_count = 256; // virtqueue depth, independent of flow and packet counts
     }

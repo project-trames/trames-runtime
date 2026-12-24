@@ -79,6 +79,8 @@ use open_handle::{OpenHandle, OpenMount, OpenWeak};
 mod shared_cell;
 mod simple_device;
 use shared_cell::{MetadataCell, SharedCell};
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub mod directory_export;
 mod flock;
 pub mod fuse;
 use fd_table::{Descriptor, DescriptorTable};

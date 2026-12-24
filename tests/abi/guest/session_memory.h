@@ -51,6 +51,10 @@ static int valid_prefix(const uint64_t *h, size_t size) {
 // h[2] is the original physical grant. h[51] optionally reserves a
 // larger direct map. It conveys no second-stage mapping or DMA right.
 static size_t ram_capacity;
+#ifdef SESSION_DISK
+static int disk_command;
+static uint64_t launch_request[3];
+#endif
 static size_t session_size(FILE *image, uint64_t limit) {
     uint64_t h[52];
     if (!image || fseek(image, 0x100000, SEEK_SET) ||
@@ -58,6 +62,18 @@ static size_t session_size(FILE *image, uint64_t limit) {
         h[2] > limit || !valid_prefix(h, h[2])) return 0;
     if (h[51] && (h[51] < h[2] || h[51] > limit || ((h[51] | h[2]) & 0x1fffff))) return 0;
     ram_capacity = h[51] ? (size_t)h[51] : (size_t)h[2];
+#ifdef SESSION_DISK
+    // A product template describes the supervisor aperture only. Limit the
+    // second stage *before* reserving or committing any host memory.
+    if (disk_command) {
+        if (fread(launch_request, sizeof launch_request, 1, stdin) != 1 ||
+            !launch_request[0] || launch_request[0] > h[16] ||
+            launch_request[1] > ram_capacity) return 0;
+        h[2] = launch_request[1];
+        if (!valid_prefix(h, h[2])) return 0;
+        ram_capacity = h[2];
+    }
+#endif
     return h[2];
 }
 // Cache the topology once before executing the trusted kernel. Later
@@ -68,7 +84,7 @@ static unsigned session_cpus = 1;
 #endif
 static size_t stack_base, stack_stride;
 static size_t cpu_top(unsigned cpu) { return stack_base + cpu * stack_stride; }
-static size_t entropy_page(unsigned cpu) { return session_cpus == 1 ? 0x101000 : cpu_top(cpu) + 4096; }
+static size_t entropy_page(unsigned cpu) { return !stack_stride ? 0x101000 : cpu_top(cpu) + 4096; }
 // The mapping stays valid even when a host cannot discard physical pages.
 // Cache bounds after the last device reservation, before starting any CPU.
 // A release transfers only dead payload bytes. Future references fault backing
@@ -200,7 +216,7 @@ static int report_cpus(const unsigned char *ram) {
         printf("SCHEDULE renew=%llu cap=%llu user_ipi=%llu user_device=%llu\n",
                (unsigned long long)s[1], (unsigned long long)s[2],
                (unsigned long long)s[3], (unsigned long long)s[4]);
-    if (session_cpus == 1) return 1;
+    if (!stack_stride) return 1;
     for (unsigned i = 0; i < session_cpus; ++i) {
         const uint64_t *r = (const uint64_t *)(ram + cpu_top(i) + 8192);
         if (r[0] != i) return 0;
@@ -238,8 +254,17 @@ static int report_cpus(const unsigned char *ram) {
 #include "session_console.h"
 #endif
 static int read_session(void *ram, FILE *image, size_t size, uint64_t direct) {
-    const uint64_t *h = (const uint64_t *)ram + 0x100000 / 8;
+    uint64_t *h = (uint64_t *)ram + 0x100000 / 8;
     size_t bytes = fread(ram, 1, 0x200000, image);
+#ifdef SESSION_DISK
+    if (disk_command && bytes == 0x200000) {
+        if (size > (h[51] ? h[51] : h[2]) || h[59]) return 0;
+        if (h[58] != UINT64_C(0x54524d5350524432) &&
+            (h[16] != launch_request[0] || size != h[2])) return 0;
+        h[2] = size;
+        h[51] = 0; // no growth beyond the launch grant
+    }
+#endif
     if (bytes != 0x200000 || !valid_prefix(h, size)) return 0;
     if ((h[51] ? h[51] : size) != ram_capacity || h[52] || h[53] || h[54]) return 0;
     // Devices and CPU extensions are granted by the monitor only, never by a packed image.
@@ -265,6 +290,10 @@ static int read_session(void *ram, FILE *image, size_t size, uint64_t direct) {
     if (fread((unsigned char *)ram + bytes, 1, tail, image) != tail ||
         fgetc(image) != EOF || ferror(image)) return 0;
 #ifdef SESSION_DISK
+    if (disk_command) {
+        if (launch_request[0] > session_cpus) return 0;
+        h[16] = session_cpus = (unsigned)launch_request[0];
+    }
     if (!disk_attach(ram)) return 0;
 #endif
 #ifdef SESSION_GPU

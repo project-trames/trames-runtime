@@ -72,7 +72,7 @@ static int capture_session(void *ram, size_t size, uint32_t result, double secon
 // snapshot. The raw start and deadline values use the guest counter epoch.
 static void report_idle(const unsigned char *ram) {
     for (unsigned cpu = 0; cpu < session_cpus; ++cpu) {
-        size_t base = session_cpus == 1 ? 0x100000 + 81 * 8 : cpu_top(cpu) + 8192 + 64;
+        size_t base = !stack_stride ? 0x100000 + 81 * 8 : cpu_top(cpu) + 8192 + 64;
         const volatile uint64_t *r = (const volatile uint64_t *)(ram + base);
         unsigned long long v[12];
         for (unsigned n = 0; n < 12; ++n) v[n] = r[n];

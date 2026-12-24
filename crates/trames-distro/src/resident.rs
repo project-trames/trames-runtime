@@ -9,13 +9,17 @@ use std::{
     process::{Command, Stdio},
 };
 use trames_vfs::Vfs;
+mod grants;
 mod terminal;
+use grants::Network;
 
-pub const USAGE: &str = "env run NAME --kernel guest (--offline|--outbound) [--pty] [--cpus N] [--memory-mib N] -- /absolute/command [ARG...] or env start|restart NAME --kernel guest (--offline|--outbound) [--cpus N] [--memory-mib N]";
+pub const USAGE: &str = "env run NAME --kernel guest (--offline|--outbound|--host [--publish tcp|udp,HOST:PORT,GUEST_PORT]...) [--shares] [--pty] [--cpus N] [--memory-mib N] -- /absolute/command [ARG...] or env start|restart NAME --kernel guest (--offline|--outbound|--host [--publish tcp|udp,HOST:PORT,GUEST_PORT]...) [--shares] [--cpus N] [--memory-mib N]";
 
 pub struct Foreground<'a> {
     service: bool,
-    outbound: bool,
+    network: Network,
+    ports: Vec<crate::environment::Publish>,
+    shares: bool,
     pty: bool,
     cpus: Option<usize>,
     memory: Option<u64>,
@@ -56,6 +60,8 @@ impl<'a> Foreground<'a> {
         let mut cpus = None;
         let mut memory = None;
         let mut network = None;
+        let mut shares = false;
+        let mut ports = Vec::new();
         let mut pty = false;
         loop {
             match args {
@@ -64,9 +70,24 @@ impl<'a> Foreground<'a> {
                     args = rest;
                 }
                 [flag, rest @ ..]
-                    if matches!(flag.as_str(), "--offline" | "--outbound") && network.is_none() =>
+                    if matches!(flag.as_str(), "--offline" | "--outbound" | "--host")
+                        && network.is_none() =>
                 {
-                    network = Some(flag == "--outbound");
+                    network = Some(match flag.as_str() {
+                        "--host" => Network::Host,
+                        "--outbound" => Network::Outbound,
+                        _ => Network::Offline,
+                    });
+                    args = rest;
+                }
+                [flag, rest @ ..] if flag == "--shares" && !shares => {
+                    shares = true;
+                    args = rest;
+                }
+                [flag, value, rest @ ..]
+                    if flag == "--publish" && network == Some(Network::Host) =>
+                {
+                    ports.push(grants::publication(value)?);
                     args = rest;
                 }
                 [flag, n, rest @ ..] if flag == "--cpus" && cpus.is_none() => {
@@ -80,7 +101,9 @@ impl<'a> Foreground<'a> {
                 [] if service && network.is_some() && cpus != Some(0) && memory != Some(0) => {
                     return Ok(Self {
                         service,
-                        outbound: network.ok_or(USAGE)?,
+                        network: network.ok_or(USAGE)?,
+                        ports,
+                        shares,
                         pty: false,
                         cpus,
                         memory,
@@ -99,7 +122,9 @@ impl<'a> Foreground<'a> {
                     }
                     return Ok(Self {
                         service,
-                        outbound: network.ok_or(USAGE)?,
+                        network: network.ok_or(USAGE)?,
+                        ports,
+                        shares,
                         pty,
                         cpus,
                         memory,
@@ -121,9 +146,9 @@ impl<'a> Foreground<'a> {
                 return Err("desktop cannot override a disabled Vulkan grant".into());
             }
         }
-        if self.outbound && config.network.mode != NetworkMode::Host {
+        if self.network != Network::Offline && config.network.mode != NetworkMode::Host {
             return Err(
-                "Guest outbound access requires host networking in the instance configuration"
+                "Guest network access requires host networking in the instance configuration"
                     .into(),
             );
         }
@@ -199,7 +224,7 @@ impl<'a> Foreground<'a> {
     }
 
     /// Consume the cold VFS before the monitor takes the exclusive store lease.
-    /// Unlike a resident desktop, this mode provides no host mounts or sockets.
+    /// Host services and shares require explicit launch options and matching grants.
     pub fn run_with_terminal(
         self,
         config: &Manifest,
@@ -232,7 +257,8 @@ impl<'a> Foreground<'a> {
                 .join("Resources/kernel"),
             _ => root,
         };
-        let image = root.join(format!("session-{cpus}-{}.ram", memory >> 20));
+        let grant = self.devices(config, directory)?;
+        let image = grants::template(&root, cpus, memory, !grant.is_empty())?;
         if !monitor.is_file() || !image.is_file() {
             return Err(format!(
                 "Guest deployment requires {} and {}",
@@ -272,7 +298,7 @@ impl<'a> Foreground<'a> {
             &input,
         )?;
         drop(input);
-        if self.outbound {
+        if self.network != Network::Offline {
             crate::install_resolver(&mut vfs, b"nameserver 169.254.0.53\n")?;
         }
         vfs.sync()?;
@@ -302,7 +328,12 @@ impl<'a> Foreground<'a> {
             if let Some(link) = &link {
                 link.grant(&mut pipe, child.id())?;
             }
-            if self.outbound {
+            if !grant.is_empty() {
+                pipe.write_all(b"G")?;
+                pipe.write_all(&(grant.len() as u64).to_le_bytes())?;
+                pipe.write_all(&grant)?;
+            }
+            if self.network != Network::Offline {
                 // Private pipe, separate from the user-controlled launch record.
                 pipe.write_all(b"N")?;
             }

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The existing monitor loop services native egress directly. No listening
-// address, extra forwarding thread or per-packet VM control protocol.
+// The existing monitor loop services native egress directly. No extra forwarding thread or per-packet VM control protocol.
 typedef void (*net_receive_fn)(const unsigned char *, size_t);
-extern void *session_net_open(void);
+extern void *session_net_open(const void *device);
 extern void session_net_send(void *, const unsigned char *, size_t, net_receive_fn);
 extern void session_net_poll(void *, net_receive_fn);
 extern int session_net_wait(const void *, intptr_t, intptr_t, intptr_t);

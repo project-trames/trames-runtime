@@ -40,6 +40,16 @@ impl EthernetGateway {
         })
     }
 
+    /// Give this private fabric an explicit host loopback alias. Direct
+    /// loopback destinations in frames remain invalid in every mode.
+    pub fn host_services(&mut self) -> Result<()> {
+        if self.network.0.mode != NetworkMode::Full {
+            return Err(NetError(13));
+        }
+        let fabric = &self.network.0.fabric;
+        fabric.map_host_ip(HOST_V4, Ipv4Addr::LOCALHOST.into())?;
+        fabric.map_host_ip(HOST_V6, Ipv6Addr::LOCALHOST.into())
+    }
     pub fn info(&self) -> NetworkInfo {
         self.network.info()
     }

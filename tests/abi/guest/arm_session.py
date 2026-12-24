@@ -319,7 +319,7 @@ if __name__ == '__main__':
     parser.add_argument('--memory-mib', type=int, help='RAM grant, defaults to fit the launch image')
     parser.add_argument('--max-memory-mib', type=int, help='optional physical expansion limit in MiB')
     parser.add_argument('--product', action='store_true',
-                        help='build an empty, reusable Session image for the native launcher')
+                        help='build an empty template; CPUs and MiB are capacities, not required launch sizes')
     parser.add_argument('--display-probe', action='store_true',
                         help='run Linux SCM_RIGHTS and short transfers against the display fixture')
     parser.add_argument('--rootfs', type=Path)
@@ -345,6 +345,8 @@ if __name__ == '__main__':
         if not memory or args.rootfs or args.env or args.stdin:
             parser.error('--product requires --memory-mib and no launch arguments')
         image = pack(build(out, args.amd64, args.cpus), b'', memory, max_memory=maximum)
+        # Product ABI: active CPU prefix, grant-sized RAM and directory exports.
+        struct.pack_into('<Q', image, 0x100000 + 58 * 8, 0x54524d5350524432)
         (out / f'session-{args.cpus}-{args.memory_mib}.ram').write_bytes(image)
         sys.exit(0)
     user = (launch(filesystem(args.rootfs, memory), args.argv, args.env,

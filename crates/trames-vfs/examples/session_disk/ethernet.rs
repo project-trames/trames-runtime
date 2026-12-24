@@ -7,11 +7,25 @@ use trames_platform::fd::BorrowedFd;
 type Receive = extern "C" fn(*const u8, usize);
 
 #[unsafe(no_mangle)]
-pub extern "C" fn session_net_open() -> *mut EthernetGateway {
-    match EthernetGateway::new(2, NetworkMode::Outbound) {
+pub extern "C" fn session_net_open(devices: &super::Devices) -> *mut EthernetGateway {
+    let mode = if devices.host {
+        NetworkMode::Full
+    } else {
+        NetworkMode::Outbound
+    };
+    let gateway = EthernetGateway::new(2, mode).and_then(|mut gateway| {
+        if devices.host {
+            gateway.host_services()?;
+        }
+        for &(kind, addr, port) in &devices.ports {
+            gateway.publish(addr, port, kind)?;
+        }
+        Ok(gateway)
+    });
+    match gateway {
         Ok(g) => Box::into_raw(Box::new(g)),
         Err(e) => {
-            eprintln!("outbound network grant failed {e}");
+            eprintln!("network grant failed {e}");
             std::ptr::null_mut()
         }
     }

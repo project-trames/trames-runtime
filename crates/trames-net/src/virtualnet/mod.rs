@@ -1096,6 +1096,9 @@ impl Fabric {
         self.0.borrow().gateway.waiters()
     }
 }
+// Reserved documentation prefixes are not native Internet destinations.
+const HOST_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+const HOST_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2));
 fn gateway_ip(a: IpAddr) -> bool {
     a == IpAddr::V4(v4(1))
         || a == IpAddr::V6(v6(1))

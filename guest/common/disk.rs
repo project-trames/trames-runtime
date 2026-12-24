@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hardware windows for accepted storage operations. The owning file,
 //! page or journal keeps the result, never the submitting vCPU's stack.
-use super::{time, trames_guest_cpu, word, CPUS, DIRECT};
+use super::{active_cpus, time, trames_guest_cpu, word, DIRECT};
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,7 +30,7 @@ impl Lanes {
     }
     fn reserve(&self, cpu: usize, operation: &Arc<Submission>) -> Result<usize, Arc<Submission>> {
         let mut busy = None;
-        let start = cpu * self.slots.len() / CPUS;
+        let start = cpu * self.slots.len() / active_cpus();
         for index in (start..self.slots.len()).chain(0..start) {
             if self.slots[index].with(|slot| match slot {
                 Some(peer) => {
@@ -119,6 +119,7 @@ pub(super) fn interrupt() {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Board {
     start: usize,
     stride: usize,
@@ -255,14 +256,14 @@ pub(super) fn root() -> Result<(Vfs, Option<Remote>), Box<dyn core::error::Error
         || limit > word(5)
         || limit > word(2)
         || stride
-            .checked_mul(CPUS as u64)
+            .checked_mul(active_cpus() as u64)
             .and_then(|n| start.checked_add(n))
             .is_none_or(|end| end > limit)
     {
         return Err("invalid disk grant".into());
     }
     if has_async_lanes() {
-        let base = start + stride * CPUS as u64;
+        let base = start + stride * active_cpus() as u64;
         let n = word(45) as usize;
         let words = n.div_ceil(64);
         let maps = (words * 16).next_multiple_of(4096);
@@ -301,6 +302,31 @@ pub(super) fn root() -> Result<(Vfs, Option<Remote>), Box<dyn core::error::Error
     ))
 }
 
+pub(super) fn attach_exports(root: &mut Vfs) -> Result<(), Box<dyn core::error::Error>> {
+    if !present() || word(59) == 0 {
+        return Ok(());
+    }
+    // root() checked the synchronous window before the store was opened.
+    let board = Board {
+        start: (DIRECT + word(24)) as usize,
+        stride: word(25) as usize,
+    };
+    root.set_runtime_info(1, Default::default());
+    for index in 0..word(59) {
+        let export = Export { board, index };
+        let mut target = alloc::vec![0; 4096];
+        let [length, readonly, _] =
+            board.exchange(Request::export(index, 0, 0, 0), Payload::Read(&mut target))?;
+        target.truncate(length as usize);
+        if !target.starts_with(b"/") || target == b"/" || target.contains(&0) || readonly > 1 {
+            return Err("invalid directory export".into());
+        }
+        trames_vfs::rootfs::mkdirs(root, &target)?;
+        root.mount_native(&target, readonly != 0, Arc::new(export))?;
+    }
+    Ok(())
+}
+
 pub(super) fn running(active: bool) {
     RUNNING.store(active, Ordering::Release);
     #[cfg(session_write_probe)]
@@ -309,5 +335,35 @@ pub(super) fn running(active: bool) {
         // board header. The monitor only observes it during disk exits.
         let phase = unsafe { &*(super::HEADER as *const AtomicU64).add(50) };
         phase.store(if active { 1 } else { 2 }, Ordering::Release);
+    }
+}
+
+// The VFS owns mount lifetime, lookup counts and open handles. One native
+// FUSE operation crosses the device boundary, with no host paths in RAM.
+struct Export {
+    board: Board,
+    index: u64,
+}
+impl trames_vfs::fuse::NativeFilesystem for Export {
+    fn request(&self, op: u32, node: u64, body: &[u8]) -> Result<Vec<u8>, Errno> {
+        let reply = if matches!(op, 15 | 28) {
+            u32::from_le_bytes(body.get(16..20).ok_or(Errno(22))?.try_into().unwrap()) as usize
+        } else {
+            4096
+        };
+        let size = body.len().max(reply);
+        if size > self.board.max_payload() {
+            return Err(Errno(7));
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size).map_err(|_| Errno(12))?;
+        buf.extend_from_slice(body);
+        buf.resize(size, 0);
+        let [length, _, _] = self.board.exchange(
+            Request::export(self.index, op, node, body.len()),
+            Payload::Exchange(&mut buf),
+        )?;
+        buf.truncate(length as usize);
+        Ok(buf)
     }
 }

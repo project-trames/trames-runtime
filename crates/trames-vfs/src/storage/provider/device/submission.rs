@@ -412,7 +412,9 @@ mod tests {
         let request = Submission::new(source(), 0).unwrap();
         let subscriptions = request.subscribe(&signal);
         assert!(subscriptions.iter().any(IoSubscription::external));
-        assert!(subscriptions.iter().any(IoSubscription::notification_external));
+        assert!(subscriptions
+            .iter()
+            .any(IoSubscription::notification_external));
         assert!(!signal.ready());
         request.finish(reply(0), &[]);
         assert!(signal.ready());

@@ -3,7 +3,10 @@
 // memory and select the calling CPU from monitor state, never from an exit.
 #include <stdbool.h>
 extern uint64_t session_disk_version(void);
-extern void *session_disk_open(const char *path, bool initialize);
+extern void *session_disk_open(const char *path, bool initialize, const unsigned char *grants, size_t size);
+extern size_t session_export_count(const void *device);
+static unsigned char *disk_grants;
+static uint64_t disk_grant_size;
 extern void session_disk_submit(void *device, void *base, size_t size);
 extern void session_disk_close(void *device);
 static const char *disk_path;
@@ -132,7 +135,7 @@ static struct disk_sample (*disk_stats)[DISK_OPS];
 // A product launch uses an immutable, empty Session image. Its private
 // input arrives on an anonymous pipe, never in a process argument or a file.
 // Append it in already mapped heap pages before attaching any devices.
-static int disk_command;
+
 #ifdef SESSION_STREAM
 static int net_outbound;
 #endif
@@ -140,10 +143,9 @@ static int net_outbound;
 static int screen_grant(void);
 #endif
 static int disk_launch(void *ram, uint64_t *h) {
-    uint64_t request[3]; // linked CPUs, RAM grant, input size
+    const uint64_t *request = launch_request;
     if (!disk_command) return 1;
     if (!disk_path || disk_create || h[4] || h[18] != 1 ||
-        fread(request, sizeof request, 1, stdin) != 1 ||
         request[0] != session_cpus || request[1] != h[2] ||
         request[2] < 8 || request[2] > h[2] - 8192 - h[5]) return 0;
     unsigned char *payload = (unsigned char *)ram + h[5];
@@ -158,6 +160,19 @@ static int disk_launch(void *ram, uint64_t *h) {
         tag = fgetc(stdin);
     }
 #endif
+    // This record is never copied to RAM. Only the monitor can see
+    // host paths, bind addresses and the host-services capability.
+    if (tag == 'G') {
+        if (h[58] != UINT64_C(0x54524d5350524432) ||
+            fread(&disk_grant_size, sizeof disk_grant_size, 1, stdin) != 1 ||
+            !disk_grant_size) return 0;
+        disk_grants = malloc(disk_grant_size);
+        if (!disk_grants || fread(disk_grants, 1, disk_grant_size, stdin) != disk_grant_size) {
+            free(disk_grants);
+            return 0;
+        }
+        tag = fgetc(stdin);
+    }
 #ifdef SESSION_STREAM
     // Only the private control pipe grants an outbound gateway. The launch
     // payload (including argv, environment and stdin) cannot select it.
@@ -204,8 +219,16 @@ static int disk_attach(void *ram) {
     disk_stats = calloc(session_cpus, sizeof *disk_stats);
     if (!disk_stats) return 0;
 #endif
-    disk_device = session_disk_open(disk_path, disk_create);
+    disk_device = session_disk_open(disk_path, disk_create, disk_grants, disk_grant_size);
+    free(disk_grants);
+    disk_grants = NULL;
     if (!disk_device) return 0;
+    h[59] = session_export_count(disk_device);
+    if (h[59]) {
+        // Native FUSE negotiates 32 pages plus the request header.
+        disk_stride = 32 * 4096 + 4096;
+        if (room < disk_stride) return 0;
+    }
     disk_windows = (unsigned char *)ram + h[5];
     h[23] = session_disk_version();
     h[24] = h[5];

@@ -8,9 +8,8 @@ import json
 import secrets
 import os
 from pathlib import Path
+import socket
 import subprocess
-
-from session_code import CONFIG, cases, verify_output
 
 RELEASE = Path(__file__).resolve().parents[2] / "acceptance/release"
 
@@ -51,6 +50,8 @@ getent ahostsv4 deb.debian.org'''
 
 
 def code_server(product, args):
+    from session_code import CONFIG, cases, verify_output
+
     systemd(product)
     home = product.run(['/usr/bin/mktemp', '-d', '/root/trames-code.XXXXXXXX']).stdout.decode().strip()
     config = home + '/config.yaml'
@@ -100,8 +101,8 @@ def browser(product):
     return token
 
 
-def docker_guest(request):
-    """Run in the Docker host's network namespace inside Linux."""
+def docker_guest(request, execute=None):
+    """Check the published container from Linux or from the desktop host."""
     import http.client
     import http.server
     import threading
@@ -115,7 +116,10 @@ def docker_guest(request):
             if not self.path.startswith(prefix) or not port.isdecimal() or not 0 < int(port) < 65536:
                 self.send_error(400)
                 return
-            conn = http.client.HTTPConnection('127.0.0.1', int(port), timeout=8)
+            if execute and int(port) != request['guest_port']:
+                self.send_error(400)
+                return
+            conn = http.client.HTTPConnection('127.0.0.1', request.get('host_port', int(port)), timeout=8)
             try:
                 conn.request('GET', '/index.html')
                 response = conn.getresponse()
@@ -132,7 +136,7 @@ def docker_guest(request):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            main(dict(request, docker_host_port=server.server_port))
+            return (execute or main)(dict(request, docker_host_port=server.server_port))
         finally:
             server.shutdown()
             thread.join()
@@ -143,11 +147,23 @@ def docker(product, args):
     case = next(c for c in workflows['cases'] if c['id'] == 'apps.docker')
     request = dict(case=case, driver='cli', id=case['id'], token=secrets.token_hex(10), timeout=230)
     source = (RELEASE / 'guest.py').read_text().partition("if __name__ == '__main__':")[0]
-    payload = source + inspect.getsource(docker_guest) + f'\ndocker_guest({request!r})\n'
-    reply = release_result(product, payload)
+    if args.docker_published:
+        # Keep the release workload and its deadlines. Only change the two
+        # endpoints so the final HTTP round trip crosses both VM boundaries.
+        request.update(host_port=args.host_port, guest_port=args.guest_port)
+        for old, new in [('127.0.0.1:0:8080', f'0.0.0.0:{args.guest_port}:8080'),
+                         ('127.0.0.1:$QA_DOCKER_HOST_PORT', '192.0.2.2:$QA_DOCKER_HOST_PORT')]:
+            if case['script'].count(old) != 1:
+                raise RuntimeError('Docker fixture endpoints changed')
+            case['script'] = case['script'].replace(old, new)
+        reply = docker_guest(request, lambda body: release_result(product, source + f'main({body!r})\n'))
+    else:
+        payload = source + inspect.getsource(docker_guest) + f'\ndocker_guest({request!r})\n'
+        reply = release_result(product, payload)
     if base64.b64decode(reply['stdout']) != case['stdout'].encode():
         raise RuntimeError('unexpected Docker output')
-    print('Docker restart, bridge, loopback and host-network client in Guest passed', reply['seconds'])
+    endpoint = 'desktop gateway' if args.docker_published else 'Guest loopback'
+    print('Docker restart, bridge, loopback and host-network client passed via', endpoint, reply['seconds'])
 
 
 def main():
@@ -157,15 +173,23 @@ def main():
     suites = parser.add_mutually_exclusive_group()
     suites.add_argument('--browser', action='store_true', help='Save in Firefox before reboot')
     suites.add_argument('--docker', action='store_true', help='Run the Alpine Docker workflow')
+    suites.add_argument('--docker-published', action='store_true',
+                        help='Run the Docker workflow through the desktop host ports grant')
     parser.add_argument('--cpus', type=int, default=4)
     parser.add_argument('--memory', type=int, default=4096)
     parser.add_argument('--amd64', action='store_true')
     parser.add_argument('--prefix', default='/opt/trames-release-qa')
     args = parser.parse_args()
     product = Product(args)
+    if args.docker_published:
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            args.host_port = probe.getsockname()[1]
+        args.guest_port = 18080
+        product.options[2:3] = ['--host', '--publish', f'tcp,127.0.0.1:{args.host_port},{args.guest_port}']
     product.lifecycle('start')
     try:
-        if args.docker:
+        if args.docker or args.docker_published:
             docker(product, args)
         else:
             code_server(product, args)
