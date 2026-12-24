@@ -1221,6 +1221,9 @@ impl Filesystem {
         // Other filesystems and ordinary byte I/O remain independent.
         let mut commit = disk.checkpoint.acquire()?;
         disk.resume_publication(&mut commit)?;
+        if disk.refresh_snapshot(self, &mut commit)? {
+            return Ok(());
+        }
         let sequence = commit.as_ref().map_or(0, |state| state.image.sequence);
         let mut nodes = BTreeMap::new();
         for n in self.paths.values() {
@@ -1836,7 +1839,7 @@ impl Vfs {
             let disk = fs.disk.as_ref().expect("restored store");
             let mut state = disk.checkpoint.acquire()?;
             let mut pending = fs.paths.journal()?;
-            disk.commit_recovered(&mut state, bytes)?;
+            disk.commit_current(&mut state, bytes)?;
             pending.clear();
         } else {
             v.fs.borrow().checkpoint_full()?;

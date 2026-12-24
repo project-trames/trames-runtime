@@ -17,6 +17,7 @@ mod copy_up;
 #[cfg(test)]
 #[path = "overlay/copy_up_tests.rs"]
 mod copy_up_tests;
+mod edits;
 pub(super) mod projection;
 
 type Tree = BTreeMap<Vec<u8>, NodeRef>;
@@ -883,9 +884,10 @@ impl Overlay {
             return Ok(());
         };
         let key = |p: &[u8]| Layer::relative(&root, p);
-        let old_paths = backing.paths.clone();
-        let old_inodes = backing.inodes.clone();
-        let mut paths = old_paths.clone();
+        let mut paths = edits::Edits::default();
+        let mut metadata = Vec::new();
+        let mut validate_attrs = false;
+        let mut displaced = !removed.is_empty();
         let mut attrs_restore = Vec::new();
         let mut projections = ProjectionEdits::default();
         // Deleting a directory discards its hidden whiteouts as well. A parent
@@ -895,7 +897,7 @@ impl Overlay {
                 continue;
             }
             let at = key(p);
-            paths.retain(|path, _| !below(path, &at));
+            paths.remove_tree(&backing.paths, at.clone());
             if self.lower.borrow().contains_key(p) {
                 let (uid, gid) =
                     mounts::idmap::Ids::from_mount(&upper.at.identity).creator(&self.creator)?;
@@ -928,7 +930,7 @@ impl Overlay {
             let rebound = previous.is_none_or(|e| !e.matches(n));
             if rebound && previous.is_some_and(|e| e.metadata.mode & 0o170000 == 0o040000) {
                 let at = key(p);
-                paths.retain(|path, _| !below(path, &at));
+                paths.remove_tree(&backing.paths, at);
             }
             // A newly created/replaced directory must not reveal old lower
             // children after remount; ordinary copy-up keeps directory merging.
@@ -961,74 +963,63 @@ impl Overlay {
             // A retained mount can still observe ctime changes after a rename
             // in the upper filesystem. Metadata follows the inode. Only a
             // namespace edit or a fresh copy-up may publish a name.
+            validate_attrs |= !published.borrow().xattrs.is_empty();
+            displaced |= rebound && previous.is_some();
             if rebound || dirty.contains(&pointer(n)) {
                 paths.insert(key(p), published);
+            } else {
+                metadata.push(published);
             }
         }
-        // Only changed dentries can affect link counts or orphan state.
-        // Never write-lock unrelated inodes in the backing filesystem.
-        // Count aliases across the entire store, including outside upper.
-        let mut all = BTreeMap::new();
-        for (path, n) in old_paths.iter() {
-            if below(path, &root) && !paths.get(path).is_some_and(|new| Arc::ptr_eq(n, new)) {
-                all.insert(pointer(n), (n.clone(), n.borrow().links));
-            }
+        paths.apply(&mut backing.paths);
+        let links = paths.links(&backing);
+        // Reclaim dead registrations at growth boundaries without scanning
+        // the whole store for every create. Rollback only drops new entries.
+        if backing.inodes.len() == backing.inodes.capacity()
+            && links.values().any(|l| l.after != 0 && !l.tracked)
+        {
+            backing.inodes.retain(|n| n.strong_count() != 0);
         }
-        for (path, n) in paths.iter() {
-            if below(path, &root) && !old_paths.get(path).is_some_and(|old| Arc::ptr_eq(n, old)) {
-                all.insert(pointer(n), (n.clone(), n.borrow().links));
-            }
-        }
-        let mut counts = BTreeMap::<usize, u32>::new();
-        for n in paths.values() {
-            let id = pointer(n);
-            if all.contains_key(&id) {
-                *counts.entry(id).or_default() += 1;
-            }
-        }
-        for (id, (n, _)) in &all {
-            n.borrow_mut().links = counts.get(id).copied().unwrap_or(0);
-        }
-        backing.paths = paths.into();
-        let mut known: BTreeSet<_> = backing
-            .inodes
-            .iter()
-            .filter_map(alloc::sync::Weak::upgrade)
-            .map(|n| pointer(&n))
-            .collect();
+        let tracked_before = backing.inodes.len();
         let tracked = (|| {
-            for (id, (n, _)) in &all {
-                if n.borrow().links != 0 && known.insert(*id) {
-                    backing.track_inode(n)?;
+            for l in links.values() {
+                l.node.borrow_mut().links = l.after;
+                if l.after != 0 && !l.tracked {
+                    backing.track_inode(&l.node)?;
                 }
             }
             Ok(())
         })();
-        backing.inodes.retain(|n| n.strong_count() != 0);
-        let capacity = Vfs::filesystem_capacity(&backing);
+        let over_nodes = backing.paths.len() > backing.limits.nodes
+            || (backing.inodes.len() > backing.limits.nodes
+                && backing
+                    .inodes
+                    .iter()
+                    .filter(|n| n.strong_count() != 0)
+                    .count()
+                    > backing.limits.nodes);
+        let (used, budget, _) = Vfs::filesystem_bytes(&backing);
         let mut attr_bytes = 0usize;
-        let invalid_attrs = backing
-            .inodes
-            .iter()
-            .filter_map(alloc::sync::Weak::upgrade)
-            .any(|n| {
-                if n.header().is_some() {
-                    return false;
-                }
-                let n = n.borrow();
-                let bytes = xattr::xattr_size(&n.xattrs);
-                attr_bytes = attr_bytes.saturating_add(bytes);
-                n.xattrs.len() > 128 || bytes > 65536 || attr_bytes > xattr::XATTR_BUDGET
-            });
+        let invalid_attrs = validate_attrs
+            && backing
+                .inodes
+                .iter()
+                .filter_map(alloc::sync::Weak::upgrade)
+                .any(|n| {
+                    if n.header().is_some() {
+                        return false;
+                    }
+                    let n = n.borrow();
+                    let bytes = xattr::xattr_size(&n.xattrs);
+                    attr_bytes = attr_bytes.saturating_add(bytes);
+                    n.xattrs.len() > 128 || bytes > 65536 || attr_bytes > xattr::XATTR_BUDGET
+                });
         let result = tracked
             .and_then(|()| {
-                if capacity.used_bytes > capacity.budget_bytes
-                    || capacity.nodes_used > capacity.node_limit
-                    || invalid_attrs
-                {
+                if used > budget || over_nodes || invalid_attrs {
                     Err(Errno(28))
                 } else {
-                    backing.checkpoint()
+                    backing.checkpoint_nodes(&metadata)
                 }
             })
             .and_then(|()| {
@@ -1039,10 +1030,10 @@ impl Overlay {
                 projection::publish(|| Ok(()))
             });
         if let Err(error) = result {
-            backing.paths = old_paths.into();
-            backing.inodes = old_inodes;
-            for (_, (n, links)) in all {
-                n.borrow_mut().links = links;
+            paths.apply(&mut backing.paths);
+            backing.inodes.truncate(tracked_before);
+            for l in links.values() {
+                l.node.borrow_mut().links = l.before;
             }
             for (n, key, old) in attrs_restore {
                 if let Some(value) = old {
@@ -1053,8 +1044,8 @@ impl Overlay {
             }
             return Err(error);
         }
-        for (_, (n, _)) in all {
-            let mut n = n.borrow_mut();
+        for l in links.values() {
+            let mut n = l.node.borrow_mut();
             let orphan = n.links == 0;
             if let Content::File(data) = &mut n.content {
                 data.orphan(orphan);
@@ -1069,9 +1060,23 @@ impl Overlay {
         }
         projections.committed = true;
         drop(baseline);
-        *self.baseline.borrow_mut() = snapshot(&fs.paths);
-        let live: BTreeSet<_> = fs.paths.values().map(pointer).collect();
-        self.copying.checkpoint(&live, &dirty);
+        let mut baseline = self.baseline.borrow_mut();
+        for path in removed {
+            baseline.remove(&path);
+        }
+        for path in changed {
+            let node = &fs.paths[&path];
+            baseline.insert(
+                path,
+                Entry {
+                    node: Arc::downgrade(node),
+                    metadata: Metadata::capture(node),
+                },
+            );
+        }
+        drop(baseline);
+        let live = displaced.then(|| fs.paths.values().map(pointer).collect());
+        self.copying.checkpoint(live.as_ref(), &dirty);
         Ok(())
     }
     pub(super) fn prepare_tmpfile(&self, node: &NodeRef) -> Result<()> {

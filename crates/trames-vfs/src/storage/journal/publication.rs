@@ -6,13 +6,15 @@ use super::*;
 use provider::Publication as Outcome;
 
 pub(super) enum Source {
-    Recovered,
+    Current,
+    Refresh(BTreeMap<u64, [u8; 64]>),
     Replacement(Image),
 }
 impl Source {
     pub(super) fn matches(&self, current: &Image) -> bool {
         match self {
-            Self::Recovered => true,
+            Self::Current => true,
+            Self::Refresh(changes) => changes.is_empty(),
             Self::Replacement(image) => image == current,
         }
     }
@@ -76,7 +78,21 @@ impl Publication {
             disk.directory_synced.fetch_max(root, Ordering::Relaxed);
         }
         match self.image.take().unwrap() {
-            Source::Recovered => state.as_mut().expect("recovered manifest").checkpointed = false,
+            Source::Current => state.as_mut().expect("current manifest").checkpointed = false,
+            Source::Refresh(changes) => {
+                // Until this acknowledgement the previous WAL prefix and
+                // metadata are authoritative, including across suspended I/O.
+                let current = state.as_mut().expect("refreshed manifest");
+                current.checkpointed = false;
+                for (ino, fixed) in changes {
+                    current
+                        .image
+                        .nodes
+                        .get_mut(&ino)
+                        .expect("existing inode")
+                        .fixed = fixed;
+                }
+            }
             Source::Replacement(image) => {
                 if let Some(current) = state.as_mut() {
                     current.checkpointed = false;

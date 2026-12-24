@@ -171,6 +171,11 @@ pub trait Store: Send + Sync {
     fn exclusive_data(&self) -> bool {
         false
     }
+    /// The mount lease excludes external manifest writers, including while
+    /// there are no open data files. Independent of data handle retention.
+    fn can_reuse_manifest(&self, _length: usize) -> bool {
+        self.exclusive_data()
+    }
     /// Physical space is a reporting snapshot, independent of the logical
     /// byte quota. Sparse files need not occupy their entire logical size.
     fn space(&self) -> Option<crate::VolumeSpace> {

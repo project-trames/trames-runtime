@@ -78,6 +78,14 @@ impl Record {
                     .sum::<usize>()
             }
     }
+    fn same_variable_fields(&self, node: &Node) -> bool {
+        self.attrs == node.xattrs
+            && match &node.content {
+                Content::Symlink(target) => self.extra == *target,
+                Content::Device(d) => self.extra == (d.rdev() as u32).to_le_bytes(),
+                _ => self.extra.is_empty(),
+            }
+    }
     fn same_data(&self, other: &Self) -> bool {
         self.fixed == other.fixed && self.extra == other.extra && self.attrs == other.attrs
     }
@@ -268,7 +276,14 @@ impl Image {
         })
     }
     pub(super) fn encode(&self) -> Result<Vec<u8>> {
-        let live: alloc::collections::BTreeSet<_> = self.paths.values().copied().collect();
+        self.encode_refresh(&BTreeMap::new(), None)
+    }
+    fn encode_refresh(
+        &self,
+        changes: &BTreeMap<u64, [u8; 64]>,
+        paths: Option<&crate::path_cache::Index>,
+    ) -> Result<Vec<u8>> {
+        let live = self.nodes.iter().filter(|(_, r)| r.references != 0);
         let mut out = Vec::new();
         out.try_reserve_exact(self.encoded_len)
             .map_err(|_| Errno(12))?;
@@ -277,27 +292,30 @@ impl Image {
         out.extend(self.limits.file_bytes.to_le_bytes());
         out.extend((self.limits.nodes as u32).to_le_bytes());
         out.extend(self.next_inode.to_le_bytes());
-        out.extend((live.len() as u32).to_le_bytes());
+        out.extend((live.clone().count() as u32).to_le_bytes());
         out.extend((self.paths.len() as u32).to_le_bytes());
         out.extend(self.sequence.to_le_bytes());
-        for ino in &live {
-            let record = self.nodes.get(ino).ok_or(Errno(22))?;
+        for (ino, record) in live.clone() {
             out.extend(ino.to_le_bytes());
-            out.extend(record.fixed);
+            out.extend_from_slice(changes.get(ino).unwrap_or(&record.fixed));
             counted(&mut out, &record.extra);
         }
-        let attrs = live.iter().filter_map(|ino| {
-            self.nodes
-                .get(ino)
-                .filter(|r| !r.attrs.is_empty())
-                .map(|r| (*ino, r))
-        });
+        let attrs = live.filter(|(_, record)| !record.attrs.is_empty());
         out.extend((attrs.clone().count() as u32).to_le_bytes());
         for (ino, record) in attrs {
             out.extend(ino.to_le_bytes());
             write_attrs(&mut out, &record.attrs);
         }
-        self.paths.encode(&mut out)?;
+        if let Some(index) = paths {
+            // A clean namespace already supplies the canonical byte order.
+            for (key, node) in index {
+                out.extend((key.len() as u32).to_le_bytes());
+                out.extend(node.number().to_le_bytes());
+                out.extend_from_slice(key);
+            }
+        } else {
+            self.paths.encode(&mut out)?;
+        }
         out.extend(checksum(&out).to_le_bytes());
         Ok(out)
     }
@@ -943,22 +961,19 @@ impl DiskStore {
         state: &mut Option<ManifestSnapshot>,
         bytes: Vec<u8>,
     ) -> Result<()> {
-        self.commit_snapshot(state, bytes, false)
+        self.prepare_snapshot(state)?;
+        let image = publication::Source::Replacement(Image::decode(&bytes)?);
+        self.commit_snapshot(state, bytes, image)
     }
-    // Only called during restore, before the mount admits any operations.
-    pub(super) fn commit_recovered(
+    pub(super) fn commit_current(
         &self,
         state: &mut Option<ManifestSnapshot>,
         bytes: Vec<u8>,
     ) -> Result<()> {
-        self.commit_snapshot(state, bytes, true)
+        self.prepare_snapshot(state)?;
+        self.commit_snapshot(state, bytes, publication::Source::Current)
     }
-    fn commit_snapshot(
-        &self,
-        state: &mut Option<ManifestSnapshot>,
-        bytes: Vec<u8>,
-        recovered: bool,
-    ) -> Result<()> {
+    fn prepare_snapshot(&self, state: &mut Option<ManifestSnapshot>) -> Result<()> {
         // Test-only native path fault injection. Production retains its open
         // WAL descriptor and never re-stats it on ordinary transactions.
         #[cfg(test)]
@@ -981,12 +996,14 @@ impl DiskStore {
             }
             self.join_directory(current)?;
         }
-        let image = if recovered {
-            debug_assert!(state.is_some());
-            publication::Source::Recovered
-        } else {
-            publication::Source::Replacement(Image::decode(&bytes)?)
-        };
+        Ok(())
+    }
+    fn commit_snapshot(
+        &self,
+        state: &mut Option<ManifestSnapshot>,
+        bytes: Vec<u8>,
+        image: publication::Source,
+    ) -> Result<()> {
         // A mount and a filesystem sync both present a full snapshot. Only
         // elide publication for an unchanged private manifest. Always drain
         // dirty bytes, directory barriers and pending orphan reclamation.
@@ -1003,6 +1020,64 @@ impl DiskStore {
         }
         self.sync_dirty_objects()?;
         self.publish(state, image, bytes)
+    }
+    /// A clean path journal identifies exactly the namespace in the accepted
+    /// image. Reads, writes and mmap can still change scalar inode metadata
+    /// without a namespace edit. Validate active records under their original
+    /// guards and retain only the delta until publication. Cold records cannot
+    /// have changed. Bulk imports and untracked edits use the full encoder.
+    pub(super) fn refresh_snapshot(
+        &self,
+        fs: &Filesystem,
+        state: &mut Option<ManifestSnapshot>,
+    ) -> Result<bool> {
+        let Some(current) = state.as_ref() else {
+            return Ok(false);
+        };
+        if current.image.next_inode != fs.next_inode
+            || current.image.limits != fs.limits
+            || current.image.paths.len() != fs.paths.len()
+        {
+            return Ok(false);
+        }
+        let pending = fs.paths.journal()?;
+        if pending.all || !pending.keys.is_empty() || !pending.renames.is_empty() {
+            return Ok(false);
+        }
+        self.prepare_snapshot(state)?;
+        let current = state.as_ref().unwrap();
+        let mut changes = BTreeMap::new();
+        for inode in fs.inodes.iter().filter_map(alloc::sync::Weak::upgrade) {
+            let Some(live) = inode.live.get() else {
+                continue;
+            };
+            let node = live.state.borrow();
+            if node.links == 0 {
+                continue;
+            }
+            let Some(record) = current.image.nodes.get(&node.inode) else {
+                return Ok(false);
+            };
+            let fixed = inode_metadata_bytes(&node)?;
+            if record.fixed[12] != fixed[12] || !record.same_variable_fields(&node) {
+                return Ok(false);
+            }
+            if record.fixed != fixed {
+                changes.insert(node.inode, fixed);
+            }
+        }
+        if current.checkpointed
+            && changes.is_empty()
+            && self.io.can_reuse_manifest(current.image.encoded_len)
+        {
+            self.sync_dirty_objects()?;
+            self.flush_journal(state.as_mut().unwrap())?;
+            self.wal_records.store(0, Ordering::Relaxed);
+            return Ok(true);
+        }
+        let bytes = current.image.encode_refresh(&changes, Some(&fs.paths))?;
+        self.commit_snapshot(state, bytes, publication::Source::Refresh(changes))?;
+        Ok(true)
     }
     fn append_transaction(
         &self,
@@ -1077,15 +1152,17 @@ impl Filesystem {
         node: &Inode,
         overlay: Option<&overlay::Overlay>,
     ) -> Result<()> {
-        self.journal_changes(overlay, Some(node))
+        self.journal_changes(overlay, Some(node), &[], false)
     }
     pub(crate) fn checkpoint(&self, overlay: Option<&overlay::Overlay>) -> Result<()> {
-        self.journal_changes(overlay, None)
+        self.journal_changes(overlay, None, &[], false)
     }
-    fn journal_changes(
+    pub(crate) fn journal_changes(
         &self,
         overlay: Option<&overlay::Overlay>,
         node: Option<&Inode>,
+        metadata: &[NodeRef],
+        flush_metadata: bool,
     ) -> Result<()> {
         if let Some(overlay) = overlay {
             return overlay.checkpoint(self);
@@ -1109,13 +1186,48 @@ impl Filesystem {
             let bytes = checkpoint.as_ref().unwrap().image.encode()?;
             // Only prior accepted state is compacted; the current namespace
             // mutation can still fail and roll back after an admission wait.
-            disk.commit_image(&mut checkpoint, bytes)?;
+            disk.commit_current(&mut checkpoint, bytes)?;
         }
         let mut pending = self.paths.journal()?;
         let state = checkpoint.as_mut().unwrap();
+        if flush_metadata && (!pending.keys.is_empty() || !pending.renames.is_empty()) {
+            pending.all = true;
+        }
         let result = state.changes(self, &pending, node);
+        let all = pending.all;
         pending.clear();
         result?;
+        if !all && flush_metadata {
+            // The namespace is unchanged. Scan each active identity once,
+            // without allocating copies of names, symlinks or unchanged attrs.
+            for inode in self.inodes.iter().filter_map(alloc::sync::Weak::upgrade) {
+                let Some(live) = inode.live.get() else {
+                    continue;
+                };
+                let n = live.state.borrow();
+                if n.links == 0 {
+                    continue;
+                }
+                let fixed = inode_metadata_bytes(&n)?;
+                if state
+                    .image
+                    .nodes
+                    .get(&n.inode)
+                    .is_some_and(|r| r.fixed == fixed && r.same_variable_fields(&n))
+                {
+                    continue;
+                }
+                drop(n);
+                let (ino, record) = Record::capture(&inode)?;
+                state.operations.push(Op::Node(ino, record));
+            }
+        } else if !all {
+            for inode in metadata {
+                if inode.borrow().links != 0 {
+                    state.node(inode)?;
+                }
+            }
+        }
         if state.operations.is_empty()
             && state.image.next_inode == self.next_inode
             && state.image.limits == self.limits
@@ -1130,10 +1242,7 @@ impl Filesystem {
     pub(crate) fn checkpoint_flush(&self, overlay: Option<&overlay::Overlay>) -> Result<()> {
         // Explicit checkpoint observes file metadata too. Ordinary writes update
         // it under their original byte guard without a namespace transaction.
-        if self.disk.is_some() {
-            self.paths.journal()?.all = true;
-        }
-        self.checkpoint(overlay)?;
+        self.journal_changes(overlay, None, &[], true)?;
         if let Some(overlay) = overlay {
             overlay.flush_namespace()?;
         }

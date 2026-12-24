@@ -324,6 +324,10 @@ impl<G: Deref<Target = Filesystem>> FsBorrow<'_, G> {
     pub fn checkpoint(&self) -> Result<()> {
         self.guard.checkpoint(self.overlay.as_deref())
     }
+    pub fn checkpoint_nodes(&self, metadata: &[NodeRef]) -> Result<()> {
+        self.guard
+            .journal_changes(self.overlay.as_deref(), None, metadata, false)
+    }
     pub fn checkpoint_flush(&self) -> Result<()> {
         self.guard.checkpoint_flush(self.overlay.as_deref())
     }

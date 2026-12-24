@@ -119,7 +119,9 @@ impl Inode {
     pub(super) fn defer_link(&self, parent: &Arc<inotify::Source>, name: &[u8]) -> bool {
         if self.live.get().is_none() {
             if let Some(f) = self.deferred.borrow_mut().as_mut() {
-                f.links.reserve_exact(1);
+                if f.links.is_empty() {
+                    f.links.reserve_exact(1);
+                }
                 f.links.push(inotify::PendingLink::new(parent, name));
                 return true;
             }

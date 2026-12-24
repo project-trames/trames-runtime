@@ -86,11 +86,12 @@ impl<T> Copies<T> {
     }
     /// A checkpoint can race an independent copy after preparing its
     /// manifest. Only acknowledge the installations included in its snapshot.
-    pub(super) fn checkpoint(&self, live: &BTreeSet<usize>, written: &BTreeSet<usize>) {
+    pub(super) fn checkpoint(&self, live: Option<&BTreeSet<usize>>, written: &BTreeSet<usize>) {
         self.0.edit(|index| {
             for id in written {
                 index.dirty.remove(id);
             }
+            let Some(live) = live else { return };
             let removed = index
                 .lower
                 .iter()

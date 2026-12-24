@@ -234,6 +234,12 @@ impl Native {
 }
 
 impl StoreIo for Native {
+    fn can_reuse_manifest(&self, length: usize) -> bool {
+        // Native::_lock spans this mount. If the directory entry has been
+        // lost or replaced, preserve normal publication and error reporting.
+        fs::symlink_metadata(self.path(Key::Manifest))
+            .is_ok_and(|m| m.is_file() && m.len() == length as u64)
+    }
     fn space(&self) -> Option<VolumeSpace> {
         #[cfg(windows)]
         let (total_bytes, available_bytes) = trames_platform::fs::volume_space(&self.root).ok()?;

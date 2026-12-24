@@ -2832,3 +2832,78 @@ fn cold_hardlinks_survive_stat_sync_and_overlay_then_publish_once() {
     assert_eq!(v.pread(original_fd, 4, 0).unwrap(), b"abcd");
     assert_eq!(v.pread(fd, 4, 0).unwrap(), b"Xbcd");
 }
+
+#[test]
+fn overlay_delta_rolls_back_failed_publication_and_preserves_external_links() {
+    let dir = Temp::new();
+    {
+        let mut v = dir.open();
+        for path in [b"/upper".as_slice(), b"/work", b"/merged", b"/lower"] {
+            v.mkdir_at(AT_FDCWD, path, 0o755).unwrap();
+        }
+        v.import_file(b"/upper/file", b"abc".to_vec()).unwrap();
+        v.link_at(AT_FDCWD, b"/upper/file", AT_FDCWD, b"/outside")
+            .unwrap();
+        v.mount(
+            Some(b"overlay"),
+            b"/merged",
+            Some(b"overlay"),
+            0,
+            Some(b"lowerdir=/lower,upperdir=/upper,workdir=/work,index=off"),
+        )
+        .unwrap();
+        let disk = v.fs.borrow().disk.clone().unwrap();
+        disk.wal_failures.store(1, Ordering::Relaxed);
+        assert_eq!(
+            v.open_at(AT_FDCWD, b"/merged/new", 0x42, 0o600),
+            Err(Errno(5))
+        );
+        for path in [b"/merged/new".as_slice(), b"/upper/new"] {
+            assert_eq!(v.stat_at(AT_FDCWD, path), Err(Errno(2)));
+        }
+        disk.wal_failures.store(1, Ordering::Relaxed);
+        assert_eq!(v.unlink_at(AT_FDCWD, b"/merged/file", false), Err(Errno(5)));
+        assert_eq!(
+            v.stat_at(AT_FDCWD, b"/upper/file").unwrap(),
+            v.stat_at(AT_FDCWD, b"/outside").unwrap()
+        );
+        v.unlink_at(AT_FDCWD, b"/merged/file", false).unwrap();
+        assert_eq!(
+            v.fs.borrow().paths[b"/outside".as_slice()].borrow().links,
+            1
+        );
+        v.open_at(AT_FDCWD, b"/merged/new", 0x42, 0o600).unwrap();
+        v.sync().unwrap();
+    }
+    let v = dir.open();
+    assert_eq!(v.stat_at(AT_FDCWD, b"/upper/file"), Err(Errno(2)));
+    assert_eq!(size(v.stat_at(AT_FDCWD, b"/upper/new").unwrap()), 0);
+    assert_eq!(size(v.stat_at(AT_FDCWD, b"/outside").unwrap()), 3);
+    assert_eq!(
+        v.fs.borrow().paths[b"/outside".as_slice()].borrow().links,
+        1
+    );
+}
+
+#[test]
+fn unchanged_sync_reuses_snapshot_but_write_refreshes_linked_inode() {
+    let dir = Temp::new();
+    {
+        let mut v = dir.open();
+        v.import_file(b"/file", b"x".to_vec()).unwrap();
+        v.link_at(AT_FDCWD, b"/file", AT_FDCWD, b"/alias").unwrap();
+        let fd = v.open_at(AT_FDCWD, b"/alias", 2, 0).unwrap();
+        let disk = v.fs.borrow().disk.clone().unwrap();
+        v.sync().unwrap();
+        disk.take_sync_trace();
+        v.sync().unwrap();
+        assert!(disk.take_sync_trace().is_empty());
+        v.pwrite(fd, b"changed", 0).unwrap();
+        v.sync().unwrap();
+        assert!(!disk.take_sync_trace().is_empty());
+    }
+    let mut v = dir.open();
+    assert_eq!(size(v.stat_at(AT_FDCWD, b"/alias").unwrap()), 7);
+    let fd = v.open_at(AT_FDCWD, b"/file", 0, 0).unwrap();
+    assert_eq!(v.pread(fd, 7, 0).unwrap(), b"changed");
+}
