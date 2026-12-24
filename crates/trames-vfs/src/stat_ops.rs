@@ -77,6 +77,17 @@ impl Vfs {
             query.prepare(|p| &mut p.fuse, Some(Box::new(pending)));
             return query.defer();
         }
+        if let Some((mut h, backing)) = inode.deferred_stat() {
+            h.device = mount
+                .filter(|m| m.kind == mounts::Kind::Overlay)
+                .map_or(h.device, |m| m.device());
+            let ids = self.open_ids(mount);
+            if ids.is_mapped() {
+                (h.uid, h.gid) = ids.owner(h.uid, h.gid);
+            }
+            let bytes = h.stat_fields(0, backing.length.load(Ordering::Relaxed));
+            return Ok(Attributes::file(bytes, backing.allocation()?));
+        }
         let (mut out, directory) = {
             let node = inode.borrow();
             (
@@ -130,7 +141,7 @@ impl Vfs {
                 let mut directories = alloc::collections::BTreeSet::new();
                 if let Some(path) = &path {
                     for (name, n) in directory::children(&fs.paths, path) {
-                        if matches!(n.borrow().content, Content::Directory) {
+                        if n.directory_entry() {
                             directories.insert(name.to_vec());
                         }
                     }

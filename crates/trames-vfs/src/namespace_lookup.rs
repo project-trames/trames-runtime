@@ -1283,7 +1283,8 @@ impl Vfs {
                     Err(Errno(2)) => None,
                     Err(e) => return Err(e),
                 };
-                if let Some(node) = node {
+                // Deferred entries are ordinary files, never links.
+                if let Some(node) = node.filter(|n| n.live.get().is_some()) {
                     let n = node.borrow();
                     if n.mode & 0o170000 == 0o120000 && node.fuse_leaf.get().is_some() {
                         if parts.is_empty()

@@ -66,6 +66,9 @@ pub(super) fn metadata(filesystem: &super::FsHandle, key: &[u8]) -> BTreeMap<Vec
     let fs = filesystem.borrow();
     children(&fs.paths, key)
         .map(|(name, node)| {
+            if let Some(h) = node.header() {
+                return (name.to_vec(), (h.inode, ((h.mode & 0o170000) >> 12) as u8));
+            }
             let node = node.borrow();
             (
                 name.to_vec(),

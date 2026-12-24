@@ -396,6 +396,50 @@ impl Drop for InotifyInstance {
     }
 }
 
+// Restore the parent route before exposing the namespace, but defer the
+// mutable notification link until the inode is first used. A later watch
+// still observes the original parent, even for a different hard-link alias.
+pub(super) struct PendingLink(Weak<Source>, Box<[u8]>);
+impl PendingLink {
+    pub(super) fn new(parent: &Arc<Source>, name: &[u8]) -> Self {
+        Self(Arc::downgrade(parent), name.into())
+    }
+}
+impl Marks {
+    pub(super) fn from_pending(pending: Vec<PendingLink>) -> Self {
+        let links = pending
+            .into_iter()
+            .filter_map(|PendingLink(parent, name)| Some(Link::new(&parent.upgrade()?, &name)))
+            .collect();
+        Self {
+            links,
+            ..Default::default()
+        }
+    }
+}
+impl Link {
+    fn new(parent: &Arc<Source>, name: &[u8]) -> Arc<Self> {
+        Arc::new(Self {
+            initial_interest: parent.interest().clone(),
+            reparented: Default::default(),
+            state: Slot::new(LinkState {
+                parent: Arc::downgrade(parent),
+                name: name.into(),
+                linked: true,
+            }),
+        })
+    }
+}
+pub(super) fn restore_link(node: &NodeRef, parent: &NodeRef, name: &[u8]) {
+    if node.live.get().is_none() {
+        let source = parent.borrow().notifications.source().clone();
+        if node.defer_link(&source, name) {
+            return;
+        }
+    }
+    link(node, parent, name);
+}
+
 pub(super) fn link(node: &NodeRef, parent: &NodeRef, name: &[u8]) {
     let parent = parent.borrow().notifications.source().clone();
     let mut n = node.borrow_mut();
@@ -409,15 +453,7 @@ pub(super) fn link(node: &NodeRef, parent: &NodeRef, name: &[u8]) {
     {
         return;
     }
-    n.notifications.links.push(Arc::new(Link {
-        initial_interest: parent.interest().clone(),
-        reparented: Default::default(),
-        state: Slot::new(LinkState {
-            parent: Arc::downgrade(&parent),
-            name: name.into(),
-            linked: true,
-        }),
-    }));
+    n.notifications.links.push(Link::new(&parent, name));
 }
 pub(super) fn unlink(node: &NodeRef, parent: &NodeRef, name: &[u8]) {
     let parent = parent.borrow().notifications.source().clone();

@@ -616,6 +616,7 @@ impl Vfs {
             .inodes
             .iter()
             .filter_map(alloc::sync::Weak::upgrade)
+            .filter(|n| n.live.get().is_some())
             .map(|n| xattr_size(&n.borrow().xattrs))
             .sum();
         let result = if invalid || used > XATTR_BUDGET {

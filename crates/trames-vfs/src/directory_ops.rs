@@ -34,7 +34,7 @@ impl Vfs {
         }
         let mut alias = None;
         for (path, node) in &*fs.paths {
-            if node.borrow().inode == inode {
+            if node.number() == inode {
                 if !path.starts_with(prefix) {
                     return Err(Errno(18));
                 }

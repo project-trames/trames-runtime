@@ -287,6 +287,9 @@ pub(super) struct Cache {
     miss_probes: core::sync::atomic::AtomicUsize,
 }
 impl Cache {
+    pub(super) fn resident_pages(&self) -> usize {
+        self.pages.inspect(|pages| pages.len())
+    }
     fn lookup(&self, offset: u64) -> Option<Arc<Page>> {
         self.pages.inspect(|pages| pages.get(&offset)?.pin())
     }

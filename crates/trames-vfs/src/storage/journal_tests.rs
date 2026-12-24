@@ -227,3 +227,50 @@ fn derived_length_and_reference_overflow_rollback_before_publication() {
     assert_eq!(image.sequence, 0);
     assert!(!image.paths.contains_key(b"/new".as_slice()));
 }
+
+#[test]
+fn grouped_paths_keep_manifest_byte_order_and_rename_only_descendants() {
+    let mut image = base();
+    let entries = [
+        (b"/".as_slice(), 1u64),
+        (b"/a", 2),
+        (b"/a-b", 3),
+        (b"/a/b", 3),
+        (b"/a/\xff", 3),
+        (b"/a0", 3),
+    ];
+    let mut ops = vec![Op::Node(2, record(0)), Op::Node(3, record(1))];
+    ops.extend(
+        entries[1..]
+            .iter()
+            .rev()
+            .map(|(k, n)| Op::Path(k.to_vec(), Some(*n))),
+    );
+    transaction(&mut image, ops);
+    let bytes = image.encode().unwrap();
+    let mut names = Vec::new();
+    for (key, ino) in entries {
+        names.extend((key.len() as u32).to_le_bytes());
+        names.extend(ino.to_le_bytes());
+        names.extend(key);
+    }
+    assert!(bytes.windows(names.len()).any(|w| w == names));
+    let mut image = Image::decode(&bytes).unwrap();
+    let undo = image
+        .apply(
+            [Op::Rename {
+                from: b"/a".to_vec(),
+                to: b"/target".to_vec(),
+                exchange: false,
+            }],
+            2,
+            100,
+            image.limits,
+        )
+        .unwrap();
+    for key in [b"/a-b".as_slice(), b"/a0", b"/target/b", b"/target/\xff"] {
+        assert_eq!(image.paths.get(key), Some(&3));
+    }
+    image.rollback(undo);
+    assert_eq!(image.encode().unwrap(), bytes);
+}

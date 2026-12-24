@@ -23,8 +23,10 @@ pub use cgroup::{
     CgroupBirth, CgroupDestination, CgroupResourceContext, CgroupResourceScope, CgroupTask,
     CpuShare,
 };
+mod deferred_inode;
 mod fs_context;
 mod path_cache;
+pub use deferred_inode::NamespaceResidency;
 mod path_position;
 mod path_queries;
 pub use trames_kernel_files::poll_mask;
@@ -273,7 +275,7 @@ use trames_kernel_files::open::{self, Resolve};
 pub use trames_kernel_files::open::{OpenHow, MAX_PATH};
 /// Representation limits for memory stores without a platform RAM size.
 pub const MAX_FILE_BYTES: usize = isize::MAX as usize;
-pub const MAX_NODES: usize = MAX_FILE_BYTES / core::mem::size_of::<Inode>();
+pub const MAX_NODES: usize = MAX_FILE_BYTES / core::mem::size_of::<LiveInode>();
 /// Initial RLIMIT_NOFILE soft limit (Linux INR_OPEN_CUR). Applications can
 /// raise it to their hard limit without changing the system-wide ceiling.
 pub const DEFAULT_NOFILE_SOFT: u32 = 1024;
@@ -485,6 +487,10 @@ enum Content {
 }
 type NodeRef = Arc<Inode>;
 struct Inode {
+    live: trames_shared::Published<Box<LiveInode>>,
+    deferred: MetadataCell<Option<Box<deferred_inode::File>>>,
+}
+struct LiveInode {
     text_users: core::sync::atomic::AtomicIsize,
     tmpfile: core::sync::atomic::AtomicU8,
     proc_node: trames_shared::Published<proc_source::ProcNode>,
@@ -509,7 +515,7 @@ struct Inode {
     quota: trames_shared::Published<Arc<file_accounting::FileQuota>>,
     symlink_page: trames_shared::Published<Arc<file_accounting::FileCharge>>,
 }
-impl Inode {
+impl LiveInode {
     fn new(mut node: Node) -> Self {
         if node.seals.is_none() {
             if let Content::File(data) = &node.content {
@@ -545,7 +551,18 @@ impl Inode {
             symlink_page: Default::default(),
         }
     }
+}
+impl Inode {
+    fn new(node: Node) -> Self {
+        Self {
+            live: Box::new(LiveInode::new(node)).into(),
+            deferred: MetadataCell::default(),
+        }
+    }
     fn bind_quota(&self, quota: &Arc<file_accounting::FileQuota>) -> Result<()> {
+        if self.bind_deferred(quota) {
+            return Ok(());
+        }
         let quota = self.quota.get_or_publish(|| quota.clone());
         let node = self.borrow();
         if node.seals.is_none() && !node.volatile {
@@ -692,7 +709,11 @@ impl Node {
         if self.links == 0 {
             return None;
         }
-        let matches = |node: &NodeRef| node.identity == self.identity;
+        let matches = |node: &NodeRef| {
+            node.live
+                .get()
+                .is_some_and(|live| live.identity == self.identity)
+        };
         if let Some(path) = self.path_hint.load().as_deref() {
             if mounts::below(path, root) && paths.get(path).is_some_and(matches) {
                 return Some(path.to_vec());

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Logical namespace transactions. Byte images are built only at open/compact.
 use super::*;
+mod names;
 mod publication;
 #[cfg(any(target_os = "none", test))]
 pub(super) use publication::Publication;
@@ -17,6 +18,17 @@ pub(super) struct Record {
 }
 impl Record {
     pub(super) fn capture(node: &Inode) -> Result<(u64, Self)> {
+        if let Some(h) = node.header() {
+            return Ok((
+                h.inode,
+                Self {
+                    fixed: h.disk_metadata(),
+                    extra: Vec::new(),
+                    attrs: BTreeMap::new(),
+                    references: 0,
+                },
+            ));
+        }
         let node = node.borrow();
         let extra = match &node.content {
             Content::Symlink(target) => target.clone(),
@@ -50,7 +62,7 @@ pub(super) struct Image {
     pub(super) next_inode: u64,
     pub(super) limits: StorageLimits,
     pub(super) nodes: BTreeMap<u64, Record>,
-    pub(super) paths: BTreeMap<Vec<u8>, u64>,
+    pub(super) paths: names::Names,
     pub(super) encoded_len: usize,
 }
 impl Record {
@@ -218,15 +230,17 @@ impl Image {
                 nodes.get_mut(&ino).ok_or(Errno(22))?.attrs = attrs;
             }
         }
-        let mut paths = BTreeMap::new();
+        let mut paths = names::Names::default();
+        let mut encoded_len = 60usize;
         for _ in 0..path_count {
             let n = d.u32()? as usize;
             let ino = d.u64()?;
             if n >= MAX_PATH {
                 return Err(Errno(22));
             }
-            let key = d.take(n)?.to_vec();
-            path(&key)?;
+            let key = d.take(n)?;
+            path(key)?;
+            encoded_len = encoded_len.checked_add(12 + n).ok_or(Errno(75))?;
             if !nodes.contains_key(&ino) || paths.insert(key, ino).is_some() {
                 return Err(Errno(22));
             }
@@ -234,9 +248,6 @@ impl Image {
         if d.at != body.len() {
             return Err(Errno(22));
         }
-        let mut encoded_len = paths.keys().try_fold(60usize, |sum, key| {
-            sum.checked_add(12 + key.len()).ok_or(Errno(75))
-        })?;
         for ino in paths.values() {
             let record = nodes.get_mut(ino).ok_or(Errno(22))?;
             record.references = record.references.checked_add(1).ok_or(Errno(75))?;
@@ -286,11 +297,7 @@ impl Image {
             out.extend(ino.to_le_bytes());
             write_attrs(&mut out, &record.attrs);
         }
-        for (key, ino) in &self.paths {
-            out.extend((key.len() as u32).to_le_bytes());
-            out.extend(ino.to_le_bytes());
-            out.extend(key);
-        }
+        self.paths.encode(&mut out)?;
         out.extend(checksum(&out).to_le_bytes());
         Ok(out)
     }
@@ -330,7 +337,7 @@ impl Image {
                 .encoded_len
                 .checked_add(12 + key.len())
                 .ok_or(Errno(75))?;
-            self.paths.insert(key, ino);
+            self.paths.insert(&key, ino);
         }
         Ok(())
     }
@@ -338,7 +345,7 @@ impl Image {
         for (key, value) in undo.paths {
             match value {
                 Some(ino) => {
-                    self.paths.insert(key, ino);
+                    self.paths.insert(&key, ino);
                 }
                 None => {
                     self.paths.remove(&key);
@@ -421,15 +428,11 @@ impl Image {
                             moves.push((a.clone(), b.clone(), ino));
                             let mut prefix = a.clone();
                             prefix.push(b'/');
-                            for (key, ino) in self
-                                .paths
-                                .range(prefix.clone()..)
-                                .take_while(|(k, _)| k.starts_with(&prefix))
-                            {
+                            for (key, ino) in self.paths.descendants(&prefix) {
                                 let mut dest = b.clone();
                                 dest.extend(&key[a.len()..]);
                                 path(&dest)?;
-                                moves.push((key.clone(), dest, *ino));
+                                moves.push((key, dest, ino));
                             }
                         }
                         for (a, _, _) in &moves {
@@ -667,16 +670,16 @@ impl ManifestSnapshot {
                 }
             }
             for (key, n) in &fs.paths {
-                let ino = n.borrow().inode;
+                let ino = n.number();
                 if self.image.paths.get(key) != Some(&ino) {
                     self.operations.push(Op::Path(key.clone(), Some(ino)));
                 }
             }
-            for key in self.image.paths.keys() {
+            self.image.paths.visit(|key, _| {
                 if !fs.paths.contains_key(key) {
-                    self.operations.push(Op::Path(key.clone(), None));
+                    self.operations.push(Op::Path(key.to_vec(), None));
                 }
-            }
+            });
         } else {
             for (key, old) in &pending.keys {
                 if let Some(node) = old.as_ref().and_then(alloc::sync::Weak::upgrade) {
@@ -694,7 +697,7 @@ impl ManifestSnapshot {
             }
             if pending.renames.is_empty() {
                 for (key, _) in &pending.keys {
-                    let ino = fs.paths.get(key).map(|n| n.borrow().inode);
+                    let ino = fs.paths.get(key).map(|n| n.number());
                     if self.image.paths.get(key).copied() != ino {
                         self.operations.push(Op::Path(key.clone(), ino));
                     }
@@ -940,6 +943,22 @@ impl DiskStore {
         state: &mut Option<ManifestSnapshot>,
         bytes: Vec<u8>,
     ) -> Result<()> {
+        self.commit_snapshot(state, bytes, false)
+    }
+    // Only called during restore, before the mount admits any operations.
+    pub(super) fn commit_recovered(
+        &self,
+        state: &mut Option<ManifestSnapshot>,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        self.commit_snapshot(state, bytes, true)
+    }
+    fn commit_snapshot(
+        &self,
+        state: &mut Option<ManifestSnapshot>,
+        bytes: Vec<u8>,
+        recovered: bool,
+    ) -> Result<()> {
         // Test-only native path fault injection. Production retains its open
         // WAL descriptor and never re-stats it on ordinary transactions.
         #[cfg(test)]
@@ -962,14 +981,19 @@ impl DiskStore {
             }
             self.join_directory(current)?;
         }
-        let image = Image::decode(&bytes)?;
+        let image = if recovered {
+            debug_assert!(state.is_some());
+            publication::Source::Recovered
+        } else {
+            publication::Source::Replacement(Image::decode(&bytes)?)
+        };
         // A mount and a filesystem sync both present a full snapshot. Only
         // elide publication for an unchanged private manifest. Always drain
         // dirty bytes, directory barriers and pending orphan reclamation.
         if self.exclusive_data {
             if let Some(current) = state
                 .as_mut()
-                .filter(|s| s.checkpointed && s.image == image)
+                .filter(|s| s.checkpointed && image.matches(&s.image))
             {
                 self.sync_dirty_objects()?;
                 self.flush_journal(current)?;
@@ -1148,7 +1172,7 @@ impl Drop for Filesystem {
                 // of already accepted inode identities can enter the final frame.
                 let mut seen = alloc::collections::BTreeSet::new();
                 for node in paths.values() {
-                    let ino = node.borrow().inode;
+                    let ino = node.number();
                     if state.image.nodes.contains_key(&ino) && seen.insert(ino) {
                         state.node(node)?;
                     }

@@ -996,7 +996,11 @@ impl DiskStore {
             newborn: Default::default(),
         })
     }
-    fn load(self: &Arc<Self>, inode: u64, info: Option<provider::Info>) -> Result<FileData> {
+    fn load(
+        self: &Arc<Self>,
+        inode: u64,
+        info: Option<provider::Info>,
+    ) -> Result<Arc<DiskBacking>> {
         let info = info.ok_or(Errno(2))?;
         let length = info.length;
         let allocated = info.blocks.unwrap_or_default().saturating_mul(512);
@@ -1007,31 +1011,24 @@ impl DiskStore {
         } else {
             0
         };
-        Ok(FileData::disk(DiskObject {
-            capabilities: None,
-            #[cfg(any(target_os = "none", test))]
-            issued: None,
-            #[cfg(any(target_os = "none", test))]
-            writeback: None,
-            backing: Arc::new(DiskBacking {
-                length: length.into(),
-                files: trames_shared::state::Slot::new(FileHandles {
-                    blocks: if self.exclusive_data {
-                        info.blocks
-                    } else {
-                        None
-                    },
-                    ..Default::default()
-                }),
-                charge: trames_shared::Published::new(),
-                preallocated_on_load,
-                dirty: Default::default(),
-                remove_on_drop: core::sync::atomic::AtomicBool::new(false),
-                _store: Some(self.clone()),
-                #[cfg(all(feature = "hostfs", unix))]
-                host: None,
-                inode,
+        Ok(Arc::new(DiskBacking {
+            length: length.into(),
+            files: trames_shared::state::Slot::new(FileHandles {
+                blocks: if self.exclusive_data {
+                    info.blocks
+                } else {
+                    None
+                },
+                ..Default::default()
             }),
+            charge: trames_shared::Published::new(),
+            preallocated_on_load,
+            dirty: Default::default(),
+            remove_on_drop: core::sync::atomic::AtomicBool::new(false),
+            _store: Some(self.clone()),
+            #[cfg(all(feature = "hostfs", unix))]
+            host: None,
+            inode,
         }))
     }
 
@@ -1083,11 +1080,7 @@ impl DiskStore {
         self.io.visit(&mut |key| {
             garbage.try_reserve(1).map_err(|_| Errno(12))?;
             match key {
-                Key::Grant(ino)
-                    if live
-                        .get(&ino)
-                        .is_some_and(|n| matches!(n.borrow().content, Content::File(_))) =>
-                {
+                Key::Grant(ino) if live.get(&ino).is_some_and(|n| n.restored_file()) => {
                     let node = &live[&ino];
                     let mut bytes = Vec::with_capacity(69);
                     self.io
@@ -1110,10 +1103,7 @@ impl DiskStore {
                         garbage.push(key);
                     }
                 }
-                Key::Data(ino)
-                    if live
-                        .get(&ino)
-                        .is_some_and(|n| matches!(n.borrow().content, Content::File(_))) => {}
+                Key::Data(ino) if live.get(&ino).is_some_and(|n| n.restored_file()) => {}
                 Key::Manifest | Key::PendingManifest | Key::Journal => return Err(Errno(22)),
                 _ => garbage.push(key),
             }
@@ -1234,7 +1224,7 @@ impl Filesystem {
         let sequence = commit.as_ref().map_or(0, |state| state.image.sequence);
         let mut nodes = BTreeMap::new();
         for n in self.paths.values() {
-            nodes.insert(n.borrow().inode, n.clone());
+            nodes.insert(n.number(), n.clone());
         }
         let mut out = b"TRAMESFS".to_vec();
         out.extend(5u32.to_le_bytes());
@@ -1245,8 +1235,13 @@ impl Filesystem {
         out.extend((self.paths.len() as u32).to_le_bytes());
         out.extend(sequence.to_le_bytes());
         for (ino, node) in nodes {
-            let n = node.borrow();
             out.extend(ino.to_le_bytes());
+            if let Some(h) = node.header() {
+                out.extend(h.disk_metadata());
+                out.extend(0u32.to_le_bytes());
+                continue;
+            }
+            let n = node.borrow();
             out.extend(inode_metadata_bytes(&n)?);
             if let Content::Symlink(target) = &n.content {
                 out.extend((target.len() as u32).to_le_bytes());
@@ -1263,6 +1258,9 @@ impl Filesystem {
         // Version 4 adds an inode-keyed attribute table after the v3 nodes.
         let mut attrs = BTreeMap::new();
         for n in self.paths.values() {
+            if n.header().is_some() {
+                continue;
+            }
             let n = n.borrow();
             if !n.xattrs.is_empty() {
                 attrs.insert(n.inode, n.xattrs.clone());
@@ -1281,7 +1279,7 @@ impl Filesystem {
         }
         for (path, n) in &self.paths {
             out.extend((path.len() as u32).to_le_bytes());
-            out.extend(n.borrow().inode.to_le_bytes());
+            out.extend(n.number().to_le_bytes());
             out.extend(path);
         }
         out.extend(checksum(&out).to_le_bytes());
@@ -1291,13 +1289,14 @@ impl Filesystem {
         Ok(())
     }
 }
+impl deferred_inode::Header {
+    fn disk_metadata(self) -> [u8; 64] {
+        encode_metadata(self.mode, self.uid, self.gid, 1, self.times)
+    }
+}
 fn inode_metadata_bytes(n: &Node) -> Result<[u8; 64]> {
-    let mut bytes = [0; 64];
     let metadata = n.file_metadata();
-    bytes[..4].copy_from_slice(&metadata.mode.to_le_bytes());
-    bytes[4..8].copy_from_slice(&n.uid.to_le_bytes());
-    bytes[8..12].copy_from_slice(&n.gid.to_le_bytes());
-    bytes[12] = match n.content {
+    let kind = match n.content {
         Content::MessageQueue(_) | Content::Fuse => return Err(Errno(95)),
         Content::Directory => 0,
         Content::File(_) => 1,
@@ -1309,12 +1308,26 @@ fn inode_metadata_bytes(n: &Node) -> Result<[u8; 64]> {
         Content::Device(_) if n.mode & 0o170000 == 0o60000 => 7,
         Content::Device(_) => 6,
     };
-    for (i, time) in metadata.times.into_iter().enumerate() {
+    Ok(encode_metadata(
+        metadata.mode,
+        n.uid,
+        metadata.gid,
+        kind,
+        metadata.times,
+    ))
+}
+fn encode_metadata(mode: u32, uid: u32, gid: u32, kind: u8, times: [Timestamp; 3]) -> [u8; 64] {
+    let mut bytes = [0; 64];
+    bytes[..4].copy_from_slice(&mode.to_le_bytes());
+    bytes[4..8].copy_from_slice(&uid.to_le_bytes());
+    bytes[8..12].copy_from_slice(&gid.to_le_bytes());
+    bytes[12] = kind;
+    for (i, time) in times.into_iter().enumerate() {
         let at = 16 + i * 16;
         bytes[at..at + 8].copy_from_slice(&time.seconds.to_le_bytes());
         bytes[at + 8..at + 12].copy_from_slice(&time.nanos.to_le_bytes());
     }
-    Ok(bytes)
+    bytes
 }
 struct Decoder<'a> {
     data: &'a [u8],
@@ -1379,49 +1392,64 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
     let mut pending = Vec::<Fields>::new();
     // Inode::new registers file data, caches the file type and publishes
     // metadata. Construct it only once, with the final content in place.
-    let mut insert = |(ino, mode, uid, gid, times): Fields, content: Content| -> Result<()> {
-        if let Content::File(b) = &content {
-            used = used
-                .checked_add(b.len())
-                .filter(|&v| v <= limits.file_bytes)
-                .ok_or(Errno(28))?;
-        }
-        if nodes
-            .insert(
-                ino,
-                Arc::new(Inode::new(Node {
-                    identity: 0,
-                    record_locks: trames_shared::Published::new(),
-                    whole_locks: trames_shared::Published::new(),
-                    notifications: inotify::Marks::default(),
-                    path_hint: Default::default(),
-                    device: 0xfd01,
-                    content,
-                    mode,
-                    uid,
-                    gid,
-                    volatile: false,
-                    inode: ino,
-                    links: 0,
-                    times,
-                    xattrs: BTreeMap::new(),
-                    seals: None,
-                })),
-            )
-            .is_some()
-        {
+    enum Restored {
+        File(Arc<DiskBacking>),
+        Other(Content),
+    }
+    let mut insert = |(inode, mode, uid, gid, times): Fields, content: Restored| -> Result<()> {
+        let n = match content {
+            Restored::File(backing) => {
+                let length = backing.length.load(Ordering::Relaxed);
+                used = used
+                    .checked_add(length)
+                    .filter(|&v| v <= limits.file_bytes)
+                    .ok_or(Errno(28))?;
+                backing.account().expect("disk owner").publish(length);
+                Inode::deferred(
+                    deferred_inode::Header {
+                        device: 0xfd01,
+                        inode,
+                        mode,
+                        uid,
+                        gid,
+                        times,
+                        links: 0,
+                    },
+                    deferred_inode::Provider::Disk(backing),
+                )
+            }
+            Restored::Other(content) => Inode::new(Node {
+                identity: 0,
+                record_locks: Default::default(),
+                whole_locks: Default::default(),
+                notifications: inotify::Marks::default(),
+                path_hint: Default::default(),
+                device: 0xfd01,
+                content,
+                mode,
+                uid,
+                gid,
+                volatile: false,
+                inode,
+                links: 0,
+                times,
+                xattrs: BTreeMap::new(),
+                seals: None,
+            }),
+        };
+        if nodes.insert(inode, Arc::new(n)).is_some() {
             return Err(Errno(22));
         }
         Ok(())
     };
     let flush = |pending: &mut Vec<Fields>,
-                 insert: &mut dyn FnMut(Fields, Content) -> Result<()>|
+                 insert: &mut dyn FnMut(Fields, Restored) -> Result<()>|
      -> Result<()> {
         let mut records = pending.iter();
         disk.io
             .data_info(&mut pending.iter().map(|r| r.0), &mut |ino, info| {
                 let fields = records.next().filter(|r| r.0 == ino).ok_or(Errno(5))?;
-                insert(*fields, Content::File(disk.load(ino, info)?))
+                insert(*fields, Restored::File(disk.load(ino, info)?))
             })?;
         if records.next().is_some() {
             return Err(Errno(5));
@@ -1468,10 +1496,11 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
                     }
                     continue;
                 }
-                (
-                    Content::File(disk.load(ino, disk.io.info(Key::Data(ino))?)?),
-                    0o100000,
-                )
+                insert(
+                    (ino, mode, uid, gid, times),
+                    Restored::File(disk.load(ino, disk.io.info(Key::Data(ino))?)?),
+                )?;
+                continue;
             }
             2 => (Content::Null, 0o20000),
             3 => (Content::Terminal, 0o20000),
@@ -1490,7 +1519,7 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
         if mode & !0o7777 != type_ {
             return Err(Errno(22));
         }
-        insert((ino, mode, uid, gid, times), content)?;
+        insert((ino, mode, uid, gid, times), Restored::Other(content))?;
     }
     if !pending.is_empty() {
         flush(&mut pending, &mut insert)?;
@@ -1569,7 +1598,7 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
             return Err(Errno(22));
         }
         let n = nodes.get(&ino).ok_or(Errno(22))?.clone();
-        n.borrow_mut().links += 1;
+        n.add_restored_link();
         if paths.insert(path, n).is_some() {
             return Err(Errno(22));
         }
@@ -1582,8 +1611,7 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
         return Err(Errno(22));
     }
     for (path, n) in &paths {
-        let n = n.borrow();
-        if n.links == 0 || (matches!(n.content, Content::Directory) && n.links != 1) {
+        if n.directory_entry() && n.borrow().links != 1 {
             return Err(Errno(22));
         }
         if path != b"/" {
@@ -1600,7 +1628,10 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
             }
         }
     }
-    if nodes.values().any(|n| n.borrow().links == 0) {
+    if nodes.values().any(|n| {
+        n.header()
+            .map_or_else(|| n.borrow().links == 0, |h| h.links == 0)
+    }) {
         return Err(Errno(22));
     }
     disk.recover(&nodes)?;
@@ -1613,7 +1644,7 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
             .rposition(|&b| b == b'/')
             .expect("absolute path");
         if let Some(parent) = paths.get(&path[..at.max(1)]) {
-            inotify::link(node, parent, &path[at + 1..]);
+            inotify::restore_link(node, parent, &path[at + 1..]);
         }
     }
     Ok(Filesystem {
@@ -1772,9 +1803,16 @@ impl Vfs {
     fn restore_disk(mut disk: Arc<DiskStore>, options: DiskOptions) -> Result<Self> {
         let mut v = Vfs::default();
         Arc::get_mut(&mut disk).expect("unpublished store").used = v.fs.quota.used.clone();
+        let mut restored = None;
         if let Some(mut bytes) = disk.io.metadata(Key::Manifest)? {
             wal::recover(&disk, &mut bytes)?;
             v.fs = FsHandle::new(decode(&disk, &bytes)?);
+            // Both the journal image and live filesystem have validated these
+            // same bytes. Mount setup only adds pseudo mounts. Keep the exact
+            // recovered v5 image unless limits may change the namespace log.
+            if options.limits.is_none() && bytes[8..12] == 5u32.to_le_bytes() {
+                restored = Some(bytes);
+            }
         } else {
             disk.recover(&BTreeMap::new())?;
             let mut fs = v.fs.borrow_mut();
@@ -1793,7 +1831,16 @@ impl Vfs {
         if let Some(space) = options.volume_space {
             v.set_volume_space(space)?;
         }
-        v.fs.borrow().checkpoint_full()?;
+        if let Some(bytes) = restored {
+            let fs = v.fs.borrow();
+            let disk = fs.disk.as_ref().expect("restored store");
+            let mut state = disk.checkpoint.acquire()?;
+            let mut pending = fs.paths.journal()?;
+            disk.commit_recovered(&mut state, bytes)?;
+            pending.clear();
+        } else {
+            v.fs.borrow().checkpoint_full()?;
+        }
         v.fs.borrow()
             .disk
             .as_ref()
@@ -2280,7 +2327,7 @@ impl FilesystemSync {
             .inodes
             .iter()
             .filter_map(alloc::sync::Weak::upgrade)
-            .filter(|node| node.regular_file)
+            .filter(|node| node.live.get().is_some_and(|live| live.regular_file))
             .collect();
         Self {
             filesystem,

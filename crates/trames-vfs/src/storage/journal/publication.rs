@@ -5,8 +5,20 @@
 use super::*;
 use provider::Publication as Outcome;
 
+pub(super) enum Source {
+    Recovered,
+    Replacement(Image),
+}
+impl Source {
+    pub(super) fn matches(&self, current: &Image) -> bool {
+        match self {
+            Self::Recovered => true,
+            Self::Replacement(image) => image == current,
+        }
+    }
+}
 pub(in crate::storage) struct Publication {
-    image: Option<Image>,
+    image: Option<Source>,
     bytes: Vec<u8>,
     permit: Option<cgroup::IoPermit>,
     objects: Option<u64>,
@@ -63,12 +75,16 @@ impl Publication {
             disk.sync_trace.lock().unwrap().push("directory");
             disk.directory_synced.fetch_max(root, Ordering::Relaxed);
         }
-        let image = self.image.take().unwrap();
-        if let Some(current) = state.as_mut() {
-            current.checkpointed = false;
-            current.image = image;
-        } else {
-            *state = Some(ManifestSnapshot::new(image));
+        match self.image.take().unwrap() {
+            Source::Recovered => state.as_mut().expect("recovered manifest").checkpointed = false,
+            Source::Replacement(image) => {
+                if let Some(current) = state.as_mut() {
+                    current.checkpointed = false;
+                    current.image = image;
+                } else {
+                    *state = Some(ManifestSnapshot::new(image));
+                }
+            }
         }
         self.bytes = Vec::new();
         if let Outcome::Unsynced(e) = outcome {
@@ -100,7 +116,7 @@ impl DiskStore {
     pub(super) fn publish(
         &self,
         state: &mut Option<ManifestSnapshot>,
-        image: Image,
+        image: Source,
         bytes: Vec<u8>,
     ) -> Result<()> {
         let generation = self.objects_generation.load(Ordering::Relaxed);

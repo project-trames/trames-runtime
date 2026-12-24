@@ -94,7 +94,7 @@ impl Vfs {
                     xattrs: attrs,
                     seals: None,
                 });
-                node.tmpfile = initial(flags).into();
+                node.live.get_mut().expect("new tmpfile").tmpfile = initial(flags).into();
                 let node = Arc::new(node);
                 data.track_inode(&node)?;
                 drop(data);

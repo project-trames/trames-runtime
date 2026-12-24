@@ -54,7 +54,7 @@ pub(super) struct PlainFile {
     charge: trames_shared::Published<Arc<file_accounting::FileCharge>>,
     logical_size: Slot<Option<trames_shared::LogicalSize>>,
     backing: Option<Arc<storage::DiskBacking>>,
-    cache: Option<Arc<file_cache::Cache>>,
+    cache: trames_shared::Published<Arc<file_cache::Cache>>,
     transaction: trames_shared::Published<Arc<trames_shared::FileTransaction>>,
     projection_caps: trames_shared::Published<projection_caps::Cache>,
     mapped: AtomicBool,
@@ -73,6 +73,9 @@ pub(super) struct ReadLease {
     _data: Arc<PlainFile>,
 }
 impl PlainFile {
+    pub(super) fn cache_pages(&self) -> Option<usize> {
+        self.cache.get().map(|c| c.resident_pages())
+    }
     /// Cold conditional host replacement uses the existing byte lock through
     /// its namespace commit. Ordinary writes gain no additional gate/check.
     pub(super) fn with_reader<T>(
@@ -181,12 +184,6 @@ impl PlainFile {
             Bytes::Disk(d) => Some(d.backing.clone()),
             _ => None,
         };
-        // Private storage has no external writer. HostFS retains its original
-        // descriptor coherence contract instead of caching stale host bytes.
-        let cache = backing
-            .as_ref()
-            .filter(|b| b._store.is_some())
-            .map(|_| Arc::new(file_cache::Cache::default()));
         Arc::new(Self {
             #[cfg(all(feature = "hostfs", unix))]
             host: backing.as_ref().and_then(|b| b.host.clone()),
@@ -196,7 +193,7 @@ impl PlainFile {
             charge: trames_shared::Published::new(),
             logical_size: Slot::default(),
             backing,
-            cache,
+            cache: Default::default(),
             transaction: Default::default(),
             projection_caps: Default::default(),
             mapped: AtomicBool::new(false),
@@ -355,6 +352,12 @@ impl PlainFile {
             size.store(length, Ordering::Relaxed);
         }
     }
+    // Only private storage has an exclusive writer. The original data
+    // lock orders first fill against writes and truncation.
+    fn read_cache(&self) -> Option<&Arc<file_cache::Cache>> {
+        self.private_disk()
+            .then(|| self.cache.get_or_publish(Arc::default))
+    }
     pub fn disk_backed(&self) -> bool {
         self.backing.is_some()
     }
@@ -419,7 +422,7 @@ impl PlainFile {
         out: &mut Vec<u8>,
         resumable: bool,
     ) -> Result<()> {
-        let Some(cache) = &self.cache else {
+        let Some(cache) = self.read_cache() else {
             return data.read_into(offset, count, descriptors, out);
         };
         let count = count.min(data.len().saturating_sub(offset) as usize);
@@ -447,7 +450,7 @@ impl PlainFile {
         Ok(())
     }
     pub(super) fn cache_page(&self, offset: u64) -> Result<Option<Arc<file_cache::Page>>> {
-        if let Some(cache) = &self.cache {
+        if let Some(cache) = self.read_cache() {
             return Ok(Some(cache.page(offset)));
         }
         if self.tmpfs {
@@ -465,15 +468,11 @@ impl PlainFile {
         publish_owner: impl FnOnce(),
     ) -> bool {
         self.cache
-            .as_ref()
+            .get()
             .is_some_and(|cache| cache.discard_mapped(offset, owners, bytes, publish_owner))
     }
     pub(super) fn fault_requires_io(&self, offset: u64) -> bool {
-        self.disk_backed()
-            && !self
-                .cache
-                .as_ref()
-                .is_some_and(|cache| cache.resident(offset))
+        self.disk_backed() && !self.cache.get().is_some_and(|cache| cache.resident(offset))
     }
     pub(super) fn cached_fault(
         &self,
@@ -489,7 +488,7 @@ impl PlainFile {
             };
             return Some(file.fault_page(offset));
         }
-        let cache = self.cache.as_ref()?;
+        let cache = self.read_cache()?;
         let data = match self.bytes.read() {
             Ok(data) => data,
             Err(e) => return Some(Err(e)),
@@ -628,7 +627,7 @@ impl PlainFile {
         if self.mapped.load(Ordering::Relaxed) {
             return None;
         }
-        if let Some(resident) = &self.cache {
+        if let Some(resident) = self.read_cache() {
             let count = count.min(data.len().saturating_sub(offset) as usize);
             // Speculative short reads have no cursor. A cold Guest disk
             // read belongs to retained FileWork even when it fits one page.
@@ -733,7 +732,7 @@ impl PlainFile {
         length: u64,
         source: Option<&trames_memory::SharedPage>,
     ) {
-        if let Some(cache) = &self.cache {
+        if let Some(cache) = self.cache.get() {
             cache.written_from(at, bytes, source);
             if length > before {
                 cache.extended(before, length);
@@ -924,7 +923,7 @@ impl PlainFile {
             growth.commit(length);
         }
         self.publish_length(length);
-        if let Some(cache) = &self.cache {
+        if let Some(cache) = self.cache.get() {
             if shrinks {
                 cache.truncated(length);
             } else {

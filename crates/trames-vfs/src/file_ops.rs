@@ -1137,11 +1137,7 @@ impl DataAccess<'_> {
 }
 impl Vfs {
     pub(super) fn stat_node_fields(node: &Node, device: u64) -> [u8; 128] {
-        let mut out = [0; 128];
-        out[..8].copy_from_slice(&device.to_le_bytes());
-        out[8..16].copy_from_slice(&node.inode.to_le_bytes());
         let metadata = node.file_metadata();
-        out[16..20].copy_from_slice(&metadata.mode.to_le_bytes());
         let links = if node.links != 0 {
             match &node.content {
                 Content::File(data) => data.lower_links().unwrap_or(node.links),
@@ -1150,9 +1146,6 @@ impl Vfs {
         } else {
             0
         };
-        out[20..24].copy_from_slice(&links.to_le_bytes());
-        out[24..28].copy_from_slice(&node.uid.to_le_bytes());
-        out[28..32].copy_from_slice(&node.gid.to_le_bytes());
         let rdev = if !matches!(node.mode & 0o170000, 0o20000 | 0o60000) {
             0
         } else {
@@ -1163,7 +1156,6 @@ impl Vfs {
                 _ => 0,
             }
         };
-        out[32..40].copy_from_slice(&rdev.to_le_bytes());
         let size = match &node.content {
             Content::MessageQueue(_) => 80,
             Content::File(b) if !node.volatile => b.len(),
@@ -1171,9 +1163,31 @@ impl Vfs {
             Content::Symlink(target) => target.len() as u64,
             _ => 0,
         };
+        deferred_inode::Header {
+            device,
+            inode: node.inode,
+            mode: metadata.mode,
+            uid: node.uid,
+            gid: node.gid,
+            links,
+            times: metadata.times,
+        }
+        .stat_fields(rdev, size)
+    }
+}
+impl deferred_inode::Header {
+    pub(super) fn stat_fields(&self, rdev: u64, size: u64) -> [u8; 128] {
+        let mut out = [0; 128];
+        out[..8].copy_from_slice(&self.device.to_le_bytes());
+        out[8..16].copy_from_slice(&self.inode.to_le_bytes());
+        out[16..20].copy_from_slice(&self.mode.to_le_bytes());
+        out[20..24].copy_from_slice(&self.links.to_le_bytes());
+        out[24..28].copy_from_slice(&self.uid.to_le_bytes());
+        out[28..32].copy_from_slice(&self.gid.to_le_bytes());
+        out[32..40].copy_from_slice(&rdev.to_le_bytes());
         out[48..56].copy_from_slice(&size.to_le_bytes());
         out[56..60].copy_from_slice(&4096u32.to_le_bytes());
-        for (offset, t) in [72, 88, 104].into_iter().zip(metadata.times) {
+        for (offset, t) in [72, 88, 104].into_iter().zip(self.times) {
             out[offset..offset + 8].copy_from_slice(&t.seconds.to_le_bytes());
             out[offset + 8..offset + 16].copy_from_slice(&(t.nanos as u64).to_le_bytes());
         }

@@ -1322,7 +1322,7 @@ impl PseudoFs {
             seals: None,
         });
         // seq_lseek accepts SET and CUR, even when the rendered text has a known length.
-        inode.seq_file = matches!(
+        inode.live.get_mut().expect("new pseudo inode").seq_file = matches!(
             path,
             b"/proc/stat"
                 | b"/proc/meminfo"

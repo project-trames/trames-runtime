@@ -2771,3 +2771,64 @@ fn disk_read_checks_signed_range_before_eof_or_reserving_position() {
         assert_eq!(v.seek(fd, 0, 1), Ok(end as u64));
     }
 }
+
+#[test]
+fn cold_hardlinks_survive_stat_sync_and_overlay_then_publish_once() {
+    let dir = Temp::new();
+    {
+        let mut v = dir.open();
+        for path in [b"/upper".as_slice(), b"/work", b"/merged", b"/lower"] {
+            v.mkdir_at(AT_FDCWD, path, 0o755).unwrap();
+        }
+        v.import_file(b"/lower/file", b"abc".to_vec()).unwrap();
+        v.link_at(AT_FDCWD, b"/lower/file", AT_FDCWD, b"/lower/other")
+            .unwrap();
+    }
+    let mut v = dir.open();
+    let original = v.fs.borrow().paths[b"/lower/file".as_slice()].clone();
+    let alias = v.fs.borrow().paths[b"/lower/other".as_slice()].clone();
+    assert!(Arc::ptr_eq(&original, &alias));
+    let stat = v.stat_at(AT_FDCWD, b"/lower/file").unwrap();
+    assert_eq!(size(stat), 3);
+    v.checkpoint().unwrap();
+    v.sync().unwrap();
+    v.mount(
+        Some(b"overlay"),
+        b"/merged",
+        Some(b"overlay"),
+        0,
+        Some(b"lowerdir=/lower,upperdir=/upper,workdir=/work,index=off"),
+    )
+    .unwrap();
+    let view = v.stat_at(AT_FDCWD, b"/merged/file").unwrap();
+    assert_eq!(v.namespace_residency(b"/merged").unwrap().deferred_lower, 2);
+    assert_eq!(v.namespace_residency(b"/").unwrap().deferred_disk, 1);
+    assert!(original.header().is_some());
+    let notify = v.inotify_init(0).unwrap();
+    v.inotify_add(notify, b"/lower", inotify::MODIFY).unwrap();
+    let gate = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    gate.wait();
+                    original.identity
+                })
+            })
+            .collect();
+        for w in workers {
+            assert_eq!(w.join().unwrap(), alias.identity);
+        }
+    });
+    assert!(original.header().is_none());
+    assert_eq!(stat, v.stat_at(AT_FDCWD, b"/lower/other").unwrap());
+    assert_eq!(view, v.stat_at(AT_FDCWD, b"/merged/file").unwrap());
+    let original_fd = v.open_at(AT_FDCWD, b"/lower/other", 2, 0).unwrap();
+    v.pwrite(original_fd, b"abcd", 0).unwrap();
+    assert!(v.inotify_available(notify).unwrap().unwrap() > 0);
+    assert_eq!(size(v.stat_at(AT_FDCWD, b"/merged/other").unwrap()), 4);
+    let fd = v.open_at(AT_FDCWD, b"/merged/file", 2, 0).unwrap();
+    v.pwrite(fd, b"X", 0).unwrap();
+    assert_eq!(v.pread(original_fd, 4, 0).unwrap(), b"abcd");
+    assert_eq!(v.pread(fd, 4, 0).unwrap(), b"Xbcd");
+}

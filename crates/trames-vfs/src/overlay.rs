@@ -295,6 +295,18 @@ struct Metadata {
     attrs: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 impl Metadata {
+    fn capture(inode: &Inode) -> Self {
+        if let Some(h) = inode.header() {
+            return Self {
+                mode: h.mode,
+                uid: h.uid,
+                gid: h.gid,
+                times: [h.times[1], h.times[2]],
+                attrs: BTreeMap::new(),
+            };
+        }
+        Self::of(&inode.borrow())
+    }
     fn of(node: &Node) -> Self {
         let metadata = node.file_metadata();
         Self {
@@ -323,7 +335,7 @@ fn snapshot(paths: &Tree) -> BTreeMap<Vec<u8>, Entry> {
                 p.clone(),
                 Entry {
                     node: Arc::downgrade(n),
-                    metadata: Metadata::of(&n.borrow()),
+                    metadata: Metadata::capture(n),
                 },
             )
         })
@@ -447,7 +459,7 @@ impl Overlay {
             key.to_vec(),
             Entry {
                 node: Arc::downgrade(&node),
-                metadata: Metadata::of(&node.borrow()),
+                metadata: Metadata::capture(&node),
             },
         );
         inotify::link(&node, &parent, &key[slash + 1..]);
@@ -517,7 +529,14 @@ fn hide_subtree(tree: &mut Tree, path: &[u8]) {
         tree.clear();
         return;
     }
-    tree.remove(path);
+    // The merge starts with complete, parent-validated layer trees.
+    // A file replacing another file cannot have descendants to remove.
+    if tree
+        .remove(path)
+        .is_some_and(|node| !node.directory_entry())
+    {
+        return;
+    }
     let mut prefix = path.to_vec();
     prefix.push(b'/');
     let keys: Vec<_> = tree
@@ -530,19 +549,26 @@ fn hide_subtree(tree: &mut Tree, path: &[u8]) {
     }
 }
 
-fn merge<'a>(layers: impl Iterator<Item = &'a Tree>, userxattr: bool) -> Tree {
-    let mut merged = Tree::new();
+fn merge<'a>(mut merged: Tree, layers: impl Iterator<Item = &'a Tree>, userxattr: bool) -> Tree {
     for tree in layers {
+        let bottom = merged.is_empty();
         for (p, n) in tree {
-            let nref = n.borrow();
-            let hidden = whiteout(&nref, userxattr);
-            if hidden
-                || !matches!(nref.content, Content::Directory)
-                || attribute(&nref, b"opaque", userxattr)
-            {
+            // Restored cold files have no xattrs and cannot be whiteouts.
+            let (hidden, replace) = if n.header().is_some() {
+                (false, true)
+            } else {
+                let nref = n.borrow();
+                let hidden = whiteout(&nref, userxattr);
+                (
+                    hidden,
+                    hidden
+                        || !matches!(nref.content, Content::Directory)
+                        || attribute(&nref, b"opaque", userxattr),
+                )
+            };
+            if replace && !bottom {
                 hide_subtree(&mut merged, p);
             }
-            drop(nref);
             if !hidden {
                 merged.insert(p.clone(), n.clone());
             }
@@ -798,7 +824,7 @@ impl Overlay {
         for (p, n) in &fs.paths {
             let modified = baseline
                 .get(p)
-                .is_none_or(|e| !e.matches(n) || e.metadata != Metadata::of(&n.borrow()));
+                .is_none_or(|e| !e.matches(n) || e.metadata != Metadata::capture(n));
             if modified || dirty.contains(&pointer(n)) {
                 changed.insert(p.clone());
             }
@@ -986,6 +1012,9 @@ impl Overlay {
             .iter()
             .filter_map(alloc::sync::Weak::upgrade)
             .any(|n| {
+                if n.header().is_some() {
+                    return false;
+                }
                 let n = n.borrow();
                 let bytes = xattr::xattr_size(&n.xattrs);
                 attr_bytes = attr_bytes.saturating_add(bytes);
@@ -1216,6 +1245,25 @@ impl Vfs {
         inode: u64,
         layer: Option<(&Layer, bool)>,
     ) -> Result<NodeRef> {
+        if let Some((layer, false)) = layer {
+            if let Some(mut h) = source.header() {
+                // Preserve the mount-time metadata snapshot and index=off
+                // alias identity. Data still belongs to the original provider.
+                let ids = mounts::idmap::Ids::from_mount(&layer.at.identity);
+                h.uid = ids.visible(false, h.uid);
+                h.gid = ids.visible(true, h.gid);
+                h.inode = inode;
+                h.links = 0;
+                return Ok(Arc::new(Inode::deferred(
+                    h,
+                    deferred_inode::Provider::Lower(LayerFile {
+                        node: source.clone(),
+                        mount: layer.at.identity.clone(),
+                        upper: false,
+                    }),
+                )));
+            }
+        }
         let n = source.borrow();
         let content = match &n.content {
             Content::Fuse => return Err(Errno(95)),
@@ -1441,10 +1489,10 @@ impl Vfs {
         // a complete layer for each visible path made large images quadratic
         // and could resolve a different source after a concurrent rename.
         let lower_trees: Vec<_> = lowers.iter().map(Layer::tree).collect();
-        let lower = merge(lower_trees.iter().rev(), userxattr);
+        let lower = merge(Tree::new(), lower_trees.iter().rev(), userxattr);
         let upper_tree = upper.as_ref().map(Layer::tree);
         let merged = match &upper_tree {
-            Some(tree) => merge([&lower, tree].into_iter(), userxattr),
+            Some(tree) => merge(lower.clone(), core::iter::once(tree), userxattr),
             None => lower.clone(),
         };
         let budget = upper.as_ref().unwrap_or(&lowers[0]).fs.borrow().limits;
@@ -1481,6 +1529,8 @@ impl Vfs {
             .map(|u| u.values().map(pointer).collect())
             .unwrap_or_default();
         let mut clones = BTreeMap::new();
+        let mut unique = Vec::with_capacity(merged.len());
+        let mut seen_upper = BTreeSet::new();
         let mut paths = Tree::new();
         let mut next = 1;
         for (path, source) in merged {
@@ -1537,8 +1587,11 @@ impl Vfs {
                 }
                 copy
             };
-            if o.uncopied_inode(&n) || is_upper && o.projected {
-                n.borrow_mut().links += 1;
+            if !is_upper || o.projected {
+                n.add_restored_link();
+            }
+            if !is_upper || seen_upper.insert(id) {
+                unique.push(Arc::downgrade(&n));
             }
             paths.insert(path, n);
         }
@@ -1551,18 +1604,15 @@ impl Vfs {
             }
             let slash = path.iter().rposition(|b| *b == b'/').ok_or(Errno(22))?;
             let parent = paths.get(&path[..slash.max(1)]).ok_or(Errno(22))?;
-            inotify::link(node, parent, &path[slash + 1..]);
+            inotify::restore_link(node, parent, &path[slash + 1..]);
         }
         *o.baseline.borrow_mut() = snapshot(&paths);
-        let mut unique = BTreeMap::new();
-        for n in paths.values() {
-            unique.insert(pointer(n), Arc::downgrade(n));
-        }
+
         let ro = readonly || o.upper.is_none();
         let fs = Filesystem {
             shared_budget: trames_shared::SharedBudget::default(),
             paths: paths.into(),
-            inodes: unique.into_values().collect(),
+            inodes: unique,
             next_inode: next,
             limits: budget,
             disk: None,

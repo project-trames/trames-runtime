@@ -1325,9 +1325,12 @@ impl Vfs {
             #[cfg(not(all(feature = "hostfs", unix)))]
             let local = true;
             if local
-                && self
-                    .node(&path)
-                    .is_ok_and(|node| !node.mount_target.load(Ordering::Relaxed))
+                && self.node(&path).is_ok_and(|node| {
+                    !node
+                        .live
+                        .get()
+                        .is_some_and(|live| live.mount_target.load(Ordering::Relaxed))
+                })
             {
                 // A monotonic inode marker avoids scanning unrelated mounts.
                 // Rename keeps inode identity; another namespace may mark a
