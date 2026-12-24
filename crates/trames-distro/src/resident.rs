@@ -257,7 +257,14 @@ impl<'a> Foreground<'a> {
                 .join("Resources/kernel"),
             _ => root,
         };
-        let grant = self.devices(config, directory)?;
+        // Preserve the original OS error and distinguish owner-side failures
+        // from monitor diagnostics without logging the launch record.
+        let failed = |stage: &str| {
+            let _ = writeln!(io::stderr(), "Guest failed while {stage}");
+        };
+        let grant = self
+            .devices(config, directory)
+            .inspect_err(|_| failed("preparing device grants"))?;
         let image = grants::template(&root, cpus, memory, !grant.is_empty())?;
         if !monitor.is_file() || !image.is_file() {
             return Err(format!(
@@ -317,8 +324,11 @@ impl<'a> Foreground<'a> {
         self.configure_devices(&mut command);
         let link = (self.pty || self.service)
             .then(|| terminal::Link::new(&mut command, size))
-            .transpose()?;
-        let mut child = command.spawn()?;
+            .transpose()
+            .inspect_err(|_| failed("creating the local terminal pair"))?;
+        let mut child = command
+            .spawn()
+            .inspect_err(|_| failed("starting the monitor"))?;
         let mut pipe = child.stdin.take().expect("piped input");
         let sent = (|| -> io::Result<()> {
             for value in [cpus as u64, memory, record.len() as u64] {
@@ -326,7 +336,8 @@ impl<'a> Foreground<'a> {
             }
             pipe.write_all(&record)?;
             if let Some(link) = &link {
-                link.grant(&mut pipe, child.id())?;
+                link.grant(&mut pipe, child.id())
+                    .inspect_err(|_| failed("transferring the terminal to the monitor"))?;
             }
             if !grant.is_empty() {
                 pipe.write_all(b"G")?;
@@ -342,7 +353,12 @@ impl<'a> Foreground<'a> {
         drop(pipe);
         drop(record);
         let live = sent.and_then(|()| match link {
-            Some(link) => forward(link.accept(&mut child)?),
+            Some(link) => {
+                let endpoint = link
+                    .accept(&mut child)
+                    .inspect_err(|_| failed("waiting for terminal acknowledgement"))?;
+                forward(endpoint).inspect_err(|_| failed("running the resident connection"))
+            }
             None => Ok(()),
         });
         if let Err(error) = live {

@@ -17,8 +17,12 @@ pub extern "C" fn session_net_open(devices: &super::Devices) -> *mut EthernetGat
         if devices.host {
             gateway.host_services()?;
         }
-        for &(kind, addr, port) in &devices.ports {
-            gateway.publish(addr, port, kind)?;
+        for (index, &(kind, addr, port)) in devices.ports.iter().enumerate() {
+            gateway.publish(addr, port, kind).inspect_err(|_| {
+                // Identify the launch argument without logging the user's addresses.
+                let family = if addr.is_ipv4() { "IPv4" } else { "IPv6" };
+                eprintln!("Guest: binding {family} publication #{}", index + 1);
+            })?;
         }
         Ok(gateway)
     });
