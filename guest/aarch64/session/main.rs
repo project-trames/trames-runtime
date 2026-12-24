@@ -42,6 +42,7 @@ mod time {
     };
     pub use gic::ticks as counter;
     pub fn init() {
+        super::arch::register_features();
         gic::enable();
         let cpu = session::trames_guest_cpu();
         if cpu == 0 {

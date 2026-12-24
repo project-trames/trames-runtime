@@ -5,6 +5,7 @@
 /// Native run admission and interruption reasons shared by hardware transports.
 #[cfg(any(test, feature = "elf-input"))]
 extern crate alloc;
+pub mod aarch64_features;
 pub mod run_request;
 pub mod x86_64_native;
 

@@ -307,6 +307,10 @@ impl Cpu<Abi> for User {
     }
     const FEATURES: <Abi as ExecutionArchitecture>::Features = arch::FEATURES;
     const FEATURE_NAMES: &'static str = arch::NAMES;
+    #[cfg(target_arch = "aarch64")]
+    fn features() -> <Abi as ExecutionArchitecture>::Features {
+        arch::features()
+    }
     fn feature_names() -> &'static str {
         arch::names()
     }

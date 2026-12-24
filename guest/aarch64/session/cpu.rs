@@ -33,8 +33,56 @@ pub(super) fn initial_state(pc: u64, sp: u64) -> State {
     use trames_execution::ExecutionArchitecture;
     trames_kernel::GuestAbi::initial_state(pc, sp)
 }
+// Every active vCPU contributes once before the existing ONLINE barrier.
+// Primary only creates the first ELF stack after all arrivals. The masks
+// stay immutable from then on, including across exec and task migration.
+static HWCAP: AtomicU64 = AtomicU64::new(u64::MAX);
+static HWCAP2: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub(super) fn register_features() {
+    use trames_execution::aarch64_features::{decode, Registers};
+    let (pfr0, isar0, isar1, isar2, mmfr1, mmfr2);
+    // SAFETY: EL1 reads the virtual CPU's read-only architectural ID registers.
+    // Only extensions covered by the ordinary GPR/FPSIMD save area are decoded.
+    unsafe {
+        asm!(
+            "mrs {pfr0}, id_aa64pfr0_el1",
+            "mrs {isar0}, id_aa64isar0_el1",
+            "mrs {isar1}, id_aa64isar1_el1",
+            "mrs {isar2}, S3_0_C0_C6_2",
+            "mrs {mmfr1}, id_aa64mmfr1_el1",
+            "mrs {mmfr2}, id_aa64mmfr2_el1",
+            pfr0 = out(reg) pfr0, isar0 = out(reg) isar0, isar1 = out(reg) isar1,
+            isar2 = out(reg) isar2, mmfr1 = out(reg) mmfr1, mmfr2 = out(reg) mmfr2,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    let f = decode(Registers {
+        pfr0,
+        isar0,
+        isar1,
+        isar2,
+        mmfr1,
+        mmfr2,
+    });
+    HWCAP.fetch_and(f.hwcap, Relaxed);
+    HWCAP2.fetch_and(f.hwcap2, Relaxed);
+}
+
+pub(super) fn features() -> Features {
+    Features {
+        hwcap: HWCAP.load(Relaxed),
+        hwcap2: HWCAP2.load(Relaxed),
+    }
+}
+
 pub(super) fn names() -> &'static str {
-    NAMES
+    static NAMES: trames_shared::Published<alloc::string::String> = trames_shared::Published::new();
+    NAMES.get_or_publish(|| {
+        trames_execution::aarch64_features::names(features())
+            .collect::<alloc::vec::Vec<_>>()
+            .join(" ")
+    })
 }
 pub const POINTER_IMPORTS: bool = true;
 pub const BRANCH: u64 = 3;
