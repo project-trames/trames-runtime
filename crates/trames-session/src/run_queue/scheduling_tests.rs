@@ -583,6 +583,52 @@ fn idle_lane_resumes_only_with_a_live_peer_and_no_pending_service() {
 }
 
 #[test]
+fn rotation_spreads_backlog_only_to_an_eligible_sleeping_peer() {
+    for mobile in [false, true] {
+        let e = epoch::<false>(3);
+        let mut m = memory();
+        for pid in 1..=2 {
+            let mut item = job(pid, &e, &mut m);
+            item.affinity = 1.into();
+            e.add(item);
+        }
+        let mut current = e.take_with_engine(0, &mut ()).unwrap();
+        let pid = current.work.pid;
+        let domain = current.domain.clone().unwrap();
+        if mobile {
+            current.affinity = 3.into();
+        }
+        seed_slots(&e.sleeping_slots, 2, Ordering::Release);
+        let next = e
+            .rotate(
+                0,
+                current,
+                Return::Yield,
+                &mut None,
+                &mut ExitRequests::default(),
+            )
+            .ok()
+            .unwrap();
+        assert_ne!(next.work.pid, pid);
+        assert_eq!(domain.running(), 1);
+        assert_eq!(e.runnable.len(), 1);
+        assert_eq!(e.runnable.occupied(), if mobile { 2 } else { 1 });
+        assert_eq!(
+            e.sleeping_slots.load(Ordering::Acquire),
+            if mobile { 0 } else { 2 }
+        );
+        if mobile {
+            let moved = e.take_with_engine(1, &mut ()).unwrap();
+            assert_eq!(moved.work.pid, pid);
+            assert_eq!(domain.running(), 2);
+            e.park(moved, None);
+        }
+        e.park(next, None);
+        e.cancel();
+    }
+}
+
+#[test]
 fn rotate_one_mm_preserves_original_jobs_and_running_custody() {
     let e = epoch::<false>(1);
     let mut m = memory();

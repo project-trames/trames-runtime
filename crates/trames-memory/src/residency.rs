@@ -301,30 +301,44 @@ impl Account {
         }
     }
 }
-// Reserve a contiguous anonymous allocation in both budgets before asking
-// for physical memory. Move ownership to ordinary 4 KiB charges as they
-// are constructed. Failed publication drops both the prefix and the tail.
-pub(super) struct BlockTicket<'a>(&'a Arc<Account>, usize);
-impl<'a> BlockTicket<'a> {
-    pub(super) fn reserve(account: &'a Arc<Account>, len: usize) -> Option<Self> {
+// Unobserved pages in one contiguous allocation share a single reservation.
+// Only a committed shard edit can transfer bytes into an ordinary page.
+// Snapshots pin the ticket, but never duplicate its budget.
+pub(super) struct BlockTicket {
+    account: Arc<Account>,
+    remaining: AtomicUsize,
+}
+impl BlockTicket {
+    pub(super) fn reserve(account: &Arc<Account>, len: usize) -> Option<Arc<Self>> {
         if account.available() < len {
             return None;
         }
         account.take(len).ok()?;
-        Some(Self(account, len))
+        crate::fork::try_arc(Self {
+            account: account.clone(),
+            remaining: AtomicUsize::new(len),
+        })
+        .ok()
     }
-    pub(super) fn page(&mut self) -> Result<Arc<Charge>, MemoryError> {
-        let charge = Charge::try_new(self.0)?;
-        debug_assert!(self.1 >= PAGE_SIZE as usize);
-        self.1 -= PAGE_SIZE as usize;
+    pub(super) fn transfer(&self, charge: &Charge) {
+        debug_assert!(Arc::ptr_eq(&self.account, &charge.account));
+        self.take(PAGE_SIZE as usize);
         charge.state.store(Residency::RESIDENT);
-        Ok(charge)
+    }
+    fn take(&self, len: usize) {
+        let before = self.remaining.fetch_sub(len, Ordering::Relaxed);
+        debug_assert!(before >= len);
+    }
+    pub(super) fn release(&self, len: usize) {
+        self.take(len);
+        self.account.release(len);
     }
 }
-impl Drop for BlockTicket<'_> {
+impl Drop for BlockTicket {
     fn drop(&mut self) {
-        if self.1 != 0 {
-            self.0.release(self.1);
+        let remaining = *self.remaining.get_mut();
+        if remaining != 0 {
+            self.account.release(remaining);
         }
     }
 }
@@ -482,7 +496,7 @@ impl Charge {
             }
             match &owner.link {
                 Link::Frozen(bytes, page) if bytes.as_ptr() == Arc::as_ptr(origin) => {
-                    return Ok((page.clone(), Link::None))
+                    return Ok((page.clone(), Link::None));
                 }
                 Link::None | Link::Frozen(..) => {}
                 _ => return Err(MemoryError::InvalidRange),
@@ -657,6 +671,9 @@ impl Charge {
     }
     /// Called only after all child RSS admissions and fork policies succeeded.
     pub(super) fn commit_fork(&self) {
+        if self.state.load() == Residency::FORK_SHARED {
+            return;
+        }
         drop(self.ownership.edit(|owner| {
             if owner.link.cache().is_none()
                 && owner.physical.is_some()

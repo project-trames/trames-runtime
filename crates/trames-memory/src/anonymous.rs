@@ -890,9 +890,23 @@ struct Shard {
     preparing: Index<u64>,
 }
 #[derive(Clone)]
+enum RangeCharge {
+    Native(Arc<crate::cgroup_memory::NativeCharge>),
+    Paid(Arc<residency::BlockTicket>),
+}
+impl RangeCharge {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Native(a), Self::Native(b)) => Arc::ptr_eq(a, b),
+            (Self::Paid(a), Self::Paid(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+#[derive(Clone)]
 struct NativeRange {
     storage: Arc<dyn crate::HardwareRange>,
-    charge: Arc<crate::cgroup_memory::NativeCharge>,
+    charge: RangeCharge,
     cow_epoch: u64,
     // A partial move retains the original provider and native charge.
     // This interval is relative to the allocation, never to the old VA.
@@ -905,19 +919,68 @@ impl NativeRange {
     }
     fn residency(&self, offset: usize, pages: &mut [u8]) -> Result<(), MemoryError> {
         debug_assert!(offset + pages.len() * PAGE_SIZE as usize <= self.len);
+        if matches!(self.charge, RangeCharge::Paid(_)) {
+            pages.fill(1);
+            return Ok(());
+        }
         self.storage.residency(self.offset + offset, pages)
     }
     fn populated_pages(&self) -> impl Iterator<Item = usize> + '_ {
-        self.storage.populated_pages().into_iter().filter_map(|at| {
-            let local = at.checked_sub(self.offset)?;
-            (local < self.len && local.is_multiple_of(PAGE_SIZE as usize)).then_some(local)
-        })
+        let native = matches!(self.charge, RangeCharge::Native(_));
+        let paid = if native { 0 } else { self.len };
+        (0..paid).step_by(PAGE_SIZE as usize).chain(
+            native
+                .then(|| self.storage.populated_pages())
+                .into_iter()
+                .flatten()
+                .filter_map(|at| {
+                    let local = at.checked_sub(self.offset)?;
+                    (local < self.len && local.is_multiple_of(PAGE_SIZE as usize)).then_some(local)
+                }),
+        )
     }
 }
 impl Shard {
     fn covering(&self, address: u64) -> Option<(u64, &NativeRange)> {
         let (&base, range) = self.ranges.range(..=address).next_back()?;
         (address - base < range.len as u64).then_some((base, range))
+    }
+    // Excise just the requested interval. Prefix and suffix keep the same
+    // physical backing, offset and budget until their own retirement.
+    fn extract_paid(&mut self, start: u64, lo: u64, hi: u64) -> NativeRange {
+        let mut r = self.ranges.remove(&start).expect("charged extent");
+        let end = start + r.len as u64;
+        debug_assert!(
+            matches!(r.charge, RangeCharge::Paid(_)) && start <= lo && lo < hi && hi <= end
+        );
+        if start < lo {
+            self.ranges.insert(
+                start,
+                NativeRange {
+                    len: (lo - start) as usize,
+                    ..r.clone()
+                },
+            );
+        }
+        if hi < end {
+            self.ranges.insert(
+                hi,
+                NativeRange {
+                    offset: r.offset + (hi - start) as usize,
+                    len: (end - hi) as usize,
+                    ..r.clone()
+                },
+            );
+        }
+        r.offset += (lo - start) as usize;
+        r.len = (hi - lo) as usize;
+        r
+    }
+    fn preparing(&self, base: u64, len: usize) -> bool {
+        self.preparing
+            .range(..base + len as u64)
+            .next_back()
+            .is_some_and(|(_, &end)| end > base)
     }
     fn overlaps(&self, base: u64, len: usize) -> bool {
         self.ranges
@@ -976,7 +1039,15 @@ impl Drop for Store {
             let bytes = self
                 .shards
                 .populated()
-                .map(|shard| shard.inspect(|s| s.ranges.iter().map(|(_, r)| r.len).sum::<usize>()))
+                .map(|shard| {
+                    shard.inspect(|s| {
+                        s.ranges
+                            .iter()
+                            .filter(|(_, r)| matches!(r.charge, RangeCharge::Native(_)))
+                            .map(|(_, r)| r.len)
+                            .sum::<usize>()
+                    })
+                })
                 .sum();
             self.account.note_native_retire(bytes);
         }
@@ -1094,7 +1165,10 @@ impl Store {
         });
         Resident::new(Mutable {
             owner: Owner::Private(Arc::new(SharedPage::from_hardware(storage))).into(),
-            charge: Charge::native(&self.account, &r.charge, offset),
+            charge: match &r.charge {
+                RangeCharge::Native(c) => Charge::native(&self.account, c, offset),
+                RangeCharge::Paid(_) => Charge::new(&self.account),
+            },
         })
     }
     #[cfg(any(feature = "software-execution", test))]
@@ -1112,7 +1186,7 @@ impl Store {
         loop {
             let (existing, range) = shard.inspect(|s| {
                 let page = s.pages.get(&base).cloned();
-                let range = if page.is_none() && self.native {
+                let range = if page.is_none() && self.coarse {
                     s.covering(base).map(|(start, r)| (start, r.clone()))
                 } else {
                     None
@@ -1134,15 +1208,48 @@ impl Store {
                     .clone(),
             };
             let current = |s: &Shard| {
-                !self.native
+                !self.coarse
                     || match (s.covering(base), &range) {
                         (None, None) => true,
                         (Some((a, r)), Some((b, old))) => {
-                            a == *b && Arc::ptr_eq(&r.charge, &old.charge)
+                            r.charge.same(&old.charge)
+                                && r.offset + (base - a) as usize
+                                    == old.offset + (base - *b) as usize
                         }
                         _ => false,
                     }
             };
+            if let Some((
+                _,
+                NativeRange {
+                    charge: RangeCharge::Paid(ticket),
+                    ..
+                },
+            )) = &range
+            {
+                // Losing candidates own no RSS. Only the winning publication
+                // changes the ticket, in the same gate as the leaf insertion.
+                let installed = shard.edit_with_commit(
+                    |s| {
+                        if !current(s) || s.pages.contains_key(&base) {
+                            return false;
+                        }
+                        let start = s.covering(base).unwrap().0;
+                        s.extract_paid(start, base, base + PAGE_SIZE);
+                        s.pages.insert(base, prepared.clone());
+                        true
+                    },
+                    |_, won| {
+                        if *won {
+                            ticket.transfer(prepared.charge());
+                        }
+                    },
+                );
+                if installed {
+                    return prepared;
+                }
+                continue;
+            }
             #[cfg(target_os = "none")]
             if shard
                 .try_edit_unique(|s| {
@@ -1190,9 +1297,15 @@ impl Store {
         Ok(())
     }
     fn install(&self, base: u64, resident: Resident) {
-        let previous = self
-            .shard(base)
-            .edit(|s| s.pages.insert(base, resident.clone()));
+        let shard = self.shard(base);
+        #[cfg(target_os = "none")]
+        if shard
+            .try_edit_unique(|s| s.pages.insert_spare(base, || resident.clone()))
+            .is_some()
+        {
+            return;
+        }
+        let previous = shard.edit(|s| s.pages.insert(base, resident.clone()));
         debug_assert!(previous.is_none());
     }
 
@@ -1203,7 +1316,7 @@ impl Store {
         base: u64,
         change: &mut residency::Rebind<'_>,
     ) -> Result<Resident, MemoryError> {
-        if let Some(old) = self.lookup(base) {
+        let rebind = |old: Resident, change: &mut residency::Rebind<'_>| {
             let charge = change.charge(old.charge())?;
             if Arc::ptr_eq(&charge, old.charge()) {
                 return Ok(old);
@@ -1222,13 +1335,20 @@ impl Store {
                 charge,
                 owner: owner.into(),
             });
+        };
+        if let Some(old) = self.lookup(base) {
+            return rebind(old, change);
         }
         let (start, r) = self
             .shard(base)
             .inspect(|s| s.covering(base).map(|(at, r)| (at, r.clone())))
             .expect("populated native subpage");
         let offset = r.offset + (base - start) as usize;
-        let charge = change.subpage(&r.charge, offset)?;
+        let RangeCharge::Native(native) = &r.charge else {
+            // Preserve the original charge when changing policy in place.
+            return rebind(self.get(base), change);
+        };
+        let charge = change.subpage(native, offset)?;
         let storage = crate::fork::try_arc(RangePage {
             range: r.storage,
             offset,
@@ -1252,7 +1372,7 @@ impl Store {
     }
     fn snapshots(&self, start: u64, end: u64) -> impl Iterator<Item = Shard> + '_ {
         let slots = self.shards.slots();
-        let span = if self.native {
+        let span = if self.coarse {
             HARDWARE_MAPPING_CHUNK_SIZE
         } else {
             PAGE_SIZE
@@ -1364,7 +1484,7 @@ impl Store {
         }
     }
     pub fn native_contains(&self, address: u64) -> bool {
-        self.native
+        self.coarse
             && self
                 .shards
                 .get(self.stripe(address))
@@ -1382,12 +1502,13 @@ impl Store {
             .shards
             .get(self.stripe(base))?
             .inspect(|s| s.ranges.get(&base).cloned())?;
-        (range.whole(len, self.account.cow_epoch()) && range.storage.is_live())
-            .then_some(range.storage)
+        (matches!(range.charge, RangeCharge::Native(_))
+            && range.whole(len, self.account.cow_epoch())
+            && range.storage.is_live())
+        .then_some(range.storage)
     }
-    // Unlike a lazily accounted native extent, a charged block has regular
-    // page owners from birth. Nothing special survives in fork, remap,
-    // reclaim or partial unmap. A competing 4 KiB fault always wins.
+    // Keep one extent for sequential hardware writes. A descriptor is
+    // needed only when a consumer asks for the identity of a subpage.
     fn charged_block(
         &self,
         base: u64,
@@ -1397,23 +1518,44 @@ impl Store {
         if !self.coarse || !self.account.block_allowed() || base < HARDWARE_MAPPING_CHUNK_SIZE {
             return None;
         }
+        // Installing the hardware leaf may have parked on a busy page
+        // table after admission. Retry the same intact allocation instead
+        // of forcing a split into hundreds of individual page faults.
+        if let Some(r) = self
+            .shards
+            .get(self.stripe(base))
+            .and_then(|shard| shard.inspect(|s| s.ranges.get(&base).cloned()))
+        {
+            return (matches!(r.charge, RangeCharge::Paid(_))
+                && r.whole(len, self.account.cow_epoch())
+                && r.storage.is_live())
+            .then_some(r.storage);
+        }
         // Don't amplify an isolated fault into a 2 MiB commitment. Require
         // sequential activity in this same mapping leading up to the block.
         if !self.shard(base - PAGE_SIZE).inspect(|s| {
-            (1..=16).all(|i| {
-                s.pages
-                    .get(&(base - i * PAGE_SIZE))
-                    .is_some_and(|p| p.charge().resident())
+            const LEAD: u64 = 16;
+            if s.covering(base - PAGE_SIZE).is_some_and(|(start, r)| {
+                start <= base - LEAD * PAGE_SIZE && matches!(r.charge, RangeCharge::Paid(_))
+            }) {
+                return true;
+            }
+            (1..=LEAD).all(|i| {
+                let at = base - i * PAGE_SIZE;
+                s.pages.get(&at).is_some_and(|p| p.charge().resident())
+                    || s.covering(at)
+                        .is_some_and(|(_, r)| matches!(r.charge, RangeCharge::Paid(_)))
             })
         }) {
             return None;
         }
         let shard = self.shard(base);
-        let free = |s: &Shard| !s.occupied(base, len) && !s.overlaps(base, len);
+        let free =
+            |s: &Shard| !s.occupied(base, len) && !s.overlaps(base, len) && !s.preparing(base, len);
         if !shard.inspect(free) {
             return None;
         }
-        let mut ticket = crate::residency::BlockTicket::reserve(&self.account, len)?;
+        let ticket = crate::residency::BlockTicket::reserve(&self.account, len)?;
         let range = allocate().ok()?;
         if range.len() != len
             || !range.physical_address().is_multiple_of(len as u64)
@@ -1421,31 +1563,19 @@ impl Store {
         {
             return None;
         }
-        let mut pages = Vec::new();
-        pages.try_reserve_exact(len / PAGE_SIZE as usize).ok()?;
-        for offset in (0..len).step_by(PAGE_SIZE as usize) {
-            let storage = crate::fork::try_arc(RangePage {
-                range: range.clone(),
-                offset,
-            })
-            .ok()?;
-            let page = crate::fork::try_arc(SharedPage::from_hardware(storage)).ok()?;
-            pages.push(
-                Resident::try_new(Mutable {
-                    owner: Owner::Private(page).into(),
-                    charge: ticket.page().ok()?,
-                })
-                .ok()?,
-            );
-        }
+        let candidate = NativeRange {
+            storage: range.clone(),
+            charge: RangeCharge::Paid(ticket),
+            cow_epoch: self.account.cow_epoch(),
+            offset: 0,
+            len,
+        };
         shard
             .edit(|s| {
                 if !free(s) {
                     return false;
                 }
-                for (i, page) in pages.iter().cloned().enumerate() {
-                    s.pages.insert(base + i as u64 * PAGE_SIZE, page);
-                }
+                s.ranges.insert(base, candidate.clone());
                 true
             })
             .then_some(range)
@@ -1462,6 +1592,9 @@ impl Store {
         let shard = self.shard(base);
         let state = shard.inspect(Clone::clone);
         if let Some(r) = state.ranges.get(&base) {
+            if matches!(r.charge, RangeCharge::Paid(_)) {
+                return Ok(None);
+            }
             if r.storage.is_live() {
                 return Ok(r
                     .whole(len, self.account.cow_epoch())
@@ -1476,7 +1609,7 @@ impl Store {
             let removed = shard.edit(|s| {
                 if s.ranges
                     .get(&base)
-                    .is_none_or(|live| !Arc::ptr_eq(&live.charge, &r.charge))
+                    .is_none_or(|live| !live.charge.same(&r.charge))
                 {
                     return None;
                 }
@@ -1500,12 +1633,7 @@ impl Store {
         // An optional block may decline while another allocator is preparing
         // an overlapping run. Ordinary page faults keep making progress.
         let admitted = shard.edit(|s| {
-            if s.overlaps(base, len)
-                || s.preparing
-                    .range(..base + len as u64)
-                    .next_back()
-                    .is_some_and(|(_, &end)| end > base)
-            {
+            if s.overlaps(base, len) || s.preparing(base, len) {
                 return false;
             }
             if s.occupied(base, len) {
@@ -1535,7 +1663,7 @@ impl Store {
         }
         let candidate = NativeRange {
             storage: range.clone(),
-            charge: self.account.register_native(&range),
+            charge: RangeCharge::Native(self.account.register_native(&range)),
             cow_epoch: self.account.cow_epoch(),
             offset: 0,
             len,
@@ -2290,10 +2418,22 @@ impl Anonymous {
             } else {
                 for shard in store.shards.populated() {
                     count += shard.inspect(|s| {
-                        s.pages
-                            .range(start..range.end)
-                            .filter(|(_, p)| p.charge().resident())
-                            .count()
+                        // Prepaid extents are fully resident and disjoint
+                        // from materialized leaves. Count VMA intersections.
+                        let bytes = s
+                            .ranges
+                            .range(..range.end)
+                            .map(|(&at, r)| {
+                                (at + r.len as u64)
+                                    .min(range.end)
+                                    .saturating_sub(at.max(start))
+                            })
+                            .sum::<u64>();
+                        (bytes / PAGE_SIZE) as usize
+                            + s.pages
+                                .range(start..range.end)
+                                .filter(|(_, p)| p.charge().resident())
+                                .count()
                     });
                 }
             }
@@ -2367,25 +2507,48 @@ impl Anonymous {
                     for base in keys {
                         pages.push((base, s.pages.remove(&base).unwrap()));
                     }
-                    let ranges: Vec<_> = s
-                        .ranges
-                        .range(first..change.end)
-                        .filter_map(|(&base, r)| {
-                            (!self
-                                .overlapping(base, base + r.len as u64)
-                                .any(|(_, range)| retained(range)))
-                            .then_some(base)
-                        })
-                        .collect();
-                    for base in ranges {
-                        extents.push(s.ranges.remove(&base).unwrap());
+                    let mut cuts = Vec::new();
+                    for (&base, r) in s.ranges.range(first..change.end) {
+                        let end = base + r.len as u64;
+                        if matches!(r.charge, RangeCharge::Native(_)) {
+                            if !self
+                                .overlapping(base, end)
+                                .any(|(_, range)| retained(range))
+                            {
+                                cuts.push((base, None));
+                            }
+                            continue;
+                        }
+                        let mut lo = base.max(change.start);
+                        let hi = end.min(change.end);
+                        if lo >= hi {
+                            continue;
+                        }
+                        for (at, keep) in self.overlapping(lo, hi).filter(|(_, r)| retained(r)) {
+                            if lo < at {
+                                cuts.push((base, Some((lo, at))));
+                            }
+                            lo = keep.end.min(hi);
+                        }
+                        if lo < hi {
+                            cuts.push((base, Some((lo, hi))));
+                        }
+                    }
+                    // Work from the right so every prefix keeps its original key.
+                    for (base, cut) in cuts.into_iter().rev() {
+                        extents.push(match cut {
+                            Some((lo, hi)) => s.extract_paid(base, lo, hi),
+                            None => s.ranges.remove(&base).unwrap(),
+                        });
                     }
                     (pages, extents)
                 });
                 removed.pages.extend(pages);
                 let account = &change.store.account;
                 for extent in &extents {
-                    if account.note_native_retire(extent.len)
+                    if let RangeCharge::Paid(ticket) = &extent.charge {
+                        ticket.release(extent.len);
+                    } else if account.note_native_retire(extent.len)
                         && sampled_account != Some(Arc::as_ptr(account))
                     {
                         account.peak_bytes();
@@ -2435,6 +2598,14 @@ impl Anonymous {
                 for (&start, extent) in shard.ranges.range(first..hi) {
                     let stop = hi.min(start + extent.len as u64);
                     let mut address = lo.max(start);
+                    if matches!(extent.charge, RangeCharge::Paid(_)) {
+                        // Old and staged roots can coexist or the move can
+                        // abort. Share the same leaf charges across that cut.
+                        for at in (address..stop).step_by(PAGE_SIZE as usize) {
+                            insert(at, &range.template.store.get(at));
+                        }
+                        continue;
+                    }
                     while address < stop {
                         let at = new + (address - old);
                         let room = HARDWARE_MAPPING_CHUNK_SIZE - at % HARDWARE_MAPPING_CHUNK_SIZE;
@@ -5079,6 +5250,83 @@ mod native_tests {
         assert_eq!(m.read_array::<1>(START + PAGE_SIZE).unwrap(), [39]);
         assert_eq!(child.read_array::<1>(START + PAGE_SIZE).unwrap(), [61]);
         m.unmap(B, 3 * B).unwrap();
+        assert_eq!(m.resident_bytes(), 0);
+    }
+
+    #[test]
+    fn prepaid_extents_split_once_and_keep_offsets_across_move_and_fork() {
+        const B: u64 = HARDWARE_MAPPING_CHUNK_SIZE;
+        const P: u64 = PAGE_SIZE;
+        let mut m = Memory::new(10 << 20);
+        m.map(B, 3 * B, Permissions::RW).unwrap();
+        m.prepare_hardware().unwrap();
+        let mut registry = Registry::default();
+        registry.use_fastmem();
+        {
+            let mut v = m.parallel_view(&mut registry).unwrap();
+            for i in 1..=16 {
+                v.write_array(2 * B - i * P, [9]).unwrap();
+            }
+            let root = v.mm().read_root().ok().unwrap();
+            for at in [2 * B, 3 * B] {
+                let block =
+                    unsafe { root.export_fault_block(at, Access::Write, || Ok(Native::new())) }
+                        .unwrap()
+                        .unwrap();
+                let retry =
+                    unsafe { root.export_charged_block(at, || panic!("reallocated on retry")) }
+                        .unwrap();
+                assert!(Arc::ptr_eq(&block, &retry));
+                unsafe {
+                    block.pointer().add((7 * P) as usize).write((at / B) as u8);
+                }
+            }
+        }
+        m.publish_joined().unwrap();
+        let pages = (16 + 2 * B / P) as usize;
+        assert_eq!(m.owner.anonymous.resident_count(), pages);
+        {
+            let store = &m
+                .owner
+                .anonymous
+                .containing(2 * B)
+                .unwrap()
+                .1
+                .template
+                .store;
+            for at in [2 * B, 3 * B] {
+                assert!(store.shard(at).inspect(|s| !s.occupied(at, B as usize)));
+            }
+            let at = 2 * B + 7 * P;
+            std::thread::scope(|scope| {
+                let peers: Vec<_> = (0..8).map(|_| scope.spawn(|| store.get(at))).collect();
+                let first = store.get(at);
+                for peer in peers {
+                    assert!(first.same(&peer.join().unwrap()));
+                }
+            });
+            let mut flags = vec![0; (2 * B / P) as usize];
+            store.residency(2 * B, &mut flags).unwrap();
+            assert!(flags.iter().all(|&x| x == 1));
+        }
+        m.unmap(3 * B - 4 * P, 8 * P).unwrap();
+        m.remap(3 * B + 6 * P, 2 * P, 8 * B, 2 * P, false).unwrap();
+        let used = (pages - 8) * P as usize;
+        assert_eq!(m.resident_bytes(), used);
+        assert_eq!(m.owner.anonymous.resident_count(), pages - 8);
+        assert_eq!(m.read_array::<1>(8 * B + P).unwrap(), [3]);
+        m.set_total_limit(used + P as usize).unwrap();
+        assert!(matches!(m.try_fork(), Err(MemoryError::Limit)));
+        assert_eq!(m.resident_bytes(), used);
+        m.set_total_limit(4 * used).unwrap();
+        let mut child = m.try_fork().unwrap();
+        let sibling = m.try_fork().unwrap();
+        let at = 2 * B + 7 * P;
+        child.write_array(at, [42]).unwrap();
+        assert_eq!(sibling.read_array::<1>(at).unwrap(), [2]);
+        assert_eq!(m.read_array::<1>(at).unwrap(), [2]);
+        drop((child, sibling));
+        m.unmap(B, 8 * B).unwrap();
         assert_eq!(m.resident_bytes(), 0);
     }
 

@@ -528,20 +528,13 @@ impl<C: Cpu> Epoch<C> {
             return WakeResult::Coordinated;
         }
         let running = self.running();
-        let target = self
+        // The waker can stay runnable after a futex broadcast or signal.
+        // Preserve the idle destination even when the waker's queue is empty:
+        // that queue excludes the running task, and no other CPU will look
+        // for a lone waiter while it sleeps.
+        let slot = self
             .runnable
             .destination(&affinity, previous, &active, &running);
-        // Hand an I/O consumer to the active producer's empty lane when
-        // the alternative would be waking a halted CPU. Preserve parallel
-        // dispatch for a backlog and keep device completions on their target.
-        let local = here.filter(|&cpu| {
-            matches!(source, WakeSource::Signal(_) | WakeSource::Futex(_))
-                && running.contains(cpu)
-                && affinity.contains(cpu)
-                && self.sleeping_slots.contains(target, Ordering::Relaxed)
-                && !self.runnable.occupied().contains(cpu)
-        });
-        let slot = local.unwrap_or(target);
         let mut lane = self.lanes[slot].lock();
         let running = self.running();
         let affinity = job.affinity();
@@ -553,8 +546,6 @@ impl<C: Cpu> Epoch<C> {
         if !affinity.contains(slot)
             || if sleeping {
                 running == 0 || lane.len != 0
-            } else if local.is_some() {
-                !running.contains(slot) || lane.len != 0
             } else {
                 !running.contains(slot) || affinity.intersects(&available.without(&running))
             }
@@ -626,6 +617,32 @@ impl<C: Cpu> Epoch<C> {
             return true;
         }
         false
+    }
+
+    // A CPU may have gone idle since the competing job arrived. The
+    // selected job keeps its local turn. Offer the outgoing runnable job
+    // to one sleeping peer without taking the control lock or waiting for
+    // a second lane. A racing wake simply leaves the normal rotation intact.
+    fn idle_peer(&self, slot: usize, job: &Job<C>) -> Option<(usize, LaneGuard<'_, C>)> {
+        if self.sleeping_slots.is_empty(Ordering::Acquire) {
+            return None;
+        }
+        let mut eligible = self
+            .sleeping_slots
+            .load(Ordering::Acquire)
+            .intersection(&job.affinity())
+            .without(&self.runnable.occupied());
+        eligible.remove(slot);
+        let to = eligible.first()?;
+        let target = self.lanes[to].try_lock()?;
+        if target.len != 0
+            || !self.sleeping_slots.contains(to, Ordering::Acquire)
+            || self.running_slots.contains(to, Ordering::Acquire)
+            || !job.claim_lane(to)
+        {
+            return None;
+        }
+        Some((to, target))
     }
 
     /// An early event belongs to the current owner. A real wait may also
@@ -732,6 +749,7 @@ impl<C: Cpu> Epoch<C> {
         current.rearm_signals();
         let before = lane.len;
         let mut earlier = None;
+        let mut wake = None;
         let mut next = if current.resolve_return(
             action,
             exits,
@@ -742,7 +760,17 @@ impl<C: Cpu> Epoch<C> {
             if let Some(snapshot) = &current.work.syscalls {
                 snapshot.io_signals.proc_view.waiting(false);
             }
-            lane.push(current, slot);
+            if let Some((to, mut target)) = (action == Return::Yield)
+                .then(|| self.idle_peer(slot, &current))
+                .flatten()
+            {
+                target.push(current, to);
+                self.runnable.change(to, 0, 1);
+                self.runnable.change(slot, before, lane.len);
+                wake = self.wake_lane(to, &mut target);
+            } else {
+                lane.push(current, slot);
+            }
             next
         } else {
             current.publish_cpu(None);
@@ -765,6 +793,9 @@ impl<C: Cpu> Epoch<C> {
         lane.account(&next);
         drop(lane);
         drop(bucket);
+        if let Some(signal) = wake {
+            signal.notify();
+        }
         if let Some(at) = earlier {
             self.rearm_earlier(at);
         }

@@ -266,16 +266,12 @@ impl Memory {
             if !source.page.inherit_on_fork() {
                 continue;
             }
-            let isolate = retained
-                || (source.page.backing.is_none()
-                    && source
-                        .store
-                        .get(base)
-                        .with_anonymous(|bytes, _| bytes.pinned()));
-            if !isolate && source.page.backing.is_none() {
+            let private = (!retained && source.page.backing.is_none())
+                .then(|| source.store.get(base))
+                .filter(|resident| !resident.with_anonymous(|bytes, _| bytes.pinned()));
+            if let Some(resident) = private {
                 // Share the actual physical bytes. Neither mm needs a Page,
                 // a VMA hole or an execution slot for a sparse COW owner.
-                let resident = source.store.get(base);
                 let (bytes, pending) = resident.prepare_share()?;
                 let charge = inherit_charge(
                     resident.charge(),
@@ -296,6 +292,7 @@ impl Memory {
                 cloned.owner.fork_epoch.set(1);
                 projected += usize::from(cloned.owner.has_arena());
             } else {
+                let isolate = retained || source.page.backing.is_none();
                 // Explicit file descriptors and isolated copies retain
                 // their original provider/immutable storage contract.
                 let owner = self.sparse_descriptor(base)?;
