@@ -13,3 +13,11 @@ pub mod multiplex;
 pub mod resident;
 #[cfg(not(target_os = "none"))]
 pub mod terminal;
+
+// Products link exactly one allocator. The resident image supplies its own
+// frame source to the same core and never links the OS mapping adapter.
+#[cfg(not(target_os = "none"))]
+#[global_allocator]
+static OBJECTS: bomalloc::BoGlobalAllocator = bomalloc::BoGlobalAllocator;
+#[cfg(target_os = "none")]
+pub use bomalloc_core;

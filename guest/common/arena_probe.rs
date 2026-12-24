@@ -43,7 +43,7 @@ pub(crate) fn run(cpu: usize) {
             let layout = layout(round, i);
             // SAFETY: the current CPU owns this row before publication.
             unsafe {
-                let ptr = HEAP.alloc(layout);
+                let ptr = objects::ALLOCATOR.alloc(layout);
                 assert!(!ptr.is_null() && ptr as usize % layout.align() == 0);
                 ptr.write_bytes((round + i + cpu * 71) as u8, layout.size());
                 ROWS[cpu][i].store(ptr, Relaxed);
@@ -57,13 +57,13 @@ pub(crate) fn run(cpu: usize) {
             // SAFETY: after the barrier only this CPU owns the peer row.
             unsafe {
                 let new_len = if i == 0 { PAGE } else { layout.size() / 2 };
-                let new = HEAP.realloc(ptr, layout, new_len);
+                let new = objects::ALLOCATOR.realloc(ptr, layout, new_len);
                 assert!(!new.is_null() && new as usize % layout.align() == 0);
                 let bytes = core::slice::from_raw_parts(new, new_len.min(layout.size()));
                 assert!(bytes
                     .iter()
                     .all(|&b| b == (round + i + (cpu ^ 1) * 71) as u8));
-                HEAP.dealloc(
+                objects::ALLOCATOR.dealloc(
                     new,
                     Layout::from_size_align(new_len, layout.align()).unwrap(),
                 );
@@ -73,9 +73,14 @@ pub(crate) fn run(cpu: usize) {
     }
     drain_local();
     barrier(cpu, ROUNDS * 2 + 3);
+    if cpu == 0 {
+        objects::collect();
+        drain_frames();
+    }
+    barrier(cpu, ROUNDS * 2 + 4);
     assert_eq!(HEAP.usage().1, initial);
     assert_eq!(HEAP.used.load(Relaxed), 0);
     assert!(HEAP.peak.load(Relaxed) <= HEAP.usage().0);
     assert_eq!(HEAP.requests.load(Relaxed), HEAP.releases.load(Relaxed));
-    barrier(cpu, ROUNDS * 2 + 4);
+    barrier(cpu, ROUNDS * 2 + 5);
 }

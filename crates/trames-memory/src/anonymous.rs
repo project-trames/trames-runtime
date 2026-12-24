@@ -967,6 +967,7 @@ pub(super) struct Store {
     shards: Shards<Shard>,
     account: Arc<Account>,
     native: bool,
+    coarse: bool,
 }
 impl Drop for Store {
     fn drop(&mut self) {
@@ -993,6 +994,7 @@ impl Store {
         crate::fork::try_arc(Self {
             shards: Default::default(),
             native,
+            coarse: native || account.block_allowed(),
             account,
         })
     }
@@ -1002,7 +1004,7 @@ impl Store {
     fn stripe(&self, base: u64) -> usize {
         // All eligible extents are aligned subsets of one hardware chunk.
         // Without coarse admission keep the original page-level striping.
-        let index = if self.native {
+        let index = if self.coarse {
             base / HARDWARE_MAPPING_CHUNK_SIZE
         } else {
             base / PAGE_SIZE
@@ -1382,6 +1384,71 @@ impl Store {
             .inspect(|s| s.ranges.get(&base).cloned())?;
         (range.whole(len, self.account.cow_epoch()) && range.storage.is_live())
             .then_some(range.storage)
+    }
+    // Unlike a lazily accounted native extent, a charged block has regular
+    // page owners from birth. Nothing special survives in fork, remap,
+    // reclaim or partial unmap. A competing 4 KiB fault always wins.
+    fn charged_block(
+        &self,
+        base: u64,
+        allocate: impl FnOnce() -> Result<Arc<dyn crate::HardwareRange>, MemoryError>,
+    ) -> Option<Arc<dyn crate::HardwareRange>> {
+        let len = HARDWARE_MAPPING_CHUNK_SIZE as usize;
+        if !self.coarse || !self.account.block_allowed() || base < HARDWARE_MAPPING_CHUNK_SIZE {
+            return None;
+        }
+        // Don't amplify an isolated fault into a 2 MiB commitment. Require
+        // sequential activity in this same mapping leading up to the block.
+        if !self.shard(base - PAGE_SIZE).inspect(|s| {
+            (1..=16).all(|i| {
+                s.pages
+                    .get(&(base - i * PAGE_SIZE))
+                    .is_some_and(|p| p.charge().resident())
+            })
+        }) {
+            return None;
+        }
+        let shard = self.shard(base);
+        let free = |s: &Shard| !s.occupied(base, len) && !s.overlaps(base, len);
+        if !shard.inspect(free) {
+            return None;
+        }
+        let mut ticket = crate::residency::BlockTicket::reserve(&self.account, len)?;
+        let range = allocate().ok()?;
+        if range.len() != len
+            || !range.physical_address().is_multiple_of(len as u64)
+            || !(range.pointer() as usize).is_multiple_of(PAGE_SIZE as usize)
+        {
+            return None;
+        }
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(len / PAGE_SIZE as usize).ok()?;
+        for offset in (0..len).step_by(PAGE_SIZE as usize) {
+            let storage = crate::fork::try_arc(RangePage {
+                range: range.clone(),
+                offset,
+            })
+            .ok()?;
+            let page = crate::fork::try_arc(SharedPage::from_hardware(storage)).ok()?;
+            pages.push(
+                Resident::try_new(Mutable {
+                    owner: Owner::Private(page).into(),
+                    charge: ticket.page().ok()?,
+                })
+                .ok()?,
+            );
+        }
+        shard
+            .edit(|s| {
+                if !free(s) {
+                    return false;
+                }
+                for (i, page) in pages.iter().cloned().enumerate() {
+                    s.pages.insert(base + i as u64 * PAGE_SIZE, page);
+                }
+                true
+            })
+            .then_some(range)
     }
     pub fn export_range(
         &self,
@@ -1769,6 +1836,20 @@ impl Mappings {
             return None;
         }
         r.template.store.hardware_block_range(base, len)
+    }
+    pub(super) fn charged_block(
+        &self,
+        base: u64,
+        allocate: impl FnOnce() -> Result<Arc<dyn crate::HardwareRange>, MemoryError>,
+    ) -> Option<Arc<dyn crate::HardwareRange>> {
+        let r = self.lookup(base)?;
+        if r.template.page.backing.is_some()
+            || r.template.page.permissions != Permissions::RW
+            || base.checked_add(HARDWARE_MAPPING_CHUNK_SIZE)? > r.end
+        {
+            return None;
+        }
+        r.template.store.charged_block(base, allocate)
     }
     pub(super) fn export_range(
         &self,
@@ -4943,6 +5024,64 @@ mod native_tests {
         assert_eq!(old_child.read_array::<1>(0x10000).unwrap(), [7]);
         assert_eq!(new_child.read_array::<1>(0x10000).unwrap(), [9]);
     }
+    #[test]
+    fn charged_block_refunds_failure_and_preserves_page_lifetimes() {
+        const B: u64 = HARDWARE_MAPPING_CHUNK_SIZE;
+        const START: u64 = 2 * B;
+        let used = (16 * PAGE_SIZE) as usize;
+        let mut m = Memory::new(used + B as usize);
+        m.map(B, 3 * B, Permissions::RW).unwrap();
+        m.prepare_hardware().unwrap();
+        let mut registry = Registry::default();
+        registry.use_fastmem();
+        {
+            let v = m.parallel_view(&mut registry).unwrap();
+            let root = v.mm().read_root().ok().unwrap();
+            assert!(unsafe {
+                root.export_fault_block(START, Access::Write, || panic!("isolated write"))
+            }
+            .unwrap()
+            .is_none());
+        }
+        m.publish_joined().unwrap();
+        {
+            let mut v = m.parallel_view(&mut registry).unwrap();
+            for i in 1..=16 {
+                v.write_array(START - i * PAGE_SIZE, [9]).unwrap();
+            }
+            let root = v.mm().read_root().ok().unwrap();
+            assert!(unsafe {
+                root.export_fault_block(START, Access::Write, || Err(MemoryError::Limit))
+            }
+            .unwrap()
+            .is_none());
+            let block =
+                unsafe { root.export_fault_block(START, Access::Write, || Ok(Native::new())) }
+                    .unwrap()
+                    .unwrap();
+            unsafe {
+                block.pointer().add(PAGE_SIZE as usize).write(39);
+            }
+            assert!(unsafe {
+                root.export_fault_block(START + B, Access::Write, || panic!("insufficient quota"))
+            }
+            .unwrap()
+            .is_none());
+        }
+        m.publish_joined().unwrap();
+        assert_eq!(m.resident_bytes(), used + B as usize);
+        assert_eq!(m.read_array::<1>(START + PAGE_SIZE).unwrap(), [39]);
+        m.unmap(START, PAGE_SIZE).unwrap();
+        assert_eq!(m.resident_bytes(), used + B as usize - PAGE_SIZE as usize);
+        m.write_array(START + B, [12]).unwrap();
+        let mut child = m.try_fork().unwrap();
+        child.write_array(START + PAGE_SIZE, [61]).unwrap();
+        assert_eq!(m.read_array::<1>(START + PAGE_SIZE).unwrap(), [39]);
+        assert_eq!(child.read_array::<1>(START + PAGE_SIZE).unwrap(), [61]);
+        m.unmap(B, 3 * B).unwrap();
+        assert_eq!(m.resident_bytes(), 0);
+    }
+
     #[test]
     fn native_range_admission_keeps_strict_quotas_and_existing_pages_authoritative() {
         let (mut m, mut r) = fastmem_setup(64 << 20);

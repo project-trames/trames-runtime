@@ -1450,7 +1450,6 @@ unsafe impl GlobalAlloc for Arena {
 }
 
 #[cfg(not(test))]
-#[global_allocator]
 #[cfg_attr(target_arch = "aarch64", link_section = ".arena")]
 static HEAP: Arena = Arena::new();
 
@@ -1484,7 +1483,9 @@ pub(super) fn reclaim(requested: impl Fn() -> Option<usize>, publish: impl FnOnc
         // Only the owner may surrender its cache. A different CPU can still
         // provide the entire collection pass without waiting for this one.
         if target > held {
-            drain_local();
+            objects::flush();
+            objects::collect();
+            drain_frames();
         }
     }
     HEAP.reclaim(requested, super::return_ram, publish);
@@ -1492,6 +1493,12 @@ pub(super) fn reclaim(requested: impl Fn() -> Option<usize>, publish: impl FnOnc
 
 #[cfg(not(test))]
 pub(super) fn drain_local() {
+    objects::flush();
+    drain_frames();
+}
+
+#[cfg(not(test))]
+fn drain_frames() {
     let cpu = super::trames_guest_cpu();
     // SAFETY: exclusive per-CPU cache with interrupts masked in supervisor mode.
     let cache = unsafe { &mut *CACHES[cpu].0.get() };
@@ -1529,3 +1536,71 @@ pub(super) fn terminal(bytes: &[u8]) -> Option<usize> {
 #[cfg(session_scatter_probe)]
 #[path = "scatter_probe.rs"]
 pub(super) mod scatter_probe;
+
+#[cfg(not(test))]
+mod objects {
+    use super::{HEAP, PAGE};
+    use core::{
+        alloc::{GlobalAlloc, Layout},
+        cell::UnsafeCell,
+        ptr::{null_mut, NonNull},
+    };
+    use trames_host::bomalloc_core::{Arena, Local, SegmentSource};
+
+    struct Frames;
+    // SAFETY: bypass the global allocator. A segment is an exclusively owned
+    // aligned kernel virtual run, not necessarily physically contiguous.
+    unsafe impl SegmentSource for Frames {
+        fn acquire(&self, layout: Layout) -> Option<NonNull<u8>> {
+            NonNull::new(unsafe { HEAP.alloc(layout) })
+        }
+        unsafe fn release(&self, ptr: NonNull<u8>, layout: Layout) {
+            unsafe { HEAP.dealloc(ptr.as_ptr(), layout) }
+        }
+    }
+    static OBJECTS: Arena<Frames> = Arena::new(Frames, usize::MAX);
+    struct Slot(UnsafeCell<Local<'static, Frames>>);
+    // SAFETY: normal kernel execution is non-reentrant on a CPU. Supervisor
+    // stack growth uses the raw frame path, never a Local or the cache.
+    unsafe impl Sync for Slot {}
+    static LOCAL: [Slot; super::super::CPUS] =
+        [const { Slot(UnsafeCell::new(OBJECTS.local().with_automatic_collection())) };
+            super::super::CPUS];
+    fn local<T>(action: impl FnOnce(&mut Local<'static, Frames>) -> T) -> T {
+        let slot = &LOCAL[super::super::trames_guest_cpu()];
+        // SAFETY: the borrow ends before the CPU can switch tasks or park.
+        action(unsafe { &mut *slot.0.get() })
+    }
+    pub(super) fn flush() {
+        local(|l| l.flush());
+    }
+    pub(super) fn collect() {
+        OBJECTS.collect();
+    }
+    pub(super) struct Objects;
+    #[global_allocator]
+    pub(super) static ALLOCATOR: Objects = Objects;
+    // SAFETY: the original alignment selects the same owner on return.
+    // Page frames, page tables and block mappings must retain PFN identity.
+    unsafe impl GlobalAlloc for Objects {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if layout.align() >= PAGE {
+                return unsafe { HEAP.alloc(layout) };
+            }
+            local(|l| l.try_alloc(layout)).map_or(null_mut(), NonNull::as_ptr)
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            if layout.align() >= PAGE {
+                return unsafe { HEAP.realloc(ptr, layout, size) };
+            }
+            local(|l| unsafe { l.try_realloc(NonNull::new_unchecked(ptr), layout, size) })
+                .map_or(null_mut(), NonNull::as_ptr)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if layout.align() >= PAGE {
+                return unsafe { HEAP.dealloc(ptr, layout) };
+            }
+            local(|l| unsafe { l.deallocate(NonNull::new_unchecked(ptr), layout) });
+        }
+    }
+}

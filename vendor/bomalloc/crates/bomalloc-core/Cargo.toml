@@ -1,0 +1,14 @@
+[package]
+name = "bomalloc-core"
+version = "0.1.0"
+description = "Ownership-aware allocation from caller-supplied memory, without std or a bootstrap heap"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/project-trames/bomalloc"
+
+[features]
+# Read-only layout and word inspection for the separate experiment runner.
+bench-internals = []
+# Instrumented builds are never used for timings.
+bench-counters = ["bench-internals"]

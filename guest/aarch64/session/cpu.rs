@@ -43,7 +43,7 @@ pub(super) fn register_features() {
     use trames_execution::aarch64_features::{decode, Registers};
     let (pfr0, isar0, isar1, isar2, mmfr1, mmfr2);
     // SAFETY: EL1 reads the virtual CPU's read-only architectural ID registers.
-    // Only extensions covered by the ordinary GPR/FPSIMD save area are decoded.
+    // SME has a separate first-use context and a verified streaming length.
     unsafe {
         asm!(
             "mrs {pfr0}, id_aa64pfr0_el1",
@@ -66,7 +66,17 @@ pub(super) fn register_features() {
         mmfr2,
     });
     HWCAP.fetch_and(f.hwcap, Relaxed);
-    HWCAP2.fetch_and(f.hwcap2, Relaxed);
+    // SAFETY: probe only architectural SME registers on CPUs advertising
+    // SME. The same EL1 firmware owns SMCR and CPACR throughout this boot.
+    let extra = unsafe { init_sme() };
+    HWCAP2.fetch_and(
+        f.hwcap2 | trames_execution::aarch64_features::streaming(extra),
+        Relaxed,
+    );
+}
+
+pub(super) fn sme_available() -> bool {
+    HWCAP2.load(Relaxed) & (1 << 23) != 0
 }
 
 pub(super) fn features() -> Features {
@@ -88,9 +98,14 @@ pub const POINTER_IMPORTS: bool = true;
 pub const BRANCH: u64 = 3;
 pub const USER_END: u64 = 1 << 48;
 #[inline]
-pub fn descriptor_pa(word: u64, _shift: u32) -> u64 {
-    // TTBR0 contains table or 4 KiB page descriptors, never block entries.
-    assert_eq!(word & 3, 3);
+pub fn is_block(word: u64) -> bool {
+    word & 3 == 1
+}
+pub fn block_leaf(pa: u64) -> u64 {
+    Tables::leaf(pa, true, true, false) & !2
+}
+pub fn descriptor_pa(word: u64, shift: u32) -> u64 {
+    assert!(word & 3 == 3 || (shift == 21 && is_block(word)));
     word & 0x0000_ffff_ffff_f000
 }
 pub(crate) fn user_read_write(leaf: u64) -> bool {
@@ -151,8 +166,30 @@ impl User {
     }
 }
 
+// Keep the offsets in sme.S coupled to the portable signal context.
+const _: () = {
+    use trames_execution::SmeState;
+    assert!(offset_of!(SmeState, svcr) == 8);
+    assert!(offset_of!(SmeState, z) == 16);
+    assert!(offset_of!(SmeState, p) == 2064);
+    assert!(offset_of!(SmeState, za) == 2192);
+    assert!(offset_of!(SmeState, zt) == 6288);
+};
+
 unsafe extern "C" {
-    fn enter_el0(state: *mut State, trap: *mut [u64; 2]);
+    fn init_sme() -> u64;
+    fn enter_el0(
+        state: *mut State,
+        trap: *mut [u64; 2],
+        sme: *mut trames_execution::SmeState,
+        flags: u64,
+    );
+}
+
+fn tpidr2_trap(esr: u64) -> bool {
+    let mask = (3 << 20) | (7 << 17) | (7 << 14) | (15 << 10) | (15 << 1);
+    let reg = (3 << 20) | (5 << 17) | (3 << 14) | (13 << 10);
+    esr >> 26 == 0x18 && esr & mask == reg
 }
 
 pub fn sync_code() {
@@ -276,7 +313,12 @@ impl User {
             let mut trap = [0; 2];
             // SAFETY: assembly uses only the two exclusive images during
             // this call. All registers are restored before resuming Rust.
-            unsafe { enter_el0(&mut self.state, &mut trap) }
+            let bank = self
+                .sme
+                .as_deref_mut()
+                .map_or(core::ptr::null_mut(), core::ptr::from_mut);
+            let flags = HWCAP2.load(Relaxed);
+            unsafe { enter_el0(&mut self.state, &mut trap, bank, flags) }
             let [esr, far] = trap;
             if esr == u64::MAX {
                 match time::user_irq() {
@@ -291,6 +333,17 @@ impl User {
                         continue;
                     }
                     time::UserIrq::Spurious => continue,
+                }
+            }
+            if self.sme.is_none() && sme_available() && (esr >> 26 == 0x1d || tpidr2_trap(esr)) {
+                // Retry the exact trapped instruction. Ordinary threads pay
+                // neither the register bank allocation nor any SME copies.
+                self.sme = Some(alloc::boxed::Box::new(trames_execution::SmeState::default()));
+                continue;
+            }
+            if esr >> 26 == 0x15 {
+                if let Some(saved) = self.sme.as_mut() {
+                    saved.syscall();
                 }
             }
             if esr >> 26 == 0 && self.media {

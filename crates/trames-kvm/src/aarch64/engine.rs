@@ -781,9 +781,9 @@ impl Executor {
                 if chunk.satisfies(va, access) {
                     return Ok(Map::Present);
                 }
-                if access != Access::Execute && memory.mm().hardware_ranges_enabled() {
+                if access != Access::Execute {
                     if let Some(range) =
-                        unsafe { memory.export_hardware_range(va, || self.vm.range()) }?
+                        unsafe { memory.export_fault_block(va, access, || self.vm.range()) }?
                     {
                         let mapped = chunk
                             .map_2m(va & !(BLOCK - 1), range, || self.vm.control_page())

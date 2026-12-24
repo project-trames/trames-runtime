@@ -52,19 +52,25 @@ pub(super) struct Prepared {
 }
 impl Prepared {
     pub(super) fn new(pin: Arc<Pin>, shift: u32) -> Result<Self, MemoryError> {
+        Self::to_level(pin, shift, 12)
+    }
+    pub(super) fn to_level(pin: Arc<Pin>, shift: u32, target: u32) -> Result<Self, MemoryError> {
         let mut batch = Self {
             pin,
             links: [None, None, None],
         };
-        for depth in 0..((shift - 12) / 9) {
+        for depth in ((target - 12) / 9)..((shift - 12) / 9) {
             batch.links[depth as usize] = Some(batch.pin.branch(12 + depth * 9)?);
         }
         Ok(batch)
     }
     pub(super) fn install<'a>(&mut self, pin: &'a Arc<Pin>, va: u64) -> Table<'a> {
+        self.install_to(pin, va, 12)
+    }
+    pub(super) fn install_to<'a>(&mut self, pin: &'a Arc<Pin>, va: u64, target: u32) -> Table<'a> {
         assert!(Arc::ptr_eq(pin, &self.pin));
         let mut level = Table::root(pin).walk(va);
-        while level.shift > 12 {
+        while level.shift > target && !level.block(va) {
             let shift = level.shift - 9;
             let child = self.links[((shift - 12) / 9) as usize]
                 .take()
@@ -123,12 +129,15 @@ impl<'a> Table<'a> {
             shift,
         }
     }
+    pub(super) fn block(self, va: u64) -> bool {
+        self.shift == 21 && arch::is_block(self.slot(va).load(Relaxed))
+    }
     #[inline]
     pub(super) fn walk(mut self, va: u64) -> Self {
         assert!(va < arch::USER_END);
         while self.shift > 12 {
             let word = self.slot(va).load(Relaxed);
-            if word == 0 {
+            if word == 0 || (self.shift == 21 && arch::is_block(word)) {
                 break;
             }
             self = self.child(arch::descriptor_pa(word, self.shift));
@@ -192,8 +201,11 @@ impl<'a> Table<'a> {
                 return;
             }
             let pa = arch::descriptor_pa(word, self.shift);
-            if self.shift == 12 || self.child(pa).clear(va, ranges, changed, writes) {
-                let marker = (!pa & !4095) | 2;
+            // Even a single-page revocation breaks the whole block. The
+            // mm still owns unaffected subpages and refaults them normally.
+            let block = self.shift == 21 && arch::is_block(word);
+            if self.shift == 12 || block || self.child(pa).clear(va, ranges, changed, writes) {
+                let marker = (!pa & !4095) | if block { 4 } else { 2 };
                 if let Some(writes) = writes.filter(|_| self.shift == 12) {
                     let old = slot.swap(marker, Relaxed);
                     if arch::removed_dirty(old) == Some(true) {
@@ -229,7 +241,7 @@ impl<'a> Table<'a> {
             }
             let pa = !word & !4095;
             slot.store(0, Relaxed);
-            if self.shift == 12 {
+            if self.shift == 12 || word & 4 != 0 {
                 let leaf = LeafPin(pa);
                 if let Some(pins) = held {
                     pins.push(Retired::Data { _pin: leaf });

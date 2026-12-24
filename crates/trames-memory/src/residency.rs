@@ -173,6 +173,11 @@ impl Account {
         // accepted approximation; current and bounded usage stay unchanged.
         live == 0 || changed >= NATIVE_PEAK_SAMPLE_BYTES.max(live)
     }
+    pub(super) fn block_allowed(&self) -> bool {
+        !CgroupMemoryTarget::active()
+            && !self.cgroup_controlled.load(Ordering::Relaxed)
+            && !self.userfault_controlled.load(Ordering::Relaxed)
+    }
     pub(super) fn native_allowed(&self) -> bool {
         self.native_under(self.local.limit.load(Ordering::Relaxed), None, None)
     }
@@ -293,6 +298,33 @@ impl Account {
     fn notify_release(&self) {
         if let Some(pressure) = self.total.as_ref().and_then(|total| total.pressure.get()) {
             pressure.released();
+        }
+    }
+}
+// Reserve a contiguous anonymous allocation in both budgets before asking
+// for physical memory. Move ownership to ordinary 4 KiB charges as they
+// are constructed. Failed publication drops both the prefix and the tail.
+pub(super) struct BlockTicket<'a>(&'a Arc<Account>, usize);
+impl<'a> BlockTicket<'a> {
+    pub(super) fn reserve(account: &'a Arc<Account>, len: usize) -> Option<Self> {
+        if account.available() < len {
+            return None;
+        }
+        account.take(len).ok()?;
+        Some(Self(account, len))
+    }
+    pub(super) fn page(&mut self) -> Result<Arc<Charge>, MemoryError> {
+        let charge = Charge::try_new(self.0)?;
+        debug_assert!(self.1 >= PAGE_SIZE as usize);
+        self.1 -= PAGE_SIZE as usize;
+        charge.state.store(Residency::RESIDENT);
+        Ok(charge)
+    }
+}
+impl Drop for BlockTicket<'_> {
+    fn drop(&mut self) {
+        if self.1 != 0 {
+            self.0.release(self.1);
         }
     }
 }

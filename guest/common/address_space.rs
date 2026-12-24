@@ -116,6 +116,40 @@ impl Space {
         // Admission may allocate or return a provider wait. Never hold the
         // page-table loan across it. The mapping reader forbids concurrent
         // unmap, permission revocation and storage replacement.
+        if access == Access::Write && va & 0x1ff000 == 0 {
+            // SAFETY: this mapping reader spans admission and publication.
+            // A losing install keeps the mm's ordinary charged subpages.
+            if let Some(block) = unsafe { root.export_charged_block(va, Page::block) } {
+                let held = self.tables.read_or_wait().map_err(busy(va))?;
+                let pin = held.as_ref().expect("active root").root.clone();
+                let shift = Table::root(&pin).walk(va).shift;
+                drop(held);
+                if shift >= 21 {
+                    let mut prepared = Prepared::to_level(pin.clone(), shift, 21)?;
+                    let _writer = self.tables.write_or_wait().map_err(busy(va))?;
+                    let level = prepared.install_to(&pin, va, 21);
+                    if level.shift == 21 && level.slot(va).load(Relaxed) == 0 {
+                        let pa = block.physical_address();
+                        let frame =
+                            session::ram::descriptor(pa).ok_or(MemoryError::InvalidRange)?;
+                        let owner: Arc<dyn trames_memory::HardwareStorage> = block;
+                        // SAFETY: the first PFN holds the whole run until the
+                        // same TLB retirement barrier as a normal leaf.
+                        unsafe { frame.pin(|| owner) };
+                        level.increment();
+                        unsafe {
+                            Tables::install(
+                                level.slot(va).as_ptr(),
+                                va,
+                                arch::block_leaf(pa),
+                                false,
+                            )
+                        };
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let mut replaced = false;
         // SAFETY: a physical COW split has exclusive mm custody in
         // this callback. Withdraw even if the later PTE install must park.
@@ -160,6 +194,10 @@ impl Space {
         let mut slot = self.tables.write_or_wait().map_err(busy(va))?;
         let mut tables = slot.as_mut().expect("active root");
         let mut level = Table::root(&tables.root).walk(va);
+        if level.block(va) {
+            arch::refresh(va);
+            return Ok(());
+        }
         if level.shift != 12 {
             let shift = level.shift;
             let root = tables.root.clone();
@@ -170,6 +208,10 @@ impl Space {
             slot = self.tables.write_or_wait().map_err(busy(va))?;
             tables = slot.as_mut().expect("active root");
             level = prepared.install(&tables.root, va);
+            if level.block(va) {
+                arch::refresh(va);
+                return Ok(());
+            }
         }
         Tables::map_batch(
             level,
@@ -208,6 +250,10 @@ impl Space {
             let leaves = table.walk(at);
             // Bound this shared table loan to the current 2 MiB span.
             let limit = end.min((at | ((1 << 21) - 1)) + 1);
+            if leaves.block(at) {
+                at = limit;
+                continue;
+            }
             if leaves.shift == 12 {
                 while at < limit {
                     let pte = leaves.slot(at);
@@ -341,15 +387,16 @@ impl ExecutionState for Space {
         let attempt = || -> Result<_, MemoryError> {
             let tables = self.tables.read_or_wait().map_err(busy(address))?;
             let level = Table::root(&tables.as_ref().expect("active root").root).walk(address);
-            if level.shift != 12 {
+            if level.shift != 12 && !level.block(address) {
                 return Ok(None);
             }
             let entry = level.slot(address);
             let leaf = entry.load(Relaxed);
-            if !arch::user_read_write(leaf) {
+            if !level.block(address) && !arch::user_read_write(leaf) {
                 return Ok(None);
             }
-            let pa = arch::descriptor_pa(leaf, 12);
+            let pa = arch::descriptor_pa(leaf, level.shift)
+                + (address & ((1 << level.shift) - 1) & !4095);
             let offset = session::ram::offset(pa).expect("pinned RAM page");
             let ptr = (crate::DIRECT + offset + (address & 4095)) as *mut u8;
             // SAFETY: the aligned operand fits within this writable leaf.
@@ -571,13 +618,13 @@ impl Tables {
     // intact as the root is live. Reclaim empty branches at the next join.
     fn clear_fork(&mut self, base: u64) -> bool {
         let leaves = Table::root(&self.root).walk(base);
-        if leaves.shift != 12 {
+        if leaves.shift != 12 && !leaves.block(base) {
             return false;
         }
         let slot = leaves.slot(base);
         let word = slot.load(Relaxed);
         if word != 0 {
-            let old = LeafPin(arch::descriptor_pa(word, 12));
+            let old = LeafPin(arch::descriptor_pa(word, leaves.shift));
             // SAFETY: split holds exclusive mapping admission until return.
             unsafe { Self::install(slot.as_ptr(), base, 0, false) };
             leaves.decrement();

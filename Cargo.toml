@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor/ext4-view"]
+exclude = ["vendor/ext4-view", "vendor/bomalloc"]
 members = [
     "crates/trames-platform",
     "crates/trames-interpreter",

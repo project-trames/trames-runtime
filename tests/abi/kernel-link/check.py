@@ -98,7 +98,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
                 args.extend(['--extern', f'{name}={path}'])
     expected = {'hashbrown', 'smallvec', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_memory', 'trames_shared'}
     if full:
-        expected.update(('trames_elf', 'trames_net', 'smoltcp', 'bitflags', 'byteorder',
+        expected.update(('bomalloc_core', 'trames_elf', 'trames_net', 'smoltcp', 'bitflags', 'byteorder',
                          'cfg_if', 'heapless', 'hash32', 'stable_deref_trait', 'managed',
                          'trames_linux', 'trames_vfs', 'trames_platform', 'trames_bridge',
                          'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host'))
@@ -237,6 +237,7 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False, cpus=None):
     exits = []
     extended = []
     switches = []
+    sme = []
     upper = []
     initial = []
     instructions = 0
@@ -250,6 +251,10 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False, cpus=None):
             continue
         instructions += 1
         asm = match[1].split(' <', 1)[0]
+        if arm_guest and symbol in ('restore_sme', 'save_sme') and re.match(
+                r'^(?:smstart|smstop|(?:ldr|str)\s+(?:[zpq]\d+|za\[|zt0))', asm):
+            sme.append((symbol, asm.split()[0]))
+            continue
         if arm_guest and symbol == 'initial_fp' and forbidden.search(asm):
             initial.append(asm)
             continue
@@ -282,6 +287,13 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False, cpus=None):
                 continue
             exits.append((symbol, asm.split()[0]))
     if arm_guest:
+        if cpus is not None:
+            expected_sme = ([('restore_sme', op) for op in
+                             ['smstart', 'ldr', 'ldr', 'smstart'] + ['ldr'] * 48] +
+                            [('save_sme', op) for op in
+                             ['str'] * 48 + ['smstop'] + ['ldr'] * 32 + ['str', 'str', 'smstop']])
+            if sme != expected_sme:
+                raise RuntimeError(f'unexpected SME handoff: {sme}')
         saved = [op for name, op in extended if name == 'sync_entry']
         integer = {'_start', 'unexpected', 'vectors', 'leave_vm', 'peer_entry', 'irq_entry', 'dispatch_irq'}
         if len(initial) != 34 or exits or any(name in integer for name, _ in extended):

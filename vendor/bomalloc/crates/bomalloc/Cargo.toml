@@ -1,0 +1,21 @@
+[package]
+name = "bomalloc"
+version = "0.1.0"
+description = "Hosted ownership-aware Rust allocator"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/project-trames/bomalloc"
+
+[features]
+default = ["linux-thp"]
+linux-thp = []
+
+[dependencies]
+bomalloc-core = { path = "../bomalloc-core", version = "=0.1.0" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_System_SystemInformation"] }

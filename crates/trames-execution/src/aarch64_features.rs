@@ -77,6 +77,41 @@ pub fn decode(r: Registers) -> Features {
     }
 }
 
+/// Additional features for a verified 64-byte streaming context. The
+/// ordinary decoder intentionally never advertises this stateful profile.
+pub fn streaming(smfr: u64) -> u64 {
+    if smfr == 0 {
+        return 0;
+    }
+    let mut caps = 1 << 23;
+    for (bit, shift, mask) in [
+        (24, 52, 15),
+        (25, 48, 1),
+        (26, 36, 15),
+        (27, 35, 1),
+        (28, 34, 1),
+        (29, 32, 1),
+    ] {
+        if smfr >> shift & mask == mask {
+            caps |= 1 << bit;
+        }
+    }
+    if (smfr >> 56) & 15 >= 1 {
+        caps |= 1 << 37;
+    }
+    caps
+}
+const STREAMING: &[(u8, &str)] = &[
+    (23, "sme"),
+    (24, "smei16i64"),
+    (25, "smef64f64"),
+    (26, "smei8i32"),
+    (27, "smef16f32"),
+    (28, "smeb16f32"),
+    (29, "smef32f32"),
+    (37, "sme2"),
+];
+
 /// /proc/cpuinfo must describe the same mask as AT_HWCAP and AT_HWCAP2.
 pub fn names(f: Features) -> impl Iterator<Item = &'static str> {
     let masks = [f.hwcap, f.hwcap2];
@@ -86,6 +121,11 @@ pub fn names(f: Features) -> impl Iterator<Item = &'static str> {
         .chain(RULES.iter().filter_map(move |&(name, word, bit, _, _, _)| {
             (masks[word] & (1 << bit) != 0).then_some(name)
         }))
+        .chain(
+            STREAMING
+                .iter()
+                .filter_map(move |&(bit, name)| (masks[1] & (1 << bit) != 0).then_some(name)),
+        )
 }
 
 #[cfg(test)]
@@ -98,6 +138,16 @@ mod tests {
         (f, names(f).collect::<Vec<_>>().join(" "))
     }
 
+    #[test]
+    fn streaming_requires_explicit_context_support() {
+        assert_eq!(streaming(0), 0);
+        let hwcap2 = streaming((1 << 56) | (15 << 36) | (1 << 32));
+        assert_eq!(
+            names(Features { hwcap: 0, hwcap2 }).collect::<Vec<_>>(),
+            ["sme", "smei8i32", "smef32f32", "sme2"]
+        );
+        assert_eq!(hwcap2 & (1 << 30), 0);
+    }
     #[test]
     fn asymmetric_vcpus_expose_only_common_instruction_levels() {
         let a = decode(Registers {

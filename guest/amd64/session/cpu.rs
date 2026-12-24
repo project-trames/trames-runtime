@@ -59,11 +59,16 @@ const ACCESSED: u64 = 1 << 5;
 pub const BRANCH: u64 = 7 | ACCESSED;
 pub const USER_END: u64 = 1 << 47;
 #[inline]
+pub fn is_block(word: u64) -> bool {
+    word & 0x81 == 0x81
+}
+pub fn block_leaf(pa: u64) -> u64 {
+    Tables::leaf(pa, true, true, false) | (1 << 7)
+}
 pub fn descriptor_pa(word: u64, shift: u32) -> u64 {
-    // Only user 4 KiB pages and non-huge children belong to this walk.
     // Discard NX, permissions and hardware A/D bits.
     assert_eq!(word & 5, 5);
-    assert!(shift == 12 || word & (1 << 7) == 0);
+    assert!(shift <= 21 || word & (1 << 7) == 0);
     word & 0x000f_ffff_ffff_f000
 }
 pub const BROADCAST_REVOKE: bool = false;

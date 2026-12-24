@@ -301,7 +301,8 @@ leave_vm:
 // Return to the original Rust caller before selecting or parking any task.
 .global enter_el0
 enter_el0:
-    sub sp, sp, #144
+    sub sp, sp, #160
+    stp x2, x3, [sp,#136]
     mrs x9, sp_el0
     str x9, [sp,#128]
     stp x19, x20, [sp]
@@ -313,6 +314,10 @@ enter_el0:
     stp x0, x1, [sp,#96]
     add x0, x0, #state_vectors
     bl resume_fp
+    ldr x0, [sp,#136]
+    cbz x0, 1f
+    bl restore_sme
+1:
     ldr x30, [sp,#96]
     ldr x9, [x30,#248]
     msr sp_el0, x9
@@ -358,7 +363,11 @@ save_user:
     ldr x9, [sp,#104]
     mrs x11, far_el1
     stp x10, x11, [x9]
-    add x0, x30, #state_vectors
+    ldr x0, [sp,#136]
+    cbz x0, 1f
+    bl save_sme
+    ldr x30, [sp,#96]
+1:  add x0, x30, #state_vectors
     bl snapshot_fp
 .if register_probe
     bl initial_fp
@@ -370,7 +379,7 @@ save_user:
     ldp x25, x26, [sp,#48]
     ldp x27, x28, [sp,#64]
     ldp x29, x30, [sp,#80]
-    add sp, sp, #144
+    add sp, sp, #160
     ret
 
 .bss

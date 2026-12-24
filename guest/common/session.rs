@@ -1307,7 +1307,56 @@ use trames_memory::{HardwareStorage, MemoryError, SharedMapping};
 struct Frame([u8; 4096]);
 const PAGE: Layout = Layout::new::<Frame>();
 pub(super) struct Page(NonNull<u8>);
+struct Block(NonNull<u8>);
+const BLOCK_LAYOUT: Layout = match Layout::from_size_align(1 << 21, 1 << 21) {
+    Ok(layout) => layout,
+    Err(_) => panic!("invalid block geometry"),
+};
+impl Drop for Block {
+    fn drop(&mut self) {
+        // SAFETY: this is the allocation owned by the last block or subpage.
+        unsafe { dealloc(self.pointer(), BLOCK_LAYOUT) }
+    }
+}
+// SAFETY: same lifetime and user access protocol as Page. The allocation
+// is never published before all bytes have been initialized.
+unsafe impl Send for Block {}
+unsafe impl Sync for Block {}
+unsafe impl HardwareStorage for Block {
+    fn pointer(&self) -> *mut u8 {
+        self.0.as_ptr()
+    }
+    fn physical_address(&self) -> u64 {
+        physical(self.pointer())
+    }
+    fn begin_host_access(&self) {}
+    fn end_host_access(&self) {}
+}
+unsafe impl trames_memory::HardwareRange for Block {
+    fn len(&self) -> usize {
+        BLOCK_LAYOUT.size()
+    }
+    fn resident_bytes(&self) -> usize {
+        BLOCK_LAYOUT.size()
+    }
+}
 impl Page {
+    pub(super) fn block() -> Result<Arc<dyn trames_memory::HardwareRange>, MemoryError> {
+        // SAFETY: exclusively owned run. The arena can fall back to a
+        // scattered kernel mapping, which cannot back a hardware block.
+        let block = Block(
+            NonNull::new(unsafe { alloc::alloc::alloc(BLOCK_LAYOUT) }).ok_or(MemoryError::Limit)?,
+        );
+        let ptr = block.pointer() as usize;
+        if arena::direct_page(ptr) != ptr {
+            return Err(MemoryError::Limit);
+        }
+        // Aligned runs cannot straddle the board's aligned MMIO hole.
+        unsafe {
+            block.pointer().write_bytes(0, BLOCK_LAYOUT.size());
+        }
+        Ok(Arc::new(block))
+    }
     fn new() -> Result<Self, MemoryError> {
         // SAFETY: owned supervisor allocation, released only after the last alias.
         NonNull::new(unsafe { alloc_zeroed(PAGE) })

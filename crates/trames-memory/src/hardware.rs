@@ -1480,6 +1480,48 @@ impl RootRead<'_> {
             self.export_hardware_extent(address, crate::HARDWARE_MAPPING_CHUNK_SIZE, allocate)
         }
     }
+    /// Select the accounting mode before calling the platform allocator.
+    /// A fixed budget can only admit a fully reserved first-write run.
+    ///
+    /// # Safety
+    /// Same contract as [Self::export_hardware_range].
+    pub unsafe fn export_fault_block(
+        &self,
+        address: u64,
+        access: Access,
+        allocate: impl FnOnce() -> Result<Arc<dyn crate::HardwareRange>, MemoryError>,
+    ) -> Result<Option<Arc<dyn crate::HardwareRange>>, MemoryError> {
+        if access == Access::Execute {
+            return Ok(None);
+        }
+        if self.mm().hardware_ranges_enabled() {
+            return unsafe { self.export_hardware_range(address, allocate) };
+        }
+        Ok(if access == Access::Write {
+            unsafe { self.export_charged_block(address, allocate) }
+        } else {
+            None
+        })
+    }
+    /// Propose one fully charged private anonymous block on a sequential
+    /// first write. A refusal is always retryable as an ordinary page fault.
+    ///
+    /// # Safety
+    /// Same ownership and installation contract as [Self::export_hardware_range].
+    pub unsafe fn export_charged_block(
+        &self,
+        address: u64,
+        allocate: impl FnOnce() -> Result<Arc<dyn crate::HardwareRange>, MemoryError>,
+    ) -> Option<Arc<dyn crate::HardwareRange>> {
+        let base = address & !(PAGE_SIZE - 1);
+        if !base.is_multiple_of(crate::HARDWARE_MAPPING_CHUNK_SIZE) {
+            return None;
+        }
+        let range = self.mm().mappings.load()?.charged_block(base, allocate)?;
+        self.mm().mark_private_writes();
+        crate::fault_accounting::fault(false);
+        Some(range)
+    }
     /// Bind an aligned power-of-two run inside one mapping chunk. Backends
     /// may publish separate leaves for this owner, with the same RW/NX rights.
     ///

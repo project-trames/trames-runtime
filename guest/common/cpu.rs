@@ -160,6 +160,10 @@ impl Timer {
 pub struct User {
     pub(crate) state: State,
     pub(crate) media: bool,
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) sme: Option<alloc::boxed::Box<trames_execution::SmeState>>,
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) sme_config: trames_execution::SmeConfig,
     #[cfg(target_arch = "x86_64")]
     pub(crate) single_step: bool,
 }
@@ -323,9 +327,54 @@ impl Cpu<Abi> for User {
         Self {
             state: arch::initial_state(pc, sp),
             media: false,
+            #[cfg(target_arch = "aarch64")]
+            sme: None,
+            #[cfg(target_arch = "aarch64")]
+            sme_config: Default::default(),
             #[cfg(target_arch = "x86_64")]
             single_step: false,
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn sme_config(&self) -> Option<trames_execution::SmeConfig> {
+        arch::sme_available().then_some(self.sme_config)
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn sme_lengths() -> &'static [u16] {
+        &[64]
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn set_sme_config(&mut self, config: trames_execution::SmeConfig) {
+        if self.sme_config.vl != config.vl {
+            self.sme = None;
+        }
+        self.sme_config = config;
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn sme_state(&self) -> Option<&trames_execution::SmeState> {
+        self.sme.as_deref()
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn set_sme_state(&mut self, state: Option<alloc::boxed::Box<trames_execution::SmeState>>) {
+        self.sme = state;
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn fork_cpu(&self, shared_vm: bool) -> Self {
+        if !shared_vm {
+            return self.clone();
+        }
+        let mut state = self.state.clone();
+        state.tpidr2_el0 = 0;
+        Self {
+            state,
+            sme: None,
+            sme_config: self.sme_config,
+            media: self.media,
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn inherit_exec(&mut self, parent: &Self) {
+        self.sme_config = parent.sme_config.exec();
     }
     fn sp(&self) -> u64 {
         self.state.stack_pointer()

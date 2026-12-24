@@ -16,8 +16,12 @@ serde = { version = "=1.0.229", default-features = false, features = ["derive", 
 serde_json = { version = "=1.0.151", default-features = false, features = ["alloc"] }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
+bomalloc = { path = "../../vendor/bomalloc/crates/bomalloc" }
 trames-distro = { path = "../trames-distro" }
 serde_json = "=1.0.151"
+
+[target.'cfg(target_os = "none")'.dependencies]
+bomalloc-core = { path = "../../vendor/bomalloc/crates/bomalloc-core" }
 
 [lints]
 workspace = true
