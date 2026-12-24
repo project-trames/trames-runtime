@@ -340,6 +340,15 @@ impl StreamTransfer {
             && !cursor.deadline.is_some_and(|d| Instant::now() >= d)
     }
     fn blocked(&self, cursor: &mut StreamCursor, write: bool) {
+        // Return the unconsumed prefix even when the endpoint is busy.
+        // FileWork already owns the admission wait. It must retry even on
+        // O_NONBLOCK, without starting a transport timeout or polling data.
+        if cursor.stage.as_ref().is_some_and(|s| s.read.is_some()) {
+            cursor.stage = None;
+        }
+        if resource_io::waiting() {
+            return;
+        }
         cursor.blocked = Some(write);
         if cursor.deadline.is_none() {
             let file = if write { &self.output } else { &self.input };
@@ -349,11 +358,6 @@ impl StreamTransfer {
                 .as_ref()
                 .and_then(|s| s.io_timeout(!write))
                 .and_then(|d| Instant::now().checked_add(d));
-        }
-        // No output has committed. Return an accepted pipe prefix before
-        // sleeping on a different resource; other readers can continue.
-        if cursor.stage.as_ref().is_some_and(|s| s.read.is_some()) {
-            cursor.stage = None;
         }
     }
     pub(crate) fn ready(&self) -> bool {
@@ -409,7 +413,10 @@ impl StreamTransfer {
         if cursor.io.blocked() {
             return cursor.io.wait_sources(signal);
         }
-        let write = cursor.blocked.expect("accepted transfer wait");
+        let Some(write) = cursor.blocked else {
+            // Resource release won the race with wait registration.
+            return Ok(TransferWait::default());
+        };
         let file = if write { &self.output } else { &self.input };
         let mut wait = TransferWait {
             subscriptions: vec![],
@@ -905,6 +912,67 @@ mod tests {
             assert_eq!(records, (0..2048).collect::<Vec<_>>());
             assert_eq!(v.read(r, 1), Err(Errno(11)));
         }
+    }
+    #[test]
+    fn socket_admission_preserves_both_splice_directions_across_close_and_retry() {
+        struct Task;
+        impl IoWake for Task {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+        }
+        let mut v = Vfs::default();
+        v.configure_local_fabric(NetworkMode::Full).unwrap();
+        let listener = v.socket(2, 1, 0).unwrap();
+        let server = v.socket_fd(listener).unwrap();
+        server.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        server.listen(1).unwrap();
+        let peer = v.socket(2, 1, 0).unwrap();
+        let tx = v.socket_fd(peer).unwrap();
+        assert!(matches!(
+            tx.connect(server.local_addr().unwrap()),
+            Ok(()) | Err(trames_net::NetError(115))
+        ));
+        let (fd, _) = v.accept(listener, O_NONBLOCK).unwrap();
+        let socket = v.socket_fd(fd).unwrap();
+        let [r, w] = v.pipe(O_NONBLOCK).unwrap();
+        let target: Arc<dyn IoWake> = Arc::new(Task);
+        let owner = IoSignal::new(1, Arc::downgrade(&target));
+        let reader = IoSignal::new(2, Arc::downgrade(&target));
+        let (receive, send, _subscription) = socket
+            .with_control(&owner, |_| {
+                let blocked = |work: FileWork| {
+                    let FileOutcome::Waiting(work) = work.run() else {
+                        panic!("internal contention is not a nonblocking syscall result")
+                    };
+                    assert!(work.resource_pending() && !work.ready());
+                    work
+                };
+                let receive = blocked(command(&v, fd, w, 4));
+                let subscription = receive.wait_sources(&reader).unwrap();
+                assert!(!reader.ready());
+                // Neither destination capacity nor a source prefix can stay reserved.
+                v.write(w, &vec![0; PIPE_CAPACITY]).unwrap();
+                assert_eq!(v.read(r, PIPE_CAPACITY).unwrap().len(), PIPE_CAPACITY);
+                v.write(w, b"old!").unwrap();
+                drop(blocked(command(&v, r, fd, 4)));
+                let send = blocked(command(&v, r, fd, 4));
+                assert_eq!(v.read(r, 4).unwrap(), b"old!");
+                (receive, send, subscription)
+            })
+            .ok()
+            .unwrap();
+        assert!(reader.ready() && receive.ready() && send.ready());
+        // The release may precede registration. Retry even without data.
+        let _late = send.wait_sources(&reader).unwrap();
+        assert_eq!(finish(command(&v, fd, w, 4)), Err(Errno(11)));
+        v.close(fd).unwrap();
+        assert_eq!(v.socket(2, 2, 0).unwrap(), fd);
+        assert_eq!(v.write(w, b"send"), Ok(4));
+        assert_eq!(finish(send), Ok(4));
+        assert_eq!(v.read(peer, 4).unwrap(), b"send");
+        assert_eq!(v.write(peer, b"recv"), Ok(4));
+        assert_eq!(finish(receive), Ok(4));
+        assert_eq!(v.read(r, 8).unwrap(), b"recv");
+        assert_eq!(v.read(r, 1), Err(Errno(11)));
     }
     #[test]
     fn full_pipe_wait_has_no_input_effect_and_retains_original_resources() {

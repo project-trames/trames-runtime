@@ -28,7 +28,49 @@ pub struct PageWait {
     changed: Arc<Readiness>,
     resource: Option<Arc<dyn trames_shared::ResourceWait>>,
 }
+#[derive(Default)]
+struct RetryEdge(Arc<trames_shared::Readiness>);
+impl trames_shared::IoWake for RetryEdge {
+    fn wake_io(&self, _: &Arc<IoSignal>) {
+        self.0.notify_atomic();
+    }
+}
+struct Retry {
+    edge: Arc<RetryEdge>,
+    signal: Arc<IoSignal>,
+    _binding: IoSubscription,
+}
+impl trames_shared::ResourceWait for Retry {
+    fn event_only(&self) -> bool {
+        true
+    }
+    fn ready(&self) -> bool {
+        self.signal.ready()
+    }
+    fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
+        vec![self.edge.0.subscribe(signal)]
+    }
+}
+
 impl PageWait {
+    /// Bridge an admission subscription to the accepted file or ring request.
+    /// The signal latches an unlock even before the executor subscribes. Drop
+    /// the original binding on cancellation, without owning the resource.
+    pub fn try_io<T>(
+        enter: impl FnOnce(&Arc<IoSignal>) -> Result<T, IoSubscription>,
+    ) -> Result<T, Arc<Self>> {
+        let edge = Arc::new(RetryEdge::default());
+        let target: Arc<dyn trames_shared::IoWake> = edge.clone();
+        let signal = IoSignal::new(0, Arc::downgrade(&target));
+        enter(&signal).map_err(|binding| {
+            Self::resource(Arc::new(Retry {
+                edge,
+                signal,
+                _binding: binding,
+            }))
+        })
+    }
+
     pub(super) fn demand(mapping: Demand) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
             mapping,

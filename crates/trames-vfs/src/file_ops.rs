@@ -1,6 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! VFS file ops; original resource and namespace boundaries.
 use super::*;
+
+/// Transfers and file workers reach the same endpoint without going through
+/// the direct socket syscall. Admit the transport only for the byte operation,
+/// never across file I/O, copyout or a parked pipe reservation.
+fn socket_io<T>(socket: &NetSocket, control: bool, run: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !resource_io::can_suspend() {
+        return run();
+    }
+    trames_memory::PageWait::try_io(|signal| {
+        if control {
+            socket.with_control(signal, |_| run())
+        } else {
+            socket.with_data(signal, |_| run())
+        }
+    })
+    .map_err(|wait| resource_io::memory_error(wait.fault(0)))?
+}
+
 impl Vfs {
     pub fn close(&mut self, fd: u32) -> Result<()> {
         if let Some(result) = self.fds.membership().close(fd, self.lock_owner) {
@@ -383,17 +401,17 @@ impl Vfs {
             return bridge.read(count).map_err(Errno);
         }
         if let Some(socket) = &o.socket {
-            return socket
-                .recv(
-                    count,
-                    if o.flags.get() & O_NONBLOCK != 0 {
-                        0x40
-                    } else {
-                        0
-                    },
-                )
-                .map(|r| r.data)
-                .map_err(|e| Errno(e.0));
+            let flags = if o.flags.get() & O_NONBLOCK != 0 {
+                0x40
+            } else {
+                0
+            };
+            return socket_io(socket, false, || {
+                socket
+                    .recv(count, flags)
+                    .map(|r| r.data)
+                    .map_err(|e| Errno(e.0))
+            });
         }
         Self::read_data(&o, count)
     }
@@ -480,7 +498,9 @@ impl Vfs {
         if o.socket.is_some() {
             let socket = SocketOperation(o.shared.clone());
             drop(o);
-            return self.socket_send_bytes(&socket, bytes, 0, None);
+            return socket_io(&socket, socket.is_netlink(), || {
+                self.socket_send_bytes(&socket, bytes, 0, None)
+            });
         }
         if let Some(end) = &o.pipe {
             if !end.write {

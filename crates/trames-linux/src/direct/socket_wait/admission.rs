@@ -54,17 +54,10 @@ impl Turn {
         wait: &mut Option<Arc<trames_memory::PageWait>>,
         run: impl FnOnce() -> Option<Result<u64, Errno>>,
     ) -> Option<Result<u64, Errno>> {
-        let edge = Arc::new(Edge::default());
-        let target: Arc<dyn IoWake> = edge.clone();
-        let signal = IoSignal::new(0, Arc::downgrade(&target));
-        match self.enter(&signal, run) {
+        match trames_memory::PageWait::try_io(|signal| self.enter(signal, run)) {
             Ok(result) => result,
-            Err(binding) => {
-                *wait = Some(trames_memory::PageWait::resource(Arc::new(Retry {
-                    edge,
-                    signal,
-                    _binding: binding,
-                })));
+            Err(retry) => {
+                *wait = Some(retry);
                 Some(Err(Errno(11)))
             }
         }
@@ -85,30 +78,6 @@ pub(super) fn blocked(
     source.park(pending)
 }
 
-#[derive(Default)]
-struct Edge(Arc<trames_shared::Readiness>);
-impl IoWake for Edge {
-    fn wake_io(&self, _: &Arc<IoSignal>) {
-        self.0.notify_atomic();
-    }
-}
-struct Retry {
-    edge: Arc<Edge>,
-    signal: Arc<IoSignal>,
-    _binding: IoSubscription,
-}
-impl trames_shared::ResourceWait for Retry {
-    fn event_only(&self) -> bool {
-        true
-    }
-    fn ready(&self) -> bool {
-        self.signal.ready()
-    }
-    fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
-        vec![self.edge.0.subscribe(signal)]
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,7 +91,11 @@ mod tests {
         let direct = DirectSyscalls::default().with_resources(vfs.descriptor_factory());
         let socket = vfs.socket_fd(fd).unwrap();
         let memory = trames_memory::Memory::new(0x10000);
-        let target: Arc<dyn IoWake> = Arc::new(Edge::default());
+        struct Target;
+        impl IoWake for Target {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+        }
+        let target: Arc<dyn IoWake> = Arc::new(Target);
         let wake = Arc::downgrade(&target);
         let owner = IoSignal::new(1, wake.clone());
         let signal = IoSignal::new(2, wake.clone());
