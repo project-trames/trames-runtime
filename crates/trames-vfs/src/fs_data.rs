@@ -332,11 +332,7 @@ impl<G: Deref<Target = Filesystem>> FsBorrow<'_, G> {
         self.guard.checkpoint_flush(self.overlay.as_deref())
     }
     pub fn checkpoint_full(&self) -> Result<()> {
-        self.guard.checkpoint_full(self.overlay.as_deref())?;
-        if let Some(overlay) = &self.overlay {
-            overlay.flush_namespace()?;
-        }
-        Ok(())
+        self.guard.checkpoint_full(self.overlay.as_deref())
     }
 }
 

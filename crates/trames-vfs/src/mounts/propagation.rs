@@ -487,7 +487,12 @@ impl Vfs {
         Ok(())
     }
 
-    pub(super) fn unmount_propagated(&self, mount: &Arc<Mount>, flags: u64) -> Result<()> {
+    pub(super) fn unmount_propagated(
+        &self,
+        mount: &Arc<Mount>,
+        flags: u64,
+        sync: &mut UnmountSync,
+    ) -> Result<()> {
         let ns = self.mounts.as_ref().ok_or(Errno(22))?;
         if !ns.0.borrow().mounts.iter().any(|m| Arc::ptr_eq(m, mount)) {
             return Err(Errno(22));
@@ -665,16 +670,18 @@ impl Vfs {
             // Reuse the existing worker's filesystem writeback at successful
             // ordinary unmount. Lazy detach retains its original last-owner
             // boundary; it must not synchronously drain surviving open files.
-            let mut filesystems = BTreeMap::new();
+            // Reuse the submitted request across device waits. Restarting a
+            // dirty file from scratch loses its completion on every wake.
+            // The retained FsHandle keeps the identity alive even if a peer
+            // detaches during the wait. Only current targets participate.
             for (_, entry) in removed.values() {
-                if entry.fs.borrow().disk.is_some() || entry.fs.has_overlay() {
-                    filesystems
+                if entry.fs.has_overlay() || entry.fs.borrow().disk.is_some() {
+                    sync.0
+                        .get_or_insert_with(Default::default)
                         .entry(entry.fs.identity())
-                        .or_insert_with(|| entry.fs.clone());
+                        .or_insert_with(|| storage::FilesystemSync::new(entry.fs.clone()))
+                        .run()?;
                 }
-            }
-            for fs in filesystems.into_values() {
-                storage::FilesystemSync::new(fs).run()?;
             }
         }
         let mut affected = BTreeMap::new();

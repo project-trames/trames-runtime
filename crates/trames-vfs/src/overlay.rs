@@ -804,7 +804,14 @@ impl Overlay {
     }
     pub(super) fn flush_namespace(&self) -> Result<()> {
         if let Some(upper) = &self.upper {
-            upper.fs.borrow().checkpoint_flush()?;
+            // checkpoint_projected already published the changed names and
+            // metadata into this layer. DataSync followed the accepted file
+            // through its backing layers. Finish only the namespace barrier,
+            // including on a resumed directory or WAL flush.
+            upper
+                .fs
+                .borrow()
+                .flush_namespace(upper.fs.overlay_handle().map(Arc::as_ref))?;
         }
         Ok(())
     }

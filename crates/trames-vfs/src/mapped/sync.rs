@@ -841,6 +841,74 @@ mod tests {
         assert_eq!(resource.sync(), Err(MemoryError::BackingIo(5)));
     }
     #[test]
+    fn ordinary_unmount_resumes_dirty_writeback_and_rechecks_busy_mounts() {
+        for busy in [false, true] {
+            let mut v = Vfs::default();
+            for path in [b"/lower".as_slice(), b"/lower2", b"/merged"] {
+                v.mkdir_at(AT_FDCWD, path, 0o755).unwrap();
+            }
+            let fd = v.open_at(AT_FDCWD, b"/lower/file", 0x42, 0o600).unwrap();
+            v.close(fd).unwrap();
+            v.mount(
+                None,
+                b"/merged",
+                Some(b"overlay"),
+                0,
+                Some(b"lowerdir=/lower:/lower2"),
+            )
+            .unwrap();
+            let fd = v.open_at(AT_FDCWD, b"/merged/file", 0, 0).unwrap();
+            let (data, pages, _, account) = fixture(false);
+            {
+                let target = v
+                    .shared_files()
+                    .lookup(fd)
+                    .unwrap()
+                    .unwrap()
+                    .file_target()
+                    .unwrap();
+                target.0.open.node.as_ref().unwrap().borrow_mut().content = Content::File(data);
+            }
+            v.close(fd).unwrap();
+            let work = v.path_queries().namespace_work(NamespaceCall::Umount {
+                target: b"/merged".to_vec(),
+                flags: 0,
+            });
+            let FileOutcome::Waiting(work) = work.run() else {
+                panic!("missing writeback wait")
+            };
+            assert!(!work.ready());
+            assert!(!work.interruptible_wait());
+            let before = account.commits.lock().unwrap().clone();
+            assert!(!before.is_empty());
+            let peer = busy.then(|| v.open_at(AT_FDCWD, b"/merged", O_PATH, 0).unwrap());
+            account.wait.finish();
+            assert!(work.ready());
+            let FileOutcome::Complete(reply) = work.run() else {
+                panic!("unmount did not resume")
+            };
+            if let Some(peer) = peer {
+                assert!(matches!(reply.result, Err(Errno(16))));
+                v.close(peer).unwrap();
+                v.umount(b"/merged", 0).unwrap();
+            } else {
+                assert!(matches!(reply.result, Ok(FileValue::Count(0))));
+                assert_eq!(
+                    account
+                        .commits
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(off, _)| *off < PAGE_SIZE as usize + 2)
+                        .count(),
+                    before.len()
+                );
+            }
+            assert_eq!(v.umount(b"/merged", 0), Err(Errno(22)));
+            drop(pages);
+        }
+    }
+    #[test]
     fn filesystem_sync_resumes_at_the_original_file_instead_of_replaying_finished_files() {
         let (first, pages, _, first_account) = fixture(false);
         first_account.wait.finish();

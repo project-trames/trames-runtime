@@ -678,11 +678,8 @@ impl Vfs {
                     b.truncate(0)?;
                     n.times[1] = storage::Timestamp::now();
                     n.times[2] = n.times[1];
-                }
-            }
-            if truncate {
-                self.checkpoint()?;
-                if matches!(node.borrow().content, Content::File(_)) {
+                    drop(n);
+                    p.filesystem(self).checkpoint_metadata(&node)?;
                     inotify::notify(&node, inotify::MODIFY, None);
                 }
             }

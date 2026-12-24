@@ -2165,6 +2165,59 @@ fn data_sync_survives_process_exit_without_vfs_shutdown() {
 }
 
 #[test]
+fn overlay_file_sync_and_truncate_do_not_checkpoint_the_entire_upper_store() {
+    use core::time::Duration;
+    use std::sync::mpsc;
+    let dir = Temp::new();
+    let mut v = dir.open();
+    for path in [b"/upper".as_slice(), b"/work", b"/merged", b"/lower"] {
+        v.mkdir_at(AT_FDCWD, path, 0o755).unwrap();
+    }
+    v.import_file(b"/lower/file", b"lower".to_vec()).unwrap();
+    v.import_file(b"/unrelated", b"peer".to_vec()).unwrap();
+    v.mount(
+        Some(b"overlay"),
+        b"/merged",
+        Some(b"overlay"),
+        0,
+        Some(b"lowerdir=/lower,upperdir=/upper,workdir=/work,index=off"),
+    )
+    .unwrap();
+    let fd = v.open_at(AT_FDCWD, b"/merged/file", 2, 0).unwrap();
+    v.pwrite(fd, b"first", 0).unwrap();
+    let unrelated = v.fs.borrow().paths[b"/unrelated".as_slice()].clone();
+    let (ready, started) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let _busy = unrelated.borrow_mut();
+        ready.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(5))
+    });
+    started.recv().unwrap();
+    v.sync_fd(fd, false).unwrap();
+    let second = v
+        .open_at(AT_FDCWD, b"/merged/file", 2 | O_TRUNC, 0)
+        .unwrap();
+    v.pwrite(second, b"new", 0).unwrap();
+    v.sync_fd(second, true).unwrap();
+    v.sync_fd(fd, false).unwrap();
+    let _ = release.send(());
+    peer.join()
+        .unwrap()
+        .expect("unrelated inode blocked file sync");
+    drop(v);
+    let mut reopened = dir.open();
+    for (path, bytes) in [
+        (b"/upper/file".as_slice(), b"new".as_slice()),
+        (b"/lower/file", b"lower"),
+        (b"/unrelated", b"peer"),
+    ] {
+        let fd = reopened.open_at(AT_FDCWD, path, 0, 0).unwrap();
+        assert_eq!(reopened.pread(fd, 16, 0).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn inode_sync_does_not_wait_for_unrelated_inode_metadata() {
     use core::time::Duration;
     use std::sync::mpsc;

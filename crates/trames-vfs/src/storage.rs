@@ -1186,6 +1186,9 @@ impl Filesystem {
             }
         }
         *checkpointed = true;
+        self.flush_namespace(overlay)
+    }
+    pub(super) fn flush_namespace(&self, overlay: Option<&overlay::Overlay>) -> Result<()> {
         if let Some(disk) = &self.disk {
             // Retry a previously failed post-rename directory flush. A clean
             // generation is already durable and requires no additional I/O.
@@ -2383,6 +2386,11 @@ impl FilesystemSync {
             }
             fs.checkpoint_full()?;
             self.checkpointed = true;
+        }
+        // A queued upper-directory flush resumes here without projecting the
+        // accepted overlay tree again.
+        if let Some(overlay) = self.filesystem.overlay_handle() {
+            overlay.flush_namespace()?;
         }
         if let Some(disk) = &fs.disk {
             disk.sync_directory()?;

@@ -346,7 +346,12 @@ impl NamespaceCall {
             _ => v.mount_admin(),
         }
     }
-    fn execute_locked(&self, v: &mut Vfs, creation: &mut storage::Creation) -> Result<FileValue> {
+    fn execute_locked(
+        &self,
+        v: &mut Vfs,
+        creation: &mut storage::Creation,
+        unmount: &mut mounts::UnmountSync,
+    ) -> Result<FileValue> {
         match self {
             Self::Mknod {
                 fd,
@@ -369,7 +374,7 @@ impl NamespaceCall {
                 *flags,
                 data.as_deref(),
             )?,
-            Self::Umount { target, flags } => v.umount_locked(target, *flags)?,
+            Self::Umount { target, flags } => v.umount_locked(target, *flags, unmount)?,
             Self::PivotRoot { new_root, put_old } => v.pivot_root_locked(new_root, put_old)?,
             _ => return self.execute(v),
         }
@@ -552,6 +557,7 @@ pub(super) struct NamespaceWork {
     resource_wait: Option<Arc<trames_memory::PageWait>>,
     resource_metadata: Option<Box<MetadataTarget>>,
     creation: storage::Creation,
+    unmount: mounts::UnmountSync,
 }
 pub(super) enum NamespaceRun {
     Complete(Result<FileValue>),
@@ -757,6 +763,7 @@ impl PathQueries {
                 resource_wait: None,
                 resource_metadata: None,
                 creation: Default::default(),
+                unmount: Default::default(),
             };
             let reply = if host_work {
                 NamespaceRun::Owner
@@ -801,6 +808,7 @@ impl PathQueries {
                 resource_wait: None,
                 resource_metadata: None,
                 creation: Default::default(),
+                unmount: Default::default(),
             },
         )
     }
@@ -825,6 +833,7 @@ impl NamespaceWork {
             self.waiting = None;
             self.resource_metadata = None;
             self.creation = Default::default();
+            self.unmount = Default::default();
             if let Some(paths) = &self.paths {
                 *paths.borrow_mut() = AcceptedPaths::default();
             }
@@ -961,6 +970,7 @@ impl NamespaceWork {
         self.waiting.is_none()
             && self.capabilities.is_none()
             && matches!(self.creation, storage::Creation::Vacant)
+            && !self.unmount.started()
             && (!matches!(self.call, NamespaceCall::LocalBind { .. })
                 || self.fuse_request().is_some())
     }
@@ -1147,7 +1157,8 @@ impl NamespaceWork {
                 paths: &mut self.paths,
                 metadata: previous_metadata,
             };
-            self.call.execute_locked(scope.view, &mut self.creation)
+            self.call
+                .execute_locked(scope.view, &mut self.creation, &mut self.unmount)
         };
         let resource_pending = resource_scope.finish();
         let query = view.query.as_ref().unwrap();

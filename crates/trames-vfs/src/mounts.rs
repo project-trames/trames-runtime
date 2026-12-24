@@ -9,6 +9,16 @@ pub(crate) mod fd;
 mod groups;
 pub(super) mod idmap;
 mod propagation;
+
+// A pending unmount owns only writeback cursors, never the admin lease or
+// borrowed topology. Each retry recomputes the live propagation set.
+#[derive(Default)]
+pub(super) struct UnmountSync(Option<Box<BTreeMap<usize, storage::FilesystemSync>>>);
+impl UnmountSync {
+    pub(super) fn started(&self) -> bool {
+        self.0.is_some()
+    }
+}
 mod publication;
 pub(crate) mod query;
 mod registry;
@@ -2516,9 +2526,14 @@ impl Vfs {
     pub fn umount(&mut self, target: &[u8], flags: u64) -> Result<()> {
         let admin = self.mount_admin()?;
         let _lease = admin.for_caller()?;
-        self.umount_locked(target, flags)
+        self.umount_locked(target, flags, &mut UnmountSync::default())
     }
-    pub(super) fn umount_locked(&mut self, target: &[u8], flags: u64) -> Result<()> {
+    pub(super) fn umount_locked(
+        &mut self,
+        target: &[u8],
+        flags: u64,
+        sync: &mut UnmountSync,
+    ) -> Result<()> {
         if !self.credentials.has_ns_cap(
             &self
                 .mounts
@@ -2540,7 +2555,7 @@ impl Vfs {
             return Err(Errno(22));
         }
         let _change = self.path_change();
-        let result = self.unmount_propagated(mount, flags);
+        let result = self.unmount_propagated(mount, flags, sync);
         drop(target);
         self.reap_detached_mounts();
         result
