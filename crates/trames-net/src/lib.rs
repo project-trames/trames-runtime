@@ -1004,6 +1004,11 @@ impl Socket {
     /// Timer of the original packet stack without duplicating native FDs.
     pub fn wait_delay(&self) -> Option<Duration> {
         let _operation = self.operation.observe();
+        // A live protocol driver owns retransmissions and link progress.
+        // TCP observers cover accept, connect, data, write space and close.
+        // Keep the standalone fallback for transports without full edges.
+        let delay =
+            |fabric: Fabric| (self.kind != 1 || !fabric.driven()).then(|| fabric.next_wait());
         match &self.backend {
             SocketBackend::Packet(socket) => socket.wait_delay(),
             SocketBackend::Native(socket) => socket.dns_delay(),
@@ -1012,10 +1017,10 @@ impl Socket {
                 native
                     .and_then(|(s, _)| s.dns_delay())
                     .into_iter()
-                    .chain(fabric.map(|f| f.next_wait()))
+                    .chain(fabric.and_then(delay))
                     .min()
             }
-            SocketBackend::Virtual(socket) => Some(socket.fabric().next_wait()),
+            SocketBackend::Virtual(socket) => delay(socket.fabric()),
             _ => None,
         }
     }

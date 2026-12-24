@@ -403,6 +403,43 @@ mod tests {
         assert_eq!(waits[1..3].iter().filter(|w| w.0.ready()).count(), 1);
     }
     #[test]
+    fn driven_tcp_listener_wakes_exclusive_epoll_without_a_poll_timer() {
+        use trames_shared::ProtocolEntry;
+        let mut v = Vfs::default();
+        let fabric = trames_net::Fabric::new().unwrap();
+        v.configure_virtual_network(&fabric, 2, NetworkMode::Full)
+            .unwrap();
+        let listener = v.socket(2, 1, 0).unwrap();
+        let client = v.socket(2, 1, 0).unwrap();
+        let addr = trames_net::encode_address("127.0.0.1:34815".parse().unwrap());
+        let server = v.socket_fd(listener).unwrap();
+        server.bind_bytes(&addr).unwrap();
+        server.listen(8).unwrap();
+        let ep = v.epoll_create(0).unwrap();
+        v.epoll_ctl(ep, 1, listener, EXCLUSIVE | 1, 23).unwrap();
+        let fd = v.direct_descriptors().get(ep).unwrap();
+        assert!(fd.next_deadline().is_some());
+        let wake: Arc<dyn IoWake> = Arc::new(Wake);
+        let mut driver = ProtocolEntry::new(
+            v.descriptor_factory().network_protocol(),
+            Arc::downgrade(&wake),
+        );
+        let signal = IoSignal::new(1, Arc::downgrade(&wake));
+        let _subscriptions = fd.subscribe(&signal);
+        assert!(fd.epoll_wait(1).unwrap().is_empty());
+        assert!(fd.next_deadline().is_none());
+        assert!(!signal.ready());
+        let client = v.socket_fd(client).unwrap();
+        assert_eq!(client.connect_bytes(&addr), Err(trames_net::NetError(115)));
+        driver.progress(&|| panic!("local connection")).unwrap();
+        assert!(signal.ready());
+        assert_eq!(fd.epoll_wait(1).unwrap(), vec![(1, 23)]);
+        server.accept().unwrap();
+        drop(driver);
+        assert!(fd.next_deadline().is_some());
+    }
+
+    #[test]
     fn exclusive_virtual_socket_wakes_on_each_fresh_datagram() {
         let mut v = Vfs::default();
         let fabric = trames_net::Fabric::new().unwrap();
