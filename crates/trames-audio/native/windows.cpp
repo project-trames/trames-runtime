@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <mmsystem.h>
+#include <mmreg.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -26,7 +27,7 @@ struct PCM {
     unsigned rate,channels,frame,capacity,period,count;
     std::vector<char> storage;
     std::unique_ptr<Block[]> blocks;
-    unsigned head=0,queued=0;
+    unsigned head=0,queued=0,pending=0;
     uint64_t transferred=0;
     std::atomic<uint64_t> completed{0};
     bool active=false;
@@ -46,13 +47,22 @@ struct PCM {
         b.done.store(false,std::memory_order_relaxed);
         return !(in?waveInAddBuffer(in,&b.header,sizeof(WAVEHDR)):waveOutWrite(out,&b.header,sizeof(WAVEHDR)));
     }
+    // One header per period, independent of the application's write size.
+    // Start/drain must also publish a final short period.
+    bool flush() {
+        if(!pending)return true;
+        if(!submit(blocks[(head+queued)%count],pending))return false;
+        pending=0;
+        ++queued;
+        return true;
+    }
     bool reset() {
         active=false;
         if(in?waveInReset(in):waveOutReset(out)) return false;
         if(out && waveOutPause(out)) return false;
         transferred=0;
         completed.store(0);
-        head=queued=0;
+        head=queued=pending=0;
         return true;
     }
     ~PCM() {
@@ -94,7 +104,9 @@ extern "C" void *trames_audio_new(const uint64_t *a,Callback notify,Callback rel
         p->capacity=static_cast<unsigned>(a[6]);
         p->period=static_cast<unsigned>(a[5]);
         p->count=static_cast<unsigned>((a[6]+a[5]-1)/a[5]);
-        p->storage.resize(a[6]*p->frame);
+        // Allow a partial start and a partial tail without reducing ALSA capacity.
+        if(!a[1])p->count+=2;
+        p->storage.resize(size_t(p->count)*p->period*p->frame);
         p->blocks=std::make_unique<Block[]>(p->count);
         auto cb=reinterpret_cast<DWORD_PTR>(&PCM::callback);
         auto ctx=reinterpret_cast<DWORD_PTR>(p.get());
@@ -108,7 +120,7 @@ extern "C" void *trames_audio_new(const uint64_t *a,Callback notify,Callback rel
             auto &h=b.header;
             h.dwUser=reinterpret_cast<DWORD_PTR>(&b);
             h.lpData=p->storage.data()+size_t(i)*p->period*p->frame;
-            h.dwBufferLength=std::min(p->period,p->capacity-i*p->period)*p->frame;
+            h.dwBufferLength=(p->in?std::min(p->period,p->capacity-i*p->period):p->period)*p->frame;
             if(p->in?waveInPrepareHeader(p->in,&h,sizeof(h)):waveOutPrepareHeader(p->out,&h,sizeof(h)))return nullptr;
             b.prepared=true;
         }
@@ -130,13 +142,18 @@ extern "C" int64_t trames_audio_control(PCM *p,uint64_t op) {
         if(!p->submit(b,b.header.dwBufferLength))return -5;
         ++p->queued;
     }
+    if(p->out && !p->flush())return -5;
     if(p->in?waveInStart(p->in):waveOutRestart(p->out))return -5;
     p->active=true;
     return 0;
 }
 extern "C" int64_t trames_audio_transfer(PCM *p,uint8_t *bytes,size_t len){
     size_t done=0;
-    if(p->out)p->reap();
+    if(p->out){
+        auto used=p->transferred-p->completed.load();
+        p->reap();
+        len=std::min<size_t>(len,(p->capacity-used)*p->frame);
+    }
     while(done<len){
         if(p->in){
             auto &b=p->blocks[p->head];
@@ -154,13 +171,15 @@ extern "C" int64_t trames_audio_transfer(PCM *p,uint8_t *bytes,size_t len){
             if(p->queued==p->count)break;
             unsigned i=(p->head+p->queued)%p->count;
             auto &b=p->blocks[i];
-            auto n=std::min<size_t>(len-done,std::min(p->period,p->capacity-i*p->period)*p->frame);
-            memcpy(b.header.lpData,bytes+done,n);
-            if(!p->submit(b,static_cast<DWORD>(n)))return -5;
-            ++p->queued;
+            auto size=p->period*p->frame;
+            auto n=std::min<size_t>(len-done,size-p->pending);
+            memcpy(b.header.lpData+p->pending,bytes+done,n);
+            p->pending+=static_cast<unsigned>(n);
+            if(p->pending==size && !p->flush())return -5;
             done+=n;
         }
     }
+    if(p->out && p->active && !p->queued && !p->flush())return -5;
     p->transferred+=done/p->frame;
     return done?static_cast<int64_t>(done):-11;
 }

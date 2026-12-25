@@ -21,6 +21,7 @@ for libc in ("glibc", "musl"):
     data = source.read_bytes()
     machine = 62 if a.arch == "amd64" else 183
     if (manifest["arch"] != a.arch or manifest["profile"] != 0x10008
+            or b"libasound.so.2\0" not in data
             or int.from_bytes(data[18:20], "little") != machine
             or hashlib.sha256(data).hexdigest() != manifest["sha256"][plugin]
             or (b"libc.so.6\0" in data) != (libc == "glibc")):

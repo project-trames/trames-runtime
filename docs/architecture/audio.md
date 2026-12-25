@@ -24,20 +24,24 @@ and mixing; Audio Queue Services supplies capture.
 No sound server, full Linux kernel VM or additional Trames service thread is
 required. Audio does not require Vulkan or a window.
 
-## Host opt-in and guest setup
+## Desktop defaults and packaging
 
-The Mac runner accepts `--audio` for playback and `--audio-input` for playback
-plus capture. Both are off by default. Environment configuration persists these
-with `env configure NAME --audio on --audio-input on`; existing configurations
-deserialize with both disabled. The iPad transport compiles, but the iPad product
-does not yet enable audio or configure an AVAudioSession.
+Mac and Windows desktop Linux environments default to playback only. Explicit
+settings persist across upgrades. Recording requires a separate grant. On Mac
+use `env configure NAME --audio on --audio-input off`. Windows exposes both
+settings in the environment manager. This default does not enable mobile audio.
 
-Build `scripts/build-audio-guest.sh` from the iPad integration repository on
-AArch64 Linux with alsa-lib development headers. Supply `CC` and `PKG_CONFIG`
-for a matching glibc or musl sysroot when cross-compiling. The generated
-`libasound_module_pcm_trames.so` belongs in the guest ALSA plugin directory.
-The supplied `asound.conf` includes the distribution configuration and exposes
-the native PCM through ALSA's normal `plug` conversion layer.
+Hosted and Guest use the same PCM ABI, grants and eventfd readiness. Guest
+forwards device operations over the resident device transport. The host owns
+native stream handles and sends completion notifications back to Guest.
+Windows uses WinMM. Playback gathers small writes into periods and submits
+the final partial period on start or drain. No guest pointer enters WinMM.
+
+For desktop packaging set `TRAMES_GUEST_AUDIO_DIR` to a directory containing
+`glibc/` and `musl/` outputs of the builder above. Link each plugin against
+the matching libasound.so.2 (including musl) so applications loading ALSA with
+RTLD_LOCAL can resolve ioplug symbols. The staging script checks architecture,
+libc and source and binary digests. Rebuild the Guest session images as well.
 
 An isolated configuration can instead contain:
 
