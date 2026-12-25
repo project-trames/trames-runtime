@@ -186,6 +186,11 @@ impl<'a> Foreground<'a> {
     }
 
     fn configure_devices(&self, command: &mut Command, video: bool) {
+        // In foreground mode stderr belongs to the command, including when
+        // VA-API attaches a GPU device without a desktop.
+        if !self.service {
+            command.env("TRAMES_SESSION_GPU_STATS", "0");
+        }
         // An inherited diagnostic setting must never grant a device.
         for name in [
             "TRAMES_SESSION_VIDEO",
@@ -639,6 +644,19 @@ mod tests {
         assert_eq!(value("TRAMES_SESSION_GPU"), Some("1"));
         assert_eq!(value("TRAMES_SESSION_VULKAN"), Some("0"));
         assert_eq!(value("TRAMES_SESSION_DISPLAY"), None);
+    }
+
+    #[test]
+    fn foreground_video_keeps_device_statistics_off_stderr() {
+        let args = strings(&["--offline", "--memory-mib", "512", "--", "/bin/true"]);
+        let mut command = Command::new("monitor");
+        Foreground::parse(&args)
+            .unwrap()
+            .configure_devices(&mut command, true);
+        let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        let value = |key: &str| vars[std::ffi::OsStr::new(key)].and_then(|v| v.to_str());
+        assert_eq!(value("TRAMES_SESSION_GPU_STATS"), Some("0"));
+        assert_eq!(value("TRAMES_SESSION_VIDEO"), Some("1"));
     }
 
     #[test]

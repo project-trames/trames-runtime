@@ -232,20 +232,22 @@ pub unsafe extern "C" fn session_gpu_close(device: *mut Monitor) {
     monitor.irq.revoke();
     *monitor.ram.base.write().unwrap() = None;
     super::detach();
-    let d = &monitor.service;
-    let n = |v: &std::sync::atomic::AtomicU64| v.load(Ordering::Relaxed);
-    eprintln!(
-        "GPU exits={} submit={} tapes={} polls={} upload={} download={} lost={}",
-        n(&d.calls),
-        n(&d.submissions),
-        n(&d.recordings),
-        n(&d.polls),
-        n(&d.uploads),
-        n(&d.downloads),
-        n(&d.lost)
-    );
-    if d.queue_kick.is_some() {
-        eprintln!("GPU queued={}", n(&d.queued_submissions));
+    if std::env::var("TRAMES_SESSION_GPU_STATS").as_deref() != Ok("0") {
+        let d = &monitor.service;
+        let n = |v: &std::sync::atomic::AtomicU64| v.load(Ordering::Relaxed);
+        eprintln!(
+            "GPU exits={} submit={} tapes={} polls={} upload={} download={} lost={}",
+            n(&d.calls),
+            n(&d.submissions),
+            n(&d.recordings),
+            n(&d.polls),
+            n(&d.uploads),
+            n(&d.downloads),
+            n(&d.lost)
+        );
+        if d.queue_kick.is_some() {
+            eprintln!("GPU queued={}", n(&d.queued_submissions));
+        }
     }
     // Stop admission before dropping contexts. Driver callbacks may retire
     // resources on another executor. Keep the VM reservation until then.
