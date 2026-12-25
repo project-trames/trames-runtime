@@ -85,8 +85,70 @@ impl Foreground<'_> {
 
 // The filename describes packaging, not authorization. Select the smallest
 // adequate linked bank from the signed header, never from a caller path.
-pub(super) fn template(root: &Path, cpus: usize, bytes: u64, devices: bool) -> Result<PathBuf> {
-    let mut best = None;
+pub(super) fn host_physical_memory() -> Option<u64> {
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut bytes = 0u64;
+        let mut len = std::mem::size_of::<u64>();
+        // SAFETY: exact initialized output scalar and length for hw.memsize.
+        let ok = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&mut bytes as *mut u64).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            ) == 0
+        };
+        (ok && len == std::mem::size_of::<u64>() && bytes > 0).then_some(bytes)
+    }
+    #[cfg(windows)]
+    {
+        trames_platform::physical_memory()
+            .ok()
+            .and_then(|(total, _)| (total > 0).then_some(total as u64))
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
+        // SAFETY: writable local libc struct; no guest memory involved.
+        if unsafe { libc::sysinfo(&mut info) } != 0 {
+            return None;
+        }
+        let unit = (info.mem_unit as u64).max(1);
+        let total = (info.totalram as u64).saturating_mul(unit);
+        (total > 0).then_some(total)
+    }
+    #[cfg(not(any(
+        target_vendor = "apple",
+        windows,
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        None
+    }
+}
+
+pub(super) fn select_template(
+    root: &Path,
+    req_cpus: Option<usize>,
+    max_cpus: usize,
+    req_bytes: Option<u64>,
+    max_bytes: Option<u64>,
+    host_bytes: Option<u64>,
+    devices: bool,
+) -> Result<(usize, u64, PathBuf)> {
+    const MIB: u64 = 1 << 20;
+    const AUTO_MIN_BYTES: u64 = 512 * MIB;
+    const AUTO_FALLBACK_BYTES: u64 = 4096 * MIB;
+    let auto_target = host_bytes
+        .map(|total| ((total / 2) & !(MIB - 1)).max(AUTO_MIN_BYTES))
+        .unwrap_or(AUTO_FALLBACK_BYTES);
+    let auto_target = max_bytes.map_or(auto_target, |cap| auto_target.min(cap));
+    let explicit = req_cpus.is_some() && req_bytes.is_some();
+
+    let mut best: Option<(usize, u64, usize, u64, PathBuf)> = None;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -102,25 +164,87 @@ pub(super) fn template(root: &Path, cpus: usize, bytes: u64, devices: bool) -> R
         let word = |i: usize| u64::from_le_bytes(header[8 * i..8 * i + 8].try_into().unwrap());
         let slots = word(16) as usize;
         let capacity = word(2).max(word(51));
-        if word(58) != 0x54524d5350524432 && (devices || slots != cpus || word(2) != bytes) {
-            continue;
-        }
-        if slots >= cpus && capacity >= bytes && bytes >= word(5).saturating_add(8192) {
-            let candidate = (slots, capacity, entry.path());
-            if best.as_ref().is_none_or(|current| &candidate < current) {
-                best = Some(candidate);
+        let min_bytes = word(5).saturating_add(8192);
+        let v2 = word(58) == 0x54524d5350524432;
+
+        let (eff_cpus, eff_bytes) = if !v2 {
+            if devices || slots == 0 || slots > max_cpus {
+                continue;
             }
+            if req_cpus.is_some_and(|c| c != slots)
+                || req_bytes.is_some_and(|b| b != word(2))
+                || max_bytes.is_some_and(|cap| word(2) > cap)
+                || word(2) < min_bytes
+            {
+                continue;
+            }
+            (slots, word(2))
+        } else {
+            let eff_cpus = match req_cpus {
+                Some(c) if slots >= c => c,
+                Some(_) => continue,
+                None => {
+                    let c = slots.min(max_cpus);
+                    if c == 0 {
+                        continue;
+                    }
+                    c
+                }
+            };
+            let eff_bytes = match req_bytes {
+                Some(b) if capacity >= b && b >= min_bytes => b,
+                Some(_) => continue,
+                None => {
+                    let b = auto_target.min(capacity);
+                    if b < min_bytes {
+                        continue;
+                    }
+                    b
+                }
+            };
+            (eff_cpus, eff_bytes)
+        };
+
+        let better = match &best {
+            None => true,
+            Some((b_cpus, b_bytes, b_slots, b_cap, b_path)) => {
+                if explicit {
+                    (slots, capacity, entry.path()) < (*b_slots, *b_cap, b_path.clone())
+                } else {
+                    (eff_cpus, eff_bytes) > (*b_cpus, *b_bytes)
+                        || ((eff_cpus, eff_bytes) == (*b_cpus, *b_bytes)
+                            && (slots, capacity, entry.path()) < (*b_slots, *b_cap, b_path.clone()))
+                }
+            }
+        };
+        if better {
+            best = Some((eff_cpus, eff_bytes, slots, capacity, entry.path()));
         }
     }
-    Ok(best
+    best.map(|(cpus, bytes, _, _, path)| (cpus, bytes, path))
         .ok_or_else(|| {
+            let cpu_label =
+                req_cpus.map_or_else(|| format!("auto (up to {max_cpus})"), |c| c.to_string());
+            let mem_label = req_bytes.map_or_else(|| "auto".into(), |b| format!("{} MiB", b >> 20));
             format!(
-                "no compatible Guest template for {cpus} CPUs and {} MiB in {}",
-                bytes >> 20,
+                "no compatible Guest template for {cpu_label} CPUs and {mem_label} in {}",
                 root.display()
             )
-        })?
-        .2)
+            .into()
+        })
+}
+
+pub(super) fn template(root: &Path, cpus: usize, bytes: u64, devices: bool) -> Result<PathBuf> {
+    select_template(
+        root,
+        Some(cpus),
+        cpus,
+        Some(bytes),
+        Some(bytes),
+        None,
+        devices,
+    )
+    .map(|(_, _, path)| path)
 }
 
 #[cfg(test)]
@@ -245,5 +369,20 @@ mod tests {
         for (cpus, mib) in [(9, 512), (1, 16385), (4, 16)] {
             assert!(template(&tmp.0, cpus, mib << 20, false).is_err());
         }
+        // Auto sizing respects host capacity, template bounds, and environment limits.
+        let (cpus, bytes, path) =
+            select_template(&tmp.0, None, 12, None, None, Some(24 << 30), true).unwrap();
+        assert_eq!((cpus, bytes >> 20, path), (8, 12288, current.clone()));
+        let (cpus, bytes, path) = select_template(
+            &tmp.0,
+            None,
+            4,
+            None,
+            Some(2048 << 20),
+            Some(32 << 30),
+            true,
+        )
+        .unwrap();
+        assert_eq!((cpus, bytes >> 20, path), (4, 2048, current));
     }
 }

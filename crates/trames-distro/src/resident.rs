@@ -27,6 +27,14 @@ pub struct Foreground<'a> {
     desktop: Option<Desktop>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ResourceRequest {
+    cpus: Option<usize>,
+    max_cpus: usize,
+    memory: Option<u64>,
+    max_memory: Option<u64>,
+}
+
 struct Launch {
     cpus: usize,
     memory: u64,
@@ -145,7 +153,7 @@ impl<'a> Foreground<'a> {
         }
     }
 
-    fn profile(&self, config: &Manifest, available: usize) -> Result<(usize, u64)> {
+    fn profile(&self, config: &Manifest, available: usize) -> Result<ResourceRequest> {
         if let Some(desktop) = &self.desktop {
             if !self.service || !config.display.windows || desktop.endpoint.as_os_str().is_empty() {
                 return Err("desktop requires a resident session with windows enabled".into());
@@ -160,29 +168,38 @@ impl<'a> Foreground<'a> {
                     .into(),
             );
         }
-        let limit = config.resources.cpus.resolve(available)?;
-        let cpus = self.cpus.unwrap_or(limit);
-        if cpus > limit {
-            return Err("Guest CPU count exceeds the environment grant".into());
+        let max_cpus = config.resources.cpus.resolve(available)?;
+        if let Some(cpus) = self.cpus {
+            if cpus > max_cpus {
+                return Err("Guest CPU count exceeds the environment grant".into());
+            }
         }
+        let cpus = match (self.cpus, &config.resources.cpus) {
+            (Some(n), _) => Some(n),
+            (None, crate::environment::CpuCount::Count(_)) => Some(max_cpus),
+            (None, crate::environment::CpuCount::All(_)) => None,
+        };
         let resources = &config.resources;
-        let limit = memory_mib(
+        let limit_mib = memory_mib(
             resources
                 .memory_limit
                 .as_deref()
                 .unwrap_or(&resources.memory),
         )?;
-        let mib = self
-            .memory
-            .or(limit)
-            .ok_or("Guest needs --memory-mib when resources.memory is auto")?;
-        if limit.is_some_and(|max| mib > max) {
-            return Err("Guest memory exceeds the environment grant".into());
+        if let (Some(mib), Some(max)) = (self.memory, limit_mib) {
+            if mib > max {
+                return Err("Guest memory exceeds the environment grant".into());
+            }
         }
-        Ok((
+        let to_bytes = |mib: u64| mib.checked_mul(1 << 20).ok_or("Guest RAM size overflow");
+        let memory = self.memory.or(limit_mib).map(to_bytes).transpose()?;
+        let max_memory = limit_mib.map(to_bytes).transpose()?;
+        Ok(ResourceRequest {
             cpus,
-            mib.checked_mul(1 << 20).ok_or("Guest RAM size overflow")?,
-        ))
+            max_cpus,
+            memory,
+            max_memory,
+        })
     }
 
     fn configure_devices(&self, command: &mut Command, video: bool) {
@@ -240,7 +257,7 @@ impl<'a> Foreground<'a> {
         if !self.service && config.boot.mode != Init::Shell {
             return Err("Use env start to boot systemd or Android".into());
         }
-        let (cpus, memory) = self.profile(config, available)?;
+        let req = self.profile(config, available)?;
         let mut endpoints = std::collections::BTreeSet::new();
         for port in &self.ports {
             if !endpoints.insert((&port.protocol, port.host)) {
@@ -270,7 +287,15 @@ impl<'a> Foreground<'a> {
         let grant = self
             .devices(config, directory)
             .inspect_err(|_| failed("preparing device grants"))?;
-        let image = grants::template(&root, cpus, memory, !grant.is_empty())?;
+        let (cpus, memory, image) = grants::select_template(
+            &root,
+            req.cpus,
+            req.max_cpus,
+            req.memory,
+            req.max_memory,
+            grants::host_physical_memory(),
+            !grant.is_empty(),
+        )?;
         if !monitor.is_file() || !image.is_file() {
             return Err(format!(
                 "Guest deployment requires {} and {}",
@@ -713,7 +738,15 @@ mod tests {
         c.resources.memory_limit = Some("1GiB".into());
         let args = strings(&["--offline", "--", "/bin/true"]);
         let command = Foreground::parse(&args).unwrap();
-        assert_eq!(command.profile(&c, 8).unwrap(), (4, 1 << 30));
+        assert_eq!(
+            command.profile(&c, 8).unwrap(),
+            ResourceRequest {
+                cpus: Some(4),
+                max_cpus: 4,
+                memory: Some(1 << 30),
+                max_memory: Some(1 << 30),
+            }
+        );
         assert!(command.profile(&c, 2).is_err());
         for (cpu, mib) in [("5", "512"), ("4", "1025")] {
             let args = strings(&[
@@ -728,9 +761,26 @@ mod tests {
             assert!(Foreground::parse(&args).unwrap().profile(&c, 8).is_err());
         }
         c.resources.memory_limit = None;
-        assert_eq!(command.profile(&c, 8).unwrap(), (4, 2 << 30));
+        assert_eq!(
+            command.profile(&c, 8).unwrap(),
+            ResourceRequest {
+                cpus: Some(4),
+                max_cpus: 4,
+                memory: Some(2 << 30),
+                max_memory: Some(2 << 30),
+            }
+        );
         c.resources.memory = "auto".into();
-        assert!(command.profile(&c, 8).is_err());
+        c.resources.cpus = CpuCount::All("all".into());
+        assert_eq!(
+            command.profile(&c, 8).unwrap(),
+            ResourceRequest {
+                cpus: None,
+                max_cpus: 8,
+                memory: None,
+                max_memory: None,
+            }
+        );
         let args = strings(&[
             "--cpus",
             "2",
@@ -742,7 +792,12 @@ mod tests {
         ]);
         assert_eq!(
             Foreground::parse(&args).unwrap().profile(&c, 8).unwrap(),
-            (2, 513 << 20)
+            ResourceRequest {
+                cpus: Some(2),
+                max_cpus: 8,
+                memory: Some(513 << 20),
+                max_memory: None,
+            }
         );
     }
 
