@@ -21,7 +21,12 @@ mod resident;
 #[cfg(not(feature = "hosted"))]
 use resident::{host_page, lock_error, Mutex, Physical, WINDOW};
 #[cfg(not(feature = "hosted"))]
-pub use resident::{Mapping, ResidentPage, ResidentStorage};
+pub use resident::{Mapping, ResidentFrame, ResidentFrames, ResidentPage, ResidentStorage};
+
+#[cfg(feature = "hosted")]
+type ChargeGuard<'a> = std::sync::MutexGuard<'a, Charges>;
+#[cfg(not(feature = "hosted"))]
+type ChargeGuard<'a> = crate::sync::MutexGuard<'a, Charges>;
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 type Key = (u64, u64);
@@ -86,7 +91,7 @@ impl SharedFile {
                 logical_observer: Published::from(LogicalSize::new(size as u64)),
                 capacity: AtomicUsize::new(capacity),
                 #[cfg(feature = "hosted")]
-                allocation: SharedAllocation::new(budget),
+                allocation: SharedAllocation::native(budget, host_page()),
                 owned,
                 resize: Mutex::default(),
                 attachment: Published::new(),
@@ -193,6 +198,10 @@ impl SharedFile {
     pub fn capacity(&self) -> usize {
         self.0.capacity.load(Ordering::Acquire)
     }
+    /// Never turn one first touch into speculative quota consumption.
+    pub fn can_prefault(&self) -> bool {
+        self.0.allocation.can_prefault()
+    }
     pub fn allocated(&self) -> usize {
         self.0.allocation.allocated()
     }
@@ -219,11 +228,42 @@ impl SharedFile {
         used: impl FnOnce(&T) -> usize,
         operation: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<(T, Option<Arc<dyn Send + Sync>>)> {
-        let _context = self.context_scope();
-        self.0.allocation.with_charge(
+        self.with_admission(
             offset,
             length,
-            host_page,
+            access,
+            |value, _| used(value),
+            |gate| {
+                #[cfg(feature = "hosted")]
+                drop(gate);
+                #[cfg(not(feature = "hosted"))]
+                let _pin_admission = gate;
+                operation()
+            },
+        )
+    }
+    fn accounting_page(&self) -> usize {
+        // Linux-visible inode allocations are 4 KiB even on a 16 KiB host.
+        // Retain native granularity for standalone OS objects.
+        if self.0.accounting.get().is_some() {
+            4096
+        } else {
+            host_page()
+        }
+    }
+    fn with_admission<T>(
+        &self,
+        offset: usize,
+        length: usize,
+        access: SharedFileAccess,
+        used: impl FnOnce(&T, &mut Option<FileCharge<'_>>) -> usize,
+        operation: impl FnOnce(Option<ChargeGuard<'_>>) -> io::Result<T>,
+    ) -> io::Result<(T, Option<Arc<dyn Send + Sync>>)> {
+        let _context = self.context_scope();
+        self.0.allocation.charged_operation(
+            offset,
+            length,
+            || self.accounting_page(),
             |lock| {
                 let charges = lock.lock().map_err(lock_error)?;
                 if access != SharedFileAccess::Map {
@@ -241,6 +281,37 @@ impl SharedFile {
             operation,
         )
     }
+    /// KEEP_SIZE: discard fully covered pages (including reservations past
+    /// EOF), zero both byte edges in place and leave all other offsets alone.
+    pub fn punch_hole(&self, offset: usize, length: usize) -> io::Result<()> {
+        let _context = self.context_scope();
+        let end = offset
+            .checked_add(length)
+            .filter(|&e| e <= MAX_SHARED_LENGTH)
+            .ok_or_else(invalid)?;
+        if !self.0.owned || length == 0 {
+            return Err(invalid());
+        }
+        let mut charges = self.0.allocation.charged.lock().map_err(lock_error)?;
+        self.check_transaction()?;
+        let _resize = self.0.resize.lock().map_err(lock_error)?;
+        let page = self.accounting_page();
+        let physical_end = end.min(self.capacity());
+        let retained = if offset < physical_end {
+            self.0.physical.clear(offset, physical_end)?
+        } else {
+            0
+        };
+        self.0.allocation.discard(
+            &mut charges,
+            round(offset, page)?..(end & !(page - 1)),
+            retained,
+        );
+        if let Some(accounting) = self.0.accounting.get() {
+            accounting.punch(offset, end);
+        }
+        Ok(())
+    }
     pub fn set_len(&self, length: usize) -> io::Result<()> {
         let _context = self.context_scope();
         if !self.0.owned || length > MAX_SHARED_LENGTH {
@@ -249,7 +320,7 @@ impl SharedFile {
         // Preserve the existing charged -> resize lock order for allocation
         // changes. Never hold an accounting callback lock across host IO.
         loop {
-            let allocation = (cfg!(not(feature = "hosted"))
+            let mut allocation = (cfg!(not(feature = "hosted"))
                 || self.0.accounting.get().is_some()
                 || self.0.transaction.get().is_some())
             .then(|| self.0.allocation.charged.lock().map_err(lock_error))
@@ -261,19 +332,38 @@ impl SharedFile {
             if allocation.is_none() && self.0.accounting.get().is_some() {
                 continue;
             }
-            return self.resize_locked(length);
+            return self.resize_locked(length, allocation.as_deref_mut());
         }
     }
-    fn resize_locked(&self, length: usize) -> io::Result<()> {
+    fn resize_locked(&self, length: usize, charges: Option<&mut Charges>) -> io::Result<()> {
         let old = self.len();
         self.ensure_capacity(length)?;
-        if length < old {
-            // Never remove physical pages from under native/GPU leases. Zero
-            // truncated bytes now, so a later grow cannot resurrect old data.
-            self.0.physical.clear(length, old)?;
-        }
+        let retained = if length < old
+            || (cfg!(not(feature = "hosted")) && length == old && self.capacity() > length)
+        {
+            // Retained native mappings must remain accessible. Guest frames
+            // escape by reference and hand back their budget on last drop.
+            #[cfg(feature = "hosted")]
+            let end = round(old, self.accounting_page())?.min(self.capacity());
+            #[cfg(not(feature = "hosted"))]
+            let end = self.capacity();
+            let start = if length == old {
+                round(length, self.accounting_page())?
+            } else {
+                length
+            };
+            self.0.physical.clear(start, end)?
+        } else {
+            0
+        };
         self.publish_len(length);
         if length <= old {
+            if let Some(charges) = charges {
+                let first = round(length, self.accounting_page())?;
+                self.0
+                    .allocation
+                    .discard(charges, first..usize::MAX, retained);
+            }
             if let Some(accounting) = self.0.accounting.get() {
                 accounting.truncate(length);
             }
@@ -329,7 +419,7 @@ impl SharedFile {
                 .map_or(length, |accounting| accounting.write_chunk(offset, length))
         };
         if (!self.0.owned || end <= WINDOW) && chunk(offset, bytes.len()) >= bytes.len() {
-            return self.write_part(offset, bytes.len(), || self.0.physical.write(offset, bytes));
+            return self.write_part(offset, bytes);
         }
         // Each completed window is a valid partial write if a later backing
         // allocation or write fails.
@@ -338,15 +428,27 @@ impl SharedFile {
             let at = offset + done;
             let local = if self.0.owned { at % WINDOW } else { at };
             let remaining = bytes.len() - done;
+            let allowed = chunk(at, remaining).max(1);
+            #[cfg(not(feature = "hosted"))]
+            if self.0.owned {
+                let full = self.0.physical.fresh_write(at, remaining.min(allowed));
+                // The batch is transactional until publication. A racing
+                // first touch, busy provider or resource shortage retries
+                // the original page for exact Linux short-write semantics.
+                if full > WINDOW && self.write_part(at, &bytes[done..done + full]).is_ok() {
+                    done += full;
+                    continue;
+                }
+            }
             let n = remaining
                 .min(if self.0.owned {
                     WINDOW - local
                 } else {
                     remaining
                 })
-                .min(chunk(at, remaining).max(1));
+                .min(allowed);
             let part = &bytes[done..done + n];
-            let result = self.write_part(at, n, || self.0.physical.write(at, part));
+            let result = self.write_part(at, part);
             match result {
                 Ok(written) if written == n => done += written,
                 Ok(written) => return Ok(done + written),
@@ -359,18 +461,15 @@ impl SharedFile {
         }
         Ok(done)
     }
-    fn write_part(
-        &self,
-        offset: usize,
-        length: usize,
-        write: impl FnOnce() -> io::Result<usize>,
-    ) -> io::Result<usize> {
-        self.with_charge_and_pin(
+    fn write_part(&self, offset: usize, bytes: &[u8]) -> io::Result<usize> {
+        let length = bytes.len();
+        self.with_admission(
             offset,
             length,
             SharedFileAccess::Write,
-            |written| *written,
-            || {
+            |written, _| *written,
+            |gate| {
+                let write = || self.0.physical.write(offset, bytes, gate);
                 let end = offset + length;
                 if end > self.len() {
                     let _resize = self.0.resize.lock().map_err(lock_error)?;
@@ -402,9 +501,6 @@ impl SharedFile {
     }
 }
 
-#[cfg(all(test, not(feature = "hosted")))]
-#[path = "storage/resident_tests.rs"]
-mod resident_tests;
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "hosted")]

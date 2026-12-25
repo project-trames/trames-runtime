@@ -80,6 +80,14 @@ impl Account {
 
     // HostManaged has no extra allocation admission. Its native pager already
     // retains its own waits; a PSI monitor alone must not stage every syscall.
+    pub(super) fn can_prefault(&self, bytes: usize) -> bool {
+        self.available() >= bytes
+            && self
+                .total
+                .as_ref()
+                .and_then(|b| b.pressure.get())
+                .is_none_or(|pressure| pressure.can_prefault(bytes))
+    }
     pub(super) fn pressure_possible(&self) -> bool {
         self.total
             .as_ref()
@@ -270,7 +278,7 @@ impl Account {
             false,
         )
     }
-    fn take(&self, bytes: usize) -> Result<(), MemoryError> {
+    pub(super) fn take(&self, bytes: usize) -> Result<(), MemoryError> {
         self.local.take(bytes)?;
         if let Some(total) = &self.total {
             if let Err(error) = total.take(bytes) {
@@ -280,7 +288,7 @@ impl Account {
         }
         Ok(())
     }
-    fn release(&self, bytes: usize) {
+    pub(super) fn release(&self, bytes: usize) {
         self.refund(bytes);
         self.notify_release();
     }
@@ -840,6 +848,17 @@ impl Charge {
         if stale {
             self.publish_eviction(base);
         }
+    }
+    pub(super) fn prepare_shmem(&self) {
+        self.ownership.edit(|owner| {
+            if let Some((cache, _)) = owner.link.cache() {
+                owner.physical = cache.existing();
+            }
+        });
+    }
+    pub(super) fn adopt_shmem(&self, account: &Arc<Account>) {
+        debug_assert!(Arc::ptr_eq(&self.account, account));
+        self.state.store(Residency::RESIDENT);
     }
     pub(super) fn attach_cache(
         &self,

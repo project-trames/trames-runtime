@@ -896,12 +896,12 @@ fn alias_pins_progress_while_first_installer_is_suspended() {
             let frame = heap.frame_at(addr).unwrap();
             // SAFETY: test holds the page and uses one erased type.
             unsafe {
-                frame.pin::<dyn Send + Sync>(|| {
+                frame.pin::<Arc<dyn Send + Sync>>(|| {
                     barrier.wait();
                     barrier.wait();
                     first.clone()
                 });
-                assert!(frame.unpin::<dyn Send + Sync>().is_none());
+                assert!(frame.unpin::<Arc<dyn Send + Sync>>().is_none());
             }
         });
         barrier.wait();
@@ -909,23 +909,23 @@ fn alias_pins_progress_while_first_installer_is_suspended() {
         // SAFETY: none of the contending pins may observe the unwritten
         // payload, including a complete install/retire round trip.
         unsafe {
-            alias.pin::<dyn Send + Sync>(|| panic!("second owner"));
-            alias.pin::<dyn Send + Sync>(|| panic!("second owner"));
-            assert!(alias.unpin::<dyn Send + Sync>().is_none());
+            alias.pin::<Arc<dyn Send + Sync>>(|| panic!("second owner"));
+            alias.pin::<Arc<dyn Send + Sync>>(|| panic!("second owner"));
+            assert!(alias.unpin::<Arc<dyn Send + Sync>>().is_none());
         }
         barrier.wait();
     });
     assert_eq!(Arc::strong_count(&first), 2);
     unsafe {
         let frame = heap.frame_at(addr).unwrap();
-        let retired = frame.unpin::<dyn Send + Sync>().unwrap();
+        let retired = frame.unpin::<Arc<dyn Send + Sync>>().unwrap();
         // The old Arc can outlive the last PTE while the next owner starts.
         let next = Arc::new(128u64);
-        frame.pin::<dyn Send + Sync>(|| next.clone());
+        frame.pin::<Arc<dyn Send + Sync>>(|| next.clone());
         drop(retired);
         assert_eq!(Arc::strong_count(&first), 1);
         assert_eq!(Arc::strong_count(&next), 2);
-        drop(frame.unpin::<dyn Send + Sync>().unwrap());
+        drop(frame.unpin::<Arc<dyn Send + Sync>>().unwrap());
         assert_eq!(Arc::strong_count(&next), 1);
         heap.dealloc(addr as *mut u8, layout);
     }
@@ -950,8 +950,8 @@ fn concurrent_alias_removal_and_new_first_pin_release_every_owner() {
                     let alias = heap.frame_at(addr).unwrap();
                     // SAFETY: the test owns the page until every actor joined.
                     unsafe {
-                        alias.pin::<dyn Send + Sync>(|| owner.clone());
-                        drop(alias.unpin::<dyn Send + Sync>());
+                        alias.pin::<Arc<dyn Send + Sync>>(|| owner.clone());
+                        drop(alias.unpin::<Arc<dyn Send + Sync>>());
                     }
                 }
             });
@@ -964,7 +964,7 @@ fn concurrent_alias_removal_and_new_first_pin_release_every_owner() {
         frame.payload::<[usize; 3]>().write([1, 2, 3]);
         frame.release_table();
         frame.pin(|| owners[0].clone());
-        assert!(frame.unpin::<u64>().is_some());
+        assert!(frame.unpin::<Arc<u64>>().is_some());
         heap.dealloc(addr as *mut u8, layout);
     }
     empty(&heap);
@@ -986,7 +986,7 @@ fn former_slab_padding_cannot_look_like_a_pin() {
             let p = heap.alloc(page);
             let frame = heap.frame_at(p as usize).unwrap();
             frame.pin(|| Arc::new(class));
-            assert_eq!(*frame.unpin::<usize>().unwrap(), class);
+            assert_eq!(*frame.unpin::<Arc<usize>>().unwrap(), class);
             heap.dealloc(p, page);
         }
     }
@@ -1102,7 +1102,10 @@ fn fragmented_final_release_can_withdraw_and_regrow_the_original_grant() {
         pool.release_group_mask(page / WORD, 1 << (page % WORD), 1);
     }
     heap.reclaim(|| None, |_, _| panic!("live device page returned"), |_| {});
-    assert_eq!(*unsafe { frame.unpin::<i32>() }.unwrap(), 42);
+    assert_eq!(
+        *unsafe { frame.unpin::<std::sync::Arc<i32>>() }.unwrap(),
+        42
+    );
     pool.release_group_mask(last / WORD, 1 << (last % WORD), 1);
     let lent = heap.reclaim(
         || Some(elastic::BLOCK),
@@ -1266,6 +1269,28 @@ fn new_grant_funds_its_own_lookup_after_all_earlier_pages_are_taken() {
 }
 
 #[test]
+fn independently_returned_file_frames_reuse_the_same_extent() {
+    let grant = Grant::new(8 << 20);
+    let heap = Arena::new();
+    attach(&heap, &grant);
+    let pool = heap.pools().next().unwrap();
+    let first = pool.file_frames(64, true).unwrap();
+    for turn in 0..32 {
+        let run = (pool.base + first * PAGE) as *mut u8;
+        assert!(unsafe { core::slice::from_raw_parts(run, 64 * PAGE) }
+            .iter()
+            .all(|&x| x == 0));
+        unsafe { run.write_bytes(0xe1, 64 * PAGE) };
+        for i in 0..64 {
+            pool.release_run_frame(first + ((turn + 19 * i) % 64));
+        }
+        assert_eq!(pool.file_frames(64, true), Some(first));
+    }
+    pool.release(first, 64);
+    empty(&heap);
+}
+
+#[test]
 fn page_batches_reuse_the_released_working_set_in_both_free_orders() {
     let heap = Arena::new();
     let grant = Grant::new(8 << 20);
@@ -1380,4 +1405,61 @@ fn advice_concurrent_fronts_never_claim_the_same_block() {
         }
     });
     assert!(seen.load(Relaxed) > 0);
+}
+
+#[test]
+fn large_file_run_is_aligned_and_reusable_after_nonsequential_withdrawal() {
+    let grant = Grant::new(12 << 20);
+    let heap = Arena::new();
+    assert!(unsafe { heap.donate(grant.range(), false) });
+    let pool = heap.pools().next().unwrap();
+    let n = elastic::MIN_PAGES;
+    let first = pool.file_frames(n, false).unwrap();
+    let ptr = (pool.base + first * PAGE) as *mut u8;
+    assert!((ptr as usize).is_multiple_of(elastic::BLOCK));
+    // SAFETY: the whole contiguous claim is exclusively held by the test.
+    unsafe {
+        ptr.write_bytes(0xa5, n * PAGE);
+    }
+    for i in (0..n).step_by(2).chain((1..n).step_by(2).rev()) {
+        pool.release_run_frame(first + i);
+    }
+    assert_eq!(pool.file_frames(n, true), Some(first));
+    assert!(unsafe { core::slice::from_raw_parts(ptr, n * PAGE) }
+        .iter()
+        .all(|b| *b == 0));
+    pool.release(first, n);
+    empty(&heap);
+}
+
+#[test]
+fn file_frame_claims_clear_reused_slab_or_frame_bytes_in_a_pristine_pool() {
+    let grant = Grant::new(6 << 20);
+    unsafe { grant.0.write_bytes(0, grant.1.size()) };
+    let heap = Arena::new();
+    assert!(unsafe { heap.donate(grant.range(), true) });
+    let pool = heap.pools().next().unwrap();
+    let mut cache = CpuCache::new();
+    let layout = Layout::from_size_align(PAGE, PAGE).unwrap();
+    let p = heap.alloc_cached(layout, &mut cache, 0);
+    assert!(!p.is_null());
+    unsafe { p.write_bytes(77, PAGE) };
+    heap.dealloc_cached(p, layout, &mut cache);
+    heap.drain_cache(&mut cache);
+    let mut all = Vec::new();
+    for n in [64, 16, 3, 63, 2, 1] {
+        while let Some(i) = pool.file_frames(n, true) {
+            let ptr = (pool.base + i * PAGE) as *mut u8;
+            assert!(unsafe { core::slice::from_raw_parts(ptr, n * PAGE) }
+                .iter()
+                .all(|b| *b == 0));
+            unsafe { ptr.write_bytes(1, n * PAGE) };
+            all.push((i, n));
+        }
+    }
+    assert_eq!(all.iter().map(|(_, n)| *n).sum::<usize>(), pool.pages);
+    for (i, n) in all {
+        pool.release(i, n);
+    }
+    empty(&heap);
 }

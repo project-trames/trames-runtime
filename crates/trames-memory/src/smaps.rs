@@ -73,9 +73,9 @@ impl Memory {
                     (1, true, true)
                 } else {
                     (
-                        b.object
-                            .mapped_residents()
-                            .map_or(1, |m| m.resident_count().max(1)),
+                        b.object.mapped_residents().map_or(1, |m| {
+                            (m.resident_count() + b.object.range_residents()).max(1)
+                        }),
                         b.object.proc_dirty() || pending == Some(false),
                         false,
                     )
@@ -114,18 +114,29 @@ impl Memory {
             for (a, r) in self.owner.anonymous.overlapping(start, end) {
                 let lo = a.max(start);
                 let hi = r.end.min(end);
-                result = r.template.store.visit_resident(lo, hi, |base, resident| {
-                    if let Some(page) = resident.and_then(|p| p.descriptor()) {
-                        return self.account_mapping(&mut area, base, &page, locked);
-                    }
-                    let owners = resident.map_or(1, |page| page.owner_count());
-                    area.page(
-                        owners,
-                        true,
-                        true,
-                        locked && self.owner.mm.locks.overlaps(base, base + PAGE_SIZE),
-                    );
-                });
+                result = r
+                    .template
+                    .store
+                    .visit_resident(lo, hi, |base, resident, shmem| {
+                        if let Some((alias, i)) = shmem {
+                            return area.page(
+                                alias.owners(i).max(1),
+                                alias.set.dirty(i),
+                                false,
+                                locked && self.owner.mm.locks.overlaps(base, base + PAGE_SIZE),
+                            );
+                        }
+                        if let Some(page) = resident.and_then(|p| p.descriptor()) {
+                            return self.account_mapping(&mut area, base, &page, locked);
+                        }
+                        let owners = resident.map_or(1, |page| page.owner_count());
+                        area.page(
+                            owners,
+                            true,
+                            true,
+                            locked && self.owner.mm.locks.overlaps(base, base + PAGE_SIZE),
+                        );
+                    });
                 if result.is_err() {
                     return;
                 }

@@ -2,7 +2,9 @@
 //! tmpfs charges guest pages at write, allocation or fault time. Logical EOF
 //! and reservations without contents both remain sparse in the host process.
 use super::*;
+use crate::shared_account::Allocation;
 use trames_memory::{CgroupMemoryKind, CgroupReservation, PAGE_SIZE};
+use trames_shared::collections::FileIndex;
 
 pub(super) struct SparseFile {
     pub length: u64,
@@ -10,7 +12,7 @@ pub(super) struct SparseFile {
     // Half-open ranges of allocated guest page numbers, including unwritten pages.
     extents: BTreeMap<u64, u64>,
     bytes: BTreeMap<u64, Arc<file_cache::Page>>,
-    resident: BTreeMap<u64, CgroupReservation>,
+    resident: FileIndex<Allocation>,
 }
 impl SparseFile {
     pub fn new(quota: &Arc<file_accounting::FileQuota>) -> Result<Self> {
@@ -19,7 +21,7 @@ impl SparseFile {
             charge: file_accounting::FileCharge::admit(quota, 0)?,
             extents: BTreeMap::new(),
             bytes: BTreeMap::new(),
-            resident: BTreeMap::new(),
+            resident: FileIndex::default(),
         })
     }
     pub fn reserve(&mut self, start: u64, end: u64) -> Result<()> {
@@ -65,33 +67,61 @@ impl SparseFile {
         copy.length = self.length;
         Ok(copy)
     }
+    fn discard(&mut self, first: u64, last: u64) {
+        if first >= last {
+            return;
+        }
+        let mut released = 0;
+        while let Some((&a, &b)) = self.extents.range(..last).next_back() {
+            if b <= first {
+                break;
+            }
+            self.extents.remove(&a);
+            released += b.min(last) - a.max(first);
+            if b > last {
+                self.extents.insert(last, b);
+            }
+            if a < first {
+                self.extents.insert(a, first);
+                break;
+            }
+        }
+        self.charge
+            .publish(self.charge.size() - released * PAGE_SIZE);
+        // Keep the cell observed by an existing VMA, never the former bytes.
+        let mut forget = Vec::new();
+        for (&index, page) in self.bytes.range(first..last) {
+            page.invalidate();
+            if Arc::strong_count(page) == 1 {
+                forget.push(index);
+            }
+        }
+        for index in forget {
+            self.bytes.remove(&index);
+        }
+        Allocation::discard(&mut self.resident, first, last);
+    }
+    pub fn punch(&mut self, offset: u64, end: u64) {
+        let head = offset / PAGE_SIZE;
+        let tail = end / PAGE_SIZE;
+        if !offset.is_multiple_of(PAGE_SIZE) {
+            if let Some(page) = self.bytes.get(&head) {
+                page.zero(
+                    (offset % PAGE_SIZE) as usize,
+                    (end - head * PAGE_SIZE).min(PAGE_SIZE) as usize,
+                );
+            }
+        }
+        if !end.is_multiple_of(PAGE_SIZE) && tail >= offset.div_ceil(PAGE_SIZE) {
+            if let Some(page) = self.bytes.get(&tail) {
+                page.zero(0, (end % PAGE_SIZE) as usize);
+            }
+        }
+        self.discard(offset.div_ceil(PAGE_SIZE), tail);
+    }
     pub fn resize(&mut self, length: u64) {
         if length <= self.length {
-            let limit = length.div_ceil(PAGE_SIZE);
-            let mut released: u64 = self
-                .extents
-                .split_off(&limit)
-                .into_iter()
-                .map(|(a, b)| b - a)
-                .sum();
-            if let Some(mut extent) = self.extents.last_entry() {
-                let end = extent.get_mut();
-                if *end > limit {
-                    released += *end - limit;
-                    *end = limit;
-                }
-            }
-            self.charge
-                .publish(self.charge.size() - released * PAGE_SIZE);
-            for (_, page) in self.bytes.range(limit..) {
-                page.invalidate();
-            }
-            self.bytes
-                .retain(|&index, page| index < limit || Arc::strong_count(page) != 1);
-            for (&base, extent) in self.resident.range(..limit) {
-                extent.truncate(limit.saturating_sub(base) as usize);
-            }
-            self.resident.split_off(&limit);
+            self.discard(length.div_ceil(PAGE_SIZE), u64::MAX);
             if !length.is_multiple_of(PAGE_SIZE) {
                 if let Some(page) = self.bytes.get_mut(&(length / PAGE_SIZE)) {
                     page.zero_tail((length % PAGE_SIZE) as usize);
@@ -159,13 +189,9 @@ impl SparseFile {
             .entry(index)
             .or_insert_with(|| file_cache::Page::new(CgroupMemoryKind::Shmem))
             .clone();
-        if let Some((&base, extent)) = self.resident.range(..=index).next_back() {
-            if index - base < extent.pages() as u64 {
-                page.adopt(
-                    &extent
-                        .page((index - base) as usize)
-                        .expect("live allocated shmem slice"),
-                );
+        if let Some((_, extent)) = self.resident.range(..=index).next_back() {
+            if index < extent.end {
+                page.adopt(&extent.slice(index));
             }
         }
         page
@@ -213,7 +239,8 @@ impl SparseFile {
                         .expect("new shmem slice"),
                 );
             }
-            self.resident.insert(gap.start, extent);
+            self.resident
+                .insert(gap.start, Allocation::reserved(gap.start, gap.end, extent));
         }
         Ok(())
     }

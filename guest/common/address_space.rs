@@ -6,7 +6,7 @@ use super::{arch, session, Page, CPUS};
 use alloc::{sync::Arc, vec::Vec};
 #[path = "page_table.rs"]
 mod page_table;
-use page_table::{LeafPin, Prepared, Retired, Table};
+use page_table::{LeafOwner, LeafPin, Prepared, Retired, Table};
 #[path = "residency.rs"]
 mod residency;
 use core::{
@@ -106,6 +106,27 @@ impl Space {
         self.install_fault(&root, task, va, access)
     }
 
+    // A real permission exception on an already installed file leaf.
+    // The mm reader excludes revocation. The table reader pins the PFN
+    // and writer binding. Concurrent promotions only clear AP[2].
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn write_protection(
+        &self,
+        task: &HardwareFault<'_>,
+        va: u64,
+    ) -> Result<(), MemoryError> {
+        let root = task.mm().read_root().map_err(|wait| wait.fault(va))?;
+        {
+            let slot = self.tables.read_or_wait().map_err(busy(va))?;
+            let pin = &slot.as_ref().expect("active root").root;
+            let leaves = Table::root(pin).walk(va);
+            if leaves.shift == 12 && arch::promote_shmem(leaves.slot(va), va, &pin.pending) {
+                return Ok(());
+            }
+        }
+        self.install_fault(&root, task, va, Access::Write)
+    }
+
     fn install_fault(
         &self,
         root: &RootRead<'_>,
@@ -135,7 +156,7 @@ impl Space {
                         let owner: Arc<dyn trames_memory::HardwareStorage> = block;
                         // SAFETY: the first PFN holds the whole run until the
                         // same TLB retirement barrier as a normal leaf.
-                        unsafe { frame.pin(|| owner) };
+                        unsafe { frame.pin(|| LeafOwner::Storage { _owner: owner }) };
                         level.increment();
                         unsafe {
                             Tables::install(
@@ -149,6 +170,29 @@ impl Space {
                     }
                 }
             }
+        }
+        // SAFETY: the common mm holds the original file layout admission
+        // and this same mapping reader protects every leaf until publication.
+        if let Some(grant) = unsafe {
+            root.resolve_shmem(
+                task,
+                va,
+                access,
+                arch::HARDWARE_DIRTY,
+                trames_shared::SharedFile::fault_frames,
+            )
+        }? {
+            let mut mapped = true;
+            self.with_leaves(va, |leaves, writes, pin| {
+                mapped = Tables::map_shmem(leaves, writes, pin, va & !4095, access, &grant);
+                Ok(())
+            })?;
+            if mapped {
+                return Ok(());
+            }
+            // A user instruction can refault, but uaccess and atomic callers
+            // require a usable leaf on success. Drop the stale pins and the
+            // table writer, then resolve just the requested page below.
         }
         let mut replaced = false;
         // SAFETY: a physical COW split has exclusive mm custody in
@@ -190,6 +234,23 @@ impl Space {
             // SAFETY: this same mapping reader covers leaf publication.
             unsafe { root.resolve_neighbors(task, base, prefault_access, &mut extras[..count]) }
         };
+        self.with_leaves(va, |leaves, writes, pin| {
+            Tables::map_batch(
+                leaves,
+                writes,
+                &pin.pending,
+                va,
+                grant,
+                &mut extras[..extra_count],
+            )
+        })
+    }
+
+    fn with_leaves(
+        &self,
+        va: u64,
+        install: impl FnOnce(Table<'_>, &mut HardwareWrites, &Pin) -> Result<(), MemoryError>,
+    ) -> Result<(), MemoryError> {
         let mut prepared;
         let mut slot = self.tables.write_or_wait().map_err(busy(va))?;
         let mut tables = slot.as_mut().expect("active root");
@@ -213,14 +274,7 @@ impl Space {
                 return Ok(());
             }
         }
-        Tables::map_batch(
-            level,
-            &mut tables.writes,
-            &tables.root.pending,
-            va,
-            grant,
-            &mut extras[..extra_count],
-        )
+        install(level, &mut tables.writes, &tables.root)
     }
 }
 
@@ -537,7 +591,25 @@ impl Tables {
     }
     fn harvest(&self, mark: &mut dyn FnMut(u64)) {
         use core::sync::atomic::AtomicU64;
-        let mut changed = false;
+        let mut changed = self.writes.harvest_shmem(|base, count| {
+            let leaves = Table::root(&self.root).walk(base);
+            debug_assert_eq!(leaves.shift, 12);
+            let mut bits = 0;
+            for i in 0..count {
+                let slot = leaves.slot(base + (i as u64) * 4096);
+                if arch::take_dirty(slot) == Some(true) {
+                    bits |= 1 << i;
+                }
+            }
+            #[cfg(session_write_probe)]
+            {
+                session::local().write_candidates.fetch_add(count, Relaxed);
+                session::local()
+                    .write_marks
+                    .fetch_add(bits.count_ones() as usize, Relaxed);
+            }
+            bits
+        });
         let mark = &mut |va| self.writes.record_dirty(va, mark);
         for (base, mask) in self.writes.tracked_chunks() {
             #[cfg(session_write_probe)]
@@ -656,6 +728,79 @@ impl Tables {
         Ok(())
     }
 
+    fn map_shmem(
+        leaves: Table<'_>,
+        writes: &mut HardwareWrites,
+        pin: &Pin,
+        base: u64,
+        access: Access,
+        grant: &trames_memory::shmem::ShmemAdmission<trames_shared::ResidentFrames>,
+    ) -> bool {
+        // The table writer also serializes withdrawal. Check before any
+        // writer registration, pin or leaf change, including on read faults.
+        if !grant.is_current() {
+            return false;
+        }
+        // The old binding cannot cross a leaf table. Only a real dirty
+        // PTE for this same offset AND physical lane can seed its alias.
+        let prior = if grant.writable {
+            let previous = writes.prior_shmem(base, grant).and_then(|at| {
+                let table = Table::root(pin).walk(at);
+                (table.shift == 12).then_some((table, at))
+            });
+            writes.bind_shmem(base, grant);
+            if !arch::HARDWARE_DIRTY && access == Access::Write {
+                pin.pending.store(true, Relaxed);
+            }
+            previous
+        } else {
+            None
+        };
+        for (i, frame) in grant.frames.as_slice().iter().enumerate() {
+            let va = base + i as u64 * 4096;
+            let slot = leaves.slot(va);
+            let old = slot.load(Relaxed);
+            let pa = frame.physical_address();
+            let written = (!arch::HARDWARE_DIRTY && i == 0 && access == Access::Write)
+                || prior.is_some_and(|(table, at)| {
+                    let leaf = table.slot(at + i as u64 * 4096).load(Relaxed);
+                    arch::removed_dirty(leaf) == Some(true) && arch::descriptor_pa(leaf, 12) == pa
+                });
+            if old == 0 {
+                let pfn = session::ram::descriptor(pa).expect("resident file frame");
+                // SAFETY: the grant pins this lane of the physical run.
+                unsafe {
+                    pfn.pin(|| LeafOwner::Shmem {
+                        _frame: frame.clone(),
+                    })
+                };
+                leaves.increment();
+            } else {
+                assert_eq!(arch::descriptor_pa(old, 12), pa);
+                // Never downgrade another CPU's concurrent promotion.
+                if !grant.writable
+                    || (!arch::HARDWARE_DIRTY && !written)
+                    || unsafe { Self::writable(slot.as_ptr()) }
+                {
+                    if i == 0 {
+                        arch::refresh(va);
+                    }
+                    continue;
+                }
+            }
+            // SAFETY: the PFN and any writer membership precede the PTE.
+            unsafe {
+                Self::install(
+                    slot.as_ptr(),
+                    va,
+                    Self::shmem_leaf(pa, grant.writable, written),
+                    false,
+                )
+            };
+        }
+        true
+    }
+
     fn map_in_leaves(
         leaves: Table<'_>,
         writes: &mut HardwareWrites,
@@ -697,7 +842,11 @@ impl Tables {
         if let Some(frame) = frame {
             // SAFETY: the grant pins this page. Each new PTE contributes
             // one pin. Promotions retain the original pin.
-            unsafe { frame.pin(|| grant.owner) };
+            unsafe {
+                frame.pin(|| LeafOwner::Storage {
+                    _owner: grant.owner,
+                })
+            };
             leaves.increment();
         }
         // SAFETY: physical pin and writer membership precede permission.

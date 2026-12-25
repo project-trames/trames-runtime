@@ -868,6 +868,21 @@ impl FileData {
                 .map_err(host_errno),
         }
     }
+    pub(super) fn punch_hole(&self, offset: u64, end: u64) -> Result<()> {
+        match self {
+            Self::Mapped(data) => data.punch_hole(offset, end),
+            Self::Layer(file) => file.write(|data| data.punch_hole(offset, end)),
+            Self::Shared(file) => file
+                .punch_hole(
+                    usize::try_from(offset).map_err(|_| Errno(27))?,
+                    usize::try_from(end - offset).map_err(|_| Errno(27))?,
+                )
+                .map_err(host_errno),
+            Self::Plain(file) => file.punch_tmpfs(offset, end),
+            _ => Err(Errno(95)),
+        }
+    }
+
     /// The accepted resize already completed its original mapped writeback.
     /// Re-entering a nested provider must not start a second sync wave.
     pub(super) fn truncate_after_sync(&self, length: u64) -> Result<()> {

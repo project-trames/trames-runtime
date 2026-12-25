@@ -7,6 +7,7 @@ use trames_shared::collections::HashMap;
 use trames_shared::prelude::*;
 use trames_shared::Published;
 
+mod shmem;
 mod writers;
 pub(crate) use writers::PageWriters;
 use writers::{Clock, Publication, Replay};
@@ -182,6 +183,7 @@ impl Batch {
 /// Tokens/epochs retain metadata, never the physical guest allocation.
 #[derive(Default)]
 pub struct HardwareWrites {
+    shmem: BTreeMap<u64, shmem::Binding>,
     bindings: BTreeMap<u64, HardwareWriteFrame>,
     batch: Batch,
     // A binding set belongs to one mm. Changes to the set are exclusive.
@@ -195,6 +197,9 @@ pub struct HardwareWrites {
 }
 impl Drop for HardwareWrites {
     fn drop(&mut self) {
+        for binding in self.shmem.values() {
+            binding.unbind(&mut self.batch);
+        }
         for token in self.bindings.values() {
             if let Some(writers) = token.writers() {
                 writers.unbind(
@@ -223,17 +228,16 @@ impl HardwareWrites {
     /// Only a sparse file grant can have a pending hardware store at live
     /// withdrawal. Device slots are retired by their joined resource owner.
     pub fn tracks_files(&self) -> bool {
-        self.batch.tracked.is_some() && self.batch.direct != 0
+        self.batch.tracked.is_some() && (self.batch.direct != 0 || !self.shmem.is_empty())
     }
     /// Under the mapping writer after atomically disconnecting a dirty
     /// leaf, before dropping its store and its grant. No lookup by new VA.
     pub fn removed_dirty(&self, va: u64) {
-        if let Some(writer) = self.bindings.get(&va).and_then(|t| t.direct.as_ref()) {
-            writer.mark(u64::MAX).expect("retiring file owner");
-        }
+        self.retirements()(va);
     }
     /// Disconnect only actual writable file leaves in a detached table.
     pub fn remove_file_leaves(&self, range: Range<u64>, mut take_dirty: impl FnMut(u64) -> bool) {
+        self.detach_shmem(range.clone(), &mut take_dirty);
         for (&va, frame) in self.bindings.range(range) {
             if let Some(writer) = &frame.direct {
                 if frame.writers().is_some() && take_dirty(va) {
@@ -289,6 +293,7 @@ impl HardwareWrites {
         })
     }
     pub fn remove_range(&mut self, range: Range<u64>) {
+        self.withdraw_shmem(range.clone());
         self.withdraw(range, |_| Ok(()))
             .expect("infallible removal");
     }
@@ -319,9 +324,19 @@ impl HardwareWrites {
         self.batch.aliased != 0
     }
     pub fn is_empty(&self) -> bool {
-        self.bindings.is_empty()
+        self.shmem.is_empty() && self.bindings.is_empty()
     }
     pub fn replace(&mut self, va: u64, write: Option<HardwareWriteFrame>) {
+        if !self.shmem.is_empty()
+            && self
+                .shmem
+                .range(..=va)
+                .next_back()
+                .is_some_and(|(_, b)| b.end > va)
+        {
+            self.withdraw_shmem(va..va + crate::PAGE_SIZE);
+            self.refresh_entry();
+        }
         // Ordinary canonical RAM only needs the epoch's private-dirty bit.
         // Keep its original compact Page layout; retain tokens solely for
         // providers/code/allocation epochs that actually need publication.

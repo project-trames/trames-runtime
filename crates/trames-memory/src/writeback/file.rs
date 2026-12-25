@@ -3,6 +3,7 @@
 //! it, even after the final translation has gone. There is no VA -> slot
 //! table here. The link is allocated on first write, before granting access.
 use super::*;
+use crate::shmem::Alias;
 use alloc::sync::Weak;
 use core::sync::atomic::{AtomicBool, AtomicU64};
 use trames_shared::state::Slot;
@@ -20,6 +21,7 @@ pub(crate) struct FileWrites {
 // Other providers retain ordered publication, error and retry semantics.
 #[derive(Default)]
 struct Heads {
+    shmem: Option<Arc<Alias>>,
     resident: Option<Arc<FileWrite>>,
     joined: Option<Arc<FileWrite>>,
 }
@@ -122,10 +124,57 @@ impl FileWrite {
     }
 }
 
+impl Alias {
+    pub(crate) fn mark(self: &Arc<Self>, bits: u64) {
+        // The linked alias pins the publication domain, not the file data.
+        // Never acquire an inode lock or do IO under the page-table writer.
+        let bits = self.current(bits);
+        if bits == 0 {
+            return;
+        }
+        // Release even the final queue reference outside the alias slot:
+        // queue destruction drains pending links iteratively.
+        let Some(queue) = self.queue.upgrade() else {
+            return;
+        };
+        self.pending.with(|p| {
+            if p.mask == 0 {
+                self.set.writers.enqueue();
+                p.next = queue.heads.with(|h| h.shmem.replace(self.clone()));
+            }
+            p.mask |= bits;
+        });
+    }
+}
+fn publish_shmem(mut cursor: Option<Arc<Alias>>, batch: &mut Batch) {
+    while let Some(alias) = cursor {
+        let entry = alias.pending.replace(Default::default());
+        cursor = entry.next;
+        let mut bits = alias.current(entry.mask);
+        // Two writable VAs can contribute the very same dirty PTE offset.
+        // Unaliased windows never allocate a set of published offsets.
+        if alias.set.writers.dequeue() {
+            let seen = batch
+                .published
+                .entry(PublicationKey::Shmem(alias.publication_key()))
+                .or_default();
+            bits &= !*seen;
+            *seen |= bits;
+        } else if !batch.published.is_empty() {
+            bits &= !batch
+                .published
+                .get(&PublicationKey::Shmem(alias.publication_key()))
+                .copied()
+                .unwrap_or(0);
+        }
+        alias.publish(bits, &mut batch.joined);
+    }
+}
+
 impl FileWrites {
     pub(crate) fn pending(&self) -> bool {
         self.heads
-            .with(|h| h.resident.is_some() || h.joined.is_some())
+            .with(|h| h.shmem.is_some() || h.resident.is_some() || h.joined.is_some())
     }
     pub(crate) fn retry_required(&self) -> bool {
         self.retry.load(Relaxed)
@@ -135,7 +184,8 @@ impl FileWrites {
             self.stamp.store(0, Relaxed);
         }
         let heads = self.heads.replace(Heads::default());
-        let changed = heads.resident.is_some() || heads.joined.is_some();
+        let changed = heads.shmem.is_some() || heads.resident.is_some() || heads.joined.is_some();
+        publish_shmem(heads.shmem, batch);
         self.notify_resident(heads.resident, batch);
         let result = self.publish(heads.joined, batch);
         self.retry.store(result.is_err(), Relaxed);
@@ -143,9 +193,11 @@ impl FileWrites {
     }
 
     pub(crate) fn finish_withdrawal(&self) {
-        let resident = self.heads.with(|heads| heads.resident.take());
-        if resident.is_some() {
-            self.notify_resident(resident, &mut Batch::default());
+        let (resident, shmem) = self.heads.with(|h| (h.resident.take(), h.shmem.take()));
+        if resident.is_some() || shmem.is_some() {
+            let mut batch = Batch::default();
+            publish_shmem(shmem, &mut batch);
+            self.notify_resident(resident, &mut batch);
         }
     }
     fn notify_resident(&self, head: Option<Arc<FileWrite>>, batch: &mut Batch) {
@@ -201,6 +253,11 @@ impl Drop for FileWrites {
         // A failed final write can leave arbitrarily many links. Do not
         // recursively release them on the vCPU kernel stack.
         let heads = self.heads.get_mut();
+        let mut shmem = heads.shmem.take();
+        while let Some(alias) = shmem {
+            alias.set.writers.dequeue();
+            shmem = alias.pending.replace(Default::default()).next;
+        }
         for mut cursor in [heads.resident.take(), heads.joined.take()] {
             while let Some(writer) = cursor {
                 writer.observers.dequeue();

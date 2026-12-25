@@ -10,7 +10,11 @@ use trames_shared::{
 /// One entry per writing address space, shared by all writable aliases of
 /// these bytes. Only version observers and binding edits visit this list.
 #[derive(Default)]
-pub(crate) struct PageWriters(Slot<Owners>, core::sync::atomic::AtomicUsize);
+pub(crate) struct PageWriters(
+    Slot<Owners>,
+    core::sync::atomic::AtomicUsize,
+    Option<Arc<dyn AsRef<PageWriters> + Send + Sync>>,
+);
 // Dirty-bit roots only need the clock and the alias count until a peer
 // mm arrives. Conservative roots also need detached journal observations.
 // Promotion is one-way so readers can safely pin the shared catalog.
@@ -156,6 +160,10 @@ impl Writers {
     }
 }
 impl PageWriters {
+    pub(crate) fn watch(parent: &Arc<impl AsRef<PageWriters> + Send + Sync + 'static>) -> Self {
+        Self(Default::default(), Default::default(), Some(parent.clone()))
+    }
+
     /// True only when this writer has just acquired a second grant.
     pub(super) fn bind(&self, clock: &Arc<Clock>, root: usize, conservative: bool) -> bool {
         let fast = self.0.with(|owners| {
@@ -259,6 +267,13 @@ impl PageWriters {
                 })
     }
     pub(crate) fn revision(&self) -> u64 {
+        self.local_revision().wrapping_add(
+            self.2
+                .as_ref()
+                .map_or(0, |set| set.as_ref().as_ref().local_revision()),
+        )
+    }
+    fn local_revision(&self) -> u64 {
         let shared = match self.0.with(|owners| match &owners.shared {
             Some(shared) => Err(shared.clone()),
             None => Ok(owners

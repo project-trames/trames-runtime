@@ -524,8 +524,14 @@ pub trait PageBacking: Send + Sync {
     fn resident_alias(&self, _offset: u64) -> Option<Arc<dyn PageBacking>> {
         None
     }
+    /// Stable shared storage under the original layout admission.
+    fn shmem(&self) -> Option<&dyn crate::shmem::ShmemMapping> {
+        None
+    }
+    fn range_residents(&self) -> usize {
+        0
+    }
     /// Prepaid shmem can supply a frame without file IO or charging a hole.
-    /// Called under the same layout admission as the original hardware fault.
     fn prepaid_shmem(&self, _offset: u64) -> bool {
         false
     }
@@ -664,7 +670,7 @@ impl MappedResidents {
     fn detach(&self, charge: &Arc<Charge>) {
         self.0.remove(charge);
     }
-    pub(super) fn resident_count(&self) -> usize {
+    pub fn resident_count(&self) -> usize {
         self.0.inspect(|members| {
             members
                 .iter()

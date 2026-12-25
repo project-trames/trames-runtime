@@ -20,6 +20,49 @@ fn charge(
     .map(|_| ())
 }
 
+#[cfg(feature = "hosted")]
+#[test]
+fn large_native_page_coverage_changes_only_on_first_and_last_linux_lane() {
+    let p = 4096;
+    let unit = 4 * p;
+    let budget = SharedBudget::new(2 * unit);
+    let file = Inode::native(budget.clone(), unit);
+    for i in [1, 3, 2] {
+        charge(&file, i * p, 1, || Ok(())).unwrap();
+        assert_eq!(budget.available(), unit);
+    }
+    assert_eq!(file.allocated(), 3 * p);
+    file.discard(&mut file.charged.borrow_mut(), 2 * p..3 * p, 0);
+    assert_eq!((file.allocated(), budget.available()), (2 * p, unit));
+    charge(
+        &file,
+        2 * p,
+        4 * p,
+        || Err(io::ErrorKind::BrokenPipe.into()),
+    )
+    .unwrap_err();
+    assert_eq!((file.allocated(), budget.available()), (2 * p, unit));
+    file.with_charge(
+        0,
+        6 * p,
+        || p,
+        |gate| Ok((gate.borrow_mut(), None)),
+        |_| p,
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!((file.allocated(), budget.available()), (3 * p, unit));
+    charge(&file, 5 * p, 1, || Ok(())).unwrap();
+    assert_eq!(budget.available(), 0);
+    assert!(charge(&file, 9 * p, 1, || panic!()).is_err());
+    file.discard(&mut file.charged.borrow_mut(), p..5 * p, 0);
+    assert_eq!((file.allocated(), budget.available()), (2 * p, 0));
+    file.discard(&mut file.charged.borrow_mut(), 3 * p..usize::MAX, 0);
+    assert_eq!((file.allocated(), budget.available()), (p, unit));
+    drop(file);
+    assert_eq!(budget.available(), 2 * unit);
+}
+
 #[test]
 fn sparse_quota_rollback_and_final_release_use_one_budget() {
     let budget = SharedBudget::new(3 * 4096);

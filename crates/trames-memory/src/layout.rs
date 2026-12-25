@@ -50,8 +50,11 @@ impl Registration {
 }
 impl State {
     fn blocked(&self, offset: Option<u64>) -> bool {
+        self.blocked_range(offset, PAGE_SIZE)
+    }
+    fn blocked_range(&self, offset: Option<u64>, len: u64) -> bool {
         self.writers.values().any(|bytes| {
-            offset.is_none_or(|pos| pos < bytes.end && bytes.start < pos.saturating_add(PAGE_SIZE))
+            offset.is_none_or(|pos| pos < bytes.end && bytes.start < pos.saturating_add(len))
         })
     }
     fn ready(&self, bytes: &Range<u64>) -> bool {
@@ -291,7 +294,11 @@ impl LayoutRead {
     pub fn subscribe_stop(&self, signal: &Arc<IoSignal>) -> IoSubscription {
         self.0.stop.subscribe(signal)
     }
+    #[cfg(test)]
     pub(super) fn admit(&self, va: u64, at: Option<u64>, inherited: bool) -> bool {
+        self.admit_range(va, at, PAGE_SIZE, inherited)
+    }
+    pub(super) fn admit_range(&self, va: u64, at: Option<u64>, len: u64, inherited: bool) -> bool {
         let layout = &self.0.layout;
         // Only the uncontended, writer-free case can extend a run in
         // place. The normal transaction below arbitrates pending writers,
@@ -308,7 +315,7 @@ impl LayoutRead {
                         .get_unique_mut(&self.0.id)?
                         .aliases
                         .as_mut()?
-                        .extend(va, offset)
+                        .extend(va, offset, len)
                         .then_some(())
                 })
                 .is_some()
@@ -321,21 +328,21 @@ impl LayoutRead {
                 .aliases
                 .as_ref()
                 .unwrap()
-                .covers(va, at)
+                .covers_range(va, at, len)
         }) {
             // A prior reader already excludes the writer. It will retire
             // this alias at the same publication boundary as its peer.
             return true;
         }
         let blocked = layout.state.edit(|state| {
-            let blocked = state.blocked(at);
+            let blocked = state.blocked_range(at, len);
             if blocked && !inherited {
                 return None;
             }
             let reader = state.readers.get_mut(&self.0.id).unwrap();
             // Only registration or a completed quiescence can park a
             // reader. A new inherited alias must not release its peers.
-            reader.aliases.as_mut().unwrap().add(va, at);
+            reader.aliases.as_mut().unwrap().add_range(va, at, len);
             Some(blocked)
         });
         if blocked == Some(true) {

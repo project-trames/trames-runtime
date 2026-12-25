@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unreached anonymous addresses own range metadata, not page descriptors.
 use super::*;
+mod file_range;
 use crate::page_fault::Demand;
 use alloc::sync::Arc;
 use trames_shared::{
@@ -885,6 +886,7 @@ impl Descriptor {
 struct Shard {
     pages: Index<Resident>,
     ranges: Index<NativeRange>,
+    shmem: Index<file_range::Span>,
     // Each bit names a power-of-two length refused at this exact base.
     refused: Index<u64>,
     preparing: Index<u64>,
@@ -1132,22 +1134,44 @@ impl Store {
             #[cfg(target_os = "none")]
             if before.is_none()
                 && shard
-                    .try_edit_unique(|s| s.pages.insert_spare(base, || candidate.clone()))
+                    .try_edit_unique(|s| {
+                        if !s.shmem.is_empty() {
+                            return None;
+                        }
+                        s.pages.insert_spare(base, || candidate.clone())
+                    })
                     .is_some()
             {
                 return Ok((candidate, page));
             }
-            let won = shard.edit(|s| {
-                let same = match (s.pages.get(&base), &before) {
-                    (Some(current), Some(prior)) => current.same(prior),
-                    (None, None) => true,
-                    _ => false,
-                };
-                if same {
-                    s.pages.insert(base, candidate.clone());
-                }
-                same
-            });
+            if page
+                .backing
+                .as_ref()
+                .is_some_and(|b| b.shared && b.object.shmem().is_some())
+            {
+                page.charge.prepare_shmem();
+            }
+            let (won, _) = shard.edit_with_commit(
+                |s| {
+                    let same = match (s.pages.get(&base), &before) {
+                        (Some(current), Some(prior)) => current.same(prior),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    let span = if same {
+                        s.pages.insert(base, candidate.clone());
+                        s.cut_window(base, base + PAGE_SIZE)
+                    } else {
+                        None
+                    };
+                    (same, span)
+                },
+                |_, (_, span)| {
+                    if let Some(span) = span {
+                        span.transfer(&page.charge);
+                    }
+                },
+            );
             if won {
                 return Ok((candidate, page));
             }
@@ -1424,6 +1448,9 @@ impl Store {
         let end = start + pages.len() as u64 * PAGE_SIZE;
         pages.fill(0);
         for shard in self.snapshots(start, end) {
+            shard.visit_windows(start, end, |at, _, _| {
+                pages[((at - start) / PAGE_SIZE) as usize] = 1;
+            });
             for (&at, p) in shard.pages.range(start..end) {
                 pages[((at - start) / PAGE_SIZE) as usize] = u8::from(p.charge().present());
             }
@@ -1443,12 +1470,13 @@ impl Store {
         &self,
         start: u64,
         end: u64,
-        mut visit: impl FnMut(u64, Option<&Resident>),
+        mut visit: impl FnMut(u64, Option<&Resident>, Option<(&crate::shmem::Alias, usize)>),
     ) -> Result<(), MemoryError> {
         for shard in self.snapshots(start, end) {
+            shard.visit_windows(start, end, |a, r, i| visit(a, None, Some((r, i))));
             for (&base, page) in shard.pages.range(start..end) {
                 if page.charge().resident() && shard.covering(base).is_none() {
-                    visit(base, Some(page));
+                    visit(base, Some(page), None);
                 }
             }
             let first = shard.covering(start).map_or(start, |(at, _)| at);
@@ -1465,7 +1493,7 @@ impl Store {
                     for (i, &bit) in flags[..count].iter().enumerate() {
                         if bit & 1 != 0 {
                             let base = lo + i as u64 * PAGE_SIZE;
-                            visit(base, shard.pages.get(&base));
+                            visit(base, shard.pages.get(&base), None);
                         }
                     }
                     lo += count as u64 * PAGE_SIZE;
@@ -1736,6 +1764,7 @@ unsafe impl crate::HardwareStorage for RangePage {
 #[derive(Clone)]
 pub(super) struct Retirement {
     file: bool,
+    moved_end: u64,
     pub start: u64,
     pub end: u64,
     pub store: Arc<Store>,
@@ -1747,7 +1776,9 @@ impl Retirement {
     // the original index in one pass. An alias, a split VMA or an old root
     // retains its own strong reference and still needs range detachment.
     pub(super) fn needs_detach(&self) -> bool {
-        !self.file || Arc::strong_count(&self.store) != 1
+        !self.file
+            || (self.moved_end > self.start && self.moved_end < self.end)
+            || Arc::strong_count(&self.store) != 1
     }
 }
 
@@ -1755,11 +1786,15 @@ impl Retirement {
 pub(super) struct Detached {
     pages: Vec<(u64, Resident)>,
     extents: Vec<NativeRange>,
+    shmem: Vec<file_range::Span>,
 }
 impl Detached {
     pub(super) fn release(mut self) {
         // Keep native reclamation contiguous across stripes. No gate is
         // required for the sort or for provider/allocator callbacks.
+        for span in self.shmem {
+            span.release();
+        }
         self.pages.sort_unstable_by_key(|(base, _)| *base);
         for (_, page) in self.pages {
             drop(page);
@@ -1788,7 +1823,16 @@ pub(super) struct Template {
 }
 
 impl Template {
-    pub(super) fn new(page: Page, store: Arc<Store>) -> Self {
+    pub(super) fn new(page: Page, mut store: Arc<Store>) -> Self {
+        if page
+            .backing
+            .as_ref()
+            .is_some_and(|b| b.shared && b.object.shmem().is_some())
+        {
+            if let Some(unique) = Arc::get_mut(&mut store) {
+                unique.coarse = true;
+            }
+        }
         Self {
             writable_aliases: page.permissions.write,
             page,
@@ -2379,7 +2423,13 @@ impl Anonymous {
         for change in changes {
             for (at, range) in self.overlapping(change.start, change.end) {
                 let template = &range.template;
-                if template.page.backing.as_ref().is_none_or(|b| b.shared) {
+                if template.page.backing.as_ref().is_some_and(|b| b.shared) {
+                    template
+                        .store
+                        .forget_windows(at.max(change.start), range.end.min(change.end));
+                    continue;
+                }
+                if template.page.backing.is_none() {
                     continue;
                 }
                 let first = at.max(change.start);
@@ -2414,7 +2464,7 @@ impl Anonymous {
             if store.native {
                 // A failed native residency query contributes only the pages
                 // actually observed. Never allocate a dense VM-sized bitmap.
-                let _ = store.visit_resident(start, range.end, |_, _| count += 1);
+                let _ = store.visit_resident(start, range.end, |_, _, _| count += 1);
             } else {
                 for shard in store.shards.populated() {
                     count += shard.inspect(|s| {
@@ -2430,6 +2480,9 @@ impl Anonymous {
                             })
                             .sum::<u64>();
                         (bytes / PAGE_SIZE) as usize
+                            + s.windows(start, range.end)
+                                .map(|(_, r)| (r.alias.live() & r.bits()).count_ones() as usize)
+                                .sum::<usize>()
                             + s.pages
                                 .range(start..range.end)
                                 .filter(|(_, p)| p.charge().resident())
@@ -2441,7 +2494,13 @@ impl Anonymous {
         count
     }
     pub fn populated(&self) -> Vec<u64> {
-        self.try_populated().expect("anonymous index exhausted")
+        let mut pages = self.try_populated().expect("anonymous index exhausted");
+        for (&start, range) in &self.ranges {
+            for s in range.template.store.snapshots(start, range.end) {
+                s.visit_windows(start, range.end, |at, _, _| pages.push(at));
+            }
+        }
+        pages
     }
     pub(super) fn try_populated(&self) -> Result<Vec<u64>, MemoryError> {
         let mut seen = BTreeSet::new();
@@ -2486,12 +2545,29 @@ impl Anonymous {
                 if !shard.inspect(|s| {
                     s.pages.range(change.start..change.end).next().is_some()
                         || s.ranges.range(first..change.end).next().is_some()
+                        || s.windows(change.start, change.end).next().is_some()
                 }) {
                     continue;
                 }
                 // Select and unlink in the same version. A racing publication
                 // replays this edit, without releasing anything from its winner.
-                let (pages, extents) = shard.edit(|s| {
+                let (pages, extents, shmem) = shard.edit(|s| {
+                    let mut shmem = Vec::new();
+                    if !s.shmem.is_empty() {
+                        let mut cursor = change.start;
+                        for (at, keep) in self
+                            .overlapping(change.start, change.end)
+                            .filter(|(_, r)| retained(r))
+                        {
+                            if at > cursor {
+                                s.detach_windows(cursor, at, change.moved_end, &mut shmem);
+                            }
+                            cursor = keep.end.min(change.end);
+                        }
+                        if cursor < change.end {
+                            s.detach_windows(cursor, change.end, change.moved_end, &mut shmem);
+                        }
+                    }
                     let mut pages = Vec::new();
                     let mut extents = Vec::new();
                     let keys: Vec<_> = s
@@ -2541,8 +2617,9 @@ impl Anonymous {
                             None => s.ranges.remove(&base).unwrap(),
                         });
                     }
-                    (pages, extents)
+                    (pages, extents, shmem)
                 });
+                removed.shmem.extend(shmem);
                 removed.pages.extend(pages);
                 let account = &change.store.account;
                 for extent in &extents {
@@ -2575,7 +2652,13 @@ impl Anonymous {
             || self
                 .overlapping(old, end)
                 .any(|(_, r)| r.template.store.native);
-        let target = Store::try_store(account.clone(), native)?;
+        let mut target = Store::try_store(account.clone(), native)?;
+        if self
+            .overlapping(old, end)
+            .any(|(_, r)| r.template.store.coarse)
+        {
+            Arc::get_mut(&mut target).unwrap().coarse = true;
+        }
         let insert = |address: u64, owner: &Resident| {
             let moved = new + (address - old);
             let prior = target
@@ -2587,6 +2670,9 @@ impl Anonymous {
             let lo = base.max(old);
             let hi = range.end.min(end);
             for shard in range.template.store.snapshots(lo, hi) {
+                for (address, span) in shard.windows(lo, hi) {
+                    target.install_window(new + (address - old), span);
+                }
                 for (&address, owner) in shard.pages.range(lo..hi) {
                     insert(address, owner);
                 }
@@ -2658,7 +2744,16 @@ impl Anonymous {
                     Arc::clone(done.get())
                 }
                 entry => {
-                    let replacement = Store::try_store(change.account.clone(), change.native)?;
+                    let mut replacement = Store::try_store(change.account.clone(), change.native)?;
+                    if r.template
+                        .page
+                        .backing
+                        .as_ref()
+                        .is_some_and(|b| b.shared && b.object.shmem().is_some())
+                    {
+                        Arc::get_mut(&mut replacement).unwrap().coarse = true;
+                        store.rebind_windows(&replacement)?;
+                    }
                     pages.clear();
                     store.collect_populated(&mut pages)?;
                     for &base in &pages {
@@ -2843,13 +2938,19 @@ impl Memory {
                 }
             }
             if let Some(last) = original.anonymous_retired.last_mut() {
-                if Arc::ptr_eq(&last.store, &r.template.store) && a >= last.start && a <= last.end {
+                if moved.is_none()
+                    && last.moved_end == 0
+                    && Arc::ptr_eq(&last.store, &r.template.store)
+                    && a >= last.start
+                    && a <= last.end
+                {
                     last.end = last.end.max(b);
                     continue;
                 }
             }
             original.anonymous_retired.push(Retirement {
                 file: r.template.page.backing.is_some(),
+                moved_end: moved.map_or(0, |dest| (start + (dest.end - dest.start)).min(b)),
                 start: a,
                 end: b,
                 store: r.template.store.clone(),
@@ -3053,7 +3154,14 @@ impl Memory {
             } else {
                 break;
             };
-            let page = if n == 0 || store.lookup(at).is_some() {
+            let page = if n == 0
+                || store.lookup(at).is_some()
+                || template
+                    .page
+                    .backing
+                    .as_ref()
+                    .is_some_and(|b| b.shared && b.object.shmem().is_some())
+            {
                 self.take_sparse_page(at)
             } else {
                 let mut page = template.page.clone();
@@ -3173,8 +3281,19 @@ impl Memory {
             .containing(base)
             .expect("anonymous translation")
             .1;
-        let resident = range.template.store.get(base);
         let template = &range.template.page;
+        // Kernel copies, debugger reads and software CPUs must take the same
+        // range bit as an ordinary file fault. Creating an anonymous zero
+        // owner here would leave both the interval and a page paying RSS.
+        let resident = if template
+            .backing
+            .as_ref()
+            .is_some_and(|b| b.shared && b.object.shmem().is_some())
+        {
+            range.template.store.file_owner(base, template)?.0
+        } else {
+            range.template.store.get(base)
+        };
         let previous = resident.with_owner(|owner| owner.clone());
         if let Owner::Described(p) = &previous {
             if p.instruction_revision == template.instruction_revision
@@ -3327,6 +3446,7 @@ mod tests {
         }
         Anonymous::default().prune(&[Retirement {
             file: false,
+            moved_end: 0,
             store,
             start: PAGE_SIZE,
             end: 257 * PAGE_SIZE,

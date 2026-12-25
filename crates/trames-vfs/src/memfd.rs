@@ -2,6 +2,8 @@
 use super::*;
 use trames_kernel_files::memfd as policy;
 
+const PUNCH_KEEP_SIZE: u64 = 0x02 | 0x01;
+
 /// Imported name/flags for an anonymous memory file. Validation consumes no
 /// filesystem/Files resource, and the accepted name never points into guest RAM.
 pub struct MemfdParameters {
@@ -122,7 +124,7 @@ impl Vfs {
                 return Err(Errno(19));
             }
         }
-        if mode > 1 {
+        if !matches!(mode, 0 | 1 | PUNCH_KEEP_SIZE) {
             return Err(Errno(95));
         }
         Ok(FileResize::Allocate {
@@ -232,12 +234,34 @@ impl DataAccess<'_> {
             .lease
             .as_ref()
             .map(trames_shared::FileTransactionLease::enter);
+        let punch = matches!(
+            request,
+            FileResize::Allocate {
+                mode: PUNCH_KEEP_SIZE,
+                ..
+            }
+        );
+        let needs_layout = |length| data.layout_change(length) || (punch && data.mapped_work());
         let accepted = if let Some(accepted) = state.accepted {
             accepted
         } else {
             let old = data.len();
             let length = match request {
                 FileResize::Truncate(length) => length,
+                FileResize::Allocate {
+                    mode: PUNCH_KEEP_SIZE,
+                    ..
+                } => {
+                    if data.shared_file().is_none() && data.tmpfs_file().is_none() {
+                        return Err(Errno(95));
+                    }
+                    // KEEP_SIZE neither grows nor shrinks the object. Punching
+                    // is a write even for holes outside the current EOF.
+                    if policy::denies_write(seals.unwrap_or_default()) {
+                        return Err(Errno(1));
+                    }
+                    old
+                }
                 FileResize::Allocate { mode, end, .. } => {
                     if data.shared_file().is_some() || data.tmpfs_file().is_some() {
                         policy::check_allocation(seals.unwrap_or_default(), old, end)?;
@@ -265,7 +289,7 @@ impl DataAccess<'_> {
                 self.file_size_signal.set(true);
                 return Err(Errno(27));
             }
-            if !self.exclusive && data.layout_change(length) {
+            if !self.exclusive && needs_layout(length) {
                 return self.defer();
             }
             let accepted = AcceptedResize { old, length };
@@ -277,12 +301,12 @@ impl DataAccess<'_> {
         } else {
             accepted.length
         };
-        if !state.data_done && !self.exclusive && data.layout_change(length) {
+        if !state.data_done && !self.exclusive && needs_layout(length) {
             return self.defer();
         }
         // This is the original inode's resize ownership. No mapped publisher
         // can appear between layout admission, reserve_range and final EOF.
-        if !state.reserved {
+        if !punch && !state.reserved {
             if let FileResize::Allocate {
                 offset,
                 length,
@@ -307,10 +331,18 @@ impl DataAccess<'_> {
             state.reserved = true;
         }
         if !state.data_done {
-            if data.growth_charge(length) > available {
+            if !punch && data.growth_charge(length) > available {
                 return Err(Errno(28));
             }
-            if matches!(request, FileResize::Truncate(_)) || length > accepted.old {
+            if let FileResize::Allocate {
+                mode: PUNCH_KEEP_SIZE,
+                offset,
+                end,
+                ..
+            } = request
+            {
+                data.punch_hole(offset, end)?;
+            } else if matches!(request, FileResize::Truncate(_)) || length > accepted.old {
                 if !state.synced {
                     if state.sync.is_none() {
                         state.sync = mapped::DataSync::before_truncate(data, length)?;
@@ -625,14 +657,14 @@ mod allocation_tests {
         assert_eq!(v.memfd_available(), before);
     }
     #[test]
-    fn foot_sparse_pool_probe_falls_back_without_charging_512_mib() {
+    fn foot_sparse_pool_probe_punches_without_charging_512_mib() {
         let mut v = Vfs::default();
         for _ in 0..4 {
             let fd = v.memfd_create(b"foot-shm", 3).unwrap();
             let before = v.memfd_available();
             v.truncate_fd(fd, 512 * 1024 * 1024).unwrap();
             assert_eq!(v.memfd_available(), before);
-            assert_eq!(v.allocate_fd(fd, 3, 0, 1), Err(Errno(95)));
+            v.allocate_fd(fd, PUNCH_KEEP_SIZE, 0, 1).unwrap();
             v.truncate_fd(fd, 8192).unwrap();
             let pages = v.mapping_pages(fd, 0, 8192, true, true).unwrap();
             assert_eq!(v.memfd_available(), before);
@@ -748,3 +780,6 @@ mod future_write_tests {
         assert_eq!(v.seals(fd, Some(8)), Ok(0));
     }
 }
+
+#[cfg(test)]
+mod ranges;

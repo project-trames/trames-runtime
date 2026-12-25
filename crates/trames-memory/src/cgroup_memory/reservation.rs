@@ -2,7 +2,7 @@
 //! Named zero extents own allocated guest pages without eagerly allocating
 //! host buffers. Materialized byte pins inherit slices of that same resource.
 use super::*;
-use trames_shared::intervals::Index;
+use trames_shared::intervals::{Index, Ranges};
 
 #[derive(Clone, Default)]
 struct Slice {
@@ -12,6 +12,9 @@ struct Slice {
 #[derive(Clone, Default)]
 struct State {
     pages: usize,
+    // Only interior removals require an interval directory. An ordinary
+    // suffix truncate and a never-punched reservation allocate no nodes.
+    holes: Ranges,
     slices: Index<Slice>,
 }
 struct Reservation {
@@ -61,7 +64,7 @@ impl CgroupReservation {
             kind,
             state: Catalog::new(State {
                 pages,
-                slices: Index::default(),
+                ..State::default()
             }),
         }))
     }
@@ -74,7 +77,7 @@ impl CgroupReservation {
     pub fn page(&self, index: usize) -> Result<CgroupPageCharge, MemoryError> {
         let key = index as u64;
         let existing = self.0.state.inspect(|state| {
-            if index >= state.pages {
+            if index >= state.pages || state.holes.contains(key) {
                 return Err(MemoryError::InvalidRange);
             }
             Ok(state.slices.get(&key).and_then(|s| s.cached.upgrade()))
@@ -96,7 +99,7 @@ impl CgroupReservation {
             AtomicBool::new(false),
         ));
         let existing = self.0.state.edit(|state| {
-            if index >= state.pages {
+            if index >= state.pages || state.holes.contains(key) {
                 return Err(MemoryError::InvalidRange);
             }
             let mut slice = state.slices.get(&key).cloned().unwrap_or_default();
@@ -115,15 +118,39 @@ impl CgroupReservation {
         candidate.2.as_ref().unwrap().admitted.store(true, Relaxed);
         Ok(CgroupPageCharge(Some(candidate)))
     }
-    pub fn truncate(&self, pages: usize) {
+    /// Retire a range in the ORIGINAL extent coordinate space. Any physical
+    /// pin keeps exactly its own charge until that pin's last reference dies.
+    pub fn punch(&self, start: usize, end: usize) {
         let refund = self.0.state.edit(|state| {
-            let before = state.pages;
-            let pages = pages.min(before);
-            let pinned = state.slices.range(pages as u64..before as u64).count();
-            state.pages = pages;
-            before - pages - pinned
+            let end = end.min(state.pages);
+            if start >= end {
+                return 0;
+            }
+            let range = start as u64..end as u64;
+            let missing = state
+                .holes
+                .pieces(range.start, range.end)
+                .map(|(a, b)| (b - a) as usize)
+                .sum::<usize>();
+            let pinned = state
+                .slices
+                .range(range.clone())
+                .filter(|(index, _)| !state.holes.contains(**index))
+                .count();
+            if end == state.pages {
+                state.pages = start;
+                state.holes.remove(range.start, range.end);
+            } else {
+                state.holes.insert(range.start, range.end);
+            }
+            end - start - missing - pinned
         });
-        self.0.release(refund);
+        if refund != 0 {
+            self.0.release(refund);
+        }
+    }
+    pub fn truncate(&self, pages: usize) {
+        self.punch(pages, usize::MAX);
     }
 }
 impl Drop for CgroupReservation {
@@ -146,7 +173,7 @@ impl ReservedSlice {
                 state.slices.insert(self.index, slice);
                 false
             } else {
-                self.index >= state.pages as u64
+                self.index >= state.pages as u64 || state.holes.contains(self.index)
             }
         });
         if refund {
@@ -229,6 +256,58 @@ mod tests {
         drop(alias);
         assert_eq!(first.current(), 0);
         assert_eq!(parent.current(), 0);
+    }
+    #[test]
+    fn overlapping_holes_and_truncate_preserve_late_pins_and_sibling_slices() {
+        let group = MemoryCgroup::new(None);
+        let target = Arc::new(CgroupMemoryTarget::default());
+        target.set(Some(group.clone()));
+        let _scope = target.scope();
+        let extent = CgroupReservation::new(16, CgroupMemoryKind::Shmem).unwrap();
+        let page = PAGE_SIZE as usize;
+        let held = extent.page(6).unwrap();
+        extent.punch(2, 8);
+        assert_eq!(group.current(), 11 * page);
+        assert!(matches!(extent.page(6), Err(MemoryError::InvalidRange)));
+        extent.punch(3, 13);
+        extent.punch(3, 13);
+        assert_eq!(group.current(), 6 * page);
+        let tail = extent.page(14).unwrap();
+        extent.truncate(5);
+        assert_eq!(group.current(), 4 * page);
+        drop(held);
+        drop(extent);
+        assert_eq!(group.current(), page);
+        drop(tail);
+        assert_eq!(group.current(), 0);
+    }
+    #[test]
+    fn overlapping_holes_and_tail_keep_only_pinned_slices_in_the_original_group() {
+        let group = MemoryCgroup::new(None);
+        let target = Arc::new(CgroupMemoryTarget::default());
+        target.set(Some(group.clone()));
+        let _scope = target.scope();
+        let extent = CgroupReservation::new(64, CgroupMemoryKind::Shmem).unwrap();
+        let p = PAGE_SIZE as usize;
+        let a = extent.page(6).unwrap();
+        let b = extent.page(12).unwrap();
+        let c = extent.page(42).unwrap();
+        extent.punch(4, 16);
+        extent.punch(8, 20);
+        extent.punch(40, 48);
+        assert_eq!(group.current(), (64 - 16 - 8 + 3) * p);
+        assert!(matches!(extent.page(6), Err(MemoryError::InvalidRange)));
+        assert!(matches!(extent.page(19), Err(MemoryError::InvalidRange)));
+        extent.truncate(10);
+        assert_eq!(group.current(), 7 * p);
+        extent.truncate(5);
+        assert_eq!(group.current(), 7 * p);
+        drop(b);
+        assert_eq!(group.current(), 6 * p);
+        drop(extent);
+        assert_eq!(group.current(), 2 * p);
+        drop((a, c));
+        assert_eq!(group.current(), 0);
     }
     #[test]
     fn ancestor_rejection_rolls_back_whole_extent_without_page_descriptors() {

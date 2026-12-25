@@ -5,13 +5,104 @@
 use super::*;
 use trames_shared::intervals::Ranges;
 
+// Sparse files often have only one displacement per extent. Keep the
+// usual few sorted within the leaf. Larger sets retain logarithmic edits
+// and cheap snapshots. Canonical order makes adjacent runs mergeable.
+const INLINE: usize = 3;
+#[derive(Clone, PartialEq, Eq)]
+enum Owners {
+    Inline([u64; INLINE], u8),
+    Many(Index<()>),
+}
+impl Owners {
+    fn one(d: u64) -> Self {
+        let mut entries = [0; INLINE];
+        entries[0] = d;
+        Self::Inline(entries, 1)
+    }
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Inline(_, 0))
+    }
+    fn contains(&self, d: u64) -> bool {
+        match self {
+            Self::Inline(a, n) => a[..*n as usize].contains(&d),
+            Self::Many(set) => set.contains_key(&d),
+        }
+    }
+    fn insert_spare(&mut self, d: u64) -> bool {
+        let Self::Inline(a, n) = self else {
+            return false;
+        };
+        let len = *n as usize;
+        let Err(at) = a[..len].binary_search(&d) else {
+            return true;
+        };
+        if len == a.len() {
+            return false;
+        }
+        a.copy_within(at..len, at + 1);
+        a[at] = d;
+        *n += 1;
+        true
+    }
+    fn insert(&mut self, d: u64) {
+        if self.insert_spare(d) {
+            return;
+        }
+        if let Self::Inline(a, _) = self {
+            let mut set = Index::default();
+            for key in *a {
+                set.insert(key, ());
+            }
+            *self = Self::Many(set);
+        }
+        let Self::Many(set) = self else {
+            unreachable!()
+        };
+        set.insert(d, ());
+    }
+    fn remove(&mut self, d: u64) -> bool {
+        match self {
+            Self::Inline(a, n) => {
+                let len = *n as usize;
+                let Ok(at) = a[..len].binary_search(&d) else {
+                    return false;
+                };
+                a.copy_within(at + 1..len, at);
+                a[len - 1] = 0;
+                *n -= 1;
+            }
+            Self::Many(set) => {
+                if set.remove(&d).is_none() {
+                    return false;
+                }
+                if set.len() == INLINE {
+                    let mut a = [0; INLINE];
+                    for (slot, key) in a.iter_mut().zip(set.keys()) {
+                        *slot = *key
+                    }
+                    *self = Self::Inline(a, INLINE as u8);
+                }
+            }
+        }
+        true
+    }
+    fn withdraw(&self, start: u64, end: u64, out: &mut Vec<Range<u64>>) {
+        let span = |d: &u64| start.wrapping_add(*d)..end.wrapping_add(*d);
+        match self {
+            Self::Inline(a, n) => out.extend(a[..*n as usize].iter().map(span)),
+            Self::Many(set) => out.extend(set.keys().map(span)),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Aliases {
     // The current linear mapping is a complete reverse mapping by itself.
     // Readers see it immediately. Partition by file offset only when a
     // different run arrives or a structural edit needs the owner sets.
     linear: Option<(Range<u64>, u64)>,
-    runs: Index<(u64, Index<()>)>,
+    runs: Index<(u64, Owners)>,
     // Providers without a file position cannot promise disjoint changes.
     unpositioned: Ranges,
     // Old translations and dirty writes can outlive VA reuse. Keep file
@@ -42,20 +133,25 @@ impl Aliases {
             && self.unpositioned.is_empty()
             && self.retiring.is_empty()
     }
+    #[cfg(test)]
     pub(super) fn covers(&self, va: u64, at: Option<u64>) -> bool {
+        self.covers_range(va, at, PAGE_SIZE)
+    }
+    pub(super) fn covers_range(&self, va: u64, at: Option<u64>, len: u64) -> bool {
         let Some(at) = at else {
-            return self.unpositioned.contains(va);
+            return len == PAGE_SIZE && self.unpositioned.contains(va);
         };
-        self.linear
-            .as_ref()
-            .is_some_and(|(span, delta)| span.contains(&at) && *delta == va.wrapping_sub(at))
-            || self
-                .runs
-                .range(..=at)
-                .next_back()
-                .is_some_and(|(_, (end, aliases))| {
-                    *end > at && aliases.contains_key(&va.wrapping_sub(at))
-                })
+        self.linear.as_ref().is_some_and(|(span, delta)| {
+            span.contains(&at)
+                && span.end >= at.saturating_add(len)
+                && *delta == va.wrapping_sub(at)
+        }) || self
+            .runs
+            .range(..=at)
+            .next_back()
+            .is_some_and(|(_, (end, aliases))| {
+                *end >= at.saturating_add(len) && aliases.contains(va.wrapping_sub(at))
+            })
     }
     fn split(&mut self, at: u64) {
         let Some((&start, (end, aliases))) = self.runs.range(..at).next_back() else {
@@ -81,34 +177,63 @@ impl Aliases {
         }
     }
     pub(super) fn add(&mut self, va: u64, at: Option<u64>) {
-        if self.covers(va, at) {
+        self.add_range(va, at, PAGE_SIZE)
+    }
+    pub(super) fn add_range(&mut self, va: u64, at: Option<u64>, len: u64) {
+        if self.covers_range(va, at, len) {
             return;
         }
         let Some(at) = at else {
             self.unpositioned.insert(va, va + PAGE_SIZE);
             return;
         };
-        if !self.extend(va, at) {
+        if !self.extend(va, at, len) {
             self.partition();
-            self.linear = Some((at..at.saturating_add(PAGE_SIZE), va.wrapping_sub(at)));
+            self.linear = Some((at..at.saturating_add(len), va.wrapping_sub(at)));
         }
     }
     // No allocation, destruction or provider calls under the layout gate.
-    pub(super) fn extend(&mut self, va: u64, at: u64) -> bool {
+    pub(super) fn extend(&mut self, va: u64, at: u64, len: u64) -> bool {
         let Some((span, delta)) = &mut self.linear else {
             return false;
         };
-        if *delta != va.wrapping_sub(at) {
+        let next = va.wrapping_sub(at);
+        let end = at.saturating_add(len);
+        if *delta == next && end >= span.start && at <= span.end {
+            span.start = span.start.min(at);
+            span.end = span.end.max(end);
+            return true;
+        }
+        // Flush the previous span in place only when no split or merge
+        // is needed. An edit that may allocate uses partition() instead.
+        let prev = self.runs.range(..span.end).next_back();
+        let same = prev.is_some_and(|(&s, (e, _))| s == span.start && *e == span.end);
+        if self.runs.contains_key(&span.end) {
             return false;
         }
-        let end = at.saturating_add(PAGE_SIZE);
-        if span.end == at {
-            span.end = end;
-        } else if span.start == end {
-            span.start = at;
-        } else {
+        if same {
+            if self
+                .runs
+                .range(..span.start)
+                .next_back()
+                .is_some_and(|(_, (e, _))| *e == span.start)
+                || !self
+                    .runs
+                    .get_unique_mut(&span.start)
+                    .is_some_and(|(_, owners)| owners.insert_spare(*delta))
+            {
+                return false;
+            }
+        } else if prev.is_some_and(|(_, (e, _))| *e >= span.start)
+            || self
+                .runs
+                .insert_spare(span.start, || (span.end, Owners::one(*delta)))
+                .is_none()
+        {
             return false;
         }
+        *span = at..end;
+        *delta = next;
         true
     }
     fn partition(&mut self) {
@@ -120,7 +245,7 @@ impl Aliases {
         let mut pos = span.start;
         while pos < span.end {
             let end = if let Some((end, owners)) = self.runs.get_mut(&pos) {
-                owners.insert(delta, ());
+                owners.insert(delta);
                 *end
             } else {
                 let end = self
@@ -128,9 +253,7 @@ impl Aliases {
                     .range(pos..span.end)
                     .next()
                     .map_or(span.end, |(&at, _)| at);
-                let mut owners = Index::default();
-                owners.insert(delta, ());
-                self.runs.insert(pos, (end, owners));
+                self.runs.insert(pos, (end, Owners::one(delta)));
                 end
             };
             self.merge(pos);
@@ -160,8 +283,8 @@ impl Aliases {
         let mut next = at;
         while let Some((&start, &(end, _))) = self.runs.range(next..stop).next() {
             let aliases = &mut self.runs.get_mut(&start).unwrap().1;
-            if aliases.remove(&old).is_some() {
-                aliases.insert(new, ());
+            if aliases.remove(old) {
+                aliases.insert(new);
             }
             self.merge(start);
             next = end;
@@ -187,7 +310,7 @@ impl Aliases {
         let mut from = at;
         while let Some((&base, &(end, _))) = self.runs.range(from..stop).next() {
             let aliases = &mut self.runs.get_mut(&base).unwrap().1;
-            if aliases.remove(&delta).is_some() && active {
+            if aliases.remove(delta) && active {
                 self.retiring.insert(base, end);
             }
             if aliases.is_empty() {
@@ -212,11 +335,7 @@ impl Aliases {
         self.split(stop);
         while let Some((&at, _)) = self.runs.range(start..stop).next() {
             let (end, owners) = self.runs.remove(&at).unwrap();
-            changed.extend(
-                owners
-                    .keys()
-                    .map(|d| at.wrapping_add(*d)..end.wrapping_add(*d)),
-            );
+            owners.withdraw(at, end, changed);
         }
     }
 }
@@ -224,6 +343,52 @@ impl Aliases {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disjoint_aliases_promote_and_shrink_without_covering_holes() {
+        let p = PAGE_SIZE;
+        let mut a = Aliases::default();
+        // More aliases than the inline set, with an odd insertion order
+        // and a VA below the corresponding file offset.
+        let vas = [2048, 4096, 1, 8192, 12288, 16384];
+        for va in vas {
+            for i in (0..128).step_by(2) {
+                a.add((va + i) * p, Some((200 + i) * p));
+            }
+        }
+        let snapshot = a.clone();
+        for &va in &vas[3..] {
+            a.forget(va * p..(va + 128) * p, Some(200 * p), false);
+        }
+        a.relocate(p..129 * p, Some(200 * p), 32768 * p);
+        for i in 0..128 {
+            let at = (200 + i) * p;
+            for (j, &va) in vas.iter().enumerate() {
+                assert_eq!(snapshot.covers((va + i) * p, Some(at)), i % 2 == 0);
+                assert_eq!(a.covers((va + i) * p, Some(at)), j < 2 && i % 2 == 0);
+            }
+            assert_eq!(a.covers((32768 + i) * p, Some(at)), i % 2 == 0);
+            assert_eq!(a.intersects(&(at..at + p)), i % 2 == 0);
+        }
+        let mut changed = Vec::new();
+        a.withdraw(&(200 * p..328 * p), &mut changed);
+        assert!(a.empty());
+        let mut pages: Vec<_> = changed
+            .into_iter()
+            .map(|r| {
+                assert_eq!(r.end - r.start, p);
+                r.start / p
+            })
+            .collect();
+        pages.sort_unstable();
+        assert_eq!(
+            pages,
+            [2048, 4096, 32768]
+                .into_iter()
+                .flat_map(|v| (0..128).step_by(2).map(move |i| v + i))
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn linear_faults_publish_immediately_and_partition_only_on_edits() {

@@ -118,6 +118,9 @@ pub fn revoke() {
     // The common generation protocol makes every affected CPU reload CR3.
 }
 impl Tables {
+    pub(crate) fn shmem_leaf(pa: u64, writable: bool, dirty: bool) -> u64 {
+        Self::leaf(pa, true, writable, false) | ((dirty as u64) << 6)
+    }
     pub(crate) fn leaf(pa: u64, _read: bool, writable: bool, execute: bool) -> u64 {
         pa | 5 | ACCESSED | ((writable as u64) << 1) | ((!execute as u64) << 63)
     }

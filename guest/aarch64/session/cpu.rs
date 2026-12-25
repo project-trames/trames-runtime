@@ -116,6 +116,32 @@ pub(crate) fn user_read_write(leaf: u64) -> bool {
 pub(crate) fn dirty_alias(_: &AtomicU64) {}
 pub const HARDWARE_DIRTY: bool = false;
 const READ_ONLY: u64 = 1 << 7;
+// Software bit 55 is valid only on a write-eligible shared file leaf.
+// It lives and retires with that PTE, including through dirty harvest.
+const SHMEM_WRITE: u64 = 1 << 55;
+pub(crate) fn promote_shmem(
+    pte: &AtomicU64,
+    va: u64,
+    pending: &core::sync::atomic::AtomicBool,
+) -> bool {
+    let leaf = pte.load(Relaxed);
+    if leaf & SHMEM_WRITE == 0 {
+        return false;
+    }
+    if leaf & READ_ONLY != 0 {
+        pending.store(true, Relaxed);
+        // AF is set and hardware dirty updates are disabled. The table
+        // reader excludes all edits except identical permission upgrades.
+        pte.store(leaf & !READ_ONLY, core::sync::atomic::Ordering::Release);
+    }
+    // A peer can retry a cached RO permission fault locally. Revocation
+    // still uses the full break-before-make and broadcast protocol.
+    unsafe {
+        asm!("dsb ishst","tlbi vae1, {}","dsb ish","isb",
+            in(reg) USER_ASID | (va>>12),options(nostack))
+    };
+    true
+}
 
 // No dependency on hardware dirty management. Only the first write fault
 // grants a tracked writable descriptor. After quiescence restore AP[2] so
@@ -250,6 +276,9 @@ pub fn revoke() {
 }
 
 impl Tables {
+    pub(crate) fn shmem_leaf(pa: u64, writable: bool, dirty: bool) -> u64 {
+        Self::leaf(pa, true, dirty, false) | if writable { SHMEM_WRITE } else { 0 }
+    }
     pub(crate) fn leaf(pa: u64, read: bool, writable: bool, execute: bool) -> u64 {
         // Valid 4 KiB page, normal memory, inner shareable, AF, nG, PXN.
         let mut leaf = pa | 0xf03 | (1 << 53);
@@ -376,6 +405,9 @@ impl User {
             // Pending faults return to the scheduler. Keep the shared fatal
             // report untouched even if a peer has already panicked.
             match esr & 63 {
+                12..=15 if va < USER_END && access == Access::Write => {
+                    space.write_protection(task, va)
+                }
                 4..=7 | 12..=15 if va < 1 << 48 => space.fault(task, va, access),
                 33 => Err(MemoryError::Alignment(va)),
                 _ => Err(MemoryError::Unmapped(va)),

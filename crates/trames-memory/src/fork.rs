@@ -363,6 +363,11 @@ impl Memory {
             )?;
         }
         cloned.apply_fork_policy(&policy)?;
+        // Inherit only the surviving pieces. DONTFORK can cut the middle
+        // of a single hardware window and must not discard its two tails.
+        self.owner
+            .anonymous
+            .inherit_windows(&cloned.owner.anonymous, &cloned.owner.mm)?;
         cloned.owner.attachments = self.owner.attachments.fork(&policy.nofork, pid);
         if let Some(v) = &view {
             v.check()?;

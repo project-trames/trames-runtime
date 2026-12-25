@@ -209,6 +209,9 @@ const CLASS_BLOCKS: [Block; CLASSES] = {
 #[repr(C)]
 struct Group {
     pages: AtomicU64,
+    // Monotone. Published by the same release that makes a frame free.
+    // Once any page comes back, never assume this group is still zero.
+    recycled: core::sync::atomic::AtomicBool,
     partial: Available,
     state: [AtomicU16; WORD],
 }
@@ -222,6 +225,7 @@ struct Pool {
     // The boot archive is returned once. Any intervening supervisor
     // tables stay reserved for the whole board lifetime.
     prefix: usize,
+    zeroed: bool,
     returned: AtomicUsize,
     groups: *mut Group,
     summary: *mut Available,
@@ -363,6 +367,7 @@ impl Pool {
                 base,
                 pages,
                 prefix,
+                zeroed,
                 returned: AtomicUsize::new(0),
                 groups,
                 summary,
@@ -429,7 +434,9 @@ impl Pool {
         while at < end {
             let stop = (at / WORD * WORD + WORD).min(end);
             let bits = mask(at, stop);
-            let old = self.group(at / WORD).pages.fetch_and(!bits, Release);
+            let group = self.group(at / WORD);
+            group.recycled.store(true, Relaxed);
+            let old = group.pages.fetch_and(!bits, Release);
             debug_assert_eq!(old & bits, bits);
             at = stop;
         }
@@ -451,8 +458,86 @@ impl Pool {
         self.clear(start, start + n);
         self.revisit(start / WORD, (start + n - 1) / WORD);
         self.returns.note(start, start + n);
-        // Reuse released multi-page buffers before extending the working set.
-        if n > 1 && start < self.extent.load(Relaxed) {
+        if n > 1 {
+            self.revisit_extent(start);
+        }
+    }
+    // Use the frame end of the arena for small file runs, preserving the
+    // large aligned holes at the object end. Each claim fits one bitmap
+    // word. The caller can fall back to ordinary scattered frames.
+    fn file_frames(&self, n: usize, zero: bool) -> Option<usize> {
+        debug_assert!(n > 0);
+        if n > WORD {
+            let first = self.run(
+                n,
+                if n == elastic::MIN_PAGES {
+                    elastic::BLOCK
+                } else {
+                    PAGE
+                },
+            )?;
+            // SAFETY: these are newly claimed, independently owned frames.
+            if zero {
+                unsafe { ((self.base + first * PAGE) as *mut u8).write_bytes(0, n * PAGE) }
+            }
+            return Some(first);
+        }
+        let origin = self.high.load(Relaxed);
+        let mut index = origin;
+        let groups = self.pages.div_ceil(WORD);
+        for _ in 0..groups {
+            let group = self.group(index);
+            let word = &group.pages;
+            let valid = mask(0, (self.pages - index * WORD).min(WORD));
+            let mut live = word.load(Relaxed);
+            loop {
+                let mut free = !live & valid;
+                // Highest contiguous run. Skip occupied stretches and
+                // short islands in one operation, including at bit 63.
+                let pick = loop {
+                    if free == 0 {
+                        break 0;
+                    }
+                    let skip = free.leading_zeros() as usize;
+                    let width = (free << skip).leading_ones() as usize;
+                    if width >= n {
+                        break mask(WORD - skip - n, WORD - skip);
+                    }
+                    free &= !mask(WORD - skip - width, WORD - skip);
+                };
+                if pick == 0 {
+                    break;
+                }
+                match word.compare_exchange_weak(live, live | pick, Acquire, Relaxed) {
+                    Err(new) => live = new,
+                    Ok(_) => {
+                        if origin != index {
+                            let _ = self.high.compare_exchange(origin, index, Relaxed, Relaxed);
+                        }
+                        account(&self.reserved, n * PAGE);
+                        let first = index * WORD + pick.trailing_zeros() as usize;
+                        let addr = self.base + first * PAGE;
+                        self.advice.touch(addr, n * PAGE);
+                        if zero && (!self.zeroed || group.recycled.load(Relaxed)) {
+                            // SAFETY: the acquire above excludes prior owners.
+                            unsafe { (addr as *mut u8).write_bytes(0, n * PAGE) }
+                        }
+                        return Some(first);
+                    }
+                }
+            }
+            index = index.checked_sub(1).unwrap_or(groups - 1);
+        }
+        None
+    }
+    fn release_run_frame(&self, page: usize) {
+        self.release(page, 1);
+        // Large file runs come from the extent cursor, but their last
+        // owners release individual frames in arbitrary order.
+        self.revisit_extent(page);
+    }
+    fn revisit_extent(&self, start: usize) {
+        if start < self.extent.load(Relaxed) {
             if PARALLEL_HEAP {
                 self.extent.fetch_min(start, Relaxed);
             } else {
@@ -930,6 +1015,7 @@ impl Pool {
     }
     fn release_group_mask(&self, group: usize, bits: u64, n: usize) {
         account(&self.reserved, (n * PAGE).wrapping_neg());
+        self.group(group).recycled.store(true, Relaxed);
         let old = self.group(group).pages.fetch_and(!bits, Release);
         debug_assert_eq!(old & bits, bits);
         self.revisit(group, group);
@@ -1602,4 +1688,38 @@ mod objects {
             local(|l| unsafe { l.deallocate(NonNull::new_unchecked(ptr), layout) });
         }
     }
+}
+
+// Shared-file runs are claims on independent frame bits, not multi-page
+// GlobalAlloc allocations. A short or fragmented grant can use the regular
+// single-frame path. In particular never substitute a scatter mapping.
+#[cfg(not(test))]
+#[unsafe(export_name = "trames_guest_claim_frames")]
+fn claim_frames(pages: usize, zero: bool) -> *mut u8 {
+    HEAP.prepare();
+    let Some(bytes) = pages
+        .checked_mul(PAGE)
+        .filter(|&n| n != 0 && n <= isize::MAX as usize)
+    else {
+        return null_mut();
+    };
+    let Some(addr) = HEAP
+        .pools()
+        .find_map(|pool| pool.file_frames(pages, zero).map(|i| pool.base + i * PAGE))
+    else {
+        return null_mut();
+    };
+    HEAP.requests.fetch_add(pages as u64, Relaxed);
+    HEAP.adjust(bytes as isize);
+    addr as *mut u8
+}
+
+#[cfg(not(test))]
+#[unsafe(export_name = "trames_guest_return_frame")]
+unsafe fn return_frame(frame: *mut u8) {
+    let addr = frame as usize;
+    let pool = HEAP.find(addr);
+    HEAP.releases.fetch_add(1, Relaxed);
+    HEAP.adjust(-(PAGE as isize));
+    pool.release_run_frame((addr - pool.base) / PAGE);
 }

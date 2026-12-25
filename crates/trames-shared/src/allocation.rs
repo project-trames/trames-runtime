@@ -41,6 +41,9 @@ impl SharedBudget {
             used: AtomicUsize::new(0),
         }))
     }
+    pub(crate) fn unbounded(&self) -> bool {
+        self.0.limit.load(Ordering::Relaxed) == MAX_SHARED_BYTES
+    }
     pub fn available(&self) -> usize {
         self.0
             .limit
@@ -62,7 +65,7 @@ impl SharedBudget {
             .map(|_| ())
             .map_err(|_| io::Error::from(io::ErrorKind::StorageFull))
     }
-    fn release(&self, bytes: usize) {
+    pub(crate) fn release(&self, bytes: usize) {
         self.0.used.fetch_sub(bytes, Ordering::AcqRel);
     }
 }
@@ -94,6 +97,9 @@ pub trait SharedFileAccounting: core::any::Any + Send + Sync {
             .map(FileCharge::Reserved)
     }
     fn truncate(&self, length: usize);
+    /// A completed KEEP_SIZE punch. The supplied byte interval can extend
+    /// past EOF into an unwritten reservation.
+    fn punch(&self, _start: usize, _end: usize) {}
     fn context(&self) -> Option<Arc<dyn SharedFileContext>> {
         None
     }
@@ -113,6 +119,10 @@ pub trait SharedFileCharge: Send {
     /// Commit the completed prefix. Only a real external charge needs to be
     /// retained by a mapping after the transaction ends.
     fn commit(self: Box<Self>, used: usize) -> ChargePin;
+    /// Transfer individual physical loans for a successful resident fault.
+    /// Ordinary mappings keep one range loan until the whole mapping retires.
+    #[cfg(not(feature = "hosted"))]
+    fn pin_frames(&mut self, _first: u64, _frames: &[crate::ResidentFrame]) {}
 }
 /// Page charges in byte-offset order. Reserving a sparse range costs time
 /// proportional to its overlapping extents, including when quota rejects it.
@@ -136,6 +146,56 @@ impl Charges {
         let extra = (end - start) - covered;
         Some((start..end, extra))
     }
+    /// Distinct host pages already backing some byte in the rounded span.
+    /// Two disjoint Linux allocations may share the same native page.
+    #[cfg(feature = "hosted")]
+    fn physical_coverage(&self, range: Range<usize>, unit: usize) -> (usize, usize) {
+        if range.is_empty() {
+            return (0, 0);
+        }
+        let mask = unit - 1;
+        let start = range.start & !mask;
+        // usize::MAX is the open-ended truncation sentinel. Valid file
+        // offsets are bounded by MAX_SHARED_LENGTH, so saturation is safe.
+        let end = range.end.saturating_add(mask) & !mask;
+        let scan = self
+            .0
+            .range(..=start)
+            .next_back()
+            .map_or(start, |(&at, _)| at);
+        let mut cursor = start;
+        let mut covered = 0;
+        for (&a, &b) in self.0.range(scan..end) {
+            let lo = (a & !mask).max(cursor);
+            let hi = b.next_multiple_of(unit).min(end);
+            if lo < hi {
+                covered += hi - lo;
+                cursor = hi;
+            }
+        }
+        (end - start, covered)
+    }
+
+    fn remove(&mut self, range: Range<usize>) -> usize {
+        if range.is_empty() {
+            return 0;
+        }
+        let mut freed = 0;
+        while let Some((&lo, &hi)) = self.0.range(..range.end).next_back() {
+            if hi <= range.start {
+                break;
+            }
+            self.0.remove(&lo);
+            if hi > range.end {
+                self.0.insert(range.end, hi);
+            }
+            if lo < range.start {
+                self.0.insert(lo, range.start);
+            }
+            freed += hi.min(range.end) - lo.max(range.start);
+        }
+        freed
+    }
     fn insert(&mut self, range: Range<usize>) {
         while let Some((&key, _)) = self.0.range(range.clone()).next() {
             self.0.remove(&key);
@@ -144,16 +204,37 @@ impl Charges {
     }
 }
 
+// Only needed when a native page is larger than a Linux file page.
+#[cfg(feature = "hosted")]
+struct NativePages {
+    unit: usize,
+    held: AtomicUsize,
+}
+
 /// One allocation owner per backing object. The original owner keeps the
 /// same gate for transactions and resize. A held gate must permit allocation.
 pub struct SharedAllocation<L> {
     pub(crate) charged: L,
     allocated: AtomicUsize,
+    #[cfg(feature = "hosted")]
+    native: Option<NativePages>,
+    // A physical resident run holds its own share of the budget. The file
+    // still reports those offsets in st_blocks until punch or truncate.
+    #[cfg(not(feature = "hosted"))]
+    materialized: AtomicUsize,
     budget: SharedBudget,
 }
 impl<L> Drop for SharedAllocation<L> {
     fn drop(&mut self) {
-        self.budget.release(*self.allocated.get_mut());
+        let left = *self.allocated.get_mut();
+        #[cfg(feature = "hosted")]
+        let left = self
+            .native
+            .as_mut()
+            .map_or(left, |pages| *pages.held.get_mut());
+        #[cfg(not(feature = "hosted"))]
+        let left = left - *self.materialized.get_mut();
+        self.budget.release(left);
     }
 }
 
@@ -195,11 +276,63 @@ impl<L: From<Charges>> SharedAllocation<L> {
         Self {
             charged: Charges::default().into(),
             allocated: AtomicUsize::new(0),
+            #[cfg(feature = "hosted")]
+            native: None,
+            #[cfg(not(feature = "hosted"))]
+            materialized: AtomicUsize::new(0),
             budget,
         }
     }
+    #[cfg(feature = "hosted")]
+    pub(crate) fn native(budget: SharedBudget, unit: usize) -> Self {
+        let mut allocation = Self::new(budget);
+        if unit > 4096 {
+            allocation.native = Some(NativePages {
+                unit,
+                held: AtomicUsize::new(0),
+            });
+        }
+        allocation
+    }
+
+    pub(crate) fn can_prefault(&self) -> bool {
+        self.budget.unbounded()
+    }
     pub fn allocated(&self) -> usize {
         self.allocated.load(Ordering::Acquire)
+    }
+
+    // A detached resident frame assumes its budget until the last physical
+    // reference, independently of st_blocks and any new generation at this VA.
+    pub(crate) fn discard(&self, charges: &mut Charges, range: Range<usize>, retained: usize) {
+        #[cfg(feature = "hosted")]
+        if let Some(host) = &self.native {
+            let before = charges.physical_coverage(range.clone(), host.unit).1;
+            let freed = charges.remove(range.clone());
+            if freed != 0 {
+                self.allocated.fetch_sub(freed, Ordering::Release);
+                let returned = before - charges.physical_coverage(range, host.unit).1;
+                host.held.fetch_sub(returned, Ordering::Relaxed);
+                self.budget.release(returned);
+            }
+            return;
+        }
+        let freed = charges.remove(range);
+        if freed != 0 {
+            self.allocated.fetch_sub(freed, Ordering::Release);
+            #[cfg(not(feature = "hosted"))]
+            self.materialized.fetch_sub(retained, Ordering::Relaxed);
+            self.budget.release(freed - retained);
+        }
+        debug_assert!(retained <= freed);
+    }
+    #[cfg(not(feature = "hosted"))]
+    pub(crate) fn lease_frames(&self, bytes: usize) {
+        self.materialized.fetch_add(bytes, Ordering::Relaxed);
+    }
+    #[cfg(not(feature = "hosted"))]
+    pub(crate) fn frame_budget(&self) -> SharedBudget {
+        self.budget.clone()
     }
 
     /// Call admit with this inode's gate. Already covered byte ranges can
@@ -213,12 +346,34 @@ impl<L: From<Charges>> SharedAllocation<L> {
         used: impl FnOnce(&T) -> usize,
         operation: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<(T, ChargePin)> {
+        self.charged_operation(
+            offset,
+            length,
+            page,
+            admit,
+            |value, _| used(value),
+            |gate| {
+                drop(gate);
+                operation()
+            },
+        )
+    }
+
+    pub(crate) fn charged_operation<'a, T, G: DerefMut<Target = Charges> + 'a>(
+        &'a self,
+        offset: usize,
+        length: usize,
+        page: impl FnOnce() -> usize,
+        admit: impl FnOnce(&'a L) -> io::Result<Admission<'a, G>>,
+        used: impl FnOnce(&T, &mut Option<FileCharge<'a>>) -> usize,
+        operation: impl FnOnce(Option<G>) -> io::Result<T>,
+    ) -> io::Result<(T, ChargePin)> {
         let end = offset
             .checked_add(length)
             .filter(|n| *n <= MAX_SHARED_LENGTH + 1)
             .ok_or(io::ErrorKind::InvalidInput)?;
         if length == 0 {
-            return operation().map(|value| (value, None));
+            return operation(None).map(|value| (value, None));
         }
         let page = page();
         if !page.is_power_of_two() {
@@ -228,23 +383,40 @@ impl<L: From<Charges>> SharedAllocation<L> {
         // most isize::MAX + 1, so rounding cannot overflow usize.
         let mask = page - 1;
         let range = (offset & !mask)..((end + mask) & !mask);
-        let (mut charges, accounting) = admit(&self.charged)?;
+        let (mut charges, mut accounting) = admit(&self.charged)?;
         let Some((extent, extra)) = charges.extension(range) else {
-            if accounting.as_ref().is_none_or(|charge| !charge.changed()) {
-                drop(charges);
-            }
-            return operation().map(|value| {
-                let count = used(&value);
+            // Even a prepaid page may have no frame yet. Hand the provider
+            // the gate until it pins the current generation, never across
+            // ordinary reads or writes to an existing frame.
+            let mut held = Some(charges);
+            let handoff = if accounting.as_ref().is_none_or(|charge| !charge.changed()) {
+                held.take()
+            } else {
+                None
+            };
+            return operation(handoff).map(|value| {
+                let count = used(&value, &mut accounting);
                 (
                     value,
                     accounting.and_then(|charge| charge.commit(offset, count)),
                 )
             });
         };
-        self.budget.reserve(extra)?;
-        match operation() {
+        #[cfg(feature = "hosted")]
+        let physical = |charges: &Charges, extent: &Range<usize>, bytes: usize| {
+            self.native.as_ref().map_or(bytes, |host| {
+                let (span, used) = charges.physical_coverage(extent.clone(), host.unit);
+                span - used
+            })
+        };
+        #[cfg(feature = "hosted")]
+        let reserve = physical(&charges, &extent, extra);
+        #[cfg(not(feature = "hosted"))]
+        let reserve = extra;
+        self.budget.reserve(reserve)?;
+        match operation(None) {
             Ok(value) => {
-                let count = used(&value);
+                let count = used(&value, &mut accounting);
                 // The provider may complete only a prefix. Never account a
                 // hole or splice two extents across an unwritten suffix.
                 let committed = if count == length {
@@ -255,15 +427,28 @@ impl<L: From<Charges>> SharedAllocation<L> {
                     assert!(count < length);
                     charges.extension((offset & !mask)..((offset + count + mask) & !mask))
                 };
-                let bytes = if let Some((extent, bytes)) = committed {
+                let bytes = if let Some((extent, logical)) = committed {
+                    let held = logical;
+                    #[cfg(feature = "hosted")]
+                    let held = if let Some(host) = &self.native {
+                        let charged = if count == length {
+                            reserve
+                        } else {
+                            physical(&charges, &extent, logical)
+                        };
+                        host.held.fetch_add(charged, Ordering::Relaxed);
+                        charged
+                    } else {
+                        held
+                    };
                     charges.insert(extent);
-                    self.allocated.fetch_add(bytes, Ordering::Release);
-                    bytes
+                    self.allocated.fetch_add(logical, Ordering::Release);
+                    held
                 } else {
                     0
                 };
-                if bytes != extra {
-                    self.budget.release(extra - bytes);
+                if bytes != reserve {
+                    self.budget.release(reserve - bytes);
                 }
                 Ok((
                     value,
@@ -271,7 +456,7 @@ impl<L: From<Charges>> SharedAllocation<L> {
                 ))
             }
             Err(error) => {
-                self.budget.release(extra);
+                self.budget.release(reserve);
                 Err(error)
             }
         }

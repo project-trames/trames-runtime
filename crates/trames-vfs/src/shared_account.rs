@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest shmem ownership follows SharedFile's original resource, including
 //! native mappings and transferred FDs. No resource/accounting thread exists.
+#[cfg(not(target_os = "none"))]
 use crate::operation::Exclusive;
 use crate::Result;
 use alloc::sync::Arc;
 use core::{sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
+use trames_memory::shmem::{ShmemSet, WindowPin};
 use trames_memory::{
     CgroupMemoryContext, CgroupMemoryKind, CgroupPageCharge, CgroupReservation, PAGE_SIZE,
 };
@@ -14,8 +16,8 @@ use trames_shared::{
     io,
 };
 use trames_shared::{
-    collections::CatalogMap,
-    state::{SingleWriter, Slot, WeakSet},
+    collections::FileIndex,
+    state::{SingleWriter, WeakSet},
 };
 use trames_shared::{SharedFile, SharedFileAccess, SharedFileAccounting, SharedFileCharge};
 struct Context(CgroupMemoryContext);
@@ -31,10 +33,14 @@ impl trames_shared::SharedFileContext for Context {
 pub(super) struct Page {
     state: crate::file_cache::PageState,
     pub generation: AtomicU64,
-    pub version: AtomicU64,
+    // Punch replaces the shared source, but only a truncate can discard a
+    // MAP_PRIVATE copy which the process has already written.
+    pub truncation: AtomicU64,
     pub publication: trames_shared::state::WeakTarget<crate::mapped::Offset>,
+    #[cfg(not(target_os = "none"))]
     fill: Exclusive,
-    bytes: Slot<(u64, alloc::sync::Weak<trames_memory::SharedPage>)>,
+    #[cfg(not(target_os = "none"))]
+    bytes: trames_shared::state::Slot<(u64, alloc::sync::Weak<trames_memory::SharedPage>)>,
 }
 impl core::ops::Deref for Page {
     type Target = crate::file_cache::PageState;
@@ -42,37 +48,47 @@ impl core::ops::Deref for Page {
         &self.state
     }
 }
-impl Default for Page {
-    fn default() -> Self {
+impl Page {
+    fn new(hot: &Arc<ShmemSet>, slot: usize) -> Self {
         Self {
-            state: crate::file_cache::PageState::new(CgroupMemoryKind::Shmem),
+            state: crate::file_cache::PageState {
+                owners: trames_memory::MappedResidents::with_kind(CgroupMemoryKind::Shmem),
+                dirty: crate::file_cache::Dirty::Shared(hot.clone(), 1 << slot),
+            },
             generation: AtomicU64::new(0),
-            version: AtomicU64::new(0),
+            truncation: AtomicU64::new(0),
             publication: Default::default(),
+            #[cfg(not(target_os = "none"))]
             fill: Exclusive::default(),
-            bytes: Slot::default(),
+            #[cfg(not(target_os = "none"))]
+            bytes: Default::default(),
         }
     }
 }
-impl Page {
+impl Cell {
     pub fn load(&self, file: &SharedFile, offset: u64) -> Result<Arc<trames_memory::SharedPage>> {
-        let cached = || {
-            self.bytes.with(|(version, bytes)| {
-                if *version == self.generation.load(Relaxed) {
-                    bytes.upgrade()
-                } else {
-                    None
-                }
-            })
+        // Hosted descriptors can map different host addresses. Resident
+        // storage already publishes one canonical CPU object per frame.
+        #[cfg(not(target_os = "none"))]
+        let (_fill, generation) = {
+            let cached = || {
+                self.bytes.with(|(version, bytes)| {
+                    if *version == self.generation.load(Relaxed) {
+                        bytes.upgrade()
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(bytes) = cached() {
+                return Ok(bytes);
+            }
+            let _fill = self.fill.for_caller()?;
+            if let Some(bytes) = cached() {
+                return Ok(bytes);
+            }
+            (_fill, self.generation.load(Relaxed))
         };
-        if let Some(bytes) = cached() {
-            return Ok(bytes);
-        }
-        let _fill = self.fill.for_caller()?;
-        if let Some(bytes) = cached() {
-            return Ok(bytes);
-        }
-        let generation = self.generation.load(Relaxed);
         let mapping = file
             .map(offset as usize, PAGE_SIZE as usize)
             .map_err(crate::resource_io::host_errno)?;
@@ -82,33 +98,73 @@ impl Page {
         self.owners
             .bind_and_publish_cache(&bytes)
             .map_err(crate::resource_io::memory_error)?;
+        #[cfg(target_os = "none")]
+        self.segment.hot.observe(&bytes);
+        #[cfg(not(target_os = "none"))]
         drop(self.bytes.replace((generation, Arc::downgrade(&bytes))));
         Ok(bytes)
     }
 }
 #[derive(Clone)]
-struct Allocation {
-    end: u64,
+pub(super) struct Allocation {
+    pub(super) end: u64,
+    // File page number corresponding to slice zero of the ORIGINAL resource.
+    // Both sides of a punched reservation retain that coordinate system.
+    origin: u64,
     // None is an admitted root-owned range. Only a charged range has
     // individually pinnable slices and an independent retirement boundary.
     resource: Option<Arc<CgroupReservation>>,
 }
 impl Allocation {
-    fn slice(&self, index: u64) -> CgroupPageCharge {
+    pub(super) fn reserved(base: u64, end: u64, resource: CgroupReservation) -> Self {
+        Self {
+            origin: base,
+            end,
+            resource: Some(Arc::new(resource)),
+        }
+    }
+    pub(super) fn discard(allocated: &mut FileIndex<Self>, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        while let Some((&base, range)) = allocated.before(end) {
+            if range.end <= start {
+                break;
+            }
+            let mut range = allocated.remove(&base).unwrap();
+            if let Some(resource) = &range.resource {
+                resource.punch(
+                    (base.max(start) - range.origin) as usize,
+                    (range.end.min(end) - range.origin) as usize,
+                );
+            }
+            if range.end > end {
+                allocated.insert(end, range.clone());
+            }
+            if base < start {
+                range.end = start;
+                allocated.insert(base, range);
+                break;
+            }
+        }
+    }
+    pub(super) fn slice(&self, index: u64) -> CgroupPageCharge {
         self.resource
             .as_ref()
             .map_or_else(CgroupPageCharge::root_owned, |lease| {
-                lease.page(index as usize).expect("allocated shmem slice")
+                lease
+                    .page((index - self.origin) as usize)
+                    .expect("allocated shmem slice")
             })
     }
 
-    fn pin(&self, base: u64, from: u64, to: u64, pins: &mut Vec<(u64, CgroupPageCharge)>) {
+    fn pin(&self, from: u64, to: u64, pins: &mut Vec<(u64, CgroupPageCharge)>) {
         if let Some(resource) = &self.resource {
             pins.extend((from..to).map(|index| {
                 (
                     index,
                     resource
-                        .page((index - base) as usize)
+                        .page((index - self.origin) as usize)
                         .expect("shared IO slice"),
                 )
             }));
@@ -119,37 +175,102 @@ impl Allocation {
 // A cell pins the original segment even across catalog replacement. Only
 // offsets actually requested by a mapping initialize owners or become visible
 // to accounting. A segment is metadata, never a residency indication.
-const WIDTH: u64 = 64;
-type Segment = Arc<[trames_shared::Published<Page>]>;
+const WIDTH: u64 = trames_memory::shmem::WINDOW / PAGE_SIZE;
+struct Directory {
+    hot: Arc<ShmemSet>,
+    // Do not reserve 64 PageStates (including cache owners, reclaimers,
+    // fill gates and observer lists) for a one-page file or a hardware VMA.
+    cold: [trames_shared::Published<Box<Page>>; WIDTH as usize],
+}
+type Segment = Arc<Directory>;
+
+// Hardware-only faults carry just the hot state. Allocate the directory
+// of byte/CPU handles only on the first request for a software descriptor.
+#[derive(Clone)]
+enum Window {
+    Hot(Arc<ShmemSet>),
+    Mapped(Segment),
+}
+impl Window {
+    fn hot(&self) -> &Arc<ShmemSet> {
+        match self {
+            Self::Hot(hot) => hot,
+            Self::Mapped(segment) => &segment.hot,
+        }
+    }
+    fn directory(&self) -> Option<&Segment> {
+        match self {
+            Self::Hot(_) => None,
+            Self::Mapped(segment) => Some(segment),
+        }
+    }
+    fn try_retire(&self) -> bool {
+        // Cell registration is serialized by file admission. Hardware faults
+        // can pin a cached window independently, even before Alias::new.
+        self.directory().is_none_or(|s| Arc::strong_count(s) == 1) && self.hot().try_retire()
+    }
+}
 #[derive(Clone)]
 pub(super) struct Cell {
     segment: Segment,
     slot: usize,
 }
+impl Cell {
+    pub fn version(&self) -> u64 {
+        self.segment.hot.version(self.slot)
+    }
+    pub fn dirty(&self) -> bool {
+        self.segment.hot.dirty(self.slot)
+    }
+    pub fn changed(&self) -> bool {
+        self.segment.hot.changed(1 << self.slot)
+    }
+    pub fn range_residents(&self) -> usize {
+        self.segment.hot.resident_count(self.slot)
+    }
+}
 impl core::ops::Deref for Cell {
     type Target = Page;
     fn deref(&self) -> &Page {
-        self.segment[self.slot].get().expect("published shmem cell")
+        self.segment.cold[self.slot]
+            .get()
+            .expect("published shmem cell")
     }
 }
 
 #[derive(Clone, Default)]
 struct State {
-    allocated: CatalogMap<u64, Allocation>,
-    pages: CatalogMap<u64, Segment>,
+    allocated: FileIndex<Allocation>,
+    pages: FileIndex<Window>,
 }
 impl State {
+    fn windows(&self, range: core::ops::Range<u64>, mut apply: impl FnMut(u64, &ShmemSet, u64)) {
+        if range.is_empty() {
+            return;
+        }
+        for (&key, directory) in self
+            .pages
+            .range(range.start / WIDTH..range.end.div_ceil(WIDTH))
+        {
+            let start = key * WIDTH;
+            let lo = range.start.saturating_sub(start);
+            let hi = (range.end - start).min(WIDTH);
+            let bits = (u64::MAX << lo) & (u64::MAX >> (WIDTH - hi));
+            apply(start, directory.hot(), bits);
+        }
+    }
     fn cells(&self, range: core::ops::Range<u64>) -> impl Iterator<Item = (u64, &Page)> {
         self.pages
             .range(range.start / WIDTH..range.end.div_ceil(WIDTH))
-            .flat_map(move |(&key, slots)| {
+            .filter_map(|(&key, w)| Some((key, w.directory()?)))
+            .flat_map(move |(key, slots)| {
                 let start = key * WIDTH;
                 let lo = range.start.saturating_sub(start) as usize;
                 let hi = (range.end - start).min(WIDTH) as usize;
-                slots[lo..hi]
+                slots.cold[lo..hi]
                     .iter()
                     .enumerate()
-                    .filter_map(move |(i, p)| Some((start + (lo + i) as u64, p.get()?)))
+                    .filter_map(move |(i, p)| Some((start + (lo + i) as u64, p.get()?.as_ref())))
             })
     }
 
@@ -164,7 +285,7 @@ impl State {
             {
                 allocation.end = self.allocated.remove(&allocation.end).unwrap().end;
             }
-            if let Some((&left, prev)) = self.allocated.range(..base).next_back() {
+            if let Some((&left, prev)) = self.allocated.before(base) {
                 if prev.end == base && prev.resource.is_none() {
                     self.allocated.get_mut(&left).unwrap().end = allocation.end;
                     return;
@@ -183,7 +304,7 @@ impl State {
         {
             return None;
         }
-        if let Some((&left, prev)) = self.allocated.range(..base).next_back() {
+        if let Some((&left, prev)) = self.allocated.before(base) {
             if prev.end == base && prev.resource.is_none() && allocation.resource.is_none() {
                 self.allocated.get_unique_mut(&left)?.end = allocation.end;
                 return Some(());
@@ -215,39 +336,76 @@ impl Account {
         self.observers.insert(state);
     }
     // Called under SharedFile's allocation admission, including truncate.
+    fn window(&self, key: u64, cells: bool) -> Window {
+        let hot = match self.state.read().pages.get(&key).cloned() {
+            Some(Window::Hot(hot)) if cells => hot,
+            Some(window) => return window,
+            None => Arc::default(),
+        };
+        let value = if cells {
+            Window::Mapped(Arc::new(Directory {
+                hot,
+                cold: [const { trames_shared::Published::new() }; WIDTH as usize],
+            }))
+        } else {
+            Window::Hot(hot)
+        };
+        #[cfg(target_os = "none")]
+        if self
+            .state
+            .try_edit_unique(|state| state.pages.insert_spare(key, || value.clone()))
+            .is_some()
+        {
+            return value;
+        }
+        self.state.edit(|state| {
+            state.pages.insert(key, value.clone());
+        });
+        value
+    }
     fn cell(&self, offset: u64) -> Cell {
         let index = offset / PAGE_SIZE;
-        let key = index / WIDTH;
         let slot = (index % WIDTH) as usize;
-        let state = self.state.read();
-        let existing = state.pages.get(&key);
-        let segment = existing.cloned().unwrap_or_else(|| {
-            (0..WIDTH)
-                .map(|_| trames_shared::Published::new())
-                .collect()
-        });
-        segment[slot].get_or_publish(|| {
-            let cell = Page::default();
-            if let Some((&base, allocation)) = state.allocated.range(..=index).next_back() {
+        let Window::Mapped(segment) = self.window(index / WIDTH, true) else {
+            unreachable!()
+        };
+        segment.cold[slot].get_or_publish(|| {
+            let cell = Box::new(Page::new(&segment.hot, slot));
+            let state = self.state.read();
+            if let Some((_, allocation)) = state.allocated.range(..=index).next_back() {
                 if index < allocation.end {
-                    cell.owners.adopt_cache(&allocation.slice(index - base));
+                    cell.owners.adopt_cache(&allocation.slice(index));
                 }
             }
             cell
         });
-        if existing.is_none() {
-            drop(state);
-            self.state.edit(|state| {
-                state.pages.insert(key, segment.clone());
-            });
-        }
         Cell { segment, slot }
     }
 
+    pub(super) fn allocated(&self, offset: u64, count: usize) -> usize {
+        let index = offset / PAGE_SIZE;
+        self.state
+            .read()
+            .allocated
+            .range(..=index)
+            .next_back()
+            .map_or(0, |(_, a)| {
+                (a.end.saturating_sub(index) as usize).min(count)
+            })
+    }
+    pub(super) fn cold_residents(&self, offset: u64) -> usize {
+        let index = offset / PAGE_SIZE;
+        self.state
+            .read()
+            .pages
+            .get(&(index / WIDTH))
+            .and_then(|w| w.directory()?.cold[(index % WIDTH) as usize].get())
+            .map_or(0, |page| page.owners.resident_count())
+    }
     pub(super) fn offset(&self, offset: u64) -> Option<Arc<crate::mapped::Offset>> {
         let index = offset / PAGE_SIZE;
         let state = self.state.read();
-        state.pages.get(&(index / WIDTH))?[(index % WIDTH) as usize]
+        state.pages.get(&(index / WIDTH))?.directory()?.cold[(index % WIDTH) as usize]
             .get()?
             .publication
             .upgrade()
@@ -256,28 +414,24 @@ impl Account {
     // Shmem stores already target the file. Sync ends the dirty interval
     // only on registered offsets in the requested inclusive byte range.
     pub(super) fn clean(&self, start: u64, end: u64) {
-        for (_, cell) in self
-            .state
+        self.state
             .read()
-            .cells(start / PAGE_SIZE..end / PAGE_SIZE + 1)
-        {
-            cell.dirty.store(false, Relaxed);
-        }
+            .windows(start / PAGE_SIZE..end / PAGE_SIZE + 1, |_, set, bits| {
+                set.clean(bits)
+            });
     }
     pub(super) fn modified(&self, start: u64, end: u64) {
-        for (_, cell) in self
-            .state
-            .read()
-            .cells(start / PAGE_SIZE..end.div_ceil(PAGE_SIZE))
-        {
-            cell.version.fetch_add(1, Relaxed);
-        }
+        self.state.read().windows(
+            start / PAGE_SIZE..end.div_ceil(PAGE_SIZE),
+            |_, set, bits| set.modified(bits),
+        );
     }
     pub fn has_allocated_after(&self, length: u64) -> bool {
         self.state
             .read()
             .allocated
-            .last_key_value()
+            .range(..)
+            .next_back()
             .is_some_and(|(_, allocation)| allocation.end > length.div_ceil(PAGE_SIZE))
     }
     fn prepare(&self, offset: usize, length: usize, access: SharedFileAccess) -> io::Result<Loan> {
@@ -310,7 +464,7 @@ impl Account {
             }
             cursor = allocation.end.min(last);
             if access != SharedFileAccess::Allocate {
-                allocation.pin(base, first.max(base), cursor, &mut loan.pins);
+                allocation.pin(first.max(base), cursor, &mut loan.pins);
             }
         }
         if cursor < last {
@@ -335,7 +489,7 @@ impl Account {
             })?
             .map(Arc::new);
             if access != SharedFileAccess::Allocate {
-                allocation.pin(*base, *base, allocation.end, &mut loan.pins);
+                allocation.pin(*base, allocation.end, &mut loan.pins);
             }
         }
         Ok(loan)
@@ -421,41 +575,56 @@ impl SharedFileAccounting for Account {
         Ok(FileCharge::Reserved(Box::new(loan)))
     }
     fn truncate(&self, length: usize) {
-        let limit = (length as u64).div_ceil(PAGE_SIZE);
+        self.discard((length as u64).div_ceil(PAGE_SIZE), u64::MAX, true);
+    }
+    fn punch(&self, start: usize, end: usize) {
+        let (start, end) = (start as u64, end as u64);
+        self.discard(start.div_ceil(PAGE_SIZE), end / PAGE_SIZE, false);
+        self.modified(start, end);
+    }
+}
+impl Account {
+    fn discard(&self, first: u64, last: u64, truncate: bool) {
+        if first >= last {
+            return;
+        }
         let mut changed = trames_shared::intervals::Ranges::default();
-        self.state.edit(|state| {
-            for (index, cell) in state.cells(limit..u64::MAX) {
+        // The file admission excludes structural changes and new cells.
+        // Inspect pins on the original root. Cloning a sparse root may
+        // take additional references to inline directory entries.
+        let remove: Vec<_> = {
+            let state = self.state.read();
+            state.windows(first..last, |base, hot, bits| {
+                hot.invalidate(bits);
+                changed.insert(
+                    base.max(first) * PAGE_SIZE,
+                    (base + WIDTH).min(last) * PAGE_SIZE,
+                );
+            });
+            for (_, cell) in state.cells(first..last) {
                 cell.owners.invalidate_cache();
-                cell.dirty.store(false, Relaxed);
                 cell.generation.fetch_add(1, Relaxed);
-                let start = index * PAGE_SIZE;
-                changed.insert(start, start.saturating_add(PAGE_SIZE));
+                if truncate {
+                    cell.truncation.fetch_add(1, Relaxed);
+                }
+                if let Some(offset) = cell.publication.upgrade() {
+                    offset.retire_shared();
+                }
             }
-            // Keep the identities of pinned segments for regrowth. The
-            // partial boundary segment also owns the unchanged prefix.
-            let remove: Vec<_> = state
+            // Keep the identity of pinned and boundary segments for regrowth.
+            let lower = first.div_ceil(WIDTH);
+            let upper = (last / WIDTH).max(lower);
+            state
                 .pages
-                .range(limit.div_ceil(WIDTH)..)
-                .filter_map(|(&key, segment)| (Arc::strong_count(segment) == 1).then_some(key))
-                .collect();
+                .range(lower..upper)
+                .filter_map(|(&key, segment)| segment.try_retire().then_some(key))
+                .collect()
+        };
+        self.state.edit(|state| {
             for key in remove {
                 state.pages.remove(&key);
             }
-            // Only the suffix and at most one intersecting extent change.
-            while let Some((&base, allocation)) = state.allocated.last_key_value() {
-                if allocation.end <= limit {
-                    break;
-                }
-                let keep = limit.saturating_sub(base);
-                if let Some(resource) = &allocation.resource {
-                    resource.truncate(keep as usize);
-                }
-                if keep != 0 {
-                    state.allocated.get_mut(&base).unwrap().end = limit;
-                    break;
-                }
-                state.allocated.remove(&base);
-            }
+            Allocation::discard(&mut state.allocated, first, last);
         });
         if !changed.is_empty() {
             trames_memory::backing_invalidated();
@@ -474,6 +643,7 @@ impl RangeCommit for Account {
         let first = offset as u64 / PAGE_SIZE;
         let end = ((offset + used) as u64).div_ceil(PAGE_SIZE);
         let allocation = Allocation {
+            origin: first,
             end,
             resource: None,
         };
@@ -501,6 +671,7 @@ impl Loan {
         let gap = (
             base,
             Allocation {
+                origin: base,
                 end,
                 resource: None,
             },
@@ -531,7 +702,7 @@ impl Loan {
                 }
             }
             for (index, cell) in state.cells(*base..allocation.end) {
-                cell.owners.adopt_cache(&allocation.slice(index - *base));
+                cell.owners.adopt_cache(&allocation.slice(index));
             }
         }
         drop(state);
@@ -553,6 +724,13 @@ impl Loan {
 impl SharedFileCharge for Loan {
     fn changed(&self) -> bool {
         self.first.is_some()
+    }
+
+    #[cfg(target_os = "none")]
+    fn pin_frames(&mut self, first: u64, frames: &[trames_shared::ResidentFrame]) {
+        for (index, pin) in self.pins.drain(..) {
+            frames[(index - first) as usize].retain(Arc::new(pin));
+        }
     }
 
     fn commit(mut self: Box<Self>, used: usize) -> trames_shared::allocation::ChargePin {
@@ -593,6 +771,31 @@ pub(super) fn install(file: &SharedFile, imported: bool) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn window(file: &SharedFile, offset: u64) -> Result<WindowPin> {
+    let key = offset / PAGE_SIZE / WIDTH;
+    if let Some(owner) = file.accounting::<Account>() {
+        if let Some(pin) = owner
+            .state
+            .read()
+            .pages
+            .get(&key)
+            .and_then(|w| w.hot().try_pin())
+        {
+            return Ok(pin);
+        }
+    }
+    // A retired entry can still appear in a snapshot. Observe the new
+    // directory under the same file admission that completed its removal.
+    file.with_accounting::<Account, _>(|account| {
+        account
+            .window(key, false)
+            .hot()
+            .try_pin()
+            .expect("attached file window")
+    })
+    .map_err(crate::resource_io::host_errno)?
+    .ok_or(crate::Errno(5))
+}
 pub(super) fn cell(file: &SharedFile, offset: u64) -> Result<Cell> {
     file.with_accounting::<Account, _>(|account| account.cell(offset))
         .map_err(crate::resource_io::host_errno)?
@@ -622,6 +825,47 @@ mod tests {
     use super::*;
     use crate::Vfs;
     use trames_memory::{CgroupMemoryTarget, Memory, MemoryCgroup, MemoryError, Permissions};
+
+    #[test]
+    fn a_hardware_window_only_builds_a_directory_for_a_cold_owner() {
+        let account = Account::default();
+        let first = account.window(0, false);
+        assert!(first.directory().is_none());
+        first.hot().changed(1 << 6);
+        let pin = account.cell(6 * PAGE_SIZE);
+        assert_eq!(pin.version(), 1);
+        assert!(pin.dirty());
+        let promoted = account.window(0, false);
+        assert!(Arc::ptr_eq(first.hot(), promoted.hot()));
+        assert_eq!(
+            promoted
+                .directory()
+                .unwrap()
+                .cold
+                .iter()
+                .filter(|slot| slot.get().is_some())
+                .count(),
+            1
+        );
+        drop(promoted);
+        account.truncate(0);
+        assert!(account.state.read().pages.get(&0).is_some());
+        assert!(!pin.dirty());
+        drop(pin);
+        account.truncate(0);
+        assert!(account.state.read().pages.is_empty());
+        assert!(first.hot().try_pin().is_none());
+        assert!(account.window(0, false).hot().try_pin().is_some());
+    }
+
+    #[test]
+    fn sparse_directories_do_not_request_page_runs() {
+        // Include the Arc header. Neither part should need a large object
+        // allocation merely to register one sparse offset.
+        let bytes = core::mem::size_of::<[usize; 2]>();
+        assert!(core::mem::size_of::<Directory>() + bytes <= 2048);
+        assert!(core::mem::size_of::<ShmemSet>() + bytes <= 1024);
+    }
 
     #[test]
     fn inline_admission_preserves_partial_writes_and_bound_groups() {

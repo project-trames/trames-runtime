@@ -37,7 +37,7 @@ impl Physical {
             mappings: Mutex::default(),
         }
     }
-    pub(super) fn clear(&self, length: usize, old: usize) -> io::Result<()> {
+    pub(super) fn clear(&self, length: usize, old: usize) -> io::Result<usize> {
         if length < WINDOW {
             SharedFile::clear_file_range(&self.file, length, old.min(WINDOW) - length)?;
         }
@@ -45,7 +45,7 @@ impl Physical {
             self.windows.clear(length.max(WINDOW), old)?;
         }
 
-        Ok(())
+        Ok(0)
     }
     pub(super) fn grow(&self, capacity: usize, needed: usize) -> io::Result<()> {
         if capacity < WINDOW {
@@ -53,7 +53,13 @@ impl Physical {
         }
         Ok(())
     }
-    pub(super) fn write(&self, offset: usize, bytes: &[u8]) -> io::Result<usize> {
+    pub(super) fn write(
+        &self,
+        offset: usize,
+        bytes: &[u8],
+        gate: Option<ChargeGuard<'_>>,
+    ) -> io::Result<usize> {
+        drop(gate);
         if offset < WINDOW || !self.segmented {
             self.file.write_at(bytes, offset as u64)
         } else {

@@ -9,6 +9,17 @@ use core::{
 };
 use trames_memory::{HardwareStorage, MemoryError};
 
+// Both variants fit in the existing three PFN payload words. The first
+// PTE pins one strong owner, independent of alias count and access mode.
+pub(super) enum LeafOwner {
+    Storage {
+        _owner: Arc<dyn HardwareStorage>,
+    },
+    Shmem {
+        _frame: trames_shared::ResidentFrame,
+    },
+}
+
 // A PTE owns exactly one PFN pin. This token is materialized only on
 // withdrawal, never as a second permanently indexed copy of the leaf.
 pub(super) struct LeafPin(pub(super) u64);
@@ -17,7 +28,7 @@ impl Drop for LeafPin {
         let frame = session::ram::descriptor(self.0).expect("pinned user RAM");
         // SAFETY: the old entry was consumed exactly once. Retired pins
         // remain with HardwareUsers until the last old CPU acknowledges.
-        let owner = unsafe { frame.unpin::<dyn HardwareStorage>() };
+        let owner = unsafe { frame.unpin::<LeafOwner>() };
         drop(owner);
     }
 }
@@ -195,6 +206,9 @@ impl<'a> Table<'a> {
         changed: &mut bool,
         writes: Option<&trames_memory::HardwareWrites>,
     ) -> bool {
+        let mut retire = writes
+            .filter(|_| self.shift == 12)
+            .map(|writes| writes.retirements());
         self.visit(base, ranges, |va, slot| {
             let word = slot.load(Relaxed);
             if word == 0 {
@@ -206,10 +220,10 @@ impl<'a> Table<'a> {
             let block = self.shift == 21 && arch::is_block(word);
             if self.shift == 12 || block || self.child(pa).clear(va, ranges, changed, writes) {
                 let marker = (!pa & !4095) | if block { 4 } else { 2 };
-                if let Some(writes) = writes.filter(|_| self.shift == 12) {
+                if let Some(dirty) = retire.as_mut() {
                     let old = slot.swap(marker, Relaxed);
                     if arch::removed_dirty(old) == Some(true) {
-                        writes.removed_dirty(va);
+                        dirty(va);
                     }
                 } else {
                     slot.store(marker, Relaxed);

@@ -1053,6 +1053,35 @@ impl MappedData {
         self.sync(false)?;
         self.truncate_after_sync(length)
     }
+    pub(super) fn punch_hole(&self, offset: u64, end: u64) -> Result<()> {
+        self.data.punch_hole(offset, end)?;
+        let first = offset.next_multiple_of(PAGE_SIZE);
+        let last = end & !(PAGE_SIZE - 1);
+        // A shared resource notifies every observing inode in one transaction.
+        // A plain tmpfs mapping owns the weak file cache locally instead.
+        let shared = self
+            .shared_file()
+            .is_some_and(|f| f.accounting::<shared_account::Account>().is_some());
+        if !shared && first < last {
+            trames_memory::backing_invalidated();
+            self.state.replaced(first..last);
+        }
+        for (base, page) in self.live_pages(offset & !(PAGE_SIZE - 1), end - 1) {
+            if base >= first && base < last {
+                page.owners.invalidate_cache();
+                page.replace(None);
+                page.dirty.store(false, Ordering::Relaxed);
+            }
+            page.changed();
+        }
+        if offset < first {
+            self.state.changed(Some(offset..end.min(first)));
+        }
+        if last < end && last >= first {
+            self.state.changed(Some(last..end));
+        }
+        Ok(())
+    }
     pub(super) fn truncate_after_sync(&self, length: u64) -> Result<()> {
         if length == self.len() && !self.has_allocated_after(length)? {
             return Ok(());
@@ -1309,6 +1338,11 @@ impl Offset {
             }),
         }
     }
+    pub(super) fn retire_shared(&self) {
+        if let OffsetPage::Shared { pin, .. } = &self.page {
+            drop(pin.replace(None));
+        }
+    }
     fn load_shared(&self) -> core::result::Result<Arc<SharedPage>, MemoryError> {
         let OffsetPage::Shared { cell, pin, .. } = &self.page else {
             unreachable!()
@@ -1383,11 +1417,9 @@ impl Offset {
         // aliases, exclusive monitors and incremental worker snapshots.
         match &self.page {
             OffsetPage::Shared { cell, .. } => {
-                if !cell.dirty.load(Ordering::Relaxed) && !cell.dirty.swap(true, Ordering::Relaxed)
-                {
+                if cell.changed() {
                     self.node.borrow_mut().times[1] = storage::Timestamp::now();
                 }
-                cell.version.fetch_add(1, Ordering::Relaxed);
             }
             OffsetPage::Cached(page) => {
                 if !page.dirty.load(Ordering::Relaxed) {
@@ -1413,8 +1445,7 @@ impl trames_memory::PageSource for Offset {
     fn instruction_revision(&self) -> u64 {
         match &self.page {
             OffsetPage::Shared { cell, .. } => cell
-                .version
-                .load(Ordering::Relaxed)
+                .version()
                 .wrapping_add(cell.generation.load(Ordering::Relaxed)),
             OffsetPage::Cached(page) => page.instruction_revision(),
         }
@@ -1515,7 +1546,66 @@ impl FileMapping {
         }))
     }
 }
+impl trames_memory::shmem::ShmemMapping for FileMapping {
+    fn file(&self) -> &trames_shared::SharedFile {
+        let LiveLength::Shared(file) = &self.state.length else {
+            unreachable!()
+        };
+        file
+    }
+    fn writable(&self) -> bool {
+        self.writable
+    }
+    fn allocated(&self, offset: u64, count: usize) -> usize {
+        self.file()
+            .accounting::<shared_account::Account>()
+            .map_or(0, |a| a.allocated(offset, count))
+    }
+    fn cold_residents(&self, offset: u64) -> usize {
+        self.file()
+            .accounting::<shared_account::Account>()
+            .map_or(0, |a| a.cold_residents(offset))
+    }
+    fn window(
+        &self,
+        offset: u64,
+    ) -> core::result::Result<trames_memory::shmem::WindowPin, MemoryError> {
+        let scope = resource_io::Scope::enter();
+        let result = shared_account::window(self.file(), offset);
+        if let Some(pending) = scope.finish() {
+            return Err(pending.wait.fault(0));
+        }
+        result.map_err(|e| MemoryError::BackingIo(e.0))
+    }
+    fn publish(
+        &self,
+        base: u64,
+        mut bits: u64,
+        first: bool,
+        batch: &mut trames_memory::JoinedWrites,
+    ) {
+        if first {
+            self.node.borrow_mut().times[1] = storage::Timestamp::now();
+        }
+        // Hand adjacent dirty pages to the original inode history together.
+        // A clean gap (including one in a different alias) remains clean.
+        while bits != 0 {
+            let lo = bits.trailing_zeros();
+            let n = (bits >> lo).trailing_ones();
+            let start = base + u64::from(lo) * PAGE_SIZE;
+            batch.append(self.state.clone(), start..start + u64::from(n) * PAGE_SIZE);
+            bits &= !(u64::MAX >> (64 - n) << lo);
+        }
+    }
+}
+
 impl PageBacking for FileMapping {
+    fn shmem(&self) -> Option<&dyn trames_memory::shmem::ShmemMapping> {
+        (self.state.stable
+            && matches!(self.state.length, LiveLength::Shared(_))
+            && matches!(self.page, OffsetPage::Shared { .. }))
+        .then_some(self)
+    }
     fn watch_instruction_epoch(&self, epoch: &Arc<AtomicU64>) {
         let observer = Arc::downgrade(epoch);
         let mut history = self.state.changes.borrow_mut();
@@ -1538,7 +1628,7 @@ impl PageBacking for FileMapping {
     }
     fn invalidation_generation(&self) -> u64 {
         match &self.page {
-            OffsetPage::Shared { cell, .. } => cell.generation.load(Ordering::Relaxed),
+            OffsetPage::Shared { cell, .. } => cell.truncation.load(Ordering::Relaxed),
             OffsetPage::Cached(p) => p
                 .invalidation_generation
                 .load(Ordering::Relaxed)
@@ -1549,7 +1639,16 @@ impl PageBacking for FileMapping {
         Some(&self.page.owners)
     }
     fn proc_dirty(&self) -> bool {
-        self.page.dirty.load(Ordering::Relaxed)
+        match &self.page {
+            OffsetPage::Shared { cell, .. } => cell.dirty(),
+            OffsetPage::Cached(page) => page.dirty.load(Ordering::Relaxed),
+        }
+    }
+    fn range_residents(&self) -> usize {
+        match &self.page {
+            OffsetPage::Shared { cell, .. } => cell.range_residents(),
+            OffsetPage::Cached(_) => 0,
+        }
     }
     fn proc_file(&self) -> Option<trames_memory::MappingFileInfo> {
         // ELF records its resolved path, device and inode for the complete

@@ -6,7 +6,7 @@ Pass --wheel for an isolated WebDriver wheel action test without OS input.
 Pass --reverse to return from the bottom instead of jumping to the top.
 Pass --bilibili to measure the public homepage in a fresh Firefox profile.
 Pass --batch to load the fixed PNG set without scrolling or frame pacing.
-Pass --repeat-batch to repeat it twice with fresh URLs in the same session.
+Pass --repeat-batch [N] for N warm replays with fresh URLs (default 2).
 Pass --request-sweep to follow the repeated PNG batches with constant-byte HTTP requests.
 Pass --transport-sweep to isolate response framing and TCP_NODELAY on 112 requests.
 Pass --observe-exit to retain a failed report and observe a late shutdown.
@@ -211,7 +211,7 @@ async function run() {
   const first = await batch(0);
   if (location.hash === "#repeat" || transport || location.hash === "#sweep") {
     first.replays = [];
-    for (const [round, delay] of [[1, 10000], [2, 2000]]) {
+    for (const [round, delay] of REPLAY_SCHEDULE) {
       await new Promise(resolve => setTimeout(resolve, delay));
       first.replays.push(await batch(round));
     }
@@ -354,12 +354,21 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
     if request_sweep and transport_sweep:
         raise ValueError("choose one HTTP sweep")
     request_sweep = request_sweep or transport_sweep
-    repeat_batch = repeat_batch or request_sweep
-    batch = batch or repeat_batch
+    # Preserve the original two-replay flag and callers of measure(..., True).
+    if repeat_batch is True or (request_sweep and not repeat_batch):
+        repeat_batch = 2
+    if repeat_batch < 0:
+        raise ValueError("negative PNG replay count")
+    batch = batch or bool(repeat_batch)
     if sum((wheel, reverse, bilibili, batch)) > 1:
         raise ValueError("choose one of --wheel, --reverse, --bilibili and --batch")
     files = {} if wheel or bilibili else {f"/{i}.png": image(i) for i in range(112)}
-    files["/"] = PNG_BATCH if batch else WHEEL_PAGE if wheel else PAGE
+    if batch:
+        schedule = [[i, 10000 if i == 1 else 2000] for i in range(1, repeat_batch + 1)]
+        plan = json.dumps(schedule, separators=(",", ":")).encode("ascii")
+        files["/"] = PNG_BATCH.replace(b"REPLAY_SCHEDULE", plan)
+    else:
+        files["/"] = WHEEL_PAGE if wheel else PAGE
 
     modes = ("close", "keep")
     if transport_sweep:
@@ -423,7 +432,7 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
         if server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
         start = time.monotonic()
-        deadline = start + 150
+        deadline = start + 150 + 3 * max(0, repeat_batch - 2)
         marks = {}
 
         def mark(stage):
@@ -519,7 +528,7 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
                         entry["new_connections"] = sum(requests)
                 sizes = [len(files[f"/{i}.png"]) for i in range(112)]
                 replays = result.get("replays", [])
-                if len(replays) != (2 if repeat_batch else 0):
+                if len(replays) != repeat_batch:
                     raise ValueError("unexpected PNG replay count")
                 for item in [result, *replays]:
                     item["images_per_s"] = batch_rates(item, sizes)
@@ -552,11 +561,14 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("wheel", "batch", "repeat-batch", "request-sweep", "transport-sweep",
+    parser.add_argument("--repeat-batch", nargs="?", type=int, const=2, default=False, metavar="N")
+    for option in ("wheel", "batch", "request-sweep", "transport-sweep",
                    "observe-exit", "reverse", "bilibili"):
         parser.add_argument("--" + option, action="store_true")
     parser.add_argument("--viewport", nargs=3, metavar=("WIDTH", "HEIGHT", "DPR"))
     args = parser.parse_args()
+    if args.repeat_batch is not False and args.repeat_batch < 1:
+        parser.error("--repeat-batch needs a positive count (use --batch for one pass)")
     if args.viewport:
         w, h, scale = args.viewport
         args.viewport = int(w), int(h), float(scale)

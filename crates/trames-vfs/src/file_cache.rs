@@ -4,7 +4,7 @@
 use crate::operation::Exclusive;
 use crate::{Errno, Result};
 use alloc::sync::{Arc, Weak};
-use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
 use trames_memory::{
     CgroupMemoryKind, CgroupReclaim, MappedResidents, MemoryCgroup, SharedPage, PAGE_SIZE,
 };
@@ -85,18 +85,57 @@ pub(super) struct Contents {
     pub bytes: Arc<SharedPage>,
     pub valid: usize,
 }
+// Plain pages own a bit. A shmem page references its existing file window
+// so IO, cached projections, direct mmap, sync and truncate cannot diverge.
+pub(super) enum Dirty {
+    Local(AtomicBool),
+    Shared(Arc<trames_memory::shmem::ShmemSet>, u64),
+}
+impl Default for Dirty {
+    fn default() -> Self {
+        Self::Local(AtomicBool::new(false))
+    }
+}
+impl Dirty {
+    pub fn load(&self, order: Ordering) -> bool {
+        match self {
+            Self::Local(bit) => bit.load(order),
+            Self::Shared(set, bit) => set.dirty_word().load(order) & bit != 0,
+        }
+    }
+    pub fn swap(&self, value: bool, order: Ordering) -> bool {
+        match self {
+            Self::Local(bit) => bit.swap(value, order),
+            Self::Shared(set, bit) => {
+                let old = if value {
+                    set.dirty_word().fetch_or(*bit, order)
+                } else {
+                    set.dirty_word().fetch_and(!bit, order)
+                };
+                old & bit != 0
+            }
+        }
+    }
+    pub fn store(&self, value: bool, order: Ordering) {
+        if let Self::Local(bit) = self {
+            bit.store(value, order);
+        } else {
+            self.swap(value, order);
+        }
+    }
+}
 // The original cache page is the unit of retention. A mapping keeps that
 // page alive, including both its physical account and its dirty bit.
 #[derive(Default)]
 pub(super) struct PageState {
     pub owners: MappedResidents,
-    pub dirty: AtomicBool,
+    pub dirty: Dirty,
 }
 impl PageState {
     pub fn new(kind: CgroupMemoryKind) -> Self {
         Self {
             owners: MappedResidents::with_kind(kind),
-            dirty: AtomicBool::new(false),
+            dirty: Default::default(),
         }
     }
 }
@@ -211,6 +250,12 @@ impl Page {
             {
                 current.valid = valid;
             }
+        });
+    }
+    pub fn zero(&self, start: usize, end: usize) {
+        self.update(|page, valid| {
+            page.with_write(start, end - start, |bytes| bytes.fill(0));
+            valid
         });
     }
     pub fn zero_tail(&self, from: usize) {

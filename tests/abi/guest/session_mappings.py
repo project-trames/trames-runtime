@@ -14,6 +14,18 @@ from arm_session_check import capture, check
 from session_probes import build_probes
 
 
+def shmem_rows(data):
+    fields = ('anon_ns', 'anon_again_ns', 'anon_unmap_ns', 'memfd_ns',
+              'memfd_again_ns', 'alias_write_ns', 'alias_write_again_ns',
+              'alias_read_ns', 'alias_read_again_ns', 'promote_ns', 'unmap_ns', 'close_ns',
+              'blocks_512')
+    record = struct.Struct(f'<{len(fields)}Q')
+    if len(data) != 4 * record.size:
+        raise ValueError(('unexpected shmem output length', len(data)))
+    return [dict(zip(fields, row), stride_bytes=stride) for row, stride in
+            zip(record.iter_unpack(data), (4096, 4096, 65536, 65536))]
+
+
 def cow_rows(data, *, tasks=False):
     """Decode fork probe stdout from a Session monitor or the product CLI."""
     if tasks:
@@ -68,6 +80,10 @@ def main():
                       help='measure first stores across process and shared-mm lifetimes')
     test.add_argument('--proc-retire', action='store_true',
                       help='read smaps_rollup while shared-mm tasks retire')
+    test.add_argument('--shmem', action='store_true',
+                      help='check shared file faults, SCM_RIGHTS, fork, holes, COW and remap')
+    test.add_argument('--shmem-bench', action='store_true',
+                      help='time 100 MiB anonymous and shared mappings, dense and sparse')
     test.add_argument('--userfault', action='store_true',
                       help='check user-mode faults, copy, wake, zero, unregister and close')
     output = parser.add_mutually_exclusive_group(required=True)
@@ -87,20 +103,33 @@ def main():
             name = 'session_elf'
         if args.proc_retire:
             name = 'session_proc_retire'
+        if args.shmem:
+            name = 'session_shmem'
+        if args.shmem_bench:
+            name = 'session_shmem_bench'
         if args.userfault:
             name = 'session_userfault'
         probe, = build_probes(folder, amd64, (name,))
         image = args.image or folder / 'maps.ram'
         memory = None if name == 'session_mappings' else 128 << 20
+        if args.shmem_bench:
+            memory = 512 << 20
         payload = probe.read_bytes()
         if args.executable or args.proc_retire:
             payload = executable_launch(payload)
         image.write_bytes(pack(args.kernel, payload, memory))
         if args.monitor:
-            if args.cow or args.cow_tasks:
+            if args.cow or args.cow_tasks or args.shmem_bench:
                 run = subprocess.run([args.monitor.resolve(), image, '--capture', '20'],
                                      capture_output=True, timeout=25, check=True)
-                print(json.dumps(verify_cow(run.stdout, tasks=args.cow_tasks)))
+                if args.shmem_bench:
+                    header, code, out, err = capture(run.stdout)
+                    if code or err:
+                        raise ValueError(('shmem probe', code, err[:160]))
+                    print(json.dumps(dict(header=header.decode().splitlines()[-1],
+                                          cases=shmem_rows(out))))
+                else:
+                    print(json.dumps(verify_cow(run.stdout, tasks=args.cow_tasks)))
                 return
             result = check(args.monitor.resolve(), image, (b'', b'', 0))
             print(result)

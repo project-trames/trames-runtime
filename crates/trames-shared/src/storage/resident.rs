@@ -34,75 +34,37 @@ pub(super) fn lock_error(wait: Arc<dyn ResourceWait>) -> io::Error {
 pub trait ResidentPage: Any + Send + Sync {
     fn read(&self, at: usize, out: &mut [u8]) -> io::Result<()>;
     fn write(&self, at: usize, bytes: &[u8]) -> io::Result<()>;
-    /// Acquire a nonblocking tail loan. Dropping it without calling it
+    /// Acquire a nonblocking byte-range loan. Dropping it without calling it
     /// leaves the original bytes intact if a later page is busy.
-    fn prepare_clear(&self, at: usize) -> io::Result<Box<dyn FnOnce() + '_>>;
+    fn prepare_clear(&self, at: usize, len: usize) -> io::Result<Box<dyn FnOnce() + '_>>;
 }
 type Factory = fn(Arc<ResidentStorage>) -> Arc<dyn ResidentPage>;
 type Allocation = SharedAllocation<Mutex<Charges>>;
 
-/// Retained by both the file and its original CPU page. Keep accounting
-/// independent of the inode so escaped pages cannot form a cycle.
-pub struct ResidentStorage {
-    pointer: NonNull<u8>,
-    _allocation: Arc<Allocation>,
-    pin: Published<Arc<dyn Send + Sync>>,
-}
-// SAFETY: no references into the allocation are exposed here. All CPU
-// borrows use the single ResidentPage installed by the original provider.
-unsafe impl Send for ResidentStorage {}
-unsafe impl Sync for ResidentStorage {}
+mod frames;
+pub use frames::{ResidentFrame, ResidentFrames};
+
+pub struct ResidentStorage(ResidentFrame);
 impl ResidentStorage {
     pub const SIZE: usize = WINDOW;
-    fn layout() -> Layout {
-        Layout::from_size_align(WINDOW, WINDOW).unwrap()
-    }
-    fn new(allocation: Arc<Allocation>, initial: Option<&[u8; WINDOW]>) -> io::Result<Arc<Self>> {
-        // SAFETY: positive page size and alignment, deallocated in Drop.
-        // Initialize the whole frame before exposing it to the factory.
-        let pointer = unsafe {
-            if let Some(bytes) = initial {
-                let p = NonNull::new(alloc(Self::layout())).ok_or(io::ErrorKind::OutOfMemory)?;
-                p.as_ptr().copy_from_nonoverlapping(bytes.as_ptr(), WINDOW);
-                p
-            } else {
-                NonNull::new(alloc_zeroed(Self::layout())).ok_or(io::ErrorKind::OutOfMemory)?
-            }
-        };
-        Ok(Arc::new(Self {
-            pointer,
-            _allocation: allocation,
-            pin: Published::new(),
-        }))
-    }
     pub fn pointer(&self) -> *mut u8 {
-        self.pointer.as_ptr()
+        self.0.pointer()
     }
     #[cfg(target_os = "none")]
     pub fn physical_address(&self) -> u64 {
-        unsafe extern "Rust" {
-            fn trames_guest_frame_address(frame: *mut u8) -> u64;
-        }
-        // SAFETY: new() uses the board's single-frame allocation layout.
-        // This loan prevents deallocation until address resolution finishes.
-        unsafe { trames_guest_frame_address(self.pointer()) }
-    }
-}
-impl Drop for ResidentStorage {
-    fn drop(&mut self) {
-        // SAFETY: final owner of this exact allocation and layout.
-        unsafe { dealloc(self.pointer.as_ptr(), Self::layout()) };
+        self.0.physical_address()
     }
 }
 
-// The descriptor lives in the catalog. A scatter list or single-page
-// mapping clones the same two owners, so truncation observes every alias
-// through the canonical byte domain.
+// The byte provider is cold on a hardware fault. A mapping, ordinary file
+// IO or a software CPU publishes it once, on the original frame. Snapshots
+// copy the strong byte owner, never a second mutex or byte allocation.
 #[derive(Clone)]
 struct Page {
-    storage: Arc<ResidentStorage>,
-    bytes: Arc<dyn ResidentPage>,
+    frame: ResidentFrame,
+    bytes: Option<Arc<dyn ResidentPage>>,
 }
+
 pub(super) struct Physical {
     pages: Catalog<PageSlots<Page>>,
     create: Factory,
@@ -112,102 +74,230 @@ impl Physical {
     pub(super) fn grow(&self, _: usize, _: usize) -> io::Result<()> {
         Ok(())
     }
-    fn allocate(&self, initial: Option<&[u8; WINDOW]>) -> io::Result<Page> {
-        let storage = ResidentStorage::new(self.allocation.clone(), initial)?;
-        let bytes = (self.create)(storage.clone());
-        Ok(Page { storage, bytes })
+
+    fn bytes(&self, index: u64, page: &Page) -> Arc<dyn ResidentPage> {
+        if let Some(bytes) = &page.bytes {
+            return bytes.clone();
+        }
+        let candidate = (self.create)(Arc::new(ResidentStorage(page.frame.clone())));
+        self.pages.edit(|pages| {
+            if let Some(current) = pages.get(index).filter(|p| p.frame.same(&page.frame)) {
+                if let Some(winner) = &current.bytes {
+                    return winner.clone();
+                }
+                pages.insert(
+                    index,
+                    Page {
+                        frame: page.frame.clone(),
+                        bytes: Some(candidate.clone()),
+                    },
+                );
+            }
+            candidate.clone()
+        })
     }
+
+    fn frames(&self, first: usize, last: usize) -> io::Result<ResidentFrames> {
+        self.admit_frames(first, last, None)
+    }
+
+    // Batch full-page writes only across a vacant prefix. Never replace a
+    // byte owner or replay its callbacks if a writer wins before admission.
+    pub(super) fn fresh_write(&self, offset: usize, bytes: usize) -> usize {
+        if bytes < 2 * WINDOW || !offset.is_multiple_of(WINDOW) {
+            return 0;
+        }
+        let first = (offset / WINDOW) as u64;
+        // A complete aligned write is proof of demand for an entire
+        // 2 MiB run. Fault-around and shorter writes stay in 64-page units.
+        let end = if first.is_multiple_of(512) && bytes >= 512 * WINDOW {
+            first + 512
+        } else {
+            (first + (bytes / WINDOW) as u64).min((first | 63) + 1)
+        };
+        self.pages.inspect(|pages| {
+            let stop = pages.range(first..end).next().map_or(end, |(at, _)| at);
+            (stop - first) as usize * WINDOW
+        })
+    }
+    fn admit_frames(
+        &self,
+        first: usize,
+        last: usize,
+        initial: Option<&[u8]>,
+    ) -> io::Result<ResidentFrames> {
+        let mut result = ResidentFrames::default();
+        result.reserve(last - first)?;
+        let mut new = false;
+        self.pages.with_snapshot(|pages| -> io::Result<()> {
+            let mut cursor = first;
+            for (index, page) in pages.range(first as u64..last as u64) {
+                if initial.is_some() {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                let index = index as usize;
+                if cursor < index {
+                    result.append(&self.allocation, index - cursor, None)?;
+                    new = true;
+                }
+                result.0.push(page.frame.clone());
+                cursor = index + 1;
+            }
+            if cursor < last {
+                result.append(&self.allocation, last - cursor, initial)?;
+                new = true;
+            }
+            Ok(())
+        })?;
+        if !new {
+            return Ok(result);
+        }
+        // Structural admission includes prepaid holes. Every allocation
+        // above succeeded before any frame or resource became observable.
+        for frame in &result.0 {
+            frame.publish(&self.allocation);
+        }
+        if self
+            .pages
+            .try_edit_unique(|pages| {
+                pages.insert_spares(first as u64, result.0.len(), |i| Page {
+                    frame: result.0[i].clone(),
+                    bytes: None,
+                })
+            })
+            .is_some()
+        {
+            return Ok(result);
+        }
+        self.pages.edit(|pages| {
+            pages.fill_vacant(first as u64, result.0.len(), |i| Page {
+                frame: result.0[i].clone(),
+                bytes: None,
+            });
+        });
+        Ok(result)
+    }
+
     fn pages_for(&self, first: usize, last: usize) -> io::Result<Pages> {
         if last == first + 1 {
             return Ok(Pages::One(self.get(first, None)?.0));
         }
-        // Stage a complete range outside the catalog. A failed allocation
-        // must leave no uncharged prefix. Recheck winners on publication so
-        // two concurrent faults cannot install independent byte domains.
-        let mut staged = Vec::new();
-        staged
+        let mut pages = Vec::new();
+        pages
             .try_reserve_exact(last - first)
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        self.pages.with_snapshot(|pages| -> io::Result<()> {
-            for index in first..last {
-                staged.push(match pages.get(index as u64) {
-                    Some(page) => page.clone(),
-                    None => self.allocate(None)?,
+        let frames = self.frames(first, last)?;
+        self.pages.with_snapshot(|snapshot| -> io::Result<()> {
+            for (i, frame) in frames.0.into_iter().enumerate() {
+                let index = (first + i) as u64;
+                let page = snapshot
+                    .get(index)
+                    .filter(|p| p.frame.same(&frame))
+                    .ok_or_else(invalid)?;
+                pages.push(Page {
+                    frame,
+                    bytes: Some(self.bytes(index, page)),
                 });
             }
             Ok(())
         })?;
-        let pages = self.pages.edit(|pages| {
-            staged
-                .iter()
-                .enumerate()
-                .map(|(i, page)| {
-                    let index = first + i;
-                    if let Some(winner) = pages.get(index as u64) {
-                        return winner.clone();
-                    }
-                    pages.insert(index as u64, page.clone());
-                    page.clone()
-                })
-                .collect()
-        });
-        Ok(Pages::Many(pages))
+        Ok(Pages::Many(pages.into()))
     }
-    // The flag denotes winning publication, not just staging a candidate.
-    fn get(&self, index: usize, initial: Option<&[u8; WINDOW]>) -> io::Result<(Page, bool)> {
-        if let Some(page) = self.pages.inspect(|pages| pages.get(index as u64).cloned()) {
+
+    fn get(&self, index: usize, initial: Option<(usize, &[u8])>) -> io::Result<(Page, bool)> {
+        let index = index as u64;
+        if let Some(mut page) = self.pages.inspect(|pages| pages.get(index).cloned()) {
+            if page.bytes.is_none() {
+                page.bytes = Some(self.bytes(index, &page));
+            }
             return Ok((page, false));
         }
-        let candidate = self.allocate(initial)?;
+        let full = initial.and_then(|(_, bytes)| <&[u8; WINDOW]>::try_from(bytes).ok());
+        let frame = ResidentFrame::single(&self.allocation, full)?;
+        let page = Page {
+            bytes: full
+                .is_none()
+                .then(|| (self.create)(Arc::new(ResidentStorage(frame.clone())))),
+            frame,
+        };
+        if let Some((at, bytes)) = initial.filter(|_| full.is_none()) {
+            // A failed first write leaves no uncharged page in the catalog.
+            page.bytes.as_ref().unwrap().write(at, bytes)?;
+        }
+        page.frame.publish(&self.allocation);
         if self
             .pages
-            .try_edit_unique(|pages| pages.insert_spare(index as u64, || candidate.clone()))
-            .is_some()
+            .try_edit_unique(|pages| pages.insert_spare(index, || page.clone()))
+            .is_none()
         {
-            return Ok((candidate, true));
+            self.pages.edit(|pages| pages.insert(index, page.clone()));
         }
-        Ok(self.pages.edit(|pages| {
-            if let Some(page) = pages.get(index as u64) {
-                return (page.clone(), false);
-            }
-            pages.insert(index as u64, candidate.clone());
-            (candidate.clone(), true)
-        }))
+        Ok((page, true))
     }
-    pub(super) fn write(&self, offset: usize, bytes: &[u8]) -> io::Result<usize> {
-        // SharedFile splits writes at backing boundaries before the charge.
-        let initial = <&[u8; WINDOW]>::try_from(bytes).ok();
-        let (page, installed) = self.get(offset / WINDOW, initial)?;
-        // Existing pages (including a racing winner) already have aliases:
-        // always use their canonical byte domain and write notification.
-        if !installed || initial.is_none() {
-            page.bytes.write(offset % WINDOW, bytes)?;
+    pub(super) fn write(
+        &self,
+        offset: usize,
+        bytes: &[u8],
+        gate: Option<ChargeGuard<'_>>,
+    ) -> io::Result<usize> {
+        if bytes.len() > WINDOW {
+            debug_assert!(offset.is_multiple_of(WINDOW) && bytes.len().is_multiple_of(WINDOW));
+            self.admit_frames(
+                offset / WINDOW,
+                (offset + bytes.len()) / WINDOW,
+                Some(bytes),
+            )?;
+            return Ok(bytes.len());
+        }
+        let at = offset % WINDOW;
+        let (page, installed) = self.get(offset / WINDOW, Some((at, bytes)))?;
+        drop(gate);
+        if !installed {
+            page.bytes.as_ref().unwrap().write(at, bytes)?;
         }
         Ok(bytes.len())
     }
-    pub(super) fn clear(&self, length: usize, _old: usize) -> io::Result<()> {
-        let first = length.div_ceil(WINDOW);
-        let index = length / WINDOW;
+    pub(super) fn clear(&self, start: usize, end: usize) -> io::Result<usize> {
+        let whole = start.div_ceil(WINDOW) as u64..(end / WINDOW) as u64;
         self.pages.with_snapshot(|snapshot| {
-            // Reserve only the visible tail and escaped pages. An unaliased
-            // whole page can be retired without reading or zeroing it.
-            // Never call a byte provider inside a replayable catalog edit.
-            let mut loans = Vec::new();
-            for (i, page) in snapshot.range(index as u64..u64::MAX) {
-                let i = i as usize;
-                let at = if i == index { length % WINDOW } else { 0 };
-                if at != 0 || Arc::strong_count(&page.bytes) > 1 {
-                    loans
+            // Stage both partial edges and any escaped physical pages before
+            // changing bytes or ownership. A busy provider leaves no hole.
+            let mut targets = Vec::new();
+            for (index, page) in
+                snapshot.range((start / WINDOW) as u64..end.div_ceil(WINDOW) as u64)
+            {
+                let base = index as usize * WINDOW;
+                let at = start.saturating_sub(base);
+                let len = (end - base).min(WINDOW) - at;
+                if len < WINDOW
+                    || page.frame.aliased(page.bytes.is_some())
+                    || page
+                        .bytes
+                        .as_ref()
+                        .is_some_and(|p| Arc::strong_count(p) > 1)
+                {
+                    targets
                         .try_reserve(1)
                         .map_err(|_| io::ErrorKind::OutOfMemory)?;
-                    loans.push(page.bytes.prepare_clear(at)?);
+                    targets.push((self.bytes(index, page), at, len));
                 }
             }
-            self.pages.edit(|pages| pages.truncate(first as u64));
+            let mut loans = Vec::new();
+            loans
+                .try_reserve_exact(targets.len())
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            for (page, at, len) in &targets {
+                loans.push(page.prepare_clear(*at, *len)?);
+            }
+            let mut retained = 0;
+            if !whole.is_empty() {
+                retained = snapshot.range(whole.clone()).count() * WINDOW;
+                self.pages.edit(|pages| pages.remove_range(whole.clone()));
+            }
             for clear in loans {
                 clear();
             }
-            Ok(())
+            Ok(retained)
         })
     }
 }
@@ -224,6 +314,39 @@ impl SharedFile {
         };
         Ok(Self::new(physical, (0, serial), 0, true))
     }
+    /// Pin an aligned mapped range under the inode's original admission.
+    /// Holds no byte borrow and does not allocate software page wrappers.
+    pub fn fault_frames(&self, first: usize, count: usize) -> io::Result<ResidentFrames> {
+        let offset = first.checked_mul(WINDOW).ok_or_else(invalid)?;
+        let length = count.checked_mul(WINDOW).ok_or_else(invalid)?;
+        let last = first.checked_add(count).ok_or_else(invalid)?;
+        if count == 0 || last > self.len().div_ceil(WINDOW) {
+            return Err(invalid());
+        }
+        let (frames, shared) = self.with_admission(
+            offset,
+            length,
+            SharedFileAccess::Map,
+            |frames: &ResidentFrames, charge| {
+                if let Some(FileCharge::Reserved(loan)) = charge {
+                    loan.pin_frames(first as u64, frames.as_slice());
+                }
+                length
+            },
+            |_pin_admission| {
+                if last > self.len().div_ceil(WINDOW) {
+                    return Err(invalid());
+                }
+                self.0.physical.frames(first, last)
+            },
+        )?;
+        if let Some(pin) = shared {
+            for frame in frames.as_slice() {
+                frame.retain(pin.clone());
+            }
+        }
+        Ok(frames)
+    }
     pub(super) fn read_bytes(&self, offset: usize, out: &mut [u8]) -> io::Result<()> {
         let end = offset + out.len();
         // read_buffer has already zeroed the holes. Pin a single persistent
@@ -234,7 +357,9 @@ impl SharedFile {
                 let base = index as usize * WINDOW;
                 let start = base.max(offset);
                 let limit = end.min(base + WINDOW);
-                page.bytes
+                self.0
+                    .physical
+                    .bytes(index, page)
                     .read(start - base, &mut out[start - offset..limit - offset])?;
             }
             Ok(())
@@ -302,10 +427,13 @@ impl Mapping {
     /// Borrow a physical page for a device scatter list. The caller must
     /// keep this mapping and the original accounting loan until retirement.
     pub fn page_pointer(&self, index: usize) -> Option<*mut u8> {
-        Some(self.pages.slice().get(index)?.storage.pointer())
+        Some(self.pages.slice().get(index)?.frame.pointer())
     }
     pub fn page(&self, index: usize) -> Option<&dyn ResidentPage> {
-        self.pages.slice().get(index).map(|p| p.bytes.as_ref())
+        self.pages
+            .slice()
+            .get(index)
+            .and_then(|p| p.bytes.as_deref())
     }
     /// An escaping CPU page retains only its own accounting loan. A scatter
     /// mapping keeps its range loan on the mapping itself.
@@ -314,9 +442,9 @@ impl Mapping {
             return None;
         };
         if let Some(pin) = self._pin {
-            let _ = page.storage.pin.set(pin);
+            page.frame.retain(pin);
         }
-        Some(page.bytes)
+        page.bytes
     }
     pub fn allocation_pointer(&self) -> *mut u8 {
         assert_eq!(
@@ -324,9 +452,13 @@ impl Mapping {
             1,
             "contiguous access requires one physical page"
         );
-        self.pages.slice()[0].storage.pointer()
+        self.pages.slice()[0].frame.pointer()
     }
     pub fn pointer(&self) -> *mut u8 {
         self.allocation_pointer().wrapping_add(self.offset)
     }
 }
+
+#[cfg(test)]
+#[path = "resident_tests.rs"]
+mod resident_tests;

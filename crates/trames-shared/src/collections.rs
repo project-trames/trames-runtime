@@ -32,4 +32,4 @@ mod page_queue;
 pub use page_queue::PageQueue;
 
 mod page_slots;
-pub use page_slots::PageSlots;
+pub use page_slots::{FileIndex, PageSlots};

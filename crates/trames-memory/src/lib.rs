@@ -46,6 +46,7 @@ pub use trames_execution::memory::tlb::{
 mod hardware_users;
 pub use hardware_users::HardwareUsers;
 mod hardware_writes;
+pub mod shmem;
 pub use hardware_writes::{HardwareWriteEntry, HardwareWrites};
 mod hardware_shared;
 mod imported;

@@ -803,6 +803,16 @@ impl PlainFile {
             None,
         ))))
     }
+    pub fn punch_tmpfs(&self, offset: u64, end: u64) -> Result<()> {
+        let mut bytes = self.bytes.write()?;
+        self.check_transaction()?;
+        let Bytes::Tmpfs(file, caps) = &mut *bytes else {
+            return Err(Errno(95));
+        };
+        *caps = None;
+        file.punch(offset, end);
+        Ok(())
+    }
     pub fn reserve_tmpfs(&self, offset: u64, end: u64) -> Result<()> {
         let mut bytes = self.bytes.write()?;
         self.check_transaction()?;

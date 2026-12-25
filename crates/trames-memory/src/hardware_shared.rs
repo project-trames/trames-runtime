@@ -60,13 +60,16 @@ impl trames_shared::ResidentPage for crate::SharedPage {
         guard.copy_write_from(at, bytes);
         Ok(())
     }
-    fn prepare_clear(&self, at: usize) -> trames_shared::io::Result<Box<dyn FnOnce() + '_>> {
+    fn prepare_clear(
+        &self,
+        at: usize,
+        len: usize,
+    ) -> trames_shared::io::Result<Box<dyn FnOnce() + '_>> {
         static ZERO: [u8; crate::PAGE_SIZE as usize] = [0; crate::PAGE_SIZE as usize];
-        let len = ZERO.len() - at;
         let mut guard = self.request(at, len, 0).map_err(page_io_error)?;
         Ok(Box::new(move || {
             self.changed(&mut guard, at, len);
-            guard.copy_write_from(at, &ZERO[at..]);
+            guard.copy_write_from(at, &ZERO[..len]);
         }))
     }
 }

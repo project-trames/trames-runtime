@@ -387,6 +387,17 @@ impl MemoryPressure {
     pub fn monitored(&self) -> bool {
         self.monitors.load(Ordering::Relaxed) != 0
     }
+    /// Speculation may consume only real free space above the current
+    /// pressure watermark. Ordinary faults still use normal admission.
+    pub(super) fn can_prefault(&self, bytes: usize) -> bool {
+        if let Some(zone) = &self.physical {
+            let memory = self.memory();
+            let [_, low, _] = Self::watermarks_for(memory.total);
+            zone.available(memory.free).saturating_sub(low) >= bytes
+        } else {
+            !self.bounded || !self.monitored() || self.memory().available >= bytes
+        }
+    }
     pub(super) fn allocation_waits_possible(&self) -> bool {
         self.physical.is_some() || self.bounded && self.monitored()
     }

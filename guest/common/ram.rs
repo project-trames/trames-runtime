@@ -5,7 +5,6 @@
 
 extern crate alloc;
 
-use self::alloc::sync::Arc;
 use super::{AcqRel, Acquire, Arena, AtomicU64, Pool, Slots, COUNT, PAGE};
 use core::mem::{align_of, size_of};
 
@@ -70,7 +69,7 @@ impl Frame<'_> {
 
     // The slab bitmap is never live in a whole page. Its first word is
     // zero initially and after the last slab slot is returned. Use the
-    // other three words either for the table link or for one strong alias
+    // other three words either for the table link or for a strong leaf
     // owner. The page bit remains set through the final payload access.
     fn count(&self) -> &AtomicU64 {
         // SAFETY: the descriptor index is in bounds. Only borrow word 0:
@@ -99,7 +98,7 @@ impl Frame<'_> {
     // Use the same erased type for every alias and produce the owner
     // without failing, waiting or releasing its underlying allocation.
     #[inline]
-    pub(crate) unsafe fn pin<T: ?Sized>(&self, owner: impl FnOnce() -> Arc<T>) {
+    pub(crate) unsafe fn pin<T>(&self, owner: impl FnOnce() -> T) {
         debug_assert_eq!(self.state().load(super::Relaxed), 0);
         // No peer waits for the first installer. It already owns a count
         // and keeps the page alive even if suspended before writing the
@@ -107,17 +106,17 @@ impl Frame<'_> {
         // Acquire pairs with the previous last owner's release.
         let previous = self.count().fetch_add(1, Acquire);
         if previous == 0 {
-            let ptr = Arc::into_raw(owner());
+            let value = owner();
             // SAFETY: only the first pin writes and it cannot be the last
             // one released until after this store and publication.
-            unsafe { self.payload::<*const T>().write(ptr) };
+            unsafe { self.payload::<T>().write(value) };
         }
     }
 
     // SAFETY: consumes one live pin, after the PTE and all possible stale
-    // accesses have retired. Return the displaced Arc for out-of-lock drop.
+    // accesses have retired. Return the displaced owner for out-of-lock drop.
     #[inline]
-    pub(crate) unsafe fn unpin<T: ?Sized>(&self) -> Option<Arc<T>> {
+    pub(crate) unsafe fn unpin<T>(&self) -> Option<T> {
         let count = self.count();
         let mut seen = count.load(Acquire);
         while seen > 1 {
@@ -132,10 +131,10 @@ impl Frame<'_> {
         // SAFETY: sole remaining pin. If it was not the first, its Acquire
         // observed the first pin's release. A new alias can join us, but
         // cannot replace the owner until our count has also been returned.
-        let ptr = unsafe { self.payload::<*const T>().read() };
-        // Copy the pointer BEFORE allowing zero. The next first pin may
-        // replace the payload immediately. Only one caller takes the Arc.
-        (count.fetch_sub(1, AcqRel) == 1).then(|| unsafe { Arc::from_raw(ptr) })
+        let owner = unsafe { self.payload::<core::mem::MaybeUninit<T>>().read() };
+        // Copy before allowing zero. A new first pin can immediately reuse
+        // this slot. Only the final decrement consumes the strong owner.
+        (count.fetch_sub(1, AcqRel) == 1).then(|| unsafe { owner.assume_init() })
     }
 
     pub(crate) fn direct(&self) -> usize {

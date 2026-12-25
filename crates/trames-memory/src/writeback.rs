@@ -22,6 +22,7 @@ struct Batch {
 enum PublicationKey {
     Allocation(u64),
     Source((u64, u64)),
+    Shmem((u64, u64)),
 }
 impl Page {
     // A resident allocation can be shared by distinct backing aliases.

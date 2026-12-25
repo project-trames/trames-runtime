@@ -423,6 +423,25 @@ impl FileMappings {
         at: Option<u64>,
         inherited: bool,
     ) -> Result<(), crate::MemoryError> {
+        self.admit_range(
+            mm,
+            layout,
+            events,
+            base..base + crate::PAGE_SIZE,
+            at,
+            inherited,
+        )
+    }
+    pub(super) fn admit_range(
+        &self,
+        mm: &crate::Mm,
+        layout: &Arc<crate::layout::Layout>,
+        events: &trames_shared::ChangeSource,
+        range: Range<u64>,
+        at: Option<u64>,
+        inherited: bool,
+    ) -> Result<(), crate::MemoryError> {
+        let base = range.start;
         let identity = layout.identity();
         // The root loan excludes removal. Other CPUs can publish a first
         // alias concurrently. Allocate and drop losing leases outside gates.
@@ -446,7 +465,10 @@ impl FileMappings {
                 candidate.clone()
             })
         };
-        if file.lease.admit(base, at, inherited) {
+        if file
+            .lease
+            .admit_range(base, at, range.end - base, inherited)
+        {
             Ok(())
         } else {
             Err(layout.conflict(base, at))
