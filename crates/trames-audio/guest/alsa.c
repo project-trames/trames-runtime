@@ -19,7 +19,17 @@ static int64_t call(Audio *s, unsigned op, uint64_t arg1, uint64_t arg2) {
 static int stats(Audio *s,uint64_t a[8]) {return call(s,7,(uintptr_t)a,0);}
 static int start(snd_pcm_ioplug_t *io) {return call(io->private_data,3,0,0);}
 static int stop(snd_pcm_ioplug_t *io) {return call(io->private_data,4,0,0);}
-static int prepare(snd_pcm_ioplug_t *io) {return call(io->private_data,5,0,0);}
+static int prepare(snd_pcm_ioplug_t *io) {
+    Audio *s=io->private_data;
+    int error=call(s,5,0,0);
+    if(error<0 || io->stream!=SND_PCM_STREAM_PLAYBACK)return error;
+    // The reset playback ring is writable before any host completion can
+    // signal it. Poll-first clients also need this edge after recovery.
+    uint64_t one=1;
+    ssize_t n;
+    do n=write(s->event,&one,sizeof one); while(n<0 && errno==EINTR);
+    return n<0 && errno!=EAGAIN ? -errno : 0;
+}
 static int pause_pcm(snd_pcm_ioplug_t *io,int enabled) {return call(io->private_data,8,enabled,0);}
 static snd_pcm_sframes_t position(snd_pcm_ioplug_t *io) {
     uint64_t a[8];int error=stats(io->private_data,a);return error<0?error:(snd_pcm_sframes_t)(a[0]%(((Audio *)io->private_data)->boundary?((Audio *)io->private_data)->boundary:io->buffer_size));
