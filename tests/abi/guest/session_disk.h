@@ -44,6 +44,7 @@ static void disk_post(uint64_t *word, uint64_t bit) {
     __atomic_fetch_or(word, bit, __ATOMIC_RELEASE);
 #endif
 }
+#include "session_disk_read.h"
 static int disk_service(void) {
     if (!disk_bell) return 0;
     int completed = 0;
@@ -67,6 +68,16 @@ static int disk_service(void) {
             if (!(((op == 29 || op == 30 || op == 14 || op == 32) && len && len <= 4096) ||
                   ((op == 31 || op == 17 || op == 11 || op == 12 || op == 7 || op == 16 ||
                     op == 8 || op == 33 || op == 20) && !len))) exit(2);
+            if (op == 29 && len == DISK_PAGE_BYTES) {
+                unsigned n = disk_read_run(window, disk_slots - index, bits >> bit);
+                if (n) {
+#ifdef SESSION_DISK_STATS
+                    page_completions += n;
+#endif
+                    bit += n - 1;
+                    continue;
+                }
+            }
             session_disk_submit(disk_device, window, PAGE_LANE);
 #ifdef SESSION_DISK_STATS
             uint64_t error;

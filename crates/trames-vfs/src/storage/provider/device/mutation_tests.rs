@@ -977,3 +977,28 @@ fn ring_open_and_stat_keep_one_request_when_the_resolver_defers() {
     assert!(board.first().is_none());
     board.active.store(false, Relaxed);
 }
+
+#[test]
+fn ordinary_reads_collect_disk_replies_before_caught_signals() {
+    for offset in [None, Some(0)] {
+        let (_volume, board, mut v, _fd, target) = fixture();
+        let read = waiting(FileWork::run_owned(
+            &mut v,
+            target,
+            FileCommand::Read { count: 4, offset },
+        ));
+        let submitted = read.interruptible_wait();
+        board.complete(READ_ONCE, Ok(4));
+        let completed = read.interruptible_wait();
+        board.active.store(false, Relaxed);
+        assert!(!submitted && !completed);
+        let FileOutcome::Complete(reply) = read.run() else {
+            panic!("read should collect the original reply");
+        };
+        match reply.result.unwrap() {
+            FileValue::Bytes(bytes) => assert_eq!(bytes, b"base"),
+            FileValue::Read(reply) => assert_eq!(reply.into_parts().0.as_slice(), b"base"),
+            _ => panic!("missing read bytes"),
+        }
+    }
+}

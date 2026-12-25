@@ -433,7 +433,7 @@ impl PlainFile {
         while out.len() - before < count {
             let at = offset + (out.len() - before) as u64;
             let base = at & !(trames_memory::PAGE_SIZE - 1);
-            let page = self.cache_read(cache, data, base, resumable, || {
+            let page = self.cache_read(cache, data, base, resumable.then_some(end), || {
                 window.page(cache, base, end, data.len(), |at, n| {
                     data.read_at(at, n, descriptors.as_deref_mut())
                 })
@@ -494,7 +494,7 @@ impl PlainFile {
             Err(e) => return Some(Err(e)),
         };
         Some(
-            self.cache_read(cache, &data, offset, true, || {
+            self.cache_read(cache, &data, offset, Some(offset), || {
                 data.read_at(offset, trames_memory::PAGE_SIZE as usize, None)
             })
             .map(|page| page.bytes),
@@ -507,13 +507,13 @@ impl PlainFile {
         cache: &Arc<file_cache::Cache>,
         data: &Bytes,
         offset: u64,
-        resumable: bool,
+        requested_end: Option<u64>,
         fallback: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<file_cache::Contents> {
         #[cfg(not(any(target_os = "none", test)))]
-        let _ = (data, resumable);
+        let _ = (data, requested_end);
         #[cfg(any(target_os = "none", test))]
-        if resumable && resource_io::can_suspend() {
+        if let Some(end) = requested_end.filter(|_| resource_io::can_suspend()) {
             if let Bytes::Disk(disk) = data {
                 let count = data
                     .len()
@@ -523,12 +523,7 @@ impl PlainFile {
                     if let Some(channel) = disk.backing.store().ok().and_then(|s| s.page_channel())
                     {
                         return cache.fault(offset, || {
-                            crate::disk_provider::device::Submission::submit(
-                                &disk.backing,
-                                channel,
-                                offset,
-                                count,
-                            )
+                            cache.submit_read(&disk.backing, channel, offset, end, data.len())
                         });
                     }
                 }

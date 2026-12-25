@@ -124,6 +124,20 @@ struct Board {
     start: usize,
     stride: usize,
 }
+impl Board {
+    fn publish(&self, lanes: &Lanes, cpu: usize, group: usize, bits: u64) {
+        if lanes.flags(group).fetch_or(bits, Ordering::Release) != 0 {
+            return;
+        }
+        // SAFETY: zero on the current CPU's control window signals the
+        // monitor to collect the ready bitmap. The host swaps whole words.
+        let control = (self.start + self.stride * cpu) as *mut Packet;
+        unsafe { control.write_volatile(Packet::default()) };
+        #[cfg(session_write_probe)]
+        super::LOCAL[cpu].disk_calls.fetch_add(1, Ordering::Relaxed);
+        time::notify_disk();
+    }
+}
 impl Channel for Board {
     fn async_pages(&self) -> bool {
         RUNNING.load(Ordering::Acquire) && LANES.get().is_some()
@@ -142,9 +156,7 @@ impl Channel for Board {
         let lanes = LANES.get().unwrap();
         assert!(len <= PAGE_LANE - size_of::<Packet>() && (input.is_empty() || input.len() == len));
         let index = lanes.reserve(cpu, &operation)?;
-        let control = (self.start + self.stride * cpu) as *mut Packet;
-        // SAFETY: exclusive until submission. Zero is reserved as a kick
-        // in the synchronous window. No borrowed data enters the request.
+        // SAFETY: reserve transferred the packet and its payload to us.
         unsafe {
             let packet = lanes.packet(index);
             if !input.is_empty() {
@@ -156,21 +168,44 @@ impl Channel for Board {
                 error: 5,
                 reply: [0; 3],
             });
-            // The host swaps a whole word on receipt. A second producer
-            // either joins that batch or owns the next doorbell.
-            if lanes
-                .flags(index / 64)
-                .fetch_or(1 << (index % 64), Ordering::Release)
-                != 0
-            {
-                return Ok(());
-            }
-            control.write_volatile(Packet::default());
         }
-        #[cfg(session_write_probe)]
-        super::LOCAL[cpu].disk_calls.fetch_add(1, Ordering::Relaxed);
-        time::notify_disk();
+        self.publish(lanes, cpu, index / 64, 1 << (index % 64));
         Ok(())
+    }
+    fn submit_reads(&self, reads: &[Arc<Submission>]) -> Result<usize, Arc<Submission>> {
+        let cpu = trames_guest_cpu();
+        let lanes = LANES.get().unwrap();
+        let first = lanes.reserve(cpu, &reads[0])?;
+        // One release and at most one doorbell for the entire prefix.
+        // A concurrent reader owns its slots until the original replies.
+        let group = first / 64;
+        let limit = lanes.slots.len().min((group + 1) * 64);
+        let mut bits = 0u64;
+        for (index, read) in (first..limit).zip(reads) {
+            if index != first
+                && !lanes.slots[index].with(|slot| {
+                    if slot.is_some() {
+                        return false;
+                    }
+                    *slot = Some(read.clone());
+                    true
+                })
+            {
+                break;
+            }
+            // SAFETY: all selected slots are still private to this submitter.
+            unsafe {
+                lanes.packet(index).write_volatile(Packet {
+                    request: read.request(),
+                    length: read.length() as u64,
+                    error: 5,
+                    reply: [0; 3],
+                });
+            }
+            bits |= 1 << (index % 64);
+        }
+        self.publish(lanes, cpu, group, bits);
+        Ok(bits.count_ones() as usize)
     }
     fn max_payload(&self) -> usize {
         self.stride - size_of::<Packet>()

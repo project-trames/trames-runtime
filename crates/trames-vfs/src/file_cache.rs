@@ -483,6 +483,71 @@ impl Cache {
         let resource: Arc<dyn CgroupReclaim> = self.clone();
         page.load(Some(resource), read)
     }
+    // The caller holds the inode byte read scope and the demand page's
+    // fill claim. Never wait on a neighbour or leave a claim on a parked task.
+    #[cfg(any(target_os = "none", test))]
+    pub(super) fn submit_read(
+        self: &Arc<Self>,
+        source: &Arc<crate::storage::DiskBacking>,
+        channel: &dyn crate::disk_provider::device::Channel,
+        offset: u64,
+        end: u64,
+        length: u64,
+    ) -> Result<Arc<crate::disk_provider::device::Submission>> {
+        use crate::disk_provider::device::Submission;
+        let remaining = length - offset;
+        let first =
+            Submission::prepare_read(source, offset, remaining.min(PAGE_SIZE) as usize, false)?;
+        // Isolated faults stay single-page. Sequential faults and explicit
+        // reads share the same window. Never spend speculative IO credits
+        // for throttled reads, or run past the last page of a short read.
+        let sequential = end == offset && offset >= PAGE_SIZE && self.resident(offset - PAGE_SIZE);
+        let bytes = if sequential { remaining } else { end - offset };
+        let count = bytes.min(READ_WINDOW as u64).div_ceil(PAGE_SIZE) as usize;
+        if count <= 1 || crate::cgroup::io_limited() {
+            channel
+                .submit(first.request(), &[], first.clone())
+                .map_err(|busy| busy.pending())?;
+            return Ok(first);
+        }
+        let mut pages = Vec::with_capacity(count - 1);
+        for i in 1..count {
+            let page = self.page(offset + i as u64 * PAGE_SIZE);
+            if page.contents().is_some() || page.reading.with(|r| r.is_some()) {
+                break;
+            }
+            pages.push(page);
+        }
+        let mut claims = Vec::with_capacity(pages.len());
+        let mut reads = Vec::with_capacity(pages.len() + 1);
+        reads.push(first.clone());
+        for page in &pages {
+            let Some(claim) = page.fill.try_enter() else {
+                break;
+            };
+            if page.contents().is_some() || page.reading.with(|r| r.is_some()) {
+                break;
+            }
+            let at = offset + reads.len() as u64 * PAGE_SIZE;
+            // A concurrent throttle change or allocation failure may
+            // shorten speculation, never replace the demand page's wait.
+            let Ok(Ok(read)) = crate::resource_io::resource_attempt(|| {
+                Submission::prepare_read(source, at, (length - at).min(PAGE_SIZE) as usize, true)
+            }) else {
+                break;
+            };
+            reads.push(read);
+            claims.push(claim);
+        }
+        let accepted = channel
+            .submit_reads(&reads)
+            .map_err(|busy| busy.pending())?;
+        debug_assert!((1..=reads.len()).contains(&accepted));
+        for (page, read) in pages.iter().zip(reads.into_iter().take(accepted).skip(1)) {
+            drop(page.reading.replace(Some(read)));
+        }
+        Ok(first)
+    }
     // Restartable reads and page faults share a fill. The inode read guard
     // and the page fill claim both end before the scheduler sees a wait.
     // A byte writer detaches the original request before changing the page.
@@ -494,19 +559,23 @@ impl Cache {
     ) -> Result<Contents> {
         let page = self.page(offset);
         page.load(Some(self.clone()), || {
-            let request = match page.reading.with(|r| r.clone()) {
-                Some(r) => r,
-                None => {
-                    let request = read()?;
-                    drop(page.reading.replace(Some(request.clone())));
-                    request
+            if let Some(request) = page.reading.with(|r| r.clone()) {
+                let Some(result) = request.take() else {
+                    return Err(crate::resource_io::disk_read(request));
+                };
+                drop(page.reading.replace(None));
+                // A speculative backend failure is not an error on a future
+                // read. Retry only that page, with the real reader's admission.
+                if result.is_ok() || !request.speculative() {
+                    return result;
                 }
-            };
-            let Some(result) = request.take() else {
-                return Err(request.pending());
-            };
-            drop(page.reading.replace(None));
-            result
+            }
+            let request = read()?;
+            if let Some(result) = request.take() {
+                return result;
+            }
+            drop(page.reading.replace(Some(request.clone())));
+            Err(crate::resource_io::disk_read(request))
         })
     }
     /// Called under the original PlainFile byte-write transaction. IO is

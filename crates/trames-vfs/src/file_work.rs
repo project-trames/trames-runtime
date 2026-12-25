@@ -741,7 +741,10 @@ impl FileWork {
         // A ready device reply still belongs to its original transaction.
         // A signal between wake and collection must not discard a sync,
         // resize or create, or report EINTR for an already committed change.
-        if self.sync.is_some()
+        // Collect an ordinary file's issued disk read before delivering
+        // caught signals, including when the reply is already ready.
+        if self.read.as_ref().is_some_and(|read| read.disk_read)
+            || self.sync.is_some()
             || self.sync_targets.is_some()
             || self.mutation.is_some()
             || matches!(self.continuation.as_deref(), Some(Continuation::Open(_)))

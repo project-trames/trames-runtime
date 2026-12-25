@@ -183,6 +183,18 @@ pub(super) fn blocked(wait: Arc<dyn trames_shared::ResourceWait>) -> Errno {
 pub(super) struct Pending {
     pub wait: Arc<PageWait>,
     pub progress: usize,
+    pub disk_read: bool,
+}
+
+/// Only issued page reads have this property. Admission, quota and
+/// resource ownership waits can still return a prefix on a caught signal.
+#[cfg(any(target_os = "none", test))]
+pub(super) fn disk_read(wait: Arc<dyn trames_shared::ResourceWait>) -> Errno {
+    remember(Pending {
+        wait: PageWait::resource(wait),
+        progress: 0,
+        disk_read: true,
+    })
 }
 struct Frame {
     pending: Option<Pending>,
@@ -269,12 +281,14 @@ pub(super) fn host_error(error: &trames_shared::io::Error) -> Option<Errno> {
     Some(remember(Pending {
         wait: PageWait::resource(pending.wait.clone()),
         progress: pending.progress,
+        disk_read: false,
     }))
 }
 pub(super) fn memory_error(error: MemoryError) -> Errno {
     match error {
         MemoryError::Pending(fault) => remember(Pending {
             wait: fault.wait,
+            disk_read: false,
             progress: 0,
         }),
         MemoryError::BackingIo(code) => Errno(code),

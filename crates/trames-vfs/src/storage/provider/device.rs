@@ -236,6 +236,16 @@ pub trait Channel: Send + Sync {
     ) -> core::result::Result<(), Arc<Submission>> {
         unreachable!("no page channel")
     }
+    /// Publish a contiguous read prefix. Only the demand page can wait for
+    /// capacity. Unaccepted speculative requests are dropped by the caller.
+    #[cfg(any(target_os = "none", test))]
+    fn submit_reads(
+        &self,
+        reads: &[Arc<Submission>],
+    ) -> core::result::Result<usize, Arc<Submission>> {
+        self.submit(reads[0].request(), &[], reads[0].clone())?;
+        Ok(1)
+    }
     /// Negotiated transfer granularity, independent of the size of an I/O.
     fn max_payload(&self) -> usize;
     /// A successful transfer returns exactly one completion. Never retry a

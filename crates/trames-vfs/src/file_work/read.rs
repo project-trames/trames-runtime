@@ -13,6 +13,7 @@ pub(super) struct Cursor {
     offset: u64,
     requested: usize,
     bytes: ReadBuffer,
+    pub(super) disk_read: bool,
 }
 impl FileTarget {
     pub(super) fn cursor_read(&self, command: &FileCommand) -> bool {
@@ -50,6 +51,7 @@ impl Cursor {
             offset,
             requested: *count,
             bytes: ReadBuffer::take(),
+            disk_read: false,
         })
     }
 }
@@ -84,6 +86,7 @@ impl FileWork {
                 _ => Err(Errno(5)),
             });
         if let Some(pending) = scope.finish() {
+            cursor.disk_read = pending.disk_read;
             self.read = Some(progress.park());
             self.resource_wait = Some(pending.wait);
             return FileOutcome::Waiting(self);

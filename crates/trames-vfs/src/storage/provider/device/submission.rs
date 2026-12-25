@@ -10,6 +10,7 @@ pub(crate) const PAYLOAD: usize = 4096;
 type Abandon = Box<dyn FnOnce(usize, Result<[u64; 3]>) + Send>;
 type Commit = Box<dyn FnOnce(Result<&[u8]>) + Send>;
 pub struct Submission {
+    speculative: bool,
     _source: Option<Arc<DiskBacking>>,
     state: Slot<Status>,
     signal: Arc<Readiness>,
@@ -73,6 +74,7 @@ impl Submission {
         };
         Ok(Arc::new(Self {
             _source: source,
+            speculative: false,
             state: Slot::new(Status {
                 phase: State::Issued(Transfer {
                     bytes,
@@ -110,15 +112,23 @@ impl Submission {
         channel.submit(self.request, bytes, self.clone())?;
         Ok(self)
     }
-    pub(crate) fn submit(
+    pub fn request(&self) -> Request {
+        self.request
+    }
+    pub(crate) fn speculative(&self) -> bool {
+        self.speculative
+    }
+    pub(crate) fn prepare_read(
         source: &Arc<DiskBacking>,
-        channel: &dyn Channel,
         offset: u64,
         len: usize,
+        speculative: bool,
     ) -> Result<Arc<Self>> {
         let mut request = Request::key(READ_ONCE, Key::Data(source.inode));
         request.args[0] = offset;
-        Self::prepare(Some(source.clone()), request, len, None)?.issue(channel, &[])
+        let mut read = Self::prepare(Some(source.clone()), request, len, None)?;
+        Arc::get_mut(&mut read).unwrap().speculative = speculative;
+        Ok(read)
     }
     pub(crate) fn barrier(
         source: &Arc<DiskBacking>,
@@ -436,6 +446,111 @@ mod tests {
         Packet {
             reply: [n, 0, 0],
             ..Packet::default()
+        }
+    }
+    struct Reader {
+        capacity: usize,
+        issued: Slot<Vec<Arc<Submission>>>,
+    }
+    impl Channel for Reader {
+        fn submit(
+            &self,
+            _: Request,
+            _: &[u8],
+            op: Arc<Submission>,
+        ) -> core::result::Result<(), Arc<Submission>> {
+            self.issued.with(|v| v.push(op));
+            Ok(())
+        }
+        fn submit_reads(
+            &self,
+            reads: &[Arc<Submission>],
+        ) -> core::result::Result<usize, Arc<Submission>> {
+            let n = reads.len().min(self.capacity);
+            self.issued.with(|v| v.extend_from_slice(&reads[..n]));
+            Ok(n)
+        }
+        fn max_payload(&self) -> usize {
+            PAYLOAD
+        }
+        fn exchange(&self, _: Request, _: Payload<'_>) -> Result<[u64; 3]> {
+            unreachable!()
+        }
+    }
+    fn issue(
+        cache: &Arc<Cache>,
+        offset: u64,
+        end: u64,
+        length: u64,
+        capacity: usize,
+    ) -> Vec<Arc<Submission>> {
+        let file = source();
+        let reader = Reader {
+            capacity,
+            issued: Default::default(),
+        };
+        let scope = resource_io::Scope::enter();
+        let result = cache.fault(offset, || {
+            cache.submit_read(&file, &reader, offset, end, length)
+        });
+        assert_eq!(result.err(), Some(Errno(11)));
+        drop(scope.finish().unwrap());
+        reader.issued.replace(Vec::new())
+    }
+    #[test]
+    fn adjacent_faults_share_only_the_accepted_prefix_and_stop_at_eof() {
+        let cache = Arc::new(Cache::default());
+        let length = 5 * 4096 + 3;
+        let cold = issue(&cache, 0, 0, length, 16);
+        assert_eq!(cold.len(), 1);
+        cold[0].finish(reply(4096), &[1; 4096]);
+        cache.fault(0, || panic!()).unwrap();
+        let batch = issue(&cache, 4096, 4096, length, 2);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[1].request().args[0], 8192);
+        assert!(issue(&cache, 8192, 8192, length, 16).is_empty());
+        let next = issue(&cache, 12288, length, length, 16);
+        assert_eq!(next.len(), 3);
+        assert_eq!(next[2].length(), 3);
+        next[2].finish(reply(3), b"end");
+        let tail = cache.fault(20480, || panic!()).unwrap();
+        assert_eq!(tail.valid, 3);
+        let mut data = [1; 4];
+        tail.bytes.copy_read(0, &mut data);
+        assert_eq!(&data, b"end\0");
+        batch[1].finish(reply(4096), &[2; 4096]);
+        batch[0].finish(reply(4096), &[1; 4096]);
+        cache
+            .fault(8192, || panic!())
+            .unwrap()
+            .bytes
+            .copy_read(0, &mut data);
+        assert_eq!(data, [2; 4]);
+        assert!(cache.fault(4096, || panic!()).is_ok());
+    }
+    #[test]
+    fn speculation_never_overwrites_a_mutation_or_reports_unrequested_errors() {
+        for change in 0..4 {
+            let cache = Arc::new(Cache::default());
+            let batch = issue(&cache, 0, 4097, 16384, 16);
+            assert_eq!(batch.len(), 2);
+            match change {
+                0 => cache.written(4096, b"new"),
+                1 => cache.truncated(4096),
+                2 => cache.truncated(4100),
+                _ => batch[1].finish(reply(1), b"x"),
+            }
+            let fresh = issue(&cache, 4096, 4096, 8192, 16);
+            assert_eq!(fresh.len(), 1);
+            batch[1].finish(reply(4096), &[1; 4096]);
+            fresh[0].finish(reply(4096), &[3; 4096]);
+            let mut data = [0; 3];
+            cache
+                .fault(4096, || panic!())
+                .unwrap()
+                .bytes
+                .copy_read(0, &mut data);
+            assert_eq!(data, [3; 3]);
         }
     }
     #[test]
