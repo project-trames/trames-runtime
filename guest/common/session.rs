@@ -653,7 +653,6 @@ fn idle_report(cpu: usize) -> Option<&'static [core::sync::atomic::AtomicU64; 12
 const IDLE_POLL_MIN_NS: u64 = 4_000;
 const IDLE_CONTROL_MAX_NS: u64 = 16_000;
 const IDLE_QUEUE_MAX_NS: u64 = 40_000;
-const IDLE_SLEEP_SEED_MIN_NS: u64 = 10_000;
 fn ns_to_ticks(ns: u64) -> u64 {
     ((u128::from(time::frequency()) * u128::from(ns)) / 1_000_000_000).max(1) as u64
 }
@@ -834,13 +833,10 @@ impl CpuEvents for Events {
             let slept = time::counter().saturating_sub(sleep_start);
             let max_ticks = ns_to_ticks(cap_ns);
             misses.store(0, Relaxed);
-            // Seed at half the sleep to discount VM wake latency. Control
-            // is capped at 8 us even though the queue floor is 10 us.
+            // A short sleep can restart polling. Only a peer hit should
+            // grow the budget beyond the minimum.
             let next = if slept <= max_ticks {
-                let seed = (slept / 2)
-                    .max(ns_to_ticks(IDLE_SLEEP_SEED_MIN_NS))
-                    .min((max_ticks / 2).max(1));
-                history.load(Relaxed).max(seed)
+                history.load(Relaxed).max(ns_to_ticks(IDLE_POLL_MIN_NS))
             } else {
                 0
             };
