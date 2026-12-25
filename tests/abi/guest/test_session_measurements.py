@@ -425,6 +425,18 @@ class Measurements(unittest.TestCase):
             stats = service_window(read_services(calls, 1), 0, 1)
             self.assertEqual(stats['started'], {'fa/9+dma/250': 1})
 
+    def test_scroll_profile_excludes_whpx_suspends_even_at_unknown_kernel_pc(self):
+        from session_scroll_profile import read_samples, summarize
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'trace.csv'
+            path.write_text('1000,0,ff00,1,1\n2000,0,ff00,2,2\n3000,0,ff00,4,3\n'
+                            '4000,0,ff00,0,4\n5000,0,0,0,5\n6000,0,ff10,0,6\n')
+            samples = read_samples(path, lambda pc: 'main::time::sleep' if pc == 0xff10
+                                   else '[unknown]', 1)
+            self.assertEqual([row[2] for row in samples], list('IIIKUI'))
+            self.assertIsNone(summarize(samples[:3], 1)['kernel_active_pct'])
+            self.assertEqual(summarize(samples, 1)['kernel_active_pct'], 50)
+
     def test_scroll_profile_keeps_idle_separate_and_clips_gaps(self):
         from session_scroll_profile import read_samples, report
         with tempfile.TemporaryDirectory() as tmp:

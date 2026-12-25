@@ -11,6 +11,11 @@ from pathlib import Path
 from session_firefox_report import text_lookup
 
 
+# WHV_INTERNAL_ACTIVITY_REGISTER in WinHvPlatformDefs.h. A halted vCPU
+# can retain a kernel RIP just past HLT even in an unsymbolized idle stub.
+WHPX_SUSPENDED = 0b111  # StartupSuspend, HaltSuspend, IdleSuspend
+
+
 def read_samples(path, lookup, cpus):
     last = {}
     samples = []
@@ -24,7 +29,7 @@ def read_samples(path, lookup, cpus):
                 raise ValueError('inconsistent sample order')
             last[cpu] = stamp, entries
             symbol = lookup(int(pc, 16))
-            idle = int(activity) & 1 or symbol == 'main::time::sleep'
+            idle = int(activity) & WHPX_SUSPENDED or symbol == 'main::time::sleep'
             kind = 'I' if idle else 'K' if int(pc, 16) else 'U'
             # A delayed first cancellation has no measured previous interval.
             delta = entries - count - 1 if count else 0
