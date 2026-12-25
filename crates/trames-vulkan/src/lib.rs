@@ -23,6 +23,8 @@ pub use protocol::{Invocation, TransferMetrics};
     )
 )]
 mod resident;
+#[cfg(windows)]
+pub use backend::enable_video_interop;
 pub use backend::Backend;
 #[cfg(target_os = "none")]
 pub use backend::{

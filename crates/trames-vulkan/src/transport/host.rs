@@ -286,6 +286,38 @@ impl PendingJob {
             .is_some_and(|active| core::ptr::eq(active, wake))
     }
 }
+// A single read-only capability. CPU mappings belong to the Guest, which
+// reports a logical linear pitch independent of CoreVideo's native stride.
+struct VideoFile(Arc<dyn trames_graphics::Image>);
+struct VideoPlane(Arc<dyn trames_graphics::Image>);
+// SAFETY: retain the real plane and forward only the original native texture.
+// No host CPU access is exposed through this view.
+unsafe impl trames_graphics::Image for VideoPlane {
+    fn info(&self) -> trames_graphics::ImageInfo {
+        let mut info = self.0.info();
+        info.pitch = (u64::from(info.width) * u64::from(info.format.bytes())).next_multiple_of(64);
+        info.size = info.pitch * u64::from(info.height);
+        info
+    }
+    unsafe fn native_texture(
+        &self,
+        device: trames_graphics::NativeDevice,
+    ) -> trames_shared::io::Result<Arc<trames_graphics::Texture>> {
+        unsafe { self.0.native_texture(device) }
+    }
+}
+impl trames_graphics::ImageFds for VideoFile {
+    fn lookup(&self, fd: u32) -> trames_shared::io::Result<Arc<dyn trames_graphics::Image>> {
+        if fd != 0 {
+            return Err(trames_shared::io::Error::from_raw_os_error(9));
+        }
+        Ok(Arc::new(VideoPlane(self.0.clone())))
+    }
+    fn insert(&self, _: Arc<dyn trames_graphics::Image>) -> trames_shared::io::Result<u32> {
+        Err(trames_shared::io::Error::from_raw_os_error(95))
+    }
+    fn close(&self, _: u32) {}
+}
 struct Binding {
     context: Context,
     // A subscription owns its signal through completion. Only table edits
@@ -569,9 +601,15 @@ impl Service {
                 .ram
                 .as_ref()
                 .filter(|r| !cfg!(windows) && p.args[0] & RETAINED_RAM != 0 && r.supports_import());
+            let backend = Backend::staged(self.budget.clone());
+            let backend = if self.video.is_some() {
+                backend.with_native_images()
+            } else {
+                backend
+            };
             let entry = Arc::new(Binding {
                 context: Context::new(
-                    Backend::staged(self.budget.clone())
+                    backend
                         .with_ram(imports.cloned())
                         .with_wayland(self.display.as_ref().map(|d| d.server().clone())),
                 ),
@@ -896,7 +934,25 @@ impl Service {
         } else {
             None
         };
-        if matches!(op, 240..=242 | 272..=275) || (op == 14 && p.args[7] != 0) {
+        let files = if op == 241 || (op == 14 && p.args[7] != 0) {
+            let token = core::mem::take(&mut p.job);
+            let plane = core::mem::take(&mut p.args[15]);
+            let Some(video) = &self.video else {
+                p.finish(UNSUPPORTED);
+                return;
+            };
+            let Ok(image) = video
+                .frame(token)
+                .and_then(|frame| frame.plane(u32::try_from(plane).map_err(|_| -22i64)?))
+            else {
+                p.finish((-1000072003i64) as u64);
+                return;
+            };
+            Some(Arc::new(VideoFile(image)) as Arc<dyn trames_graphics::ImageFds>)
+        } else {
+            None
+        };
+        if matches!(op, 240 | 272..=275) {
             p.finish(UNSUPPORTED);
             return;
         }
@@ -911,7 +967,9 @@ impl Service {
                     return;
                 }
             }
-            let result = call.invoke(&mut lease, image, authenticated, None).0;
+            let result = call
+                .invoke(&mut lease, image, authenticated, files.as_ref())
+                .0;
             if matches!(result, Ok(Invocation::Complete(_))) {
                 p.deadline_ns = lease.clean_device();
             }
@@ -921,7 +979,9 @@ impl Service {
                 crate::RecordingAdmission::Complete((result, _)) => result,
                 _ => {
                     let mut lease = call.lock();
-                    let result = call.invoke(&mut lease, image, authenticated, None).0;
+                    let result = call
+                        .invoke(&mut lease, image, authenticated, files.as_ref())
+                        .0;
                     if matches!(result, Ok(Invocation::Complete(_))) {
                         p.deadline_ns = lease.clean_device();
                     }
@@ -936,6 +996,7 @@ impl Service {
             }
             Ok(Invocation::Complete(value)) => {
                 if op == 14
+                    && p.args[7] == 0
                     && p.args[8] != 0
                     && !self.ram.as_ref().is_some_and(|r| r.retained(p.args[8]))
                 {

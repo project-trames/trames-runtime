@@ -99,6 +99,7 @@ pub(super) fn complete(token: u64, value: i64) {
     job.finish(trames_video::lazy_nv12(
         w,
         h,
+        token,
         Arc::new(move |len| {
             frame
                 .link

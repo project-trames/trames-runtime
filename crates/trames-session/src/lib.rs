@@ -650,6 +650,10 @@ impl<C: Cpu> Runtime<C> {
         options.memory_limits.validate()?;
         options.memory_limits.configure_shared_memory(vfs);
         if options.video_accelerator {
+            #[cfg(windows)]
+            if options.vulkan_accelerator {
+                trames_vulkan::enable_video_interop();
+            }
             vfs.enable_video_device();
         }
         let interpreter = if let Some(path) = bytes.interpreter::<crate::profile::GuestAbi>()? {

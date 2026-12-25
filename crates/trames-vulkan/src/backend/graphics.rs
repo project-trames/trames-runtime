@@ -1388,16 +1388,8 @@ impl Backend {
             {
                 return unsupported();
             }
-            // Ordinary queue-family transfers belong to original Vulkan. The
-            // native-texture FD adapter uses Metal leases instead of Vulkan
-            // external-memory ownership, so only its foreign indices elide.
-            let families = if stride == 12
-                && (b[10] == b[11]
-                    || !b[10..12]
-                        .iter()
-                        .any(|f| matches!(*f, 0xfffffffd | 0xfffffffe)))
-            {
-                [b[10] as u32, b[11] as u32]
+            let families = if stride == 12 {
+                external::families(b[10], b[11])
             } else {
                 [vk::QUEUE_FAMILY_IGNORED; 2]
             };
@@ -1505,7 +1497,8 @@ impl Backend {
                 }
                 let external = extra.len() >= 8 && extra[3] != 0;
                 if external
-                    && (device.metal_device == 0
+                    && (self.capabilities.bits & external::CAPABILITY == 0
+                        || (!cfg!(windows) && device.metal_device == 0)
                         || extra[3] != 512
                         || extra[4] != 0
                         || extra[6] != 0

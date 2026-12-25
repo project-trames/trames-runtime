@@ -58,6 +58,12 @@ impl Capabilities {
         if cfg!(target_vendor = "apple") && has(ash::ext::metal_objects::NAME) {
             result.bits |= external::CAPABILITY;
         }
+        #[cfg(windows)]
+        if has(ash::khr::external_memory_win32::NAME)
+            && external::windows::supports(instance, physical)
+        {
+            result.bits |= external::CAPABILITY;
+        }
         if has(ash::khr::maintenance1::NAME) {
             result.bits |= MAINTENANCE1;
         }

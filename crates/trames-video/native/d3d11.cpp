@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11_4.h>
+#include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <initguid.h>
 #include <dxva.h>
@@ -32,7 +33,71 @@ struct Engine {
     ComPtr<ID3D11VideoDevice> video;
     ComPtr<ID3D11VideoContext> submit;
     ComPtr<IDXGIDevice2> timeline;
-    bool open() {
+    LUID luid{};
+    ComPtr<ID3D11VertexShader> vertex;
+    ComPtr<ID3D11PixelShader> pixel;
+    // Match the two ordinary R8/RG8 images expected by Linux clients. The
+    // dedicated decoder context does no other rendering. Load uses integer
+    // positions and never samples the macroblock padding or converts YUV.
+    bool shaders() {
+        static const char source[] = R"(
+            float4 vs(uint id : SV_VertexID) : SV_Position {
+                return float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0, 1);
+            }
+            Texture2D<float4> plane;
+            float4 ps(float4 p : SV_Position) : SV_Target {
+                return plane.Load(int3(p.xy,0));
+            }
+        )";
+        ComPtr<ID3DBlob> vs, ps;
+        return OK(D3DCompile(source, sizeof source - 1, nullptr, nullptr, nullptr, "vs", "vs_4_0",
+                             0, 0, &vs, nullptr)) &&
+               OK(D3DCompile(source, sizeof source - 1, nullptr, nullptr, nullptr, "ps", "ps_4_0",
+                             0, 0, &ps, nullptr)) &&
+               OK(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr,
+                                             &vertex)) &&
+               OK(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr,
+                                            &pixel));
+    }
+    bool extract(ID3D11Texture2D* source, UINT w, UINT h, UINT index, ID3D11Texture2D** plane,
+                 HANDLE* shared) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = w >> index;
+        desc.Height = h >> index;
+        desc.Format = index ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM;
+        desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+        if (!OK(device->CreateTexture2D(&desc, nullptr, plane)))
+            return false;
+        ComPtr<IDXGIResource1> resource;
+        if (!OK((*plane)->QueryInterface(IID_PPV_ARGS(&resource))) ||
+            !OK(resource->CreateSharedHandle(
+                nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, shared)))
+            return false;
+        D3D11_SHADER_RESOURCE_VIEW_DESC read{};
+        read.Format = desc.Format;
+        read.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        read.Texture2D.MipLevels = 1;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        if (!OK(device->CreateShaderResourceView(source, &read, &srv)) ||
+            !OK(device->CreateRenderTargetView(*plane, nullptr, &rtv)))
+            return false;
+        D3D11_VIEWPORT vp = {0, 0, float(desc.Width), float(desc.Height), 0, 1};
+        context->RSSetViewports(1, &vp);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->VSSetShader(vertex.Get(), nullptr, 0);
+        context->PSSetShader(pixel.Get(), nullptr, 0);
+        context->PSSetShaderResources(0, 1, srv.GetAddressOf());
+        context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        context->Draw(3, 0);
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        ID3D11ShaderResourceView* empty = nullptr;
+        context->PSSetShaderResources(0, 1, &empty);
+        return true;
+    }
+    bool open(const BYTE* preferred) {
         ComPtr<IDXGIFactory6> factory;
         if (!OK(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
             return false;
@@ -47,6 +112,9 @@ struct Engine {
             DXGI_ADAPTER_DESC1 desc{};
             if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
                 continue;
+            // DXGI can enumerate multiple adapters with the same name.
+            if (preferred && memcmp(preferred, &desc.AdapterLuid, sizeof(LUID)))
+                continue;
             if (*filter &&
                 FindStringOrdinal(FIND_FROMSTART, desc.Description, -1, filter, -1, TRUE) < 0)
                 continue;
@@ -58,6 +126,7 @@ struct Engine {
             if (!OK(context.As(&mt)) || !OK(device.As(&video)) || !OK(context.As(&submit)) ||
                 !OK(device.As(&timeline)))
                 return false;
+            luid = desc.AdapterLuid;
             mt->SetMultithreadProtected(TRUE);
             BOOL supported = FALSE;
             if (!OK(video->CheckVideoDecoderFormat(&profile, DXGI_FORMAT_NV12, &supported)) ||
@@ -76,7 +145,12 @@ struct Frame {
     UINT width, height;
     void* job;
     HANDLE event = nullptr;
+    ComPtr<ID3D11Texture2D> planes[2];
+    HANDLE handles[2]{};
     ~Frame() {
+        for (auto handle : handles)
+            if (handle)
+                CloseHandle(handle);
         if (event)
             CloseHandle(event);
     }
@@ -98,9 +172,11 @@ struct Decoder {
     std::vector<uint32_t> owners;
     D3D11_TEXTURE2D_DESC desc{};
     UINT sequence = 0, width = 0, height = 0;
-    bool init(UINT w, UINT h) {
-        if (!w || !h || (w | h) & 1 || w > 16384 || h > 16384 || !gpu->open())
+    bool share = false;
+    bool init(UINT w, UINT h, const BYTE* preferred = nullptr) {
+        if (!w || !h || (w | h) & 1 || w > 16384 || h > 16384 || !gpu->open(preferred))
             return false;
+        share = gpu->shaders();
         width = w;
         height = h;
         desc.Width = (w + 15) & ~15u;
@@ -266,6 +342,21 @@ struct Decoder {
         owners[slot] = p.target;
         gpu->context->CopySubresourceRegion(frame->texture.Get(), 0, 0, 0, 0, buffer.Get(), slot,
                                             nullptr);
+        // Order GPU plane writes before the existing asynchronous completion.
+        // Unsupported sharing leaves CPU access to the NV12 snapshot available.
+        if (share)
+            for (UINT i = 0; i < 2; i++) {
+                if (!gpu->extract(frame->texture.Get(), width, height, i, &frame->planes[i],
+                                  &frame->handles[i])) {
+                    share = false;
+                    for (auto& handle : frame->handles)
+                        if (handle) {
+                            CloseHandle(handle);
+                            handle = nullptr;
+                        }
+                    break;
+                }
+            }
         frame->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!frame->event || !OK(gpu->timeline->EnqueueSetEvent(frame->event)))
             return false;
@@ -289,10 +380,18 @@ extern "C" uint64_t trames_video_caps() {
     }();
     return caps;
 }
-extern "C" void* trames_video_decoder_new(UINT w, UINT h, UINT codec) {
+extern "C" void* trames_video_decoder_new(UINT w, UINT h, UINT codec, const BYTE* preferred) {
     try {
         auto d = std::make_unique<Decoder>();
-        return !codec && d->init(w, h) ? d.release() : nullptr;
+        if (codec)
+            return nullptr;
+        if (d->init(w, h, preferred))
+            return d.release();
+        // Keep independent video/readback available without a usable Vulkan adapter.
+        if (!preferred)
+            return nullptr;
+        d = std::make_unique<Decoder>();
+        return d->init(w, h) ? d.release() : nullptr;
     } catch (...) {
         return nullptr;
     }
@@ -325,8 +424,15 @@ extern "C" void trames_video_frame_size(Frame* f, UINT* size) {
     size[1] = f->height;
 }
 extern "C" void trames_video_frame_free(Frame* f) { delete f; }
-extern "C" void* trames_video_frame_buffer(Frame* f) { return f->texture.Get(); }
+extern "C" HANDLE trames_video_frame_plane(Frame* f, UINT index, BYTE* luid) {
+    if (index >= 2)
+        return nullptr;
+    memcpy(luid, &f->gpu->luid, 8);
+    return f->handles[index];
+}
 extern "C" int trames_video_frame_copy(Frame* f, BYTE* dst, size_t len) {
+    if (GetEnvironmentVariableA("TRAMES_VIDEO_TRACE", nullptr, 0))
+        fprintf(stderr, "D3D11VA CPU readback\n");
     D3D11_TEXTURE2D_DESC desc{};
     f->texture->GetDesc(&desc);
     if (len != size_t(f->width) * f->height * 3 / 2)

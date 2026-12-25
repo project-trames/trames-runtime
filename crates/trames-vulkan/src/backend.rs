@@ -122,6 +122,7 @@ struct Device {
     limits: vk::PhysicalDeviceLimits,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     queue_families: Vec<u32>,
+    #[cfg_attr(windows, allow(dead_code))]
     metal_device: usize,
     external_image_memory_types: u32,
     host_alignment: u64,
@@ -1872,30 +1873,7 @@ impl Backend {
             #[allow(unused_mut)]
             let mut devices = unsafe { instance.native.enumerate_physical_devices() }?;
             #[cfg(windows)]
-            {
-                // A session exposes its original single physical device. Prefer
-                // hardware discrete graphics on Windows; a cold host selector
-                // permits explicit adapter acceptance without changing guest ABI.
-                devices.retain(|p| unsafe { instance.native.get_physical_device_properties(*p) }.device_type != vk::PhysicalDeviceType::CPU);
-                if let Ok(name) = std::env::var("TRAMES_VULKAN_DEVICE") {
-                    let name = name.to_lowercase();
-                    devices.retain(|p| {
-                        let info = unsafe { instance.native.get_physical_device_properties(*p) };
-                        unsafe { std::ffi::CStr::from_ptr(info.device_name.as_ptr()) }
-                            .to_string_lossy()
-                            .to_lowercase()
-                            .contains(&name)
-                    });
-                }
-                devices.sort_by_key(|p| {
-                    match unsafe { instance.native.get_physical_device_properties(*p) }.device_type
-                    {
-                        vk::PhysicalDeviceType::DISCRETE_GPU => 0,
-                        vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
-                        _ => 2,
-                    }
-                });
-            }
+            sort_adapters(&instance.native, &mut devices);
             self.physical = devices
                 .into_iter()
                 .find(|&p| {
@@ -2166,7 +2144,7 @@ impl Backend {
                     names.push(ash::ext::metal_objects::NAME.as_ptr());
                 }
                 #[cfg(windows)]
-                if self.virtual_wsi {
+                if self.virtual_wsi || self.capabilities.bits & external::CAPABILITY != 0 {
                     let required = ash::khr::external_memory_win32::NAME;
                     if !ext.iter().any(|e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) } == required) {
                         return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT.into());
@@ -2251,8 +2229,14 @@ impl Backend {
                 let memory_properties = properties.memory;
                 let external_image_memory_types = (0..memory_properties.memory_type_count)
                     .filter(|&i| {
-                        memory_properties.memory_types[i as usize].property_flags
-                            == vk::MemoryPropertyFlags::DEVICE_LOCAL
+                        let flags = memory_properties.memory_types[i as usize].property_flags;
+                        flags == vk::MemoryPropertyFlags::DEVICE_LOCAL
+                            || (cfg!(windows)
+                                && flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                                && !flags.intersects(
+                                    vk::MemoryPropertyFlags::PROTECTED
+                                        | vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
+                                ))
                     })
                     .fold(0, |bits, i| bits | (1 << i));
                 self.family = families[0];
@@ -3794,4 +3778,57 @@ mod tests {
         );
         assert!(left.objects.is_empty());
     }
+}
+
+#[cfg(windows)]
+fn sort_adapters(instance: &ash::Instance, devices: &mut Vec<vk::PhysicalDevice>) {
+    // A session exposes its original single physical device. Prefer
+    // hardware discrete graphics on Windows; a cold host selector
+    // permits explicit adapter acceptance without changing guest ABI.
+    devices.retain(|p| unsafe { instance.get_physical_device_properties(*p) }.device_type != vk::PhysicalDeviceType::CPU);
+    if let Ok(name) = std::env::var("TRAMES_VULKAN_DEVICE") {
+        let name = name.to_lowercase();
+        devices.retain(|p| {
+            let info = unsafe { instance.get_physical_device_properties(*p) };
+            unsafe { std::ffi::CStr::from_ptr(info.device_name.as_ptr()) }
+                .to_string_lossy()
+                .to_lowercase()
+                .contains(&name)
+        });
+    }
+    devices.sort_by_key(|p| {
+        match unsafe { instance.get_physical_device_properties(*p) }.device_type {
+            vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+            vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+            _ => 2,
+        }
+    });
+}
+
+/// A video client may decode before the first Vulkan context exists. Resolve
+/// the process's cold adapter choice lazily, only for sessions granting both.
+#[cfg(windows)]
+pub fn enable_video_interop() {
+    trames_video::set_adapter_query(|| {
+        let entry = load_entry().ok()?;
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
+        let info = vk::InstanceCreateInfo::default().application_info(&app);
+        let instance = unsafe { entry.create_instance(&info, None) }.ok()?;
+        let result = unsafe { instance.enumerate_physical_devices() }
+            .ok()
+            .and_then(|mut devices| {
+                sort_adapters(&instance, &mut devices);
+                let physical = devices.into_iter().find(|&p| {
+                    unsafe { instance.get_physical_device_queue_family_properties(p) }
+                        .iter()
+                        .any(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                })?;
+                let mut id = vk::PhysicalDeviceIDProperties::default();
+                let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+                unsafe { instance.get_physical_device_properties2(physical, &mut props) };
+                (id.device_luid_valid != 0).then_some(id.device_luid)
+            });
+        unsafe { instance.destroy_instance(None) };
+        result
+    });
 }

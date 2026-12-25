@@ -20,7 +20,8 @@ done
 cargo build --release --locked --target-dir target -p trames-session --example session_devices
 cc -O2 -pthread -DSESSION_GPU -DSESSION_BOOT -DSESSION_DISK -DSESSION_STREAM -DSESSION_CONSOLE -Wl,-dead_strip \
     -framework Hypervisor -framework Foundation -framework CoreFoundation -framework CoreVideo \
-    -framework VideoToolbox -framework CoreMedia -framework IOSurface -framework Metal -lc++ \
+    -framework VideoToolbox -framework CoreMedia -framework IOSurface -framework Metal -framework IOKit -framework AppKit \
+    -framework QuartzCore -framework MetalPerformanceShaders -framework CoreGraphics -lc++ \
     tests/abi/guest/arm.c target/release/examples/libsession_devices.a -lresolv -o "$out/trames-monitor"
 identity="${TRAMES_SIGN_IDENTITY:--}"
 sign=(--force --sign "$identity" --entitlements tests/abi/guest/hvf.plist)

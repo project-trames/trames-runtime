@@ -9,14 +9,28 @@ use trames_shared::{io, Published};
 pub type Planes = [Arc<dyn Image>; 2];
 type Download = dyn Fn(usize) -> Result<Vec<u8>, i64> + Send + Sync;
 struct Frame {
+    #[cfg(target_os = "none")]
+    token: u64,
+    #[cfg(windows)]
+    native: Arc<super::native::Frame>,
     read: Arc<Download>,
     planes: Published<Planes>,
 }
-pub fn lazy_nv12(w: u32, h: u32, read: Arc<Download>) -> Result<Planes, i64> {
+pub fn lazy_nv12(
+    w: u32,
+    h: u32,
+    #[cfg(target_os = "none")] token: u64,
+    #[cfg(windows)] native: Arc<super::native::Frame>,
+    read: Arc<Download>,
+) -> Result<Planes, i64> {
     if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
         return Err(-5);
     }
     let frame = Arc::new(Frame {
+        #[cfg(target_os = "none")]
+        token,
+        #[cfg(windows)]
+        native,
         read,
         planes: Published::new(),
     });
@@ -87,6 +101,17 @@ impl Plane {
 unsafe impl Image for Plane {
     fn info(&self) -> ImageInfo {
         self.info
+    }
+    #[cfg(target_os = "none")]
+    fn video_plane(&self) -> Option<(u64, u32)> {
+        Some((self.frame.token, self.index as u32))
+    }
+    #[cfg(windows)]
+    unsafe fn native_texture(
+        &self,
+        device: trames_graphics::NativeDevice,
+    ) -> io::Result<Arc<trames_graphics::Texture>> {
+        self.frame.native.texture(device, self.index as u32)
     }
     fn cpu_source(&self, offset: u64, length: u64) -> io::Result<Arc<dyn PageBacking>> {
         let planes = &self.frame.planes;

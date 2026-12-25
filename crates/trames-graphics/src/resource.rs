@@ -9,6 +9,8 @@ use trames_shared::io;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeDevice {
     Metal(usize),
+    #[cfg(windows)]
+    D3D11([u8; 8]),
     Vulkan {
         instance: u64,
         physical: u64,
@@ -83,6 +85,9 @@ pub enum NativeHandle {
     /// Protocol-only resources cannot be submitted to a physical presenter.
     Empty,
     MetalTexture(usize),
+    /// Borrowed NT handle. The texture owner controls its lifetime.
+    #[cfg(windows)]
+    D3D11Texture(usize),
     VulkanImage(VulkanImage),
     #[cfg(unix)]
     DmaBuf(Arc<DmaBuf>),

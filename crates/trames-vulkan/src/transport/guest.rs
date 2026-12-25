@@ -1156,6 +1156,32 @@ impl Graph for Remote {
                 }
             }
         }
+        // Pin the actual open file across the synchronous request. Replace the
+        // Linux descriptor with a single-entry monitor view. Only a successful
+        // vkAllocateMemory consumes the caller's descriptor.
+        let import = if r.operation == 241 || (r.operation == 14 && a[7] != 0) {
+            let fd = if r.operation == 241 { a[1] } else { a[7] - 1 };
+            let resolve = || {
+                let fd = u32::try_from(fd).ok()?;
+                let files = r.images?;
+                let image = files.lookup(fd).ok()?;
+                let (token, plane) = image.video_plane()?;
+                Some((files, fd, image, token, plane))
+            };
+            let Some((files, fd, image, token, plane)) = resolve() else {
+                return Ok(Submission::Complete((-1000072003i64) as u64));
+            };
+            p.job = token;
+            p.args[15] = u64::from(plane);
+            if r.operation == 241 {
+                p.args[1] = 0;
+            } else {
+                p.args[7] = 1;
+            }
+            Some((files, fd, image))
+        } else {
+            None
+        };
         // Capture before dispatch. A callback may already have fired by
         // the time Session subscribes and performs its deciding poll.
         // CALL.job is otherwise reserved for authenticated surfaces on
@@ -1199,7 +1225,7 @@ impl Graph for Remote {
         p.input = payload.len() as u64;
         r.metrics.upload_bytes += p.input;
         let mut offer = None;
-        if r.operation == 14 {
+        if r.operation == 14 && import.is_none() {
             p.args[8..10].fill(0);
             if self.0.retained_ram
                 && a[5] == 1
@@ -1310,6 +1336,11 @@ impl Graph for Remote {
         let targets = self.0.fences.begin(r.operation, &r.args, command_slice);
         let pending = p.status == PENDING && p.job != 0;
         if p.status == DONE && p.value == 0 {
+            if let Some((files, fd, _)) = &import {
+                if r.operation == 14 {
+                    files.close(*fd);
+                }
+            }
             self.0.committed(p.operation, &p.args, &reply);
         } else if p.status == DONE
             && p.operation == 59

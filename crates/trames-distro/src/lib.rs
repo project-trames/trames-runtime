@@ -30,9 +30,9 @@ use std::{
 pub use timezone::synchronize_timezone;
 use trames_vfs::{Errno, Vfs, AT_FDCWD, MAX_PATH};
 pub use vulkan::{
-    install_alsa_plugin, install_vaapi_driver, install_video_codec, install_vulkan_icd,
-    install_zink_egl, install_zink_gallium, prepare_vaapi, prepare_vulkan_icd, prepare_zink,
-    ZINK_LIBRARY_PATH, ZINK_VENDOR_MANIFEST,
+    add_vaapi_environment, install_alsa_plugin, install_vaapi_driver, install_video_codec,
+    install_vulkan_icd, install_zink_egl, install_zink_gallium, prepare_vaapi, prepare_vulkan_icd,
+    prepare_zink, ZINK_LIBRARY_PATH, ZINK_VENDOR_MANIFEST,
 };
 pub use xwayland::{install_xwayland_launcher, install_xwayland_native};
 #[cfg(not(feature = "guest-amd64"))]

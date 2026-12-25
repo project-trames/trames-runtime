@@ -262,3 +262,90 @@ fn retained_ram_maps_the_offered_pages_and_discards_user_tokens() {
     assert_eq!(unsafe { ptr.add(4097).read_volatile() }, 99);
     memory.unmap(0x11000, 4096).unwrap();
 }
+
+#[test]
+fn video_import_uses_file_identity_and_consumes_only_successful_allocations() {
+    use trames_graphics::{Image, ImageFds};
+    use trames_shared::io;
+    struct Plane;
+    // SAFETY: this fixture has no memory or native handles.
+    unsafe impl Image for Plane {
+        fn info(&self) -> trames_graphics::ImageInfo {
+            unreachable!()
+        }
+        fn video_plane(&self) -> Option<(u64, u32)> {
+            Some((57, 1))
+        }
+    }
+    #[derive(Default)]
+    struct Files(Slot<Vec<u32>>);
+    impl ImageFds for Files {
+        fn lookup(&self, fd: u32) -> io::Result<Arc<dyn Image>> {
+            if fd != 9 {
+                return Err(io::Error::from_raw_os_error(9));
+            }
+            Ok(Arc::new(Plane))
+        }
+        fn insert(&self, _: Arc<dyn Image>) -> io::Result<u32> {
+            unreachable!()
+        }
+        fn close(&self, fd: u32) {
+            self.0.with(|log| log.push(fd));
+        }
+    }
+    struct Lane;
+    impl Channel for Lane {
+        fn capacity(&self) -> usize {
+            4096
+        }
+        fn exchange(&self, p: &mut Packet, _: &[u8]) -> Result<Vec<u8>, i32> {
+            p.status = DONE;
+            let mut out = Vec::new();
+            match p.action {
+                OPEN => p.context = 8,
+                CLOSE => (),
+                CALL => {
+                    assert_eq!((p.job, p.args[15]), (57, 1));
+                    match p.operation {
+                        241 => assert_eq!(p.args[1], 0),
+                        14 => {
+                            assert_eq!((p.args[7], p.args[8]), (1, 512));
+                            if p.args[1] == 0 {
+                                p.value = OOM;
+                            } else {
+                                append(&mut out, self.capacity(), p.args[3], 8)
+                                    .unwrap()
+                                    .copy_from_slice(&8u64.to_le_bytes());
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                _ => unreachable!(),
+            }
+            Ok(out)
+        }
+    }
+    let device = Arc::new(Connector::new(Arc::new(Lane), true));
+    let mut backend =
+        Backend::with_budget(Budget::default()).with_display(Display::with_device(device));
+    let files = Arc::new(Files::default());
+    let images: Arc<dyn ImageFds> = files.clone();
+    let mut memory = AddressSpace::default();
+    memory
+        .map(0x10000, 0x8000, trames_memory::Permissions::RW)
+        .unwrap();
+    let mut call = |op, fields: &[u64], expected| {
+        let mut args = [0; 16];
+        args[..fields.len()].copy_from_slice(fields);
+        args[15] = 99;
+        let result = backend.invoke_graph(&mut memory, op, args, None, Some(&images), None);
+        assert!(matches!(result, Ok(Invocation::Complete(value)) if value == expected));
+    };
+    call(241, &[1, 10, 512, 0x10000], (-1000072003i64) as u64);
+    call(241, &[1, 9, 512, 0x10000], 0);
+    call(14, &[1, 0, 0, 0x10000, 0, 0, 7, 10, 512], OOM);
+    assert!(files.0.with(|log| log.is_empty()));
+    call(14, &[1, 4096, 0, 0x10000, 0, 0, 7, 10, 512], 0);
+    assert_eq!(files.0.with(core::mem::take), [9]);
+}

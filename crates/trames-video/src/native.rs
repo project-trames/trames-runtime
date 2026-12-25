@@ -12,7 +12,12 @@ mod platform {
     use core::ffi::c_void;
     unsafe extern "C" {
         fn trames_video_caps() -> u64;
-        fn trames_video_decoder_new(width: u32, height: u32, codec: u32) -> *mut c_void;
+        fn trames_video_decoder_new(
+            width: u32,
+            height: u32,
+            codec: u32,
+            #[cfg(windows)] luid: *const u8,
+        ) -> *mut c_void;
         fn trames_video_decoder_free(decoder: *mut c_void);
         fn trames_video_submit(
             decoder: *mut c_void,
@@ -34,11 +39,29 @@ mod platform {
             data: *mut c_void,
             job: *mut c_void,
         );
+        #[cfg(windows)]
+        fn trames_video_frame_plane(frame: *mut c_void, index: u32, luid: *mut u8) -> *mut c_void;
         fn trames_video_frame_free(frame: *mut c_void);
         #[cfg(not(windows))]
         fn trames_video_frame_buffer(frame: *mut c_void) -> *mut c_void;
         fn trames_video_frame_size(frame: *mut c_void, size: *mut u32);
         fn trames_video_frame_copy(frame: *mut c_void, bytes: *mut u8, size: usize) -> i32;
+    }
+    #[cfg(windows)]
+    type AdapterQuery = fn() -> Option<[u8; 8]>;
+    #[cfg(windows)]
+    static QUERY: std::sync::OnceLock<AdapterQuery> = std::sync::OnceLock::new();
+    #[cfg(windows)]
+    pub fn set_adapter_query(query: AdapterQuery) {
+        let _ = QUERY.set(query);
+    }
+    #[cfg(windows)]
+    fn preferred_luid() -> *const u8 {
+        static LUID: std::sync::OnceLock<Option<[u8; 8]>> = std::sync::OnceLock::new();
+        QUERY
+            .get()
+            .and_then(|query| LUID.get_or_init(query).as_ref())
+            .map_or(core::ptr::null(), |bytes| bytes.as_ptr())
     }
     pub struct Decoder(*mut c_void);
     // SAFETY: the owning Rust Decoder is accessed only under its per-decoder
@@ -50,7 +73,15 @@ mod platform {
                 return Err(-95);
             }
             // SAFETY: scalar dimensions; native allocation is uniquely owned.
-            let p = unsafe { trames_video_decoder_new(w, h, codec) };
+            let p = unsafe {
+                trames_video_decoder_new(
+                    w,
+                    h,
+                    codec,
+                    #[cfg(windows)]
+                    preferred_luid(),
+                )
+            };
             if p.is_null() {
                 Err(-12)
             } else {
@@ -117,6 +148,25 @@ mod platform {
         #[cfg(not(windows))]
         pub fn pixel_buffer(&self) -> usize {
             unsafe { trames_video_frame_buffer(self.0) as usize }
+        }
+        #[cfg(windows)]
+        pub(crate) fn texture(
+            self: &Arc<Self>,
+            device: trames_graphics::NativeDevice,
+            index: u32,
+        ) -> trames_shared::io::Result<Arc<trames_graphics::Texture>> {
+            let mut luid = [0; 8];
+            let handle = unsafe { trames_video_frame_plane(self.0, index, luid.as_mut_ptr()) };
+            if handle.is_null() || device != trames_graphics::NativeDevice::D3D11(luid) {
+                return Err(trames_shared::io::Error::from_raw_os_error(95));
+            }
+            // SAFETY: this Frame owns both the texture and its NT handle.
+            Ok(Arc::new(unsafe {
+                trames_graphics::Texture::retained(
+                    trames_graphics::NativeHandle::D3D11Texture(handle as usize),
+                    self.clone(),
+                )
+            }))
         }
         pub fn dimensions(&self) -> (u32, u32) {
             let mut size = [0; 2];

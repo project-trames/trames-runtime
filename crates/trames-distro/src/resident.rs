@@ -489,10 +489,7 @@ impl<'a> Foreground<'a> {
             env.extend_from_slice(&desktop.environment);
         }
         if video {
-            env.extend([
-                "LIBVA_DRIVER_NAME=trames".into(),
-                "LIBVA_DRIVERS_PATH=/usr/local/lib/dri".into(),
-            ]);
+            crate::add_vaapi_environment(&mut env);
         }
         for n in [login.uid, login.gid, threads.unwrap_or(0)] {
             buf.extend(u64::from(n).to_le_bytes());

@@ -59,14 +59,21 @@ int main(void) {
                            ids + 2));
     CHECK(v.vaCreateBuffer(&ctx, context, VASliceDataBufferType, sizeof sample - 4, 1,
                            (void*)(sample + 4), ids + 3));
+#ifndef TRAMES_TEST_IMPORT
     VAImage image;
     VAImageFormat fmt = {.fourcc = VA_FOURCC_NV12};
     CHECK(v.vaCreateImage(&ctx, &fmt, 320, 240, &image));
+#else
+    static unsigned char expected[115200];
+    memset(expected, 126, 76800);
+    memset(expected + 76800, 128, 38400);
+#endif
     for (int i = 0; i < 4; i++) {
         CHECK(v.vaBeginPicture(&ctx, context, surface));
         CHECK(v.vaRenderPicture(&ctx, context, ids, 4));
         CHECK(v.vaEndPicture(&ctx, context));
         CHECK(v.vaSyncSurface(&ctx, surface));
+#ifndef TRAMES_TEST_IMPORT
         CHECK(v.vaGetImage(&ctx, surface, 0, 0, 320, 240, image.image_id));
         void* pixels;
         CHECK(v.vaMapBuffer(&ctx, image.buf, &pixels));
@@ -74,11 +81,16 @@ int main(void) {
         for (unsigned j = 0; j < image.data_size; j++)
             CHECK(((unsigned char*)pixels)[j] != (j < 76800 ? 126 : 128));
         CHECK(v.vaUnmapBuffer(&ctx, image.buf));
+#endif
         VADRMPRIMESurfaceDescriptor d;
         CHECK(v.vaExportSurfaceHandle(
             &ctx, surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
             VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &d));
         CHECK(d.num_objects != 2 || d.num_layers != 2);
+#ifdef TRAMES_TEST_IMPORT
+        int fds[] = {d.objects[0].fd, d.objects[1].fd};
+        TRAMES_TEST_IMPORT(&d, fds, expected);
+#else
         for (int plane = 0; plane < 2; plane++) {
             size_t size = d.objects[plane].size;
             int fd = d.objects[plane].fd;
@@ -93,8 +105,11 @@ int main(void) {
                     CHECK(bytes[y * d.layers[plane].pitch[0] + x] != (plane ? 128 : 126));
             CHECK(munmap(bytes, size));
         }
+#endif
     }
+#ifndef TRAMES_TEST_IMPORT
     CHECK(v.vaDestroyImage(&ctx, image.image_id));
+#endif
     for (int i = 0; i < 4; i++)
         CHECK(v.vaDestroyBuffer(&ctx, ids[i]));
     CHECK(v.vaDestroyContext(&ctx, context));
@@ -102,6 +117,10 @@ int main(void) {
     CHECK(v.vaDestroyConfig(&ctx, config));
     CHECK(v.vaTerminate(&ctx));
     dlclose(lib);
+#ifdef TRAMES_TEST_IMPORT
+    puts("PASS H264 4/4 GPU Y/UV imported and verified");
+#else
     puts("PASS H264 4/4 NV12 readback and mapped Y/UV planes");
+#endif
     return 0;
 }

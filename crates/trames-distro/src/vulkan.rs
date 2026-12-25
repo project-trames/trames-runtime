@@ -135,6 +135,27 @@ pub fn install_zink_gallium(reader: &mut impl Read, vfs: &mut Vfs) -> Result<boo
         GALLIUM_LIMIT,
     )
 }
+/// Publish the app-owned driver only after successful VA setup. Firefox's RDD
+/// broker can open libraries in the graphics loader path. LIBVA_DRIVERS_PATH
+/// alone selects the file but does not make its directory visible to RDD.
+pub fn add_vaapi_environment(env: &mut Vec<String>) {
+    const DRI: &str = "/usr/local/lib/dri";
+    if let Some(path) = env
+        .iter_mut()
+        .find(|item| item.starts_with("LD_LIBRARY_PATH="))
+    {
+        let mut dirs = path["LD_LIBRARY_PATH=".len()..].split(':');
+        if dirs.clone().any(|p| p == ZINK_LIBRARY_PATH) && !dirs.any(|p| p == DRI) {
+            path.push(':');
+            path.push_str(DRI);
+        }
+    }
+    env.extend([
+        "LIBVA_DRIVER_NAME=trames".into(),
+        format!("LIBVA_DRIVERS_PATH={DRI}"),
+    ]);
+}
+
 /// A disabled grant neither probes the host GPU nor changes the guest.
 pub fn prepare_vaapi(
     bundle: &std::path::Path,
@@ -350,6 +371,25 @@ pub(crate) fn replace_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_driver_is_visible_to_rdd_only_on_the_graphics_search_path() {
+        let graphics = format!("LD_LIBRARY_PATH={ZINK_LIBRARY_PATH}:/opt/lib");
+        let mut env = vec![graphics.clone()];
+        add_vaapi_environment(&mut env);
+        assert_eq!(env[0], format!("{graphics}:/usr/local/lib/dri"));
+        assert_eq!(env[1], "LIBVA_DRIVER_NAME=trames");
+        assert_eq!(env[2], "LIBVA_DRIVERS_PATH=/usr/local/lib/dri");
+
+        let mut video_only = Vec::new();
+        add_vaapi_environment(&mut video_only);
+        assert_eq!(video_only, env[1..]);
+
+        let mut existing = vec![env[0].clone()];
+        add_vaapi_environment(&mut existing);
+        assert_eq!(existing, env);
+    }
+
     fn library() -> Vec<u8> {
         use trames_elf::GuestAbi;
         // Installation checks the same signed-bundle header as the embedding;

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Imported guest FD image planes, backed directly by retained native textures.
 use super::*;
+#[cfg(windows)]
+pub(super) mod windows;
 pub(super) const CAPABILITY: u64 = 8192;
 #[derive(Clone)]
 pub(super) struct ImageLayout {
@@ -15,6 +17,8 @@ pub(super) enum Resource {
     Memory {
         image: Arc<dyn trames_graphics::Image>,
         dedicated: u64,
+        #[cfg(windows)]
+        allocation: Option<windows::Allocation>,
     },
 }
 impl Backend {
@@ -137,7 +141,8 @@ impl Backend {
         a: [u64; 16],
     ) -> Result<()> {
         let dev = self.device.as_ref().unwrap();
-        if dev.metal_device == 0
+        if self.capabilities.bits & CAPABILITY == 0
+            || (!cfg!(windows) && dev.metal_device == 0)
             || a[8] != 512
             || a[5] != 2
             || a[9] != 0
@@ -180,16 +185,18 @@ impl Backend {
         *object.external.borrow_mut() = Some(Box::new(Resource::Memory {
             image,
             dedicated: a[6],
+            #[cfg(windows)]
+            allocation: None,
         }));
         self.publish(m, a[3], id)?;
         files.close(fd);
         Ok(())
     }
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(not(any(target_vendor = "apple", windows)))]
     pub(super) fn bind_native_image(&mut self, _: u64, _: u64, _: u64) -> Result<()> {
         unsupported()
     }
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", windows))]
     pub(super) fn bind_native_image(
         &mut self,
         image_id: u64,
@@ -205,7 +212,10 @@ impl Backend {
         let memory = self.object(memory_id, Kind::Memory)?;
         let native = {
             let payload = memory.external.borrow();
-            let Some(Resource::Memory { image, dedicated }) = payload.as_deref() else {
+            let Some(Resource::Memory {
+                image, dedicated, ..
+            }) = payload.as_deref()
+            else {
                 return Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE.into());
             };
             if *dedicated != image_id || offset != 0 || !object.deps.borrow().is_empty() {
@@ -279,6 +289,16 @@ impl Backend {
             }
             unsafe { device.native.create_image(&create, None) }?
         };
+        #[cfg(windows)]
+        let raw = windows::bind(&device, &object, &memory, native.as_ref(), shape, &layout)?;
+        if std::env::var_os("TRAMES_VIDEO_TRACE").is_some() {
+            std::eprintln!(
+                "Trames GPU imported {:?} {}x{}",
+                shape.format,
+                shape.width,
+                shape.height
+            );
+        }
         drop(object);
         let object = Arc::get_mut(self.objects.get_mut(&image_id).unwrap())
             .expect("unbound imported image has one owner");
@@ -327,5 +347,25 @@ impl Backend {
             _ => return unsupported(),
         }
         Ok(())
+    }
+}
+
+// Metal textures use the native lease. D3D11 memory belongs to the same
+// adapter and uses Vulkan's EXTERNAL family for the producer transfer.
+pub(super) fn families(src: u64, dst: u64) -> [u32; 2] {
+    let pair = [src as u32, dst as u32];
+    if src == dst || !pair.iter().any(|f| matches!(*f, 0xfffffffd | 0xfffffffe)) {
+        return pair;
+    }
+    if cfg!(windows) {
+        pair.map(|family| {
+            if family == vk::QUEUE_FAMILY_FOREIGN_EXT {
+                vk::QUEUE_FAMILY_EXTERNAL
+            } else {
+                family
+            }
+        })
+    } else {
+        [vk::QUEUE_FAMILY_IGNORED; 2]
     }
 }

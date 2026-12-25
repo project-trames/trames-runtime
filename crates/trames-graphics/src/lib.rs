@@ -98,6 +98,11 @@ pub unsafe trait Image: Send + Sync {
     unsafe fn native_texture(&self, _device: NativeDevice) -> io::Result<Arc<Texture>> {
         Err(io::Error::from_raw_os_error(95))
     }
+    /// Only Session decoder planes can identify a retained monitor frame.
+    /// This comes from the original file, never from a Linux call argument.
+    fn video_plane(&self) -> Option<(u64, u32)> {
+        None
+    }
     fn shared_mapping(&self) -> Option<trames_memory::SharedMapping> {
         None
     }

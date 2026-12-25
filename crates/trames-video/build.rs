@@ -14,7 +14,7 @@ fn main() {
                 .flag_if_supported("/EHsc")
                 .compile("trames_video");
         }
-        for name in ["d3d11", "dxgi", "dxguid"] {
+        for name in ["d3d11", "dxgi", "dxguid", "d3dcompiler"] {
             println!("cargo:rustc-link-lib={name}");
         }
         return;

@@ -25,6 +25,8 @@ mod native;
 mod planes;
 #[cfg(not(target_os = "none"))]
 pub use native::capabilities;
+#[cfg(windows)]
+pub use native::set_adapter_query;
 #[cfg(any(windows, target_os = "none"))]
 pub use planes::lazy_nv12;
 #[cfg(target_os = "none")]
@@ -69,7 +71,7 @@ impl Frame {
         let planes = self.planes.get_or_init(|| {
             let source = self.native.clone();
             let (w, h) = source.dimensions();
-            lazy_nv12(w, h, Arc::new(move |_| source.readback()))
+            lazy_nv12(w, h, source.clone(), Arc::new(move |_| source.readback()))
         });
         #[cfg(not(windows))]
         let planes = self.planes.get_or_init(|| {

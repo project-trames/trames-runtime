@@ -60,7 +60,7 @@ impl<T> Bank<T> {
             .then_some(slot.object.as_ref())
             .flatten()
     }
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(windows, target_vendor = "apple"))]
     fn get_mut(&mut self, id: u64) -> Option<&mut Arc<T>> {
         let slot = self.slots.get_mut(Self::index(id))?;
         (slot.generation == ((id as u32) >> INDEX_BITS))
@@ -202,7 +202,7 @@ impl<T> ObjectTable<T> {
             }
         }
     }
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(windows, target_vendor = "apple"))]
     pub(super) fn get_mut(&mut self, id: &u64) -> Option<&mut Arc<T>> {
         if *id & CLIENT_ID_BIT != 0 {
             return self.client.get_mut(id);

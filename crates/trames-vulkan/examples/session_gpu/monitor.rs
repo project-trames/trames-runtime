@@ -164,6 +164,10 @@ pub extern "C" fn session_gpu_open(bytes: usize, notify: extern "C" fn(u32)) -> 
     }));
     let mut service = Service::new(Budget::for_guest_memory(bytes), irq.clone());
     if std::env::var("TRAMES_SESSION_VIDEO").as_deref() == Ok("1") {
+        #[cfg(windows)]
+        if std::env::var("TRAMES_SESSION_VULKAN").as_deref() != Ok("0") {
+            trames_vulkan::enable_video_interop();
+        }
         service.video = Some(Default::default());
     }
     if std::env::var("TRAMES_SESSION_VULKAN").as_deref() == Ok("0") {

@@ -112,15 +112,7 @@ impl Backend {
                     return unsupported();
                 }
             }
-            let families = if v[7] != v[8]
-                && v[7..9]
-                    .iter()
-                    .any(|f| matches!(*f, 0xfffffffd | 0xfffffffe))
-            {
-                [vk::QUEUE_FAMILY_IGNORED; 2]
-            } else {
-                [v[7] as u32, v[8] as u32]
-            };
+            let families = external::families(v[7], v[8]);
             // Equal layouts specify no transition, including UNDEFINED. Preserve
             // both original values so the driver does not discard image bytes.
             let equal = v[5] == v[6];
