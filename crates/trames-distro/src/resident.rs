@@ -397,6 +397,11 @@ impl<'a> Foreground<'a> {
                     .unwrap_or_else(|| std::path::Path::new("."))
                     .join("guest")
             });
+        let audio =
+            u8::from(config.components.audio) | (u8::from(config.components.audio_input) << 1);
+        if audio != 0 && !android {
+            crate::audio::prepare(&bundle, &mut vfs)?;
+        }
         let video = !android && crate::prepare_vaapi(&bundle, &mut vfs, &config.components.vaapi)?;
         let record = self.record(
             config.boot.mode,
@@ -424,6 +429,15 @@ impl<'a> Foreground<'a> {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         self.configure_devices(&mut command, video);
+        command.env_remove("TRAMES_SESSION_AUDIO");
+        if audio != 0 && !android {
+            command
+                .env("TRAMES_SESSION_AUDIO", audio.to_string())
+                .env("TRAMES_SESSION_GPU", "1");
+            if self.desktop.is_none() {
+                command.env("TRAMES_SESSION_VULKAN", "0");
+            }
+        }
         // Android's SurfaceFlinger needs the Wayland endpoint even when
         // the monitor consumes the scene offscreen.
         if android && config.display.windows && self.desktop.is_none() {

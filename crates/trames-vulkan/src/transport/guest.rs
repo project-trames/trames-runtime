@@ -74,7 +74,28 @@ impl Connector {
         input: &[u8],
         expected: usize,
     ) -> Result<(u64, Vec<u8>), i64> {
-        let mut p = Packet::new(VIDEO, id, 0);
+        self.media(VIDEO, operation, id, args, input, expected)
+    }
+    pub fn audio(
+        &self,
+        operation: u64,
+        id: u64,
+        args: [u64; 16],
+        input: &[u8],
+        expected: usize,
+    ) -> Result<(u64, Vec<u8>), i64> {
+        self.media(AUDIO, operation, id, args, input, expected)
+    }
+    fn media(
+        &self,
+        action: u64,
+        operation: u64,
+        id: u64,
+        args: [u64; 16],
+        input: &[u8],
+        expected: usize,
+    ) -> Result<(u64, Vec<u8>), i64> {
+        let mut p = Packet::new(action, id, 0);
         p.operation = operation;
         p.args = args;
         p.input = input.len() as u64;

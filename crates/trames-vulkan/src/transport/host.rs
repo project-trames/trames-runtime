@@ -336,6 +336,7 @@ struct Submission {
     run: std::sync::Once,
 }
 pub struct Service {
+    pub audio: trames_audio::bridge::Bridge,
     pub video: Option<trames_video::bridge::Bridge>,
     pub queue_kick: Option<extern "C" fn()>,
     queued: Mutex<BTreeMap<u64, Arc<Submission>>>,
@@ -360,6 +361,7 @@ impl Service {
         Self {
             budget,
             graphics: true,
+            audio: Default::default(),
             video: None,
             queue_kick: None,
             queued: Default::default(),
@@ -527,6 +529,18 @@ impl Service {
     }
     fn dispatch(&self, p: &mut Packet, payload: Cow<'_, [u8]>, out: &mut Vec<u8>) {
         let input = payload.as_ref();
+        if p.action == AUDIO {
+            let token = p.context;
+            let value = self
+                .audio
+                .request(p.operation, token, &p.args, input, out, || {
+                    let sink = self.events.clone();
+                    Arc::new(move || sink.post(WakeItem::wake(token)))
+                })
+                .unwrap_or_else(|e| e as u64);
+            p.finish(value);
+            return;
+        }
         if p.action == VIDEO {
             // Bit 32 independently reports Vulkan authorization.
             let mut value = if let Some(video) = &self.video {

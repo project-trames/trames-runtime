@@ -27,7 +27,7 @@ if ($DesktopLibrary) {
     if ($LASTEXITCODE) { throw 'Session disk provider build failed' }
 }
 cl.exe @devices /MD /DSESSION_DISK /DSESSION_PRODUCT /DSESSION_STREAM /DSESSION_CONSOLE /nologo /W4 /WX /O2 "/Fo$object" $source $library `
-    WinHvPlatform.lib d3d11.lib d3dcompiler.lib dxgi.lib dxguid.lib Advapi32.lib bcrypt.lib ntdll.lib ws2_32.lib userenv.lib kernel32.lib user32.lib gdi32.lib `
+    winmm.lib WinHvPlatform.lib d3d11.lib d3dcompiler.lib dxgi.lib dxguid.lib Advapi32.lib bcrypt.lib ntdll.lib ws2_32.lib userenv.lib kernel32.lib user32.lib gdi32.lib `
     shell32.lib ole32.lib oleaut32.lib uuid.lib crypt32.lib secur32.lib iphlpapi.lib dnsapi.lib powrprof.lib `
     propsys.lib synchronization.lib /link /OPT:REF "/OUT:$monitor"
 if ($LASTEXITCODE) { throw 'WHPX Session monitor build failed' }

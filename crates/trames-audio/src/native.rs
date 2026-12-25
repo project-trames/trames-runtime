@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::Notify;
-#[cfg(target_vendor = "apple")]
-mod apple {
+#[cfg(any(target_vendor = "apple", windows))]
+mod platform {
     use super::*;
     use alloc::boxed::Box;
     use core::ffi::c_void;
@@ -86,11 +86,11 @@ mod apple {
         }
     }
 }
-#[cfg(target_vendor = "apple")]
-pub use apple::*;
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(any(target_vendor = "apple", windows))]
+pub use platform::*;
+#[cfg(not(any(target_vendor = "apple", windows, target_os = "linux")))]
 pub struct Stream;
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(not(any(target_vendor = "apple", windows, target_os = "linux")))]
 impl Stream {
     pub fn new(_: &[u64; 16], _: Notify) -> Result<Self, i64> {
         Err(-95)

@@ -108,7 +108,7 @@ fn deliver_wake_item(device: &Connector, item: wire::WakeItem) {
         {
             super::video::complete(item.token, item.value as i64);
         }
-    } else if !device.events().deliver(item.token) {
+    } else if !device.events().deliver(item.token) && !super::audio::wake(item.token) {
         super::display::release(item.token);
     }
 }

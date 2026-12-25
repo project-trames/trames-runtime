@@ -225,6 +225,7 @@ impl User {
         let pc = state.program_counter();
         let granted = match module {
             trames_vulkan::PROFILE => media & 1 != 0,
+            trames_audio::PROFILE => media & 4 != 0,
             trames_video::PROFILE => media & 2 != 0,
             _ => false,
         };
@@ -403,6 +404,9 @@ impl Cpu<Abi> for User {
     fn set_native_calls(&mut self, _: bool) {}
     fn set_vulkan_calls(&mut self, enabled: bool) {
         self.media = (self.media & !1) | u8::from(enabled);
+    }
+    fn set_audio_calls(&mut self, enabled: bool) {
+        self.media = (self.media & !4) | (u8::from(enabled) << 2);
     }
     fn set_video_calls(&mut self, enabled: bool) {
         self.media = (self.media & !2) | (u8::from(enabled) << 1);

@@ -137,6 +137,9 @@ pub unsafe extern "C" fn session_gpu_open(
     });
     let mut service = Service::new(Budget::for_guest_memory(bytes), irq.clone());
     service.ram = Some(ram.clone());
+    if let Ok(caps) = std::env::var("TRAMES_SESSION_AUDIO") {
+        service.audio = trames_vulkan::transport::AudioBridge::new(caps.parse().unwrap_or(0));
+    }
     if std::env::var("TRAMES_SESSION_VIDEO").as_deref() == Ok("1") {
         #[cfg(windows)]
         if std::env::var("TRAMES_SESSION_VULKAN").as_deref() != Ok("0") {

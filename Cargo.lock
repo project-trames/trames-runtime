@@ -1301,6 +1301,7 @@ name = "trames-vulkan"
 version = "1.3.0"
 dependencies = [
  "ash",
+ "trames-audio",
  "trames-graphics",
  "trames-memory",
  "trames-shared",

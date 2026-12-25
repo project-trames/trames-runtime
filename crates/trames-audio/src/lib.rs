@@ -39,6 +39,24 @@ impl<F: Fn() + Send + Sync> Notification for F {
     }
 }
 pub type Notify = Arc<dyn Notification>;
+#[cfg(not(target_os = "none"))]
+pub mod bridge;
+fn validate(caps: u64, a: &[u64; 16]) -> Result<(), i64> {
+    if a[1] > 1 || caps & (1 << a[1]) == 0 {
+        return Err(-13);
+    }
+    if !(8000..=192000).contains(&a[2])
+        || !(1..=2).contains(&a[3])
+        || a[4] > 1
+        || a[5] == 0
+        || a[5] > a[6]
+        || a[6] > u32::MAX as u64
+        || a[5] > u32::MAX as u64 / 8
+    {
+        return Err(-22);
+    }
+    Ok(())
+}
 struct Stream {
     native: native::Stream,
     scratch: Vec<u8>,
@@ -117,18 +135,8 @@ impl Context {
         if op == OPEN {
             // fd, direction (0=output,1=input), rate, channels, format
             // (0=s16le,1=f32le), period frames, buffer frames.
-            if a[1] > 1 || self.0.capabilities & (1 << a[1]) == 0 {
-                return Ok((-13i64) as u64);
-            }
-            if !(8000..=192000).contains(&a[2])
-                || !(1..=2).contains(&a[3])
-                || a[4] > 1
-                || a[5] == 0
-                || a[5] > a[6]
-                || a[6] > u32::MAX as u64
-                || a[5] > u32::MAX as u64 / 8
-            {
-                return Ok((-22i64) as u64);
+            if let Err(e) = validate(self.0.capabilities, &a) {
+                return Ok(e as u64);
             }
             let Some(notify) = notify else {
                 return Ok((-22i64) as u64);

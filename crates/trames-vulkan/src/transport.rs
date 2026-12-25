@@ -9,6 +9,8 @@ use core::mem::size_of;
 mod host;
 #[cfg(not(target_os = "none"))]
 pub use host::{GuestRam, Lane, Service};
+#[cfg(not(target_os = "none"))]
+pub use trames_audio::bridge::Bridge as AudioBridge;
 #[cfg(any(test, target_os = "none"))]
 mod batch;
 #[cfg(any(test, target_os = "none"))]
@@ -37,6 +39,7 @@ const CLOSE: u64 = 5;
 const DRAIN: u64 = 6;
 const DISPLAY: u64 = 7;
 const VIDEO: u64 = 16;
+const AUDIO: u64 = 17;
 const CALL_PLAN: u64 = 9;
 const POLL_PLAN: u64 = 10;
 const BATCH: u64 = 11;

@@ -10,6 +10,8 @@ use core::{
 use trames_session::RuntimeOptions;
 #[path = "../../crates/trames-distro/src/android.rs"]
 mod android;
+#[path = "audio.rs"]
+mod audio;
 #[path = "commands.rs"]
 mod commands;
 #[path = "console.rs"]
@@ -1102,7 +1104,11 @@ extern "C" fn start_session() -> ! {
         .boot(|| {
             let accelerator = gpu::attach();
             let (vulkan, video) = accelerator.as_ref().map(video::attach).unwrap_or_default();
+            let audio = accelerator.as_ref().and_then(audio::attach);
+            let caps = audio.as_ref().map_or(0, |a| a.capabilities());
             let options = RuntimeOptions {
+                audio_output: caps & 1 != 0,
+                audio_input: caps & 2 != 0,
                 vulkan_accelerator: vulkan,
                 video_accelerator: video.is_some(),
                 ..Default::default()
@@ -1117,6 +1123,7 @@ extern "C" fn start_session() -> ! {
                 diagnostic(format_args!("{err}"));
                 finish(0xbad6)
             });
+            session.media.audio = audio;
             session.media.video = video;
             if let Some(device) = accelerator.filter(|_| vulkan) {
                 session.vulkan_display = trames_vulkan::Display::with_device(device);
