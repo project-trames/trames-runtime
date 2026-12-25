@@ -5,6 +5,21 @@ use crate::{Error, Vfs};
 use std::path::Path;
 pub const PLUGIN: &str = "libasound_module_pcm_trames.so";
 
+/// Static rootfs images can use the native ABI without an ALSA loader.
+/// A missing optional SDK must not make a default environment unbootable.
+pub fn prepare_available(bundle: &Path, vfs: &mut Vfs) -> Result<bool, Error> {
+    use crate::guest_assets::{exists, GLIBC_LOADER};
+    let (libc, installed) = match (exists(vfs, GLIBC_LOADER)?, exists(vfs, crate::MUSL_LOADER)?) {
+        (true, false) => ("glibc", crate::vulkan::ALSA_PLUGIN_GLIBC),
+        (false, true) => ("musl", crate::vulkan::ALSA_PLUGIN_MUSL),
+        _ => return Ok(false),
+    };
+    if !bundle.join(BUNDLE_ARCH).join(libc).join(PLUGIN).is_file() && !exists(vfs, installed)? {
+        return Ok(false);
+    }
+    prepare(bundle, vfs)
+}
+
 /// The bundle contains `<ISA>/<glibc|musl>/libasound_module_pcm_trames.so`.
 /// A manually installed plugin is retained when no bundled replacement exists.
 pub fn prepare(bundle: &Path, vfs: &mut Vfs) -> Result<bool, Error> {

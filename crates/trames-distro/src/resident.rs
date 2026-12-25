@@ -400,7 +400,7 @@ impl<'a> Foreground<'a> {
         let audio =
             u8::from(config.components.audio) | (u8::from(config.components.audio_input) << 1);
         if audio != 0 && !android {
-            crate::audio::prepare(&bundle, &mut vfs)?;
+            crate::audio::prepare_available(&bundle, &mut vfs)?;
         }
         let video = !android && crate::prepare_vaapi(&bundle, &mut vfs, &config.components.vaapi)?;
         let record = self.record(

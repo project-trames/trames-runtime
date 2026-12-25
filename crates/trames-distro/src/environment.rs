@@ -158,7 +158,7 @@ impl Default for Components {
             },
             vaapi: Default::default(),
             thunking: Default::default(),
-            audio: false,
+            audio: cfg!(any(target_os = "macos", windows)),
             audio_input: false,
         }
     }
@@ -961,6 +961,10 @@ mod tests {
     #[test]
     fn defaults_roundtrip_and_errors() {
         let m = Manifest::parse("").unwrap();
+        assert_eq!(m.components.audio, cfg!(any(target_os = "macos", windows)));
+        assert!(!m.components.audio_input);
+        let muted = Manifest::parse("[components]\naudio=false").unwrap();
+        assert!(!muted.components.audio && !muted.components.audio_input);
         assert_eq!(m.network.mode, NetworkMode::Host);
         assert_eq!(m.resources.cpus.resolve(12).unwrap(), 12);
         assert!(Manifest::parse("unknown = 1").is_ok());
