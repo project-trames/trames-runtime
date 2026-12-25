@@ -159,7 +159,7 @@ impl Timer {
 #[derive(Default, Clone)]
 pub struct User {
     pub(crate) state: State,
-    pub(crate) media: bool,
+    pub(crate) media: u8,
     #[cfg(target_arch = "aarch64")]
     pub(crate) sme: Option<alloc::boxed::Box<trames_execution::SmeState>>,
     #[cfg(target_arch = "aarch64")]
@@ -217,12 +217,18 @@ impl User {
     // The original Session checks the complete executable stub before
     // resolving authority. Consume the trap before changing signal state.
     pub(crate) fn media_call(
+        media: u8,
         state: &State,
         task: &HardwareFault<'_>,
     ) -> Result<Option<SliceOutcome>, MemoryError> {
         let (module, function) = arch::media_selectors(state);
         let pc = state.program_counter();
-        if module == trames_vulkan::PROFILE && function == 1 && {
+        let granted = match module {
+            trames_vulkan::PROFILE => media & 1 != 0,
+            trames_video::PROFILE => media & 2 != 0,
+            _ => false,
+        };
+        if granted && function == 1 && {
             let read = task.mm().read_root().map_err(|wait| wait.fault(pc))?;
             arch::media_slot(pc, |at| read.fetch_instruction(task, at))?
         } {
@@ -326,7 +332,7 @@ impl Cpu<Abi> for User {
     fn new(pc: u64, sp: u64) -> Self {
         Self {
             state: arch::initial_state(pc, sp),
-            media: false,
+            media: 0,
             #[cfg(target_arch = "aarch64")]
             sme: None,
             #[cfg(target_arch = "aarch64")]
@@ -396,7 +402,10 @@ impl Cpu<Abi> for User {
     }
     fn set_native_calls(&mut self, _: bool) {}
     fn set_vulkan_calls(&mut self, enabled: bool) {
-        self.media = enabled;
+        self.media = (self.media & !1) | u8::from(enabled);
+    }
+    fn set_video_calls(&mut self, enabled: bool) {
+        self.media = (self.media & !2) | (u8::from(enabled) << 1);
     }
     #[cfg(target_arch = "x86_64")]
     fn set_single_step(&mut self, enabled: bool) {

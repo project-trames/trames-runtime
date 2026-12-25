@@ -38,8 +38,8 @@ v={'arch':architecture,'elf_machine':machine,'profile':65543,'auxv_key':'0x54520
       'negotiation':'vaGetLibFunc(trames_vaapi_bitstream_v1)',
       'firefox_probe':'TRAMES_VIDEO_BITSTREAM_V1=1; verified paired FFmpeg required',
       'ffmpeg':'7.1.1 with patches/ffmpeg/0001-vaapi-original-bitstream-v1.patch'},
-   'host_backend':'VideoToolbox hardware-required',
-   'host_backends':{'apple':'VideoToolbox hardware-required','linux':'unavailable; decoder capabilities are zero'},
+   'parsed_h264_v1':{'capability':256,'picture_bytes':372,'matrix_bytes':224},
+   'host_backends':{'apple':'VideoToolbox hardware-required','windows':'D3D11VA H.264 VLD','linux':'unavailable; decoder capabilities are zero'},
    'completion':'per-surface guest eventfd; blocking guest poll',
    'frame_export':{'operation':8,'memory_type':'DRM_PRIME_2','access':'read-only','planes':['R8','GR88'],'modifier':'LINEAR','fd_ownership':'guest files_struct'},'sha256':hashlib.sha256(driver.read_bytes()).hexdigest(),
    'needed':subprocess.check_output([readelf,'-d',str(driver)],text=True)}

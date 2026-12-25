@@ -309,6 +309,7 @@ struct Submission {
     run: std::sync::Once,
 }
 pub struct Service {
+    pub video: Option<trames_video::bridge::Bridge>,
     pub queue_kick: Option<extern "C" fn()>,
     queued: Mutex<BTreeMap<u64, Arc<Submission>>>,
     pub display: Option<trames_wayland::device::Device>,
@@ -333,6 +334,7 @@ impl Service {
         Self {
             budget,
             graphics: true,
+            video: None,
             queue_kick: None,
             queued: Default::default(),
             display: None,
@@ -499,6 +501,37 @@ impl Service {
         lane.copy_reply(p, data);
     }
     fn dispatch(&self, p: &mut Packet, input: &[u8], out: &mut Vec<u8>) {
+        if p.action == VIDEO {
+            // Bit 32 independently reports Vulkan authorization. Older
+            // monitors reject VIDEO and keep their original graphics ABI.
+            let mut value = 0;
+            if let (Some(video), Some(events)) = (&self.video, &self.events) {
+                if events.supports_completion() {
+                    let sink = events.clone();
+                    value = video
+                        .request(
+                            p.operation,
+                            p.context,
+                            &p.args,
+                            input,
+                            out,
+                            Arc::new(move |token, value| {
+                                sink.post_done(token, value as u64, u64::MAX)
+                            }),
+                        )
+                        .unwrap_or_else(|e| e as u64);
+                } else if p.operation != 0 {
+                    value = (-19i64) as u64;
+                }
+            } else if p.operation != 0 {
+                value = (-19i64) as u64;
+            }
+            if p.operation == 0 && self.graphics {
+                value |= 1 << 32;
+            }
+            p.finish(value);
+            return;
+        }
         if p.action == DISPLAY {
             let value = match &self.display {
                 Some(device) => device.request(p.operation, p.context, &mut p.args, input, out),
@@ -1239,6 +1272,24 @@ mod tests {
         p.operation = trames_shared::display_wire::CONNECT;
         service.submit(&mut lane, &mut p, &mut [0; 8]);
         assert_eq!(p.value as i64, -19);
+    }
+
+    #[test]
+    fn video_discovery_does_not_grant_vulkan_or_open_a_disabled_decoder() {
+        let mut service = device();
+        for graphics in [true, false] {
+            if !graphics {
+                service.restrict_to_display();
+            }
+            let mut p = packet(VIDEO, 0);
+            service.submit(&mut Lane::default(), &mut p, &mut [0; 8]);
+            assert_eq!((p.status, p.value), (DONE, u64::from(graphics) << 32));
+            let mut p = packet(VIDEO, 0);
+            p.operation = 1;
+            service.submit(&mut Lane::default(), &mut p, &mut [0; 8]);
+            assert_eq!(p.value as i64, -19);
+        }
+        assert!(service.bindings.lock().unwrap().is_empty());
     }
 
     #[test]

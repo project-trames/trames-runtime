@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::Job;
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", windows))]
 use super::{INVALID, IO_ERROR};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", windows))]
 use alloc::{boxed::Box, vec};
-#[cfg(target_vendor = "apple")]
-mod apple {
+#[cfg(any(target_vendor = "apple", windows))]
+mod platform {
     use super::*;
     use core::ffi::c_void;
     unsafe extern "C" {
@@ -35,13 +35,14 @@ mod apple {
             job: *mut c_void,
         );
         fn trames_video_frame_free(frame: *mut c_void);
+        #[cfg(not(windows))]
         fn trames_video_frame_buffer(frame: *mut c_void) -> *mut c_void;
         fn trames_video_frame_size(frame: *mut c_void, size: *mut u32);
         fn trames_video_frame_copy(frame: *mut c_void, bytes: *mut u8, size: usize) -> i32;
     }
     pub struct Decoder(*mut c_void);
     // SAFETY: the owning Rust Decoder is accessed only under its per-decoder
-    // mutex. VT callbacks own Jobs and CVPixelBuffers, never this Decoder.
+    // mutex. Callbacks own Jobs and output frames, never this Decoder.
     unsafe impl Send for Decoder {}
     impl Decoder {
         pub fn with_codec(w: u32, h: u32, codec: u32) -> Result<Self, i64> {
@@ -107,11 +108,13 @@ mod apple {
         }
     }
     pub struct Frame(*mut c_void);
-    // SAFETY: each frame owns one retained, immutable output CVPixelBuffer.
-    // Shared reads lock CoreVideo's CPU mapping; destruction requires final Arc.
+    // SAFETY: each frame owns one retained, immutable output frame.
+    // CoreVideo locks its mapping and D3D11 serializes context access via
+    // ID3D11Multithread. Destruction requires the final Arc.
     unsafe impl Send for Frame {}
     unsafe impl Sync for Frame {}
     impl Frame {
+        #[cfg(not(windows))]
         pub fn pixel_buffer(&self) -> usize {
             unsafe { trames_video_frame_buffer(self.0) as usize }
         }
@@ -155,7 +158,7 @@ mod apple {
         let job = unsafe { Box::from_raw(job.cast::<Arc<Job>>()) };
         let result = if !frame.is_null() {
             Ok(Arc::new(super::super::Frame {
-                native: Frame(frame),
+                native: Arc::new(Frame(frame)),
                 graphics: job.graphics.clone(),
                 planes: Default::default(),
             }))
@@ -165,9 +168,9 @@ mod apple {
         job.finish(result);
     }
 }
-#[cfg(target_vendor = "apple")]
-pub use apple::*;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(any(target_vendor = "apple", windows))]
+pub use platform::*;
+#[cfg(not(any(target_vendor = "apple", windows)))]
 mod unavailable {
     use super::*;
     pub struct Decoder;
@@ -184,6 +187,7 @@ mod unavailable {
     }
     pub struct Frame;
     impl Frame {
+        #[cfg(not(windows))]
         pub fn pixel_buffer(&self) -> usize {
             0
         }
@@ -198,5 +202,5 @@ mod unavailable {
         0
     }
 }
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", windows)))]
 pub use unavailable::*;

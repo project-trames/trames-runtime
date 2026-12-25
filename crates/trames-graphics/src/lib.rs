@@ -137,9 +137,14 @@ pub trait ImageFds: Send + Sync {
     fn insert(&self, image: Arc<dyn Image>) -> io::Result<u32>;
     fn close(&self, fd: u32);
 }
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "none"))]
+#[cfg(any(
+    target_vendor = "apple",
+    windows,
+    target_os = "linux",
+    target_os = "none"
+))]
 mod cpu;
-#[cfg(any(target_os = "linux", target_os = "none"))]
+#[cfg(any(windows, target_os = "linux", target_os = "none"))]
 mod linear;
 #[cfg(target_os = "none")]
 pub use linear::Context;

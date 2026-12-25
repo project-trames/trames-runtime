@@ -346,8 +346,8 @@ impl User {
                     saved.syscall();
                 }
             }
-            if esr >> 26 == 0 && self.media {
-                if let Some(call) = Self::media_call(&self.state, task)? {
+            if esr >> 26 == 0 && self.media != 0 {
+                if let Some(call) = Self::media_call(self.media, &self.state, task)? {
                     return Ok(call);
                 }
             }

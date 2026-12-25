@@ -17,10 +17,11 @@ images=("$source_dir"/session-*-*.ram)
 for image in "${images[@]}"; do
     [[ $(basename "$image") =~ ^session-[1-9][0-9]*-[1-9][0-9]*\.ram$ ]] || exit 2
 done
-cargo build --release --locked --target-dir target -p trames-vfs --example session_disk
-cc -O2 -pthread -DSESSION_BOOT -DSESSION_DISK -DSESSION_STREAM -DSESSION_CONSOLE -Wl,-dead_strip \
+cargo build --release --locked --target-dir target -p trames-session --example session_devices
+cc -O2 -pthread -DSESSION_GPU -DSESSION_BOOT -DSESSION_DISK -DSESSION_STREAM -DSESSION_CONSOLE -Wl,-dead_strip \
     -framework Hypervisor -framework Foundation -framework CoreFoundation -framework CoreVideo \
-    tests/abi/guest/arm.c target/release/examples/libsession_disk.a -lresolv -o "$out/trames-monitor"
+    -framework VideoToolbox -framework CoreMedia -framework IOSurface -framework Metal -lc++ \
+    tests/abi/guest/arm.c target/release/examples/libsession_devices.a -lresolv -o "$out/trames-monitor"
 identity="${TRAMES_SIGN_IDENTITY:--}"
 sign=(--force --sign "$identity" --entitlements tests/abi/guest/hvf.plist)
 if [[ "$identity" != "-" ]]; then sign+=(--options runtime --timestamp); fi

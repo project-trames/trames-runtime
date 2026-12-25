@@ -60,7 +60,7 @@ impl Plane {
     /// # Safety
     /// The retained resource owns initialized bytes under SharedMapping's
     /// original foreign-access and FD alias contract.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) unsafe fn from_mapping(mapping: trames_memory::SharedMapping, size: usize) -> Self {
         let mut plane = unsafe {
             Self::new(

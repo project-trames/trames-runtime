@@ -469,6 +469,14 @@ impl InitialEntry {
 fn stack_auxv(options: RuntimeOptions) -> Vec<(u64, u64)> {
     vec![
         (
+            trames_video::AUXV_KEY,
+            if options.video_accelerator {
+                trames_video::PROFILE
+            } else {
+                0
+            },
+        ),
+        (
             trames_vulkan::AUXV_KEY,
             if options.vulkan_accelerator {
                 trames_vulkan::PROFILE

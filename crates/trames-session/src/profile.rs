@@ -63,11 +63,7 @@ pub(crate) const SYSCALL_BYTES: u64 = 2;
 #[inline(always)]
 pub(crate) fn validate_options(options: crate::RuntimeOptions) -> Result<(), crate::RuntimeError> {
     #[cfg(feature = "guest-amd64")]
-    if options.pure_accelerator
-        || options.native_bsearch
-        || options.native_allocator
-        || options.video_accelerator
-    {
+    if options.pure_accelerator || options.native_bsearch || options.native_allocator {
         return Err(crate::RuntimeError::Configuration(
             "amd64 native accelerator trampolines are not connected",
         ));

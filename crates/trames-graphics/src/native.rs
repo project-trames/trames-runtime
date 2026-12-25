@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(windows, target_os = "linux")))]
 use super::*;
 #[cfg(target_vendor = "apple")]
 mod apple {
@@ -208,10 +208,10 @@ mod apple {
 }
 #[cfg(target_vendor = "apple")]
 pub use apple::Context;
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(not(any(windows, target_vendor = "apple", target_os = "linux")))]
 #[derive(Clone, Default)]
 pub struct Context;
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(not(any(windows, target_vendor = "apple", target_os = "linux")))]
 impl Context {
     pub fn display_texture(_: &dyn Image) -> io::Result<Arc<Texture>> {
         Err(io::Error::from_raw_os_error(95))
@@ -259,5 +259,5 @@ mod tests {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 pub use crate::linear::Context;

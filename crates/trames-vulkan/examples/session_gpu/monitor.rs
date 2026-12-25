@@ -162,9 +162,16 @@ pub extern "C" fn session_gpu_open(bytes: usize, notify: extern "C" fn(u32)) -> 
         cursor: 0,
         spill: Vec::new(),
     }));
+    let mut service = Service::new(Budget::for_guest_memory(bytes), irq.clone());
+    if std::env::var("TRAMES_SESSION_VIDEO").as_deref() == Ok("1") {
+        service.video = Some(Default::default());
+    }
+    if std::env::var("TRAMES_SESSION_VULKAN").as_deref() == Ok("0") {
+        service.restrict_to_display();
+    }
     Box::into_raw(Box::new(Monitor {
         ram: None,
-        service: Service::new(Budget::for_guest_memory(bytes), irq.clone()),
+        service,
         irq,
     }))
 }

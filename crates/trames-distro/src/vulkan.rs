@@ -135,7 +135,40 @@ pub fn install_zink_gallium(reader: &mut impl Read, vfs: &mut Vfs) -> Result<boo
         GALLIUM_LIMIT,
     )
 }
-/// Cold-start app-owned VideoToolbox VA-API driver, using the same atomic
+/// A disabled grant neither probes the host GPU nor changes the guest.
+pub fn prepare_vaapi(
+    bundle: &std::path::Path,
+    vfs: &mut Vfs,
+    setting: &crate::environment::Switch,
+) -> crate::environment::Result<bool> {
+    use crate::guest_assets::{exists, BUNDLE_ARCH, GLIBC_LOADER};
+    const DRIVER: &str = "trames_drv_video.so";
+    const INSTALLED: &[u8] = b"/usr/local/lib/dri/trames_drv_video.so";
+    if !setting.resolve(true)? {
+        return Ok(false);
+    }
+    let libc = match (exists(vfs, GLIBC_LOADER)?, exists(vfs, crate::MUSL_LOADER)?) {
+        (true, false) => "glibc",
+        (false, true) => "musl",
+        _ => return setting.resolve(false),
+    };
+    let available =
+        bundle.join(BUNDLE_ARCH).join(libc).join(DRIVER).is_file() || exists(vfs, INSTALLED)?;
+    if !setting.resolve(available && trames_video::capabilities() & 7 != 0)? {
+        return Ok(false);
+    }
+    crate::guest_assets::prepare(
+        bundle,
+        vfs,
+        DRIVER,
+        [INSTALLED; 2],
+        "VA-API driver",
+        |reader, vfs, _| install_vaapi_driver(reader, vfs),
+    )?;
+    Ok(true)
+}
+
+/// Cold-start app-owned VA-API driver, using the same atomic
 /// replacement and unchanged-file handling as the graphics adapters.
 pub fn install_vaapi_driver(reader: &mut impl Read, vfs: &mut Vfs) -> Result<bool, Error> {
     install_library(

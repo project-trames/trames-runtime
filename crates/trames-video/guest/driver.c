@@ -16,6 +16,7 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include "h264.h"
+#include "picture.h"
 #include "bitstream.h"
 
 struct native_result {uint64_t value,fallback;};
@@ -37,7 +38,7 @@ typedef struct {VAImage value;} Image;
 typedef struct {
     uint64_t key;VAProfile profile;unsigned width,height;VASurfaceID target;
     VAPictureParameterBufferH264 picture;VAIQMatrixBufferH264 matrix;
-    int has_picture,has_matrix;
+    int has_picture,has_matrix,intra,parsed;
     VASliceParameterBufferH264* slices;size_t slice_count;
     uint8_t* bytes;size_t length,capacity;TramesH264 h264;
     uint8_t* configuration;size_t configuration_size;
@@ -160,6 +161,7 @@ static VAStatus create_context(VADriverContextP ctx,VAConfigID config,int width,
     if(width<=0 || height<=0 || width%2 || height%2)return VA_STATUS_ERROR_INVALID_PARAMETER;
     Context* context=calloc(1,sizeof(*context));if(!context)return VA_STATUS_ERROR_ALLOCATION_FAILED;
     int64_t key=CALL(1,width,height,codec(c->profile));if(key<0){free(context);return failed(key);}
+    context->parsed=(CALL(0,0)&TRAMES_H264_PICTURE)!=0;
     context->key=key;context->profile=c->profile;context->width=width;context->height=height;context->target=VA_INVALID_ID;
     *id=add(ctx,CONTEXT,context);if(*id==VA_INVALID_ID){CALL(2,key);free(context);return VA_STATUS_ERROR_ALLOCATION_FAILED;}return VA_STATUS_SUCCESS;
 }
@@ -208,7 +210,7 @@ static VAStatus begin_picture(VADriverContextP ctx,VAContextID id,VASurfaceID ta
     if(!c)return VA_STATUS_ERROR_INVALID_CONTEXT;if(!s)return VA_STATUS_ERROR_INVALID_SURFACE;
     VAStatus status=sync_surface(ctx,target);if(status)return status;
     uint64_t previous;while(read(s->fd,&previous,sizeof(previous))<0 && errno==EINTR){}
-    c->target=target;c->length=0;c->slice_count=0;c->has_picture=c->has_matrix=0;return VA_STATUS_SUCCESS;
+    c->intra=1;c->target=target;c->length=0;c->slice_count=0;c->has_picture=c->has_matrix=0;return VA_STATUS_SUCCESS;
 }
 static VAStatus append_packet(Context* c,const uint8_t* bytes,size_t size,int nal) {
     size_t prefix=nal?4:0;
@@ -258,6 +260,7 @@ static VAStatus render_picture(VADriverContextP ctx,VAContextID id,VABufferID* i
                 VASliceParameterBufferH264* s=&c->slices[j];size_t n=s->slice_data_size,offset=s->slice_data_offset;
                 if(s->slice_data_flag!=VA_SLICE_DATA_FLAG_ALL || offset>size || n>size-offset || n>UINT32_MAX || !n)return VA_STATUS_ERROR_INVALID_PARAMETER;
                 const uint8_t* bytes=b->data+offset;
+                if(s->slice_type%5!=2)c->intra=0;
                 if(trames_h264_slice(&c->h264,&c->picture,s,bytes,n))return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
                 if(c->length>SIZE_MAX-4-n)return VA_STATUS_ERROR_ALLOCATION_FAILED;
                 size_t need=c->length+4+n;
@@ -274,7 +277,56 @@ static VAStatus render_picture(VADriverContextP ctx,VAContextID id,VABufferID* i
     }
     return VA_STATUS_SUCCESS;
 }
-static VAStatus end_picture(VADriverContextP ctx,VAContextID id) {
+static VAStatus parsed_picture(Context* c, Surface* s) {
+    const VAPictureParameterBufferH264* v = &c->picture;
+    TramesPicture p = {0};
+    if (v->num_ref_frames > 16 || v->CurrPic.picture_id != c->target)
+        return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+    p.version = 1;
+    p.target = c->target;
+    p.width_mbs = v->picture_width_in_mbs_minus1 + 1;
+    p.height_mbs = v->picture_height_in_mbs_minus1 + 1;
+    p.frame_num = v->frame_num;
+    p.refs = v->num_ref_frames;
+    p.top = v->CurrPic.TopFieldOrderCnt;
+    p.bottom = v->CurrPic.BottomFieldOrderCnt;
+    p.flags = (v->pic_fields.bits.reference_pic_flag << 6) |
+              (v->pic_fields.bits.constrained_intra_pred_flag << 7) |
+              (v->pic_fields.bits.weighted_pred_flag << 8) |
+              (v->pic_fields.bits.weighted_bipred_idc << 9) |
+              (v->pic_fields.bits.transform_8x8_mode_flag << 13) | (c->intra << 15);
+    p.init_qp = v->pic_init_qp_minus26;
+    p.init_qs = v->pic_init_qs_minus26;
+    p.chroma = v->chroma_qp_index_offset;
+    p.second_chroma = v->second_chroma_qp_index_offset;
+    p.l0 = c->h264.refs[0];
+    p.l1 = c->h264.refs[1];
+    p.log_frame = v->seq_fields.bits.log2_max_frame_num_minus4;
+    p.poc_type = v->seq_fields.bits.pic_order_cnt_type;
+    p.log_poc = v->seq_fields.bits.log2_max_pic_order_cnt_lsb_minus4;
+    p.direct = v->seq_fields.bits.direct_8x8_inference_flag;
+    p.entropy = v->pic_fields.bits.entropy_coding_mode_flag;
+    p.present = v->pic_fields.bits.pic_order_present_flag;
+    p.deblock = v->pic_fields.bits.deblocking_filter_control_present_flag;
+    p.redundant = v->pic_fields.bits.redundant_pic_cnt_present_flag;
+    for (unsigned i = 0; i < 16; i++) {
+        const VAPictureH264* r = &v->ReferenceFrames[i];
+        p.ref[i].id = VA_INVALID_ID;
+        if ((r->flags & VA_PICTURE_H264_INVALID) || r->picture_id == VA_INVALID_ID)
+            continue;
+        p.ref[i] = (TramesReference){r->picture_id, r->frame_idx, r->TopFieldOrderCnt,
+                                     r->BottomFieldOrderCnt,
+                                     !!(r->flags & VA_PICTURE_H264_LONG_TERM_REFERENCE)};
+    }
+    TramesMatrix q;
+    memcpy(q.four_by_four, c->matrix.ScalingList4x4, sizeof q.four_by_four);
+    memcpy(q.eight_by_eight, c->matrix.ScalingList8x8, sizeof q.eight_by_eight);
+    int64_t result =
+        CALL(5, c->key, s->key, PTR(&p), sizeof p, PTR(&q), sizeof q, PTR(c->bytes), c->length);
+    c->target = VA_INVALID_ID;
+    return failed(result);
+}
+static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
     Context* c=get(ctx,id,CONTEXT);if(!c)return VA_STATUS_ERROR_INVALID_CONTEXT;
     Surface* s=get(ctx,c->target,SURFACE);if(!s)return VA_STATUS_ERROR_INVALID_SURFACE;
     if(codec(c->profile)) {
@@ -284,6 +336,7 @@ static VAStatus end_picture(VADriverContextP ctx,VAContextID id) {
     }
     if(!c->has_picture || !c->has_matrix || !c->length || c->slice_count)return VA_STATUS_ERROR_INVALID_PARAMETER;
     if(trames_h264_parameters(&c->h264,c->profile,c->width,c->height,&c->picture,&c->matrix))return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+    if(c->parsed)return parsed_picture(c,s);
     int64_t r=CALL(5,c->key,s->key,PTR(c->h264.sps),c->h264.sps_size,PTR(c->h264.pps),c->h264.pps_size,PTR(c->bytes),c->length);
     c->target=VA_INVALID_ID;return failed(r);
 }
@@ -410,7 +463,7 @@ __attribute__((visibility("default"))) VAStatus __vaDriverInit_1_0(VADriverConte
     ctx->version_major=VA_MAJOR_VERSION;ctx->version_minor=VA_MINOR_VERSION;
     ctx->max_profiles=5;ctx->max_entrypoints=1;ctx->max_attributes=1;
     ctx->max_image_formats=1;ctx->max_subpic_formats=1;ctx->max_display_attributes=0;
-    ctx->str_vendor="Trames VideoToolbox; original-bitstream v1";
+    ctx->str_vendor="Trames VA-API hardware decoder";
     struct VADriverVTable* v=ctx->vtable;
     v->vaTerminate=terminate;v->vaQueryConfigProfiles=query_profiles;v->vaQueryConfigEntrypoints=query_entrypoints;
     v->vaGetConfigAttributes=config_attributes;v->vaCreateConfig=create_config;v->vaDestroyConfig=destroy_config;v->vaQueryConfigAttributes=query_config;

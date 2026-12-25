@@ -121,9 +121,14 @@ fn deliver_wake_item(device: &Connector, item: wire::WakeItem) {
     if item.flags == wire::WAKE_FLAG_RETIRE_RAM {
         device.retire_ram(item.token);
     } else if item.flags & wire::WAKE_FLAG_DONE != 0 {
-        let _ = device
+        // Video tokens are reserved from the same monotonic namespace but
+        // have no Vulkan job bell. Never steal a Vulkan completion.
+        if !device
             .events()
-            .complete(item.token, item.value, item.clean_device);
+            .complete(item.token, item.value, item.clean_device)
+        {
+            super::video::complete(item.token, item.value as i64);
+        }
     } else if !device.events().deliver(item.token) {
         super::display::release(item.token);
     }

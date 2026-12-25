@@ -38,6 +38,7 @@ const CANCEL: u64 = 4;
 const CLOSE: u64 = 5;
 const DRAIN: u64 = 6;
 const DISPLAY: u64 = 7;
+const VIDEO: u64 = 16;
 // OPEN advertises optional protocol extensions. Older monitors keep the legacy ABI.
 const PLAN: u64 = 8;
 const CALL_PLAN: u64 = 9;

@@ -32,6 +32,8 @@ mod launch;
 mod nic;
 #[path = "../../crates/trames-distro/src/systemd.rs"]
 mod systemd;
+#[path = "video.rs"]
+mod video;
 pub(crate) fn devices_enabled() -> bool {
     disk::has_async_lanes() || nic::enabled() || console::enabled() || gpu::enabled()
 }
@@ -1080,8 +1082,10 @@ extern "C" fn start_session() -> ! {
     let status = board
         .boot(|| {
             let accelerator = gpu::attach();
+            let (vulkan, video) = accelerator.as_ref().map(video::attach).unwrap_or_default();
             let options = RuntimeOptions {
-                vulkan_accelerator: accelerator.is_some(),
+                vulkan_accelerator: vulkan,
+                video_accelerator: video.is_some(),
                 ..Default::default()
             };
             let mut output = Console::default();
@@ -1094,7 +1098,8 @@ extern "C" fn start_session() -> ! {
                 diagnostic(format_args!("{err}"));
                 finish(0xbad6)
             });
-            if let Some(device) = accelerator {
+            session.media.video = video;
+            if let Some(device) = accelerator.filter(|_| vulkan) {
                 session.vulkan_display = trames_vulkan::Display::with_device(device);
             }
             let device = console::Device::attach(output.capture.stdin.clone());

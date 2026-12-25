@@ -186,9 +186,10 @@ impl<'a> Foreground<'a> {
         ))
     }
 
-    fn configure_devices(&self, command: &mut Command) {
+    fn configure_devices(&self, command: &mut Command, video: bool) {
         // An inherited diagnostic setting must never grant a device.
         for name in [
+            "TRAMES_SESSION_VIDEO",
             "TRAMES_SESSION_GPU",
             "TRAMES_SESSION_DISPLAY",
             "TRAMES_SESSION_SCENE",
@@ -205,6 +206,14 @@ impl<'a> Foreground<'a> {
                     "TRAMES_SESSION_VULKAN",
                     if desktop.vulkan { "1" } else { "0" },
                 );
+        }
+        if video {
+            command
+                .env("TRAMES_SESSION_GPU", "1")
+                .env("TRAMES_SESSION_VIDEO", "1");
+            if self.desktop.is_none() {
+                command.env("TRAMES_SESSION_VULKAN", "0");
+            }
         }
     }
 
@@ -348,12 +357,23 @@ impl<'a> Foreground<'a> {
         } else {
             self.argv
         };
+        let bundle = std::env::var_os("TRAMES_GUEST_ASSETS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                image
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join("guest")
+            });
+        let video = crate::prepare_vaapi(&bundle, &mut vfs, &config.components.vaapi)?;
         let record = self.record(
             systemd,
             argv,
             &login,
             config.kernel.sysctl.get("kernel.threads-max").copied(),
             &input,
+            video,
         )?;
         drop(input);
         if self.network != Network::Offline {
@@ -372,7 +392,7 @@ impl<'a> Foreground<'a> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        self.configure_devices(&mut command);
+        self.configure_devices(&mut command, video);
         let link = (self.pty || self.service)
             .then(|| terminal::Link::new(&mut command, size))
             .transpose()
@@ -439,6 +459,7 @@ impl<'a> Foreground<'a> {
         login: &ResolvedLogin,
         threads: Option<u32>,
         input: &[u8],
+        video: bool,
     ) -> Result<Vec<u8>> {
         // D5 carries the login profile for exec clients. PID 1 retains its
         // own root identity and uses the distribution's container policy.
@@ -466,6 +487,12 @@ impl<'a> Foreground<'a> {
         ];
         if let Some(desktop) = &self.desktop {
             env.extend_from_slice(&desktop.environment);
+        }
+        if video {
+            env.extend([
+                "LIBVA_DRIVER_NAME=trames".into(),
+                "LIBVA_DRIVERS_PATH=/usr/local/lib/dri".into(),
+            ]);
         }
         for n in [login.uid, login.gid, threads.unwrap_or(0)] {
             buf.extend(u64::from(n).to_le_bytes());
@@ -547,7 +574,7 @@ mod tests {
             .profile(&config, 4)
             .is_err());
         let mut command = Command::new("monitor");
-        desktop(false).configure_devices(&mut command);
+        desktop(false).configure_devices(&mut command, false);
         let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
         let value = |key: &str| vars[std::ffi::OsStr::new(key)].unwrap().to_str().unwrap();
         assert_eq!(value("TRAMES_SESSION_SCENE"), "private.gui");
@@ -557,9 +584,18 @@ mod tests {
         drop(vars);
         Foreground::service(&args)
             .unwrap()
-            .configure_devices(&mut command);
-        assert_eq!(command.get_envs().count(), 4);
+            .configure_devices(&mut command, false);
+        assert_eq!(command.get_envs().count(), 5);
         assert!(command.get_envs().all(|(_, v)| v.is_none()));
+        Foreground::service(&args)
+            .unwrap()
+            .configure_devices(&mut command, true);
+        let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        let value = |key: &str| vars[std::ffi::OsStr::new(key)].and_then(|v| v.to_str());
+        assert_eq!(value("TRAMES_SESSION_VIDEO"), Some("1"));
+        assert_eq!(value("TRAMES_SESSION_GPU"), Some("1"));
+        assert_eq!(value("TRAMES_SESSION_VULKAN"), Some("0"));
+        assert_eq!(value("TRAMES_SESSION_DISPLAY"), None);
     }
 
     #[test]

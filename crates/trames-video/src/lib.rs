@@ -18,7 +18,15 @@ use trames_shared::{
     state::{Catalog, Slot},
 };
 #[cfg(not(target_os = "none"))]
+pub mod bridge;
+#[cfg(not(target_os = "none"))]
 mod native;
+#[cfg(any(windows, target_os = "none"))]
+mod planes;
+#[cfg(not(target_os = "none"))]
+pub use native::capabilities;
+#[cfg(any(windows, target_os = "none"))]
+pub use planes::lazy_nv12;
 #[cfg(target_os = "none")]
 mod resident;
 #[cfg(target_os = "none")]
@@ -36,8 +44,12 @@ const MISSING: i64 = -2;
 const PENDING: i64 = -11;
 const IO_ERROR: i64 = -5;
 pub struct Frame {
+    #[cfg(target_os = "none")]
     native: native::Frame,
     #[cfg(not(target_os = "none"))]
+    native: Arc<native::Frame>,
+    #[cfg(not(target_os = "none"))]
+    #[cfg_attr(windows, allow(dead_code))]
     graphics: trames_graphics::Context,
     #[cfg(not(target_os = "none"))]
     planes: std::sync::OnceLock<Result<[Arc<dyn trames_graphics::Image>; 2], i64>>,
@@ -53,6 +65,13 @@ impl Frame {
     }
     #[cfg(not(target_os = "none"))]
     pub fn plane(&self, plane: u32) -> Result<Arc<dyn trames_graphics::Image>, i64> {
+        #[cfg(windows)]
+        let planes = self.planes.get_or_init(|| {
+            let source = self.native.clone();
+            let (w, h) = source.dimensions();
+            lazy_nv12(w, h, Arc::new(move |_| source.readback()))
+        });
+        #[cfg(not(windows))]
         let planes = self.planes.get_or_init(|| {
             let buffer = self.native.pixel_buffer();
             // SAFETY: this frame owns a retained CVPixelBuffer throughout both
@@ -113,6 +132,8 @@ mod tests {
                     let _ = &dropped;
                 });
                 let job = Arc::new(Job {
+                    #[cfg(not(target_os = "none"))]
+                    remote: None,
                     result: Mutex::new(None),
                     notify,
                     graphics: Default::default(),
@@ -155,6 +176,8 @@ mod tests {
             for _ in 0..4 {
                 let sender = sender.clone();
                 let job = Arc::new(Job {
+                    #[cfg(not(target_os = "none"))]
+                    remote: None,
                     result: Mutex::new(None),
                     notify: Arc::new(move || {
                         sender.send(()).unwrap();
@@ -184,6 +207,8 @@ mod tests {
             for _ in 0..17 {
                 let dropped = Dropped(sender.clone());
                 let job = Arc::new(Job {
+                    #[cfg(not(target_os = "none"))]
+                    remote: None,
                     result: Mutex::new(None),
                     notify: Arc::new(move || {
                         let _ = &dropped;
@@ -200,6 +225,8 @@ mod tests {
     }
 }
 struct Job {
+    #[cfg(not(target_os = "none"))]
+    remote: Option<Arc<dyn Fn(i64) + Send + Sync>>,
     #[cfg(target_os = "none")]
     result: trames_shared::Published<Result<Arc<Frame>, i64>>,
     #[cfg(target_os = "none")]
@@ -244,6 +271,19 @@ impl Job {
     #[cfg(not(target_os = "none"))]
     fn finish(&self, result: Result<Arc<Frame>, i64>) {
         let mut completed = self.result.lock().unwrap();
+        if let Some(reply) = &self.remote {
+            let value = match &result {
+                Ok(frame) => {
+                    let (w, h) = frame.dimensions();
+                    ((u64::from(w) << 32) | u64::from(h)) as i64
+                }
+                Err(e) => *e,
+            };
+            *completed = Some(result);
+            drop(completed);
+            reply(value);
+            return;
+        }
         *completed = Some(result);
         // A ready observation must follow publication of the event. Otherwise
         // surface reuse could drain before this notification and leave a stale
@@ -292,7 +332,10 @@ impl Context {
     fn capabilities(&self) -> u64 {
         #[cfg(target_os = "none")]
         {
-            self.0.device.as_ref().map_or(0, |d| d.capabilities() & 7)
+            self.0
+                .device
+                .as_ref()
+                .map_or(0, |d| d.capabilities() & 0x107)
         }
         #[cfg(not(target_os = "none"))]
         {
@@ -451,6 +494,8 @@ impl Context {
                     (read(a[2], a[3])?, Vec::new(), read(a[4], a[5])?)
                 };
                 let job = Arc::new(Job {
+                    #[cfg(not(target_os = "none"))]
+                    remote: None,
                     result: Default::default(),
                     #[cfg(target_os = "none")]
                     notified: Default::default(),

@@ -300,8 +300,8 @@ impl User {
             // SAFETY: the aligned FXSAVE64 prefix and optional unaligned
             // YMM bank are disjoint and exclusively owned until return.
             unsafe { enter_user(&mut state.regs, state.fp.0.as_mut_ptr(), &mut trap, ymm) }
-            if trap[0] == 6 && self.media {
-                if let Some(call) = Self::media_call(state, task)? {
+            if trap[0] == 6 && self.media != 0 {
+                if let Some(call) = Self::media_call(self.media, state, task)? {
                     return Ok(call);
                 }
             }
