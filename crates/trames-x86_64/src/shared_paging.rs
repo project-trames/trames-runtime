@@ -992,7 +992,9 @@ mod tests {
         sync::{atomic::AtomicUsize, Barrier, Weak},
         time::Duration,
     };
-    use trames_memory::Permissions;
+    use trames_memory::{
+        Memory, MemoryError, PageBacking, Permissions, SharedPage, TaskMemory, WriteTracking,
+    };
     #[repr(C, align(4096))]
     struct Words([AtomicU64; 512]);
     struct Page {
@@ -1102,57 +1104,53 @@ mod tests {
             writable: write,
         }
     }
+    fn admit_write(view: &TaskMemory, va: u64) -> HardwareAdmission {
+        view.mm().with_hosted_root(|root| {
+            // SAFETY: these tests own the only CPU and the simulated PTE.
+            unsafe {
+                root.resolve_hosted(
+                    &view.fault(),
+                    va,
+                    Access::Write,
+                    |bytes| {
+                        let page = Ram::new(0x1000_0000 + va, 4096);
+                        if let Some(src) = bytes {
+                            std::ptr::copy_nonoverlapping(src.as_ptr(), page.pointer(), src.len());
+                        }
+                        Ok(page)
+                    },
+                    |_| panic!("unexpected import"),
+                )
+            }
+            .unwrap()
+        })
+    }
+
     #[test]
     fn failed_install_never_registers_a_writer_and_withdrawal_removes_it() {
         let pool = Pool::new();
         let tables = SharedTables::<Page>::new(36).unwrap();
         let va = BLOCK_SIZE;
-        let mut memory = trames_memory::Memory::default();
+        let mut memory = Memory::unprojected(1 << 26);
+        // Exercise explicit slots even without a software executor.
+        let pages = trames_memory::SharedAnonymousPages::default().mapping(1);
         memory
-            .map_shared_anonymous(va, PAGE_SIZE, Permissions::RW, false)
+            .map_backed(va, pages, true, Permissions::RW, false)
             .unwrap();
-        memory.prepare_hardware().unwrap();
         let view = memory.task_memory().unwrap();
-        let admit = || {
-            view.mm().with_hosted_root(|memory| {
-                // SAFETY: single hardware actor, no live competing byte users.
-                unsafe {
-                    memory.resolve_hosted(
-                        &view.fault(),
-                        va,
-                        Access::Write,
-                        |bytes| {
-                            let page = Ram::new(0x1000_0000, 4096);
-                            if let Some(bytes) = bytes {
-                                std::ptr::copy_nonoverlapping(
-                                    bytes.as_ptr(),
-                                    page.pointer(),
-                                    bytes.len(),
-                                );
-                            }
-                            Ok(page)
-                        },
-                        |_| panic!("anonymous import"),
-                    )
-                }
-                .unwrap()
-            })
-        };
-        let admission = admit();
+        let admission = admit_write(&view, va);
         assert!(admission.write.as_ref().unwrap().needs_publication());
         assert!(matches!(
             tables.lock(va).map_4k(va, admission, || Err("allocation")),
             Err(MapError::Storage("allocation"))
         ));
         assert_eq!(tables.writer_counts(), (0, 0));
-        let admission = admit();
+        let admission = admit_write(&view, va);
         tables
             .lock(va)
             .map_4k(va, admission, || pool.page())
             .unwrap();
-        // A direct writable MAP_SHARED anonymous page has a versioned
-        // SharedPage. Installing the grant starts tracking its chunk, but
-        // nothing should be published until a CPU actually sets PTE.D.
+        // The slot is tracked, but nothing is dirty until the CPU sets PTE.D.
         assert_eq!(tables.writer_counts(), (1, 1));
         let harvest = || {
             let mut dirty = Vec::new();
@@ -1180,58 +1178,109 @@ mod tests {
     }
 
     #[test]
+    fn shared_ram_uses_a_live_clock_without_dirty_chunks() {
+        let pool = Pool::new();
+        let tables = SharedTables::<Page>::new(36).unwrap();
+        let va = BLOCK_SIZE;
+        let page = trames_memory::SharedAnonymousPages::default()
+            .first(1)
+            .unwrap();
+        let mut memory = Memory::unprojected(1 << 26);
+        memory
+            .map_linear(va, PAGE_SIZE, page.clone(), true, Permissions::RW, false)
+            .unwrap();
+        let view = memory.task_memory().unwrap();
+        tables
+            .lock(va)
+            .map_4k(va, admit_write(&view, va), || pool.page())
+            .unwrap();
+        assert_eq!(tables.writer_counts(), (1, 0));
+        let before = page.version();
+        tables.publish_writes(view.mm()).unwrap();
+        assert_ne!(page.version(), before);
+        tables
+            .invalidate_range(va..va + PAGE_SIZE, || pool.page())
+            .unwrap();
+        assert_eq!(tables.writer_counts(), (0, 0));
+        let retired = page.version();
+        tables.publish_writes(view.mm()).unwrap();
+        assert_eq!(page.version(), retired);
+    }
+
+    // Count actual file callbacks separately from changes to the RAM clock.
+    struct FilePage {
+        bytes: Arc<SharedPage>,
+        published: AtomicU64,
+    }
+    impl PageBacking for FilePage {
+        fn fixed_storage(&self) -> bool {
+            true
+        }
+        fn shared_page(&self) -> Option<Arc<SharedPage>> {
+            Some(self.bytes.clone())
+        }
+        fn write_tracking(&self) -> WriteTracking {
+            WriteTracking::File
+        }
+        fn linear_mapping(&self) -> bool {
+            true
+        }
+        fn next_page(&self, _: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
+            Err(MemoryError::InvalidRange)
+        }
+        fn check(&self, _: u64) -> Result<(), MemoryError> {
+            Ok(())
+        }
+        fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), MemoryError> {
+            self.bytes.copy_read(offset, out);
+            Ok(())
+        }
+        fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), MemoryError> {
+            self.bytes.copy_write(offset, bytes);
+            self.publish_write(offset, bytes.len())
+        }
+        fn publish_write(&self, _: usize, _: usize) -> Result<(), MemoryError> {
+            self.published.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn sync(&self) -> Result<(), MemoryError> {
+            Ok(())
+        }
+        fn version(&self) -> u64 {
+            self.published.load(Ordering::Relaxed)
+        }
+        fn writable(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
     fn live_leaf_and_directory_withdrawal_preserve_only_the_last_dirty_write() {
         for span in [2 * PAGE_SIZE, BLOCK_SIZE] {
             let pool = Pool::new();
             let tables = SharedTables::<Page>::new(36).unwrap();
             let va = BLOCK_SIZE;
-            let pages = trames_memory::SharedAnonymousPages::default();
-            let dirty = pages.first(2).unwrap();
-            let clean = pages.page(1).unwrap();
-            let mut memory = trames_memory::Memory::unprojected(1 << 26);
-            memory
-                .map_linear(
-                    va,
-                    2 * PAGE_SIZE,
-                    dirty.clone(),
-                    true,
-                    Permissions::RW,
-                    false,
-                )
-                .unwrap();
+            let [dirty, clean] = [(); 2].map(|_| {
+                Arc::new(FilePage {
+                    bytes: Arc::new(SharedPage::zero()),
+                    published: AtomicU64::new(0),
+                })
+            });
+            let mut memory = Memory::unprojected(1 << 26);
+            for (at, page) in [(va, &dirty), (va + PAGE_SIZE, &clean)] {
+                memory
+                    .map_linear(at, PAGE_SIZE, page.clone(), true, Permissions::RW, false)
+                    .unwrap();
+            }
             let view = memory.task_memory().unwrap();
-            for offset in [0, PAGE_SIZE] {
-                let at = va + offset;
-                let admission = view.mm().with_hosted_root(|root| {
-                    // SAFETY: this test owns both CPU access and the simulated PTE.
-                    unsafe {
-                        root.resolve_hosted(
-                            &view.fault(),
-                            at,
-                            Access::Write,
-                            |bytes| {
-                                let frame = Ram::new(0x1000_0000 + offset, 4096);
-                                if let Some(src) = bytes {
-                                    std::ptr::copy_nonoverlapping(
-                                        src.as_ptr(),
-                                        frame.pointer(),
-                                        src.len(),
-                                    );
-                                }
-                                Ok(frame)
-                            },
-                            |_| panic!("unexpected anonymous import"),
-                        )
-                        .unwrap()
-                    }
-                });
+            for at in [va, va + PAGE_SIZE] {
                 tables
                     .lock(at)
-                    .map_4k(at, admission, || pool.page())
+                    .map_4k(at, admit_write(&view, at), || pool.page())
                     .unwrap();
             }
             assert_eq!(tables.writer_counts(), (2, 1));
-            let before = (dirty.version(), clean.version());
+            assert_eq!((dirty.version(), clean.version()), (0, 0));
             {
                 let guard = tables.lock(va);
                 let Some(Mapping::Small { pt, .. }) = &guard.shard.chunks[&guard.key].mapping
@@ -1250,11 +1299,9 @@ mod tests {
             assert_eq!(tables.writer_counts(), (0, 0));
             drop(view);
             memory.publish_joined().unwrap();
-            assert_ne!(dirty.version(), before.0);
-            assert_eq!(clean.version(), before.1);
-            let version = dirty.version();
+            assert_eq!((dirty.version(), clean.version()), (1, 0));
             memory.publish_joined().unwrap();
-            assert_eq!(dirty.version(), version);
+            assert_eq!((dirty.version(), clean.version()), (1, 0));
         }
     }
 
