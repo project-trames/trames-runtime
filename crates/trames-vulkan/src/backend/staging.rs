@@ -72,7 +72,11 @@ impl Backend {
             _ => return None,
         };
         for &(id, ref ranges) in scope.map() {
-            let Some(map) = self.mappings.get(&id).filter(|map| map.coherent.is_some()) else {
+            let Some(map) = self
+                .mappings
+                .get(&id)
+                .filter(|map| map.coherent.as_ref().is_some_and(|bytes| !bytes.pinned()))
+            else {
                 continue;
             };
             for &(left, right) in ranges {

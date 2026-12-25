@@ -111,7 +111,6 @@ mod tests {
     use super::*;
     use crate::transport::{
         batchable_item, batchable_prefix, next_batch_item, word, BATCH_BYTE_LIMIT, CLIENT_ID_BIT,
-        DMA_BATCH_BYTE_LIMIT,
     };
 
     #[test]
@@ -151,10 +150,10 @@ mod tests {
         let mut b = Batch::default();
         let args = [1u64; 16];
         for _ in 0..MAX_BATCH_ITEMS {
-            assert!(b.push(49, &args, &[], DMA_BATCH_BYTE_LIMIT));
+            assert!(b.push(49, &args, &[], BATCH_BYTE_LIMIT));
         }
-        assert!(!b.fits(0, DMA_BATCH_BYTE_LIMIT));
-        assert!(!b.push(49, &args, &[], DMA_BATCH_BYTE_LIMIT));
+        assert!(!b.fits(0, BATCH_BYTE_LIMIT));
+        assert!(!b.push(49, &args, &[], BATCH_BYTE_LIMIT));
         // Tail that exceeds capacity leaves batch intact for a prefix-only flush.
         assert!(b.take_with_tail(&[0; 16], b.bytes.len()).is_none());
         assert_eq!(b.len(), MAX_BATCH_ITEMS);

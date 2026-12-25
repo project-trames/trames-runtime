@@ -26,11 +26,9 @@ mod snapshot;
 #[cfg(any(test, target_os = "none"))]
 pub use guest::{Channel, Connector};
 
-pub const VERSION: u64 = 0x54524d53564b3032;
-// OPEN.args[1] advertises local fence status and, independently,
-// support for the optional asynchronous fence wait operation.
-const FENCE_FACTS: u64 = 1;
-const FENCE_WAITS: u64 = 2;
+// The supervisor and monitor are deployed as one unit. Batch, DMA,
+// client IDs and local fence facts are part of this wire version.
+pub const VERSION: u64 = 0x54524d53564b3033;
 const OPEN: u64 = 1;
 const CALL: u64 = 2;
 const POLL: u64 = 3;
@@ -39,8 +37,6 @@ const CLOSE: u64 = 5;
 const DRAIN: u64 = 6;
 const DISPLAY: u64 = 7;
 const VIDEO: u64 = 16;
-// OPEN advertises optional protocol extensions. Older monitors keep the legacy ABI.
-const PLAN: u64 = 8;
 const CALL_PLAN: u64 = 9;
 const POLL_PLAN: u64 = 10;
 const BATCH: u64 = 11;
@@ -48,19 +44,29 @@ const BATCH_CALL: u64 = 12;
 const BATCH_CALL_PLAN: u64 = 13;
 const BATCH_POLL: u64 = 14;
 const BATCH_POLL_PLAN: u64 = 15;
-const MAPPING_PLAN: u64 = 1;
-const CALL_BATCH: u64 = 2;
-const DIRECT_DMA: u64 = 4;
-// Dedicated, coherent buffers only. Never imply that a synchronous DMA
-// address survives its doorbell or that a generic image can be imported.
-const RETAINED_RAM: u64 = 16;
-// Queue calls consume their entire input on admission and return only VkResult.
-const QUEUE_EVENTS: u64 = 32;
+// OPEN reports actual device facilities. args[1] is the host mapping
+// granule for retained CPU views, args[2] the allocation budget.
+const RETAINED_RAM: u64 = 1;
+const QUEUE_EVENTS: u64 = 2;
+const FENCE_WAITS: u64 = 4;
+
+/// The ICD reserves complete Guest pages with the same intra-page offset
+/// as VkDeviceMemory. Only the backing allocation needs host-page padding.
+pub(crate) fn map_span(offset: u64, len: u64, address: u64) -> Option<(u64, u64)> {
+    let page = trames_memory::PAGE_SIZE;
+    let pad = offset % page;
+    if len == 0 || address % page != pad {
+        return None;
+    }
+    let base = address - pad;
+    let span = len.checked_add(pad)?.checked_next_multiple_of(page)?;
+    base.checked_add(span)?;
+    Some((base, span))
+}
 fn queue_call(op: u64) -> bool {
     matches!(op, 52 | 56 | 120 | 271)
 }
 pub(crate) const MAP_SHARED: u64 = 0x5348_4152_4544;
-const CLIENT_IDS: u64 = 8;
 const CLIENT_ID_BIT: u64 = 1 << 63;
 const DMA_FLAG: u64 = 1 << 63;
 const DMA_OUT_WRITTEN: u64 = 1;
@@ -71,9 +77,7 @@ const PENDING: u64 = 2;
 const NEED_MAPPINGS: u64 = 4;
 const MAX_BATCH_ITEMS: usize = 512;
 #[cfg(any(target_os = "none", test))]
-const BATCH_BYTE_LIMIT: usize = 60 * 1024;
-#[cfg(any(target_os = "none", test))]
-const DMA_BATCH_BYTE_LIMIT: usize = 256 * 1024;
+const BATCH_BYTE_LIMIT: usize = 256 * 1024;
 const LOST: u64 = (-4i64) as u64;
 #[cfg(not(target_os = "none"))]
 const INVALID: u64 = (-13i64) as u64;
@@ -94,7 +98,7 @@ pub struct Packet {
     output: u64,
     status: u64,
     value: u64,
-    // PENDING: relative deadline. DONE with FENCE_FACTS: device id
+    // PENDING: relative deadline. DONE: device id
     // with no outstanding coherent writeback, or MAX for no assurance.
     deadline_ns: u64,
 }
@@ -271,6 +275,7 @@ impl DmaDesc {
 /// the result. Keep even the partial transaction on the original CPU.
 #[cfg(any(target_os = "none", test))]
 impl Packet {
+    #[cfg(test)]
     pub fn transfer(
         &mut self,
         input: &[u8],
@@ -282,7 +287,7 @@ impl Packet {
         unsafe { self.transfer_dma(input, 0, limit, window, |_, _| None, notify) }
     }
 
-    /// Like `transfer`, but uses single-exit Direct DMA descriptors whenever
+    /// Use single-exit DMA descriptors whenever
     /// the payload exceeds the fixed window and `dma_offset` validates the
     /// Guest supervisor buffer in contiguous RAM.
     ///

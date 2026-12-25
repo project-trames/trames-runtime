@@ -206,6 +206,9 @@ impl Scope {
 
 pub(super) struct CoherentBytes {
     bytes: Vec<u8>,
+    // Present only for a supervisor-owned CPU view. The monitor releases
+    // its pin with the mapping, independently of the Guest's mm references.
+    pin: Option<trames_memory::SharedMapping>,
     budget: crate::Budget,
     words: bool,
     page_skip: bool,
@@ -227,12 +230,63 @@ impl CoherentBytes {
         let page_skip = crate::acceleration::enabled();
         Ok(Self {
             bytes,
+            pin: None,
             budget,
             words,
             page_skip,
             page_tokens: Vec::new(),
             token_bytes: 0,
         })
+    }
+    pub(super) fn pinned(&self) -> bool {
+        self.pin.is_some()
+    }
+    /// # Safety
+    /// The driver mapping at native covers the entire baseline and is
+    /// disjoint from the freshly allocated supervisor pages.
+    pub(super) unsafe fn initialize_staged(
+        &mut self,
+        m: &mut impl CpuMemory,
+        ram: Option<&dyn crate::transport::GuestRam>,
+        a: &[u64; 16],
+        native: *const u8,
+    ) -> Result<TransferMetrics> {
+        let len = self.bytes.len();
+        // SAFETY: the native allocation covers the entire mapped subrange.
+        unsafe { words::read_native_chunk(native, &mut self.bytes) };
+        self.pin = ram.and_then(|ram| {
+            if a[8] == 0 || a[5] != 0 {
+                return None;
+            }
+            let (_, span) = crate::transport::map_span(a[2], len as u64, a[4])?;
+            let size =
+                (span as usize).checked_next_multiple_of(trames_memory::host_mapping_granule())?;
+            let pin = ram.pin_buffer(a[8], a[9], size)?;
+            (pin.writable() && pin.allocation_offset() == 0 && pin.allocation_len() == size)
+                .then_some(pin)
+        });
+        let mut t = TransferMetrics {
+            download_bytes: len as u64,
+            ..Default::default()
+        };
+        if let Some(pin) = &self.pin {
+            // SAFETY: the supervisor's fresh pages cover the padding and
+            // mapped span. They are installed in the mm only after return.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.bytes.as_ptr(),
+                    pin.pointer().add((a[4] % PAGE_SIZE) as usize),
+                    len,
+                );
+            }
+            t.direct_bytes = len as u64;
+        } else {
+            // This full overwrite needs neither a previous CPU snapshot
+            // nor a page-by-page reconstruction of the wire reply.
+            m.write(a[4], &self.bytes)?;
+            t.buffered_bytes = len as u64;
+        }
+        Ok(t)
     }
     pub(super) fn initialize(&mut self, m: &mut impl CpuMemory, guest: u64) -> Result<()> {
         if self.page_skip && self.page_tokens.is_empty() {
@@ -375,7 +429,21 @@ fn synchronize_chunk(
             }
         })?);
     }
-    let count = if up {
+    let count = merge_chunk(bytes, baseline, native, up, words, |offset, bytes| {
+        m.write(guest + offset as u64, bytes)
+    })?;
+    Ok((count, false))
+}
+
+fn merge_chunk(
+    bytes: &mut [u8],
+    baseline: &mut [u8],
+    native: *mut u8,
+    up: bool,
+    words: bool,
+    write: impl FnMut(usize, &[u8]) -> std::result::Result<(), MemoryError>,
+) -> Result<usize> {
+    Ok(if up {
         // SAFETY: native is retained by Mapping and disjoint from owned bytes.
         unsafe {
             if words {
@@ -384,18 +452,11 @@ fn synchronize_chunk(
                 upload_bytes(bytes, baseline, native)
             }
         }
+    } else if words {
+        download_changes(bytes, baseline, native, write)?
     } else {
-        if words {
-            download_changes(bytes, baseline, native, |offset, bytes| {
-                m.write(guest + offset as u64, bytes)
-            })?
-        } else {
-            download_changes_bytes(bytes, baseline, native, |offset, bytes| {
-                m.write(guest + offset as u64, bytes)
-            })?
-        }
-    };
-    Ok((count, false))
+        download_changes_bytes(bytes, baseline, native, write)?
+    })
 }
 pub(super) fn synchronize(
     map: &mut Mapping,
@@ -410,7 +471,9 @@ pub(super) fn synchronize(
     let start = (offset - map.offset) as usize;
     let len = len as usize;
     let guest = map.guest + start as u64;
-    m.check(guest, len, if up { Access::Read } else { Access::Write })?;
+    if !coherent.pinned() {
+        m.check(guest, len, if up { Access::Read } else { Access::Write })?;
+    }
     let native = (map.memory.mapped.get() as *mut u8).wrapping_add(offset as usize);
     let mut at = 0;
     let mut metrics = TransferMetrics {
@@ -450,14 +513,27 @@ pub(super) fn synchronize(
             metrics.coherent_download_scanned_bytes += n as u64;
         }
         let baseline = &mut coherent.bytes[start + at..start + at + n];
-        let (count, direct) = synchronize_chunk(
-            m,
-            address,
-            baseline,
-            native.wrapping_add(at),
-            up,
-            coherent.words,
-        )?;
+        let ptr = native.wrapping_add(at);
+        let (count, direct) = if let Some(pin) = &coherent.pin {
+            let offset = (map.guest % PAGE_SIZE) as usize + start + at;
+            let view = pin.pointer().wrapping_add(offset);
+            let mut scratch = [0; PAGE_SIZE as usize];
+            let bytes = &mut scratch[..n];
+            // SAFETY: the map's pin covers its padding and entire logical
+            // range. Guest hardware can access it concurrently. Use only
+            // raw transfers, never a Rust slice into live Guest memory.
+            unsafe { std::ptr::copy_nonoverlapping(view, bytes.as_mut_ptr(), n) };
+            let count = merge_chunk(bytes, baseline, ptr, up, coherent.words, |i, changed| {
+                // SAFETY: the merge emits only GPU-owned runs in this chunk.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(changed.as_ptr(), view.add(i), changed.len())
+                };
+                Ok(())
+            })?;
+            (count, true)
+        } else {
+            synchronize_chunk(m, address, baseline, ptr, up, coherent.words)?
+        };
         if let Some(slot) = coherent.page_tokens.get_mut(page_index) {
             // Partial upload cannot certify untouched bytes in this fragment.
             // Readback can preserve unsent CPU inputs, so it never marks clean.

@@ -2490,7 +2490,7 @@ impl Backend {
                 m,
                 a[1],
                 &(u64::from(
-                    (!self.staged_only || self.guest_ram.is_some()) && dev.host_alignment != 0,
+                    self.guest_ram.is_some() || (!self.staged_only && dev.host_alignment != 0),
                 ) | (u64::from(completion::available()) << 1)
                     | (u64::from(
                         !self.staged_only && self.virtual_wsi && completion::available(),
@@ -2832,18 +2832,23 @@ impl Backend {
                     }
                     let mut baseline =
                         coherent::CoherentBytes::new(len as usize, self.budget.clone())?;
-                    let mut t = unsafe {
-                        transfer_pages(
-                            m,
-                            a[4],
-                            (ptr as *mut u8).add(a[2] as usize),
-                            len as usize,
-                            false,
-                        )
-                    }?;
-                    t.download_bytes = len;
-                    self.record_transfer(t);
-                    baseline.initialize(m, a[4])?;
+                    let native = (ptr as *mut u8).wrapping_add(a[2] as usize);
+                    // Driver-owned memory (including Windows BAR allocations)
+                    // keeps its original bindings. Only the CPU view is pinned.
+                    // SAFETY: the retained native allocation covers this
+                    // validated subrange until unmap or device teardown.
+                    let transfer = if self.staged_only {
+                        unsafe {
+                            baseline.initialize_staged(m, self.guest_ram.as_deref(), &a, native)
+                        }?
+                    } else {
+                        let mut t =
+                            unsafe { transfer_pages(m, a[4], native, len as usize, false) }?;
+                        t.download_bytes = len;
+                        baseline.initialize(m, a[4])?;
+                        t
+                    };
+                    self.record_transfer(transfer);
                     Ok(Some(baseline))
                 })();
                 let coherent = match initialized {

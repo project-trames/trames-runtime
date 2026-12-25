@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Per-CPU windows are synchronous. Dedicated coherent buffers use
-//! independently retained whole RAM pages until the driver's last release.
+//! Per-CPU windows are synchronous. Driver imports and mapped CPU views use
+//! independently retained whole RAM pages until their last device release.
 use super::{active_cpus, time, trames_guest_cpu, word, DIRECT, LOW};
 use alloc::{sync::Arc, vec::Vec};
 use trames_shared::{display_wire as wire, Published};
 use trames_vulkan::transport::{Channel, Connector, Packet, HEADER, VERSION};
 
 static DEVICE: Published<Arc<Connector>> = Published::new();
-static RING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static CONSUMER: wire::WakeConsumer = wire::WakeConsumer::new();
 
 use core::alloc::Layout;
@@ -43,11 +42,11 @@ impl Board {
     }
 }
 impl Channel for Board {
-    fn offer(&self, len: usize) -> Option<(u64, u64, SharedMapping)> {
-        if len == 0 || !len.is_multiple_of(4096) || len > self.capacity() {
+    fn offer(&self, len: usize, alignment: usize) -> Option<(u64, u64, SharedMapping)> {
+        if len == 0 || alignment < 4096 || !len.is_multiple_of(alignment) || len > self.capacity() {
             return None;
         }
-        let layout = Layout::from_size_align(len, 4096).ok()?;
+        let layout = Layout::from_size_align(len, alignment).ok()?;
         // SAFETY: only initialized pages are offered. A scattered virtual
         // allocation cannot be pinned as a contiguous monitor interval.
         let base = unsafe { alloc::alloc::alloc_zeroed(layout) };
@@ -74,27 +73,7 @@ impl Channel for Board {
     fn capacity(&self) -> usize {
         super::arena::growth::granted()
     }
-    fn exchange(&self, p: &mut Packet, input: &[u8]) -> Result<Vec<u8>, i32> {
-        let header = (self.start + self.stride * trames_guest_cpu()) as *mut Packet;
-        // SAFETY: one stack per CPU, no scheduling point or reentrant
-        // interrupt handler in this transaction. The monitor may only
-        // access this grant while the CPU has stopped at the doorbell.
-        unsafe {
-            let data =
-                core::slice::from_raw_parts_mut(header.add(1).cast::<u8>(), self.stride - HEADER);
-            p.transfer(input, self.capacity(), data, |packet, window| {
-                header.write_volatile(*packet);
-                time::notify_gpu(window.as_mut_ptr());
-                *packet = header.read_volatile();
-            })
-        }
-    }
-    fn exchange_dma(
-        &self,
-        p: &mut Packet,
-        input: &[u8],
-        expected_out: usize,
-    ) -> Result<Vec<u8>, i32> {
+    fn exchange(&self, p: &mut Packet, input: &[u8], expected_out: usize) -> Result<Vec<u8>, i32> {
         let header = (self.start + self.stride * trames_guest_cpu()) as *mut Packet;
         // SAFETY: one stack per CPU; the calling vCPU is stopped at the
         // doorbell for the entire synchronous transfer, keeping supervisor
@@ -140,63 +119,24 @@ pub(super) fn enabled() -> bool {
     word(32) == VERSION
 }
 pub(super) fn interrupt() {
-    if let Some(device) = DEVICE.get() {
-        use core::sync::atomic::{AtomicU64, Ordering};
-        // SAFETY: the monitor reserves aligned word 35 as an atomic
-        // completion bitmap. No other device or ordinary RAM uses it.
-        let bits = unsafe { &*(super::HEADER as *const AtomicU64).add(35) };
-        if bits.load(Ordering::Relaxed) != 0 {
-            let ready = bits.swap(0, Ordering::Acquire);
-            if ready & 1 != 0 && word(36) != 0 && word(37) == 0 {
-                super::display::retire();
-            }
-            device.interrupt(ready);
+    let Some(device) = DEVICE.get() else { return };
+    // SAFETY: the connector is published only after validating this
+    // board's exclusive two-page ring. Its address is fixed until exit.
+    let ring = unsafe { &*((DIRECT + word(40)) as *const wire::WakeRing) };
+    CONSUMER.service(ring, |items, spill| {
+        for &item in items {
+            deliver_wake_item(device, item);
         }
-        let ring_addr = RING.load(Ordering::Acquire);
-        if ring_addr != 0 {
-            // SAFETY: attach validated the exclusive 2-page WakeRing after gpu_windows.
-            let ring = unsafe { &*(ring_addr as *const wire::WakeRing) };
-            CONSUMER.service(ring, |items, spill| {
-                for &item in items {
-                    deliver_wake_item(device, item);
-                }
-                if spill {
-                    if let Ok((_, raw)) = device.display(wire::OVERFLOW, 0, &mut [0; 16], &[]) {
-                        for chunk in raw.chunks_exact(wire::WAKE_RECORD_BYTES) {
-                            if let Some(item) = wire::WakeItem::from_le_bytes(chunk) {
-                                deliver_wake_item(device, item);
-                            }
-                        }
-                    }
-                }
-            });
-        }
-        let offset = word(37).max(word(39));
-        if offset != 0 {
-            // SAFETY: attach validated the adjacent, exclusive event page
-            // and the monitor owns the release side of summary word 38.
-            let groups = unsafe { &*(super::HEADER as *const AtomicU64).add(38) };
-            if groups.load(Ordering::Relaxed) != 0 {
-                let pending = groups.swap(0, Ordering::Acquire);
-                let page = unsafe {
-                    &*((DIRECT + offset) as *const trames_shared::display_wire::EventPage)
-                };
-                let deliver = |id| {
-                    if !device.events().deliver(id) {
-                        super::display::release(id);
-                    }
-                };
-                page.take(pending, deliver);
-                if pending & (1 << wire::SPILL) != 0 {
-                    if let Ok((_, ids)) = device.display(wire::OVERFLOW, 0, &mut [0; 16], &[]) {
-                        for chunk in ids.chunks_exact(8) {
-                            deliver(u64::from_le_bytes(chunk.try_into().unwrap()));
-                        }
+        if spill {
+            if let Ok((_, raw)) = device.display(wire::OVERFLOW, 0, &mut [0; 16], &[]) {
+                for chunk in raw.chunks_exact(wire::WAKE_RECORD_BYTES) {
+                    if let Some(item) = wire::WakeItem::from_le_bytes(chunk) {
+                        deliver_wake_item(device, item);
                     }
                 }
             }
         }
-    }
+    });
 }
 pub(super) fn attach() -> Option<Arc<Connector>> {
     if !enabled() {
@@ -212,28 +152,14 @@ pub(super) fn attach() -> Option<Arc<Connector>> {
         word(5)
     };
     let end = start.checked_add(stride.checked_mul(active_cpus() as u64)?)?;
-    let ring = word(40);
-    let region_end = if ring != 0 {
-        if ring != end {
-            return None;
-        }
-        end.checked_add(wire::WAKE_RING_BYTES as u64)?
-    } else {
-        end
-    };
-    // Display and GPU negotiate independently but share one page.
-    let page = word(37).max(word(39));
-    if page != 0
-        && ((word(37) != 0 && (word(36) != wire::VERSION || word(37) != page))
-            || (word(39) != 0 && word(39) != page)
-            || page.checked_add(4096)? != start)
-    {
+    let region_end = end.checked_add(wire::WAKE_RING_BYTES as u64)?;
+    if word(40) != end || (word(36) != 0 && word(36) != wire::VERSION) {
         return None;
     }
     if start % 4096 != 0
         || stride % 4096 != 0
         || stride < 4096
-        || (if page == 0 { start } else { page }) < word(3).checked_add(word(4))?
+        || start < word(3).checked_add(word(4))?
         || region_end > limit
         || limit > word(5)
         || region_end > LOW
@@ -241,21 +167,12 @@ pub(super) fn attach() -> Option<Arc<Connector>> {
     {
         return None;
     }
-    if ring != 0 {
-        let addr = (DIRECT + ring) as usize;
-        // SAFETY: validated exclusive 2-page WakeRing reserved by the monitor.
-        unsafe { &*(addr as *const wire::WakeRing) }.activate();
-        RING.store(addr, core::sync::atomic::Ordering::Release);
-    }
-    let connector = Arc::new(Connector::new(
-        Arc::new(Board {
-            next: AtomicU64::new(1),
-            retained: Catalog::new(Default::default()),
-            start: (DIRECT + start) as usize,
-            stride: stride as usize,
-        }),
-        word(39) != 0 || ring != 0,
-    ));
+    let connector = Arc::new(Connector::new(Arc::new(Board {
+        next: AtomicU64::new(1),
+        retained: Catalog::new(Default::default()),
+        start: (DIRECT + start) as usize,
+        stride: stride as usize,
+    })));
     DEVICE.set(connector.clone()).ok()?;
     Some(connector)
 }

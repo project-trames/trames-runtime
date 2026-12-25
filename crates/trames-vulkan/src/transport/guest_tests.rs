@@ -15,7 +15,7 @@ impl Channel for DeviceLane {
     fn capacity(&self) -> usize {
         4096
     }
-    fn exchange(&self, p: &mut Packet, _: &[u8]) -> Result<Vec<u8>, i32> {
+    fn exchange(&self, p: &mut Packet, _: &[u8], _: usize) -> Result<Vec<u8>, i32> {
         self.actions.with(|log| log.push(p.action));
         let mut data = Vec::new();
         p.status = DONE;
@@ -51,7 +51,7 @@ fn start(again: bool) -> (Backend, Arc<DeviceLane>, u64) {
         again,
         ..Default::default()
     });
-    let device = Arc::new(Connector::new(lane.clone(), true));
+    let device = Arc::new(Connector::new(lane.clone()));
     let mut backend =
         Backend::with_budget(Budget::default()).with_display(Display::with_device(device));
     let Invocation::Pending(job) = backend
@@ -177,11 +177,11 @@ fn retained_ram_maps_the_offered_pages_and_discards_user_tokens() {
         fn capacity(&self) -> usize {
             65536
         }
-        fn offer(&self, len: usize) -> Option<(u64, u64, trames_memory::SharedMapping)> {
+        fn offer(&self, len: usize, _: usize) -> Option<(u64, u64, trames_memory::SharedMapping)> {
             assert_eq!(len, 16384);
             Some((22, 65536, self.mapping.clone()))
         }
-        fn exchange(&self, p: &mut Packet, bytes: &[u8]) -> Result<Vec<u8>, i32> {
+        fn exchange(&self, p: &mut Packet, bytes: &[u8], _: usize) -> Result<Vec<u8>, i32> {
             if p.action != BATCH_CALL {
                 assert!(bytes.is_empty());
             }
@@ -191,7 +191,7 @@ fn retained_ram_maps_the_offered_pages_and_discards_user_tokens() {
             match p.action {
                 OPEN => {
                     p.context = 8;
-                    p.args[0] = RETAINED_RAM | CALL_BATCH | MAPPING_PLAN;
+                    p.args[0] = RETAINED_RAM;
                     p.args[2] = 65536
                 }
                 CLOSE => (),
@@ -228,7 +228,7 @@ fn retained_ram_maps_the_offered_pages_and_discards_user_tokens() {
         mapping,
         batches: AtomicU64::new(0),
     });
-    let device = Arc::new(Connector::new(board.clone(), true));
+    let device = Arc::new(Connector::new(board.clone()));
     let mut backend =
         Backend::with_budget(Budget::default()).with_display(Display::with_device(device));
     let mut memory = AddressSpace::default();
@@ -261,6 +261,113 @@ fn retained_ram_maps_the_offered_pages_and_discards_user_tokens() {
     // SAFETY: the original mm retains the whole allocation.
     assert_eq!(unsafe { ptr.add(4097).read_volatile() }, 99);
     memory.unmap(0x11000, 4096).unwrap();
+}
+
+#[test]
+fn mapped_cpu_view_submits_once_and_only_stages_unpinned_ranges() {
+    #[repr(align(16384))]
+    struct Pages([u8; 16384]);
+    #[derive(Default)]
+    struct Lane {
+        offers: AtomicU64,
+        retired: Slot<Vec<u64>>,
+        submits: Slot<Vec<u64>>,
+    }
+    impl Channel for Lane {
+        fn capacity(&self) -> usize {
+            65536
+        }
+        fn offer(
+            &self,
+            len: usize,
+            alignment: usize,
+        ) -> Option<(u64, u64, trames_memory::SharedMapping)> {
+            assert_eq!((len, alignment), (16384, 16384));
+            let id = self.offers.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut pages = alloc::boxed::Box::new(Pages([42; 16384]));
+            // SAFETY: the mapping owns these initialized aligned pages.
+            let pin = unsafe {
+                trames_memory::SharedMapping::from_allocation(pages.0.as_mut_ptr(), len, pages)
+            };
+            Some((id, id * 16384, pin))
+        }
+        fn retire(&self, token: u64) {
+            self.retired.with(|r| r.push(token));
+        }
+        fn exchange(&self, p: &mut Packet, input: &[u8], _: usize) -> Result<Vec<u8>, i32> {
+            p.status = DONE;
+            let mut out = Vec::new();
+            match (p.action, p.operation) {
+                (OPEN, _) => {
+                    p.context = 8;
+                    p.args[1] = 16384;
+                }
+                (CALL, 14) => append(&mut out, self.capacity(), p.args[3], 8)
+                    .unwrap()
+                    .copy_from_slice(&5u64.to_le_bytes()),
+                (CALL, 17) => {
+                    assert!(input.is_empty());
+                    let id = self.offers.load(Ordering::Relaxed);
+                    assert_eq!(p.args[5], 0);
+                    assert_eq!(p.args[8..10], [id, id * 16384]);
+                    if id == 2 {
+                        p.args[8] = 0;
+                        append(&mut out, self.capacity(), p.args[4], 4)
+                            .unwrap()
+                            .fill(19);
+                    }
+                }
+                (CALL_PLAN | CALL, 120) => {
+                    self.submits.with(|v| v.push(p.action));
+                    if p.action == CALL_PLAN {
+                        p.status = NEED_MAPPINGS;
+                        for n in [5u64, 0, 64, 4] {
+                            out.extend_from_slice(&n.to_le_bytes());
+                        }
+                    } else if self.offers.load(Ordering::Relaxed) == 2 {
+                        assert_eq!(record(input), Some((0x14040, &[19; 4][..], &[][..])));
+                    } else {
+                        assert!(input.is_empty());
+                    }
+                }
+                (CALL, 18) | (CLOSE, _) => assert!(input.is_empty()),
+                _ => panic!("unexpected action {} op {}", p.action, p.operation),
+            }
+            Ok(out)
+        }
+    }
+    let lane = Arc::new(Lane::default());
+    let device = Arc::new(Connector::new(lane.clone()));
+    let mut backend =
+        Backend::with_budget(Budget::default()).with_display(Display::with_device(device));
+    let mut memory = AddressSpace::default();
+    memory
+        .map(0x10000, 0x8000, trames_memory::Permissions::RW)
+        .unwrap();
+    let mut call = |op, fields: &[u64]| {
+        let mut args = [0; 16];
+        args[..fields.len()].copy_from_slice(fields);
+        args[8..10].fill(99);
+        assert_eq!(
+            backend
+                .invoke_graph(&mut memory, op, args, None, None, None)
+                .unwrap(),
+            Invocation::Complete(0)
+        );
+    };
+    call(14, &[1, 8192, 0, 0x10000]);
+    call(17, &[1, 5, 64, u64::MAX, 0x11040, MAP_SHARED]);
+    call(120, &[1, 2]);
+    call(18, &[1, 5]);
+    call(17, &[1, 5, 64, 4, 0x14040, MAP_SHARED]);
+    call(120, &[1, 2]);
+    assert_eq!(lane.submits.with(core::mem::take), [CALL, CALL_PLAN, CALL]);
+    assert_eq!(lane.retired.with(core::mem::take), [2]);
+    assert_eq!(
+        memory.read_u64(0x11040).unwrap(),
+        u64::from_ne_bytes([42; 8])
+    );
+    assert_eq!(memory.read_u64(0x13000).unwrap(), 0); // host padding stays private
 }
 
 #[test]
@@ -298,7 +405,7 @@ fn video_import_uses_file_identity_and_consumes_only_successful_allocations() {
         fn capacity(&self) -> usize {
             4096
         }
-        fn exchange(&self, p: &mut Packet, _: &[u8]) -> Result<Vec<u8>, i32> {
+        fn exchange(&self, p: &mut Packet, _: &[u8], _: usize) -> Result<Vec<u8>, i32> {
             p.status = DONE;
             let mut out = Vec::new();
             match p.action {
@@ -326,7 +433,7 @@ fn video_import_uses_file_identity_and_consumes_only_successful_allocations() {
             Ok(out)
         }
     }
-    let device = Arc::new(Connector::new(Arc::new(Lane), true));
+    let device = Arc::new(Connector::new(Arc::new(Lane)));
     let mut backend =
         Backend::with_budget(Budget::default()).with_display(Display::with_device(device));
     let files = Arc::new(Files::default());
@@ -369,19 +476,16 @@ mod descriptors {
     fn fixture() -> (Session, Arc<DeviceLane>) {
         let lane = Arc::new(DeviceLane::default());
         let s = Session {
-            plans: true,
-            batching: true,
             queue_events: false,
-            direct_dma: false,
             retained_ram: false,
-            client_ids: false,
+            map_granule: 4096,
             max_alloc: 65536,
             next_client_id: AtomicU64::new(1),
             batch: Slot::default(),
             devices: Catalog::new(Default::default()),
             local: Mutex::new(LocalState::default()),
-            device: Connector::new(lane.clone(), true),
-            fences: fences::Facts::new(FENCE_FACTS),
+            device: Connector::new(lane.clone()),
+            fences: fences::Facts::new(false),
             id: 1,
         };
         s.committed(14, &args(&[1, 4096, 0, 800]), &[], &array(800, &[99]));

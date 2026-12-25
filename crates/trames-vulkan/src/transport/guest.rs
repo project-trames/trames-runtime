@@ -20,25 +20,21 @@ use trames_memory::MemoryError;
 use trames_shared::collections::CatalogMap;
 use trames_shared::state::{Catalog, Slot};
 use trames_shared::sync::Mutex;
-use trames_shared::{time::Instant, IoSignal, Readiness};
+use trames_shared::{time::Instant, IoSignal};
 
 pub trait Channel: Send + Sync {
     /// A successful offer transfers an independent reference to the board
     /// until retirement, including after Linux closes the last descriptor.
-    fn offer(&self, _len: usize) -> Option<(u64, u64, trames_memory::SharedMapping)> {
+    fn offer(
+        &self,
+        _len: usize,
+        _alignment: usize,
+    ) -> Option<(u64, u64, trames_memory::SharedMapping)> {
         None
     }
     fn retire(&self, _token: u64) {}
     fn capacity(&self) -> usize;
-    fn exchange(&self, p: &mut Packet, input: &[u8]) -> Result<Vec<u8>, i32>;
-    fn exchange_dma(
-        &self,
-        p: &mut Packet,
-        input: &[u8],
-        _expected_out: usize,
-    ) -> Result<Vec<u8>, i32> {
-        self.exchange(p, input)
-    }
+    fn exchange(&self, p: &mut Packet, input: &[u8], expected_out: usize) -> Result<Vec<u8>, i32>;
 }
 use super::events::Bell;
 
@@ -49,19 +45,15 @@ mod tests;
 #[derive(Clone)]
 pub struct Connector {
     channel: Arc<dyn Channel>,
-    bells: Arc<[Bell; 64]>,
     events: Arc<Events>,
-    job_events: bool,
     display: Arc<trames_shared::Published<alloc::sync::Weak<dyn Send + Sync>>>,
 }
 impl Connector {
-    pub fn new(channel: Arc<dyn Channel>, job_events: bool) -> Self {
+    pub fn new(channel: Arc<dyn Channel>) -> Self {
         Self {
             channel,
-            job_events,
             events: Arc::default(),
             display: Default::default(),
-            bells: Arc::new(core::array::from_fn(|_| Bell::default())),
         }
     }
     pub fn retire_ram(&self, token: u64) {
@@ -87,7 +79,7 @@ impl Connector {
         p.input = input.len() as u64;
         let bytes = self
             .channel
-            .exchange_dma(&mut p, input, expected)
+            .exchange(&mut p, input, expected)
             .map_err(|_| -5i64)?;
         if p.status != DONE {
             return Err(-5);
@@ -111,7 +103,7 @@ impl Connector {
         p.input = input.len() as u64;
         let reply = self
             .channel
-            .exchange(&mut p, input)
+            .exchange(&mut p, input, 0)
             .map_err(|_| Error::from_raw_os_error(5))?;
         if p.status != DONE || (p.value as i64) < 0 {
             return Err(Error::from_raw_os_error(
@@ -123,19 +115,6 @@ impl Connector {
         }
         *args = p.args;
         Ok((p.value, reply))
-    }
-    pub fn changes(&self, slot: usize) -> &Arc<Readiness> {
-        &self.bells[slot].ready
-    }
-    pub fn generation(&self, slot: usize) -> u64 {
-        self.bells[slot].generation()
-    }
-    pub fn interrupt(&self, mut bits: u64) {
-        while bits != 0 {
-            let slot = bits.trailing_zeros();
-            bits &= bits - 1;
-            self.bells[slot as usize].signal();
-        }
     }
 }
 impl Packet {
@@ -152,21 +131,17 @@ impl Packet {
 impl Device for Connector {
     fn open(&self, _: Budget) -> Result<Arc<dyn Graph>, i32> {
         let mut p = Packet::new(OPEN, 0, 0);
-        p.args[0] = RETAINED_RAM;
-        self.channel.exchange(&mut p, &[])?;
+        self.channel.exchange(&mut p, &[], 0)?;
         if p.status != DONE || p.context == 0 || p.value != 0 {
             return Err(-4);
         }
         Ok(Arc::new(Remote(Arc::new(Session {
-            fences: fences::Facts::new(p.args[1]),
+            fences: fences::Facts::new(p.args[0] & FENCE_WAITS != 0),
             device: self.clone(),
             id: p.context,
-            plans: p.args[0] & MAPPING_PLAN != 0,
-            batching: p.args[0] & CALL_BATCH != 0,
             queue_events: p.args[0] & QUEUE_EVENTS != 0,
-            direct_dma: p.args[0] & DIRECT_DMA != 0,
             retained_ram: p.args[0] & RETAINED_RAM != 0,
-            client_ids: p.args[0] & CLIENT_IDS != 0,
+            map_granule: (p.args[1] as usize).max(trames_memory::PAGE_SIZE as usize),
             max_alloc: p.args[2],
             next_client_id: AtomicU64::new(1),
             batch: Slot::default(),
@@ -350,13 +325,15 @@ struct Retained {
     mapping: trames_memory::SharedMapping,
     mapped: bool,
 }
+struct MapTarget {
+    address: u64,
+    span: u64,
+    retained: Option<(u64, trames_memory::SharedMapping)>,
+}
 struct Session {
-    plans: bool,
-    batching: bool,
     queue_events: bool,
-    direct_dma: bool,
     retained_ram: bool,
-    client_ids: bool,
+    map_granule: usize,
     max_alloc: u64,
     next_client_id: AtomicU64,
     batch: Slot<Batch>,
@@ -494,7 +471,7 @@ impl Session {
         m: &mut dyn Buffers,
         metrics: &mut TransferMetrics,
     ) -> Result<Option<u64>, MemoryError> {
-        if !self.client_ids || !self.batching || a[0] == 0 || a[15] != 0 {
+        if a[0] == 0 || a[15] != 0 {
             return Ok(None);
         }
         match op {
@@ -603,25 +580,11 @@ impl Session {
             _ => Ok(None),
         }
     }
-    fn bell(&self) -> &Bell {
-        &self.device.bells[self.id as usize % 64]
-    }
     fn batch_limit(&self) -> usize {
-        self.device.channel.capacity().min(if self.direct_dma {
-            DMA_BATCH_BYTE_LIMIT
-        } else {
-            BATCH_BYTE_LIMIT
-        })
-    }
-    fn exchange(&self, p: &mut Packet, input: &[u8], expected_out: usize) -> Result<Vec<u8>, i32> {
-        if self.direct_dma {
-            self.device.channel.exchange_dma(p, input, expected_out)
-        } else {
-            self.device.channel.exchange(p, input)
-        }
+        self.device.channel.capacity().min(BATCH_BYTE_LIMIT)
     }
     fn expected_output(&self, op: u64, a: &[u64; 16]) -> usize {
-        if !self.direct_dma || op != 17 {
+        if op != 17 {
             return 0;
         }
         self.devices
@@ -635,6 +598,32 @@ impl Session {
     fn has_active_mappings(&self, device: u64) -> bool {
         self.devices
             .with_snapshot(|devices| devices.get(&device).is_some_and(|m| !m.active.is_empty()))
+    }
+    fn map_target(&self, a: &[u64; 16]) -> Option<MapTarget> {
+        self.devices.with_snapshot(|devices| {
+            let mem = devices.get(&a[0])?;
+            let size = *mem.sizes.get(&a[1])?;
+            let len = if a[3] == u64::MAX {
+                size.checked_sub(a[2])?
+            } else {
+                a[3]
+            };
+            if a[2].checked_add(len)? > size {
+                return None;
+            }
+            let (address, span) = map_span(a[2], len, a[4])?;
+            let retained = if let Some(r) = mem.shared.get(&a[1]) {
+                let start = a[2] - (a[4] - address);
+                Some((r.token, r.mapping.with_offset(start as usize)?))
+            } else {
+                None
+            };
+            Some(MapTarget {
+                address,
+                span,
+                retained,
+            })
+        })
     }
     fn apply_plan(
         &self,
@@ -663,7 +652,6 @@ impl Session {
                     let len = a[3].min(size.saturating_sub(a[2]));
                     s.memory
                         .check(a[4], len as usize, trames_memory::Access::Write)?;
-                    s.array(a[4], len, 1)?;
                 }
             } else if matches!(op, 18..=20) {
                 if let Some(map) = mem.active.get(&a[1]) {
@@ -689,7 +677,7 @@ impl Session {
         let mut p = Packet::new(BATCH, self.id, 0);
         p.input = payload.len() as u64;
         metrics.upload_bytes += p.input;
-        let Ok(_) = self.exchange(&mut p, &payload, 0) else {
+        let Ok(_) = self.device.channel.exchange(&mut p, &payload, 0) else {
             return Err(LOST);
         };
         if p.status != DONE {
@@ -726,7 +714,7 @@ impl Session {
         snapshot: &mut Snapshot<'_>,
         metrics: &mut TransferMetrics,
     ) -> Result<Option<u64>, MemoryError> {
-        if self.batching && queue_call(op) {
+        if queue_call(op) {
             self.local
                 .lock()
                 .unwrap()
@@ -735,7 +723,7 @@ impl Session {
                 .or_default()
                 .submitted = true;
         }
-        if !self.batching || !batchable_prefix(op) || a[0] == 0 {
+        if !batchable_prefix(op) || a[0] == 0 {
             return Ok(None);
         }
         let limit = self.batch_limit();
@@ -881,63 +869,13 @@ impl Session {
         }
         Ok(Some(0))
     }
-    fn mappings(
-        &self,
-        s: &mut Snapshot<'_>,
-        op: u64,
-        a: &[u64; 16],
-        metrics: &mut TransferMetrics,
-    ) -> Result<(), MemoryError> {
-        if !Snapshot::uses_mappings(op) {
-            return Ok(());
+    fn needs_plan(&self, op: u64, device: u64) -> bool {
+        match op {
+            17..=20 => false, // explicit map, unmap, flush or invalidate
+            259 => true,      // host image copy also describes non-mapped source regions
+            51 | 118 | 119 | 201 | 202 | 222 | 223 if self.fences.is_clean(device) => false,
+            _ => Snapshot::uses_mappings(op) && self.has_active_mappings(device),
         }
-        if matches!(op, 51 | 118 | 119 | 201 | 202 | 222 | 223) && self.fences.is_clean(a[0]) {
-            return Ok(());
-        }
-        self.devices.with_snapshot(|devices| {
-            let memory = devices.get(&a[0]);
-            if self.plans
-                && !matches!(op, 17..=20)
-                && (op == 259 || memory.is_some_and(|mem| !mem.active.is_empty()))
-            {
-                let mut p = Packet::new(PLAN, self.id, 0);
-                p.operation = op;
-                p.args = *a;
-                p.input = s.data.len() as u64;
-                metrics.upload_bytes += p.input;
-                let plan = self
-                    .device
-                    .channel
-                    .exchange(&mut p, &s.data)
-                    .map_err(|_| MemoryError::InvalidRange)?;
-                metrics.download_bytes += plan.len() as u64;
-                if p.status == DONE && p.value == 0 {
-                    return s.planned(op, a, &plan, |id| memory?.active.get(&id).copied());
-                }
-                // Query has no side effects. Malformed commands and monitors
-                // without a usable plan retain normal driver error handling.
-            }
-            let Some(mem) = memory else {
-                return Ok(());
-            };
-            if op == 17 {
-                if let Some(&size) = mem.sizes.get(&a[1]) {
-                    let len = a[3].min(size.saturating_sub(a[2]));
-                    s.memory
-                        .check(a[4], len as usize, trames_memory::Access::Write)?;
-                    s.array(a[4], len, 1)?;
-                }
-            } else if matches!(op, 18..=20) {
-                if let Some(map) = mem.active.get(&a[1]) {
-                    s.mapped_range(*map, op, a)?;
-                }
-            } else if !matches!(op, 33 | 216 | 250) || self.plans {
-                for (_, map) in &mem.active {
-                    s.mapped_range(*map, op, a)?;
-                }
-            }
-            Ok(())
-        })
     }
     fn committed(&self, op: u64, a: &[u64; 16], input: &[u8], reply: &[u8]) {
         if matches!(op, 9 | 14 | 15 | 17 | 18) {
@@ -970,10 +908,12 @@ impl Session {
                     17 => {
                         if let Some(r) = mem.shared.get_mut(&a[1]) {
                             r.mapped = a[8] != 0 && r.token == a[8];
-                            if r.mapped {
-                                mem.active.remove(&a[1]);
-                                return;
-                            }
+                        }
+                        // Only mappings that still need wire records take
+                        // part in planning. A map-time pin ends at unmap.
+                        if a[8] != 0 {
+                            mem.active.remove(&a[1]);
+                            return;
                         }
                         if let Some(&size) = mem.sizes.get(&a[1]) {
                             mem.active.insert(
@@ -1057,7 +997,7 @@ impl Session {
                     buf.bound = true;
                 }
             }
-            23 | 24 | 30 | 31 | 32 | 129 if self.batching => {
+            23 | 24 | 30 | 31 | 32 | 129 => {
                 let dev = local.devices.entry(a[0]).or_default();
                 if let Some(sets) = &mut dev.descriptors {
                     if sets.commit(op, a, input, reply).is_none() {
@@ -1168,7 +1108,7 @@ impl Session {
         let _ = self
             .device
             .channel
-            .exchange(&mut Packet::new(action, self.id, job), &[]);
+            .exchange(&mut Packet::new(action, self.id, job), &[], 0);
     }
 }
 impl Drop for Session {
@@ -1197,34 +1137,25 @@ impl Graph for Remote {
         // The monitor never chooses a virtual address or follows user
         // arguments as RAM offsets. Only this graph can attach an offer.
         let a = &r.args;
-        let direct = if r.operation == 17 && a[5] == MAP_SHARED {
-            self.0.devices.with_snapshot(|devices| {
-                let mem = devices.get(&a[0])?;
-                let retained = mem.shared.get(&a[1])?;
-                let size = *mem.sizes.get(&a[1])?;
-                let len = if a[3] == u64::MAX {
-                    size.checked_sub(a[2])?
-                } else {
-                    a[3]
-                };
-                let page = trames_memory::PAGE_SIZE;
-                let pad = a[2] % page;
-                if len == 0 || a[2].checked_add(len)? > size || a[4] % page != pad {
-                    return None;
-                }
-                let span = len.checked_add(pad)?.checked_next_multiple_of(page)?;
-                let view = retained.mapping.with_offset((a[2] - pad) as usize)?;
-                Some((retained.token, a[4] - pad, span, view))
-            })
+        let mut target = if r.operation == 17 && a[5] == MAP_SHARED {
+            self.0.map_target(a)
         } else {
             None
         };
-        if let Some((_, address, len, _)) = &direct {
+        if let Some(view) = &target {
             if !m.can_import() {
                 return Ok(Submission::Checkpoint);
             }
-            m.check(*address, *len as usize, trames_memory::Access::Read)?;
-            m.check(*address, *len as usize, trames_memory::Access::Write)?;
+            m.check(
+                view.address,
+                view.span as usize,
+                trames_memory::Access::Read,
+            )?;
+            m.check(
+                view.address,
+                view.span as usize,
+                trames_memory::Access::Write,
+            )?;
         }
         let mut snapshot = Snapshot {
             data: Vec::new(),
@@ -1248,37 +1179,13 @@ impl Graph for Remote {
             Err(error) => return Err(error),
         }
         let command_len = snapshot.data.len();
-        let inline_plan = if direct.is_none() && Snapshot::uses_mappings(r.operation) {
-            if matches!(r.operation, 17..=20) {
-                match self
-                    .0
-                    .mappings_explicit(&mut snapshot, r.operation, &r.args)
-                {
-                    Err(MemoryError::InvalidRange) => return Ok(Submission::Complete(OOM)),
-                    result => result?,
-                }
-                false
-            } else if matches!(r.operation, 51 | 118 | 119 | 201 | 202 | 222 | 223)
-                && self.0.fences.is_clean(r.args[0])
-            {
-                false
-            } else if r.operation != 259 && !self.0.has_active_mappings(r.args[0]) {
-                false
-            } else if self.0.batching {
-                true
-            } else {
-                match self
-                    .0
-                    .mappings(&mut snapshot, r.operation, &r.args, r.metrics)
-                {
-                    Err(MemoryError::InvalidRange) => return Ok(Submission::Complete(OOM)),
-                    result => result?,
-                }
-                false
+        if target.is_none() && matches!(r.operation, 17..=20) {
+            match self.0.mappings_explicit(&mut snapshot, r.operation, a) {
+                Err(MemoryError::InvalidRange) => return Ok(Submission::Complete(OOM)),
+                result => result?,
             }
-        } else {
-            false
-        };
+        }
+        let inline_plan = self.0.needs_plan(r.operation, a[0]);
         let mut p = Packet::new(CALL, self.0.id, 0);
         p.operation = r.operation;
         p.args = r.args;
@@ -1329,9 +1236,8 @@ impl Graph for Remote {
         // the time Session subscribes and performs its deciding poll.
         // CALL.job is otherwise reserved for authenticated surfaces on
         // 110/111. Only operations that can suspend need a subscription.
-        let route = if self.0.device.job_events
-            && (matches!(r.operation, 2 | 9 | 27 | 70 | 201 | 202 | 251)
-                || self.0.queue_events && queue_call(r.operation))
+        let route = if matches!(r.operation, 2 | 9 | 27 | 70 | 201 | 202 | 251)
+            || self.0.queue_events && queue_call(r.operation)
         {
             let Ok(route) = self.0.device.events.register::<1>() else {
                 return Ok(Submission::Complete(OOM));
@@ -1342,10 +1248,7 @@ impl Graph for Remote {
             None
         };
         let route_token = p.job;
-        let observed = route
-            .as_ref()
-            .map_or_else(|| self.0.bell(), Routes::bell)
-            .generation();
+        let observed = route.as_ref().map_or(0, |r| r.generation(0));
         let (action, payload) = match self.0.prepare_terminal(
             if inline_plan { CALL_PLAN } else { CALL },
             if inline_plan {
@@ -1377,24 +1280,41 @@ impl Graph for Remote {
                 && a[1] <= self.0.max_alloc
                 && a[1].is_multiple_of(trames_memory::PAGE_SIZE)
             {
-                offer = channel.offer(a[1] as usize);
+                offer = channel.offer(a[1] as usize, trames_memory::PAGE_SIZE as usize);
                 if let Some((token, offset, _)) = &offer {
                     p.args[8] = *token;
                     p.args[9] = *offset;
                 }
             }
         } else if r.operation == 17 {
-            p.args[8] = direct.as_ref().map_or(0, |d| d.0);
-            if direct.is_none() && p.args[5] == MAP_SHARED {
-                p.args[5] = 0;
+            p.args[8..10].fill(0);
+            if p.args[5] == MAP_SHARED {
+                if let Some((token, _)) = target.as_ref().and_then(|t| t.retained.as_ref()) {
+                    p.args[8] = *token;
+                } else {
+                    p.args[5] = 0;
+                    // Allocate only after any fallible prefix flush. No
+                    // application argument is ever used as a RAM descriptor.
+                    if let Some(view) = &mut target {
+                        let align = self.0.map_granule;
+                        if let Some((token, offset, allocation)) = (view.span as usize)
+                            .checked_next_multiple_of(align)
+                            .and_then(|n| channel.offer(n, align))
+                        {
+                            p.args[8] = token;
+                            p.args[9] = offset;
+                            view.retained = Some((token, allocation));
+                        }
+                    }
+                }
             }
         }
-        let expected_out = if direct.is_some() {
+        let expected_out = if target.as_ref().is_some_and(|t| t.retained.is_some()) {
             0
         } else {
             self.0.expected_output(r.operation, &r.args)
         };
-        let mut reply = match self.0.exchange(&mut p, &payload, expected_out) {
+        let mut reply = match channel.exchange(&mut p, &payload, expected_out) {
             Ok(data) => data,
             Err(e) => {
                 self.0.fences.forget(r.args[0]);
@@ -1420,7 +1340,7 @@ impl Graph for Remote {
             }
             p.input = snapshot.data.len() as u64;
             r.metrics.upload_bytes += p.input;
-            reply = match self.0.exchange(&mut p, &snapshot.data, expected_out) {
+            reply = match channel.exchange(&mut p, &snapshot.data, expected_out) {
                 Ok(data) => data,
                 Err(e) => {
                     self.0.fences.forget(r.args[0]);
@@ -1453,15 +1373,25 @@ impl Graph for Remote {
                 channel.retire(token);
             }
         }
-        if let Some((_, address, len, view)) = direct {
-            if p.status == DONE && p.value == 0 {
-                if let Err(error) = m.import(address, len, view) {
+        if let Some(MapTarget {
+            address,
+            span,
+            retained: Some((token, view)),
+        }) = target
+        {
+            if p.status == DONE && p.args[5] == 0 && (p.args[8] == 0 || p.value != 0) {
+                channel.retire(token);
+            } else if p.status == DONE && p.value == 0 {
+                if p.args[8] != token {
+                    return Ok(Submission::Complete(LOST));
+                }
+                if let Err(error) = m.import(address, span, view) {
                     // Roll back the driver map before allowing a page wait
                     // or a retry. No second vkMapMemory on a live mapping.
                     let mut undo = Packet::new(CALL, self.0.id, 0);
                     undo.operation = 18;
                     undo.args[..2].copy_from_slice(&a[..2]);
-                    if channel.exchange(&mut undo, &[]).is_err()
+                    if channel.exchange(&mut undo, &[], 0).is_err()
                         || undo.status != DONE
                         || undo.value != 0
                     {
@@ -1538,7 +1468,7 @@ impl Graph for Remote {
             targets,
             wake: match route {
                 Some(route) if pending => Wake::Job(route),
-                None if pending => Wake::Legacy,
+                None if pending => return Ok(Submission::Complete(LOST)),
                 _ => Wake::Writeback(Bell::default()),
             },
             session: self.0.clone(),
@@ -1562,7 +1492,6 @@ enum Wake {
     Job(Routes<1>),
     // A completed call may still be waiting for a guest output page.
     Writeback(Bell),
-    Legacy,
 }
 struct Ticket {
     targets: Vec<fences::Generation>,
@@ -1594,7 +1523,6 @@ impl Ticket {
         match &self.wake {
             Wake::Job(route) => route.bell(),
             Wake::Writeback(local) => local,
-            Wake::Legacy => self.session.bell(),
         }
     }
     fn publish(
@@ -1660,23 +1588,7 @@ impl Ticket {
             limit: self.session.device.channel.capacity(),
             data: Vec::new(),
         };
-        let inline_plan = if Snapshot::uses_mappings(self.op) {
-            if matches!(self.op, 51 | 118 | 119 | 201 | 202 | 222 | 223)
-                && self.session.fences.is_clean(self.args[0])
-            {
-                false
-            } else if !self.session.has_active_mappings(self.args[0]) {
-                false
-            } else if self.session.batching {
-                true
-            } else {
-                self.session
-                    .mappings(&mut snapshot, self.op, &self.args, metrics)?;
-                false
-            }
-        } else {
-            false
-        };
+        let inline_plan = self.session.needs_plan(self.op, self.args[0]);
         let (action, payload) = match self.session.prepare_terminal(
             if inline_plan { POLL_PLAN } else { POLL },
             if inline_plan {
@@ -1702,7 +1614,7 @@ impl Ticket {
         }
         p.input = payload.len() as u64;
         metrics.upload_bytes += p.input;
-        let Ok(mut reply) = self.session.exchange(&mut p, &payload, 0) else {
+        let Ok(mut reply) = self.session.device.channel.exchange(&mut p, &payload, 0) else {
             self.session.fences.forget(self.args[0]);
             return Ok(Some(LOST));
         };
@@ -1714,7 +1626,12 @@ impl Ticket {
             p = Packet::new(POLL, self.session.id, id);
             p.input = snapshot.data.len() as u64;
             metrics.upload_bytes += p.input;
-            let Ok(data) = self.session.exchange(&mut p, &snapshot.data, 0) else {
+            let Ok(data) = self
+                .session
+                .device
+                .channel
+                .exchange(&mut p, &snapshot.data, 0)
+            else {
                 self.session.fences.forget(self.args[0]);
                 return Ok(Some(LOST));
             };

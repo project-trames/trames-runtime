@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Facts from accepted device replies. The graph lease orders ordinary
 //! requests. A pending wait owns the original generations, never user pointers.
-use super::{record, word, Packet, DONE, FENCE_FACTS, FENCE_WAITS, LOST, PENDING};
+use super::{record, word, Packet, DONE, LOST, PENDING};
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use trames_shared::{collections::CatalogMap, state::Catalog};
@@ -35,7 +35,7 @@ impl Device {
 }
 
 pub(super) struct Facts {
-    flags: u64,
+    waits: bool,
     devices: Catalog<CatalogMap<u64, Arc<Device>>>,
 }
 
@@ -52,9 +52,9 @@ fn ids(bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
 }
 
 impl Facts {
-    pub(super) fn new(flags: u64) -> Self {
+    pub(super) fn new(waits: bool) -> Self {
         Self {
-            flags,
+            waits,
             devices: Catalog::default(),
         }
     }
@@ -62,7 +62,7 @@ impl Facts {
         self.devices.inspect(|devices| devices.get(&id).cloned())
     }
     pub(super) fn local(&self, op: u64, a: &[u64; 16], input: &[u8]) -> Option<u64> {
-        if !matches!(op, 51 | 201) || self.flags & FENCE_FACTS == 0 {
+        if !matches!(op, 51 | 201) {
             return None;
         }
         let device = self.device(a[0])?;
@@ -73,7 +73,7 @@ impl Facts {
                 _ => None,
             };
         }
-        if self.flags & FENCE_WAITS == 0 || a[3] > 1 {
+        if !self.waits || a[3] > 1 {
             return None;
         }
         let all = a[3] == 1;
@@ -99,10 +99,10 @@ impl Facts {
     }
 
     pub(super) fn is_clean(&self, device: u64) -> bool {
-        self.flags & FENCE_FACTS != 0 && self.device(device).is_some_and(|d| d.readable())
+        self.device(device).is_some_and(|d| d.readable())
     }
     pub(super) fn can_batch_destroy(&self, device: u64, fence: u64) -> bool {
-        self.flags & FENCE_FACTS != 0 && self.device(device).and_then(|d| d.get(fence)).is_some()
+        self.device(device).and_then(|d| d.get(fence)).is_some()
     }
     pub(super) fn defer_destroy(&self, device: u64, fence: u64) {
         if let Some(device) = self.device(device) {
@@ -112,7 +112,7 @@ impl Facts {
         }
     }
     pub(super) fn can_batch_reset(&self, a: &[u64; 16], input: &[u8]) -> bool {
-        if self.flags & FENCE_FACTS == 0 || a[2] > 65536 {
+        if a[2] > 65536 {
             return false;
         }
         let Some(device) = self.device(a[0]) else {
@@ -154,7 +154,7 @@ impl Facts {
     // report completion after this point. NOT_READY is never sticky.
     pub(super) fn begin(&self, op: u64, a: &[u64; 16], input: &[u8]) -> Vec<Generation> {
         let mut targets = Vec::new();
-        if self.flags & FENCE_FACTS == 0 || !matches!(op, 52 | 56 | 120 | 271 | 90 | 201 | 251) {
+        if !matches!(op, 52 | 56 | 120 | 271 | 90 | 201 | 251) {
             return targets;
         }
         let Some(device) = self.device(a[0]) else {
@@ -191,10 +191,7 @@ impl Facts {
         delivered: bool,
     ) {
         let (op, a) = request;
-        if self.flags & FENCE_FACTS == 0
-            || crate::protocol::records_only(op)
-            || matches!(op, 39 | 276 | 277)
-        {
+        if crate::protocol::records_only(op) || matches!(op, 39 | 276 | 277) {
             return;
         }
         if op == 2 && p.status == DONE {
@@ -312,7 +309,7 @@ mod tests {
     }
     #[test]
     fn status_requires_an_unbound_generation_or_a_delivered_clean_result() {
-        let f = Facts::new(FENCE_FACTS);
+        let f = Facts::new(false);
         let a = args(&[10, 41]);
         create(&f, 10, 41, false);
         assert_eq!(f.local(51, &a, &[]), Some(1));
@@ -337,7 +334,7 @@ mod tests {
     }
     #[test]
     fn later_producers_revoke_an_older_fence_until_readback_and_page_publication() {
-        let f = Facts::new(FENCE_FACTS);
+        let f = Facts::new(false);
         let a = args(&[12, 1]);
         create(&f, 12, 1, true);
         for op in [17, 33, 52, 56, 120, 216, 250, 271] {
@@ -359,7 +356,7 @@ mod tests {
     }
     #[test]
     fn waits_use_captured_members_and_do_not_resurrect_reset_or_reused_fences() {
-        let f = Facts::new(FENCE_FACTS | FENCE_WAITS);
+        let f = Facts::new(true);
         create(&f, 5, 11, true);
         create(&f, 5, 12, false);
         let pair = array(&[11, 12]);
@@ -382,24 +379,19 @@ mod tests {
         assert_eq!(f.local(51, &args(&[5, 12]), &[]), Some(1));
     }
     #[test]
-    fn older_peers_unsupported_waits_and_device_loss_require_the_monitor() {
+    fn unsupported_waits_and_device_loss_require_the_monitor() {
         let a = args(&[7, 9]);
-        for caps in [0, FENCE_FACTS] {
-            let f = Facts::new(caps);
-            create(&f, 7, 9, true);
-            assert_eq!(f.local(201, &args(&[7, 0x1000, 1, 1]), &array(&[9])), None);
-            if caps == 0 {
-                assert_eq!(f.local(51, &a, &[]), None);
-            }
-            let mut lost = reply(7);
-            lost.value = LOST;
-            f.response((51, &a), &lost, &[], &[], &[], true);
-            assert_eq!(f.local(51, &a, &[]), None);
-        }
+        let f = Facts::new(false);
+        create(&f, 7, 9, true);
+        assert_eq!(f.local(201, &args(&[7, 0x1000, 1, 1]), &array(&[9])), None);
+        let mut lost = reply(7);
+        lost.value = LOST;
+        f.response((51, &a), &lost, &[], &[], &[], true);
+        assert_eq!(f.local(51, &a, &[]), None);
     }
     #[test]
     fn deferred_fence_reset_destroy_and_clean_device_tracking() {
-        let f = Facts::new(FENCE_FACTS | FENCE_WAITS);
+        let f = Facts::new(true);
         // Timeline-only device without any vkCreateFence still tracks clean_device.
         assert!(!f.is_clean(42));
         f.response((54, &args(&[42])), &reply(42), &[], &[], &[], true);

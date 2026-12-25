@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::{Backend, Budget, Context, Invocation, JobSubscription};
-use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
+use alloc::{borrow::Cow, collections::BTreeMap, sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicU64, sync::atomic::AtomicU8, sync::atomic::Ordering};
 use std::sync::Mutex;
 use trames_memory::{Access, CpuMemory, MemoryError, ADDRESS_LIMIT};
 use trames_shared::time::Instant;
-use trames_shared::{IoSignal, IoWake};
+use trames_shared::{display_wire::WakeItem, IoSignal, IoWake};
 
 /// Synchronous DMA ranges expire at doorbell return. An optional, separately
 /// pinned allocation may instead remain live through driver destruction.
@@ -44,7 +44,7 @@ fn validate_records(mut tail: &[u8]) -> bool {
 }
 
 struct Image<'a> {
-    input: &'a [u8],
+    input: Cow<'a, [u8]>,
     output: Vec<u8>,
     capacity: usize,
 }
@@ -63,7 +63,7 @@ impl Image<'_> {
         let mut cursor = address;
         while cursor < end {
             let mut covered = cursor;
-            for mut data in [self.input, self.output.as_slice()] {
+            for mut data in [self.input.as_ref(), self.output.as_slice()] {
                 while let Some((base, bytes, rest)) = record(data) {
                     data = rest;
                     let left = base.max(cursor);
@@ -202,17 +202,14 @@ impl JobWake {
             let Some(binding) = route.binding.upgrade() else {
                 return;
             };
-            if matches!(route.op, 2 | 9 | 201 | 202)
-                && self.events.supports_completion()
-                && self.complete_inline(&binding, route)
-            {
+            if matches!(route.op, 2 | 9 | 201 | 202) && self.complete_inline(&binding, route) {
                 return;
             }
             if !self.current(&binding, route.job) {
                 return;
             }
         }
-        self.events.post(self.token);
+        self.events.post(WakeItem::wake(self.token));
     }
     // A re-poll can arm a different subscription to the very same job.
     // Only the callback installed by that poll may consume its reply.
@@ -236,7 +233,7 @@ impl JobWake {
             return true;
         }
         let mut empty = Image {
-            input: &[],
+            input: Cow::Borrowed(&[]),
             output: Vec::new(),
             capacity: 0,
         };
@@ -261,7 +258,7 @@ impl JobWake {
         drop(lease);
         if let Some(job) = removed {
             drop(job);
-            self.events.post_done(self.token, value, clean);
+            self.events.post(WakeItem::done(self.token, value, clean));
         }
         true
     }
@@ -274,16 +271,14 @@ impl IoWake for JobWake {
 struct PendingJob {
     op: u64,
     // IoSignal holds only a weak reference to its wake target.
-    wake: Option<Arc<JobWake>>,
+    wake: Arc<JobWake>,
     _signal: Arc<IoSignal>,
     _subscription: JobSubscription,
 }
 
 impl PendingJob {
     fn belongs_to(&self, wake: &JobWake) -> bool {
-        self.wake
-            .as_deref()
-            .is_some_and(|active| core::ptr::eq(active, wake))
+        core::ptr::eq(self.wake.as_ref(), wake)
     }
 }
 // A single read-only capability. CPU mappings belong to the Guest, which
@@ -345,13 +340,12 @@ pub struct Service {
     pub queue_kick: Option<extern "C" fn()>,
     queued: Mutex<BTreeMap<u64, Arc<Submission>>>,
     pub display: Option<trames_wayland::device::Device>,
-    pub events: Option<Arc<dyn trames_wayland::device::Events>>,
+    events: Arc<dyn trames_wayland::device::Events>,
     pub ram: Option<Arc<dyn GuestRam>>,
     budget: Budget,
     graphics: bool,
     next: AtomicU64,
     bindings: Mutex<BTreeMap<u64, Arc<Binding>>>,
-    irq: Arc<dyn IoWake>,
     pub calls: AtomicU64,
     pub uploads: AtomicU64,
     pub downloads: AtomicU64,
@@ -362,7 +356,7 @@ pub struct Service {
     pub lost: AtomicU64,
 }
 impl Service {
-    pub fn new(budget: Budget, irq: Arc<dyn IoWake>) -> Self {
+    pub fn new(budget: Budget, events: Arc<dyn trames_wayland::device::Events>) -> Self {
         Self {
             budget,
             graphics: true,
@@ -370,9 +364,8 @@ impl Service {
             queue_kick: None,
             queued: Default::default(),
             display: None,
-            events: None,
+            events,
             ram: None,
-            irq,
             next: AtomicU64::new(1),
             bindings: Default::default(),
             calls: Default::default(),
@@ -461,7 +454,7 @@ impl Service {
                     p.finish(INVALID);
                     return;
                 }
-                self.dispatch(p, &owned, &mut output);
+                self.dispatch(p, Cow::Owned(owned), &mut output);
             } else {
                 let inline_cap = data.len() - DMA_DESC_BYTES;
                 if desc.in_len != 0 || p.input > inline_cap as u64 {
@@ -469,7 +462,7 @@ impl Service {
                     return;
                 }
                 let end = DMA_DESC_BYTES + p.input as usize;
-                self.dispatch(p, &data[DMA_DESC_BYTES..end], &mut output);
+                self.dispatch(p, Cow::Borrowed(&data[DMA_DESC_BYTES..end]), &mut output);
             }
             if desc.out_offset != 0 && output.len() as u64 <= desc.out_cap {
                 if output.is_empty() || ram.write_range(desc.out_offset, &output) {
@@ -524,40 +517,37 @@ impl Service {
             }
             let input = core::mem::take(&mut lane.bytes);
             lane.header = None;
-            self.dispatch(p, &input, &mut output);
+            self.dispatch(p, Cow::Owned(input), &mut output);
         } else {
-            self.dispatch(p, &data[..n], &mut output);
+            self.dispatch(p, Cow::Borrowed(&data[..n]), &mut output);
         }
         lane.bytes = output;
         lane.owner = p.context;
         lane.copy_reply(p, data);
     }
-    fn dispatch(&self, p: &mut Packet, input: &[u8], out: &mut Vec<u8>) {
+    fn dispatch(&self, p: &mut Packet, payload: Cow<'_, [u8]>, out: &mut Vec<u8>) {
+        let input = payload.as_ref();
         if p.action == VIDEO {
-            // Bit 32 independently reports Vulkan authorization. Older
-            // monitors reject VIDEO and keep their original graphics ABI.
-            let mut value = 0;
-            if let (Some(video), Some(events)) = (&self.video, &self.events) {
-                if events.supports_completion() {
-                    let sink = events.clone();
-                    value = video
-                        .request(
-                            p.operation,
-                            p.context,
-                            &p.args,
-                            input,
-                            out,
-                            Arc::new(move |token, value| {
-                                sink.post_done(token, value as u64, u64::MAX)
-                            }),
-                        )
-                        .unwrap_or_else(|e| e as u64);
-                } else if p.operation != 0 {
-                    value = (-19i64) as u64;
-                }
-            } else if p.operation != 0 {
-                value = (-19i64) as u64;
-            }
+            // Bit 32 independently reports Vulkan authorization.
+            let mut value = if let Some(video) = &self.video {
+                let sink = self.events.clone();
+                video
+                    .request(
+                        p.operation,
+                        p.context,
+                        &p.args,
+                        input,
+                        out,
+                        Arc::new(move |token, value| {
+                            sink.post(WakeItem::done(token, value as u64, u64::MAX))
+                        }),
+                    )
+                    .unwrap_or_else(|e| e as u64)
+            } else if p.operation == 0 {
+                0
+            } else {
+                (-19i64) as u64
+            };
             if p.operation == 0 && self.graphics {
                 value |= 1 << 32;
             }
@@ -565,18 +555,16 @@ impl Service {
             return;
         }
         if p.action == DISPLAY {
-            let value = match &self.display {
-                Some(device) => device.request(p.operation, p.context, &mut p.args, input, out),
-                None if p.operation == trames_shared::display_wire::OVERFLOW => {
-                    // The event page also serves compute-only sessions.
-                    self.events.as_ref().ok_or(19).and_then(|events| {
-                        events
-                            .overflow(out)
-                            .map(|()| 0)
-                            .map_err(|e| e.raw_os_error().unwrap_or(5))
-                    })
-                }
-                None => Err(19),
+            // One overflow queue also serves compute-only sessions.
+            let value = if p.operation == trames_shared::display_wire::OVERFLOW {
+                self.events
+                    .overflow(out)
+                    .map(|()| 0)
+                    .map_err(|e| e.raw_os_error().unwrap_or(5))
+            } else if let Some(device) = &self.display {
+                device.request(p.operation, p.context, &mut p.args, input, out)
+            } else {
+                Err(19)
             };
             p.finish(value.unwrap_or_else(|errno| {
                 out.clear();
@@ -595,12 +583,7 @@ impl Service {
             else {
                 return;
             };
-            // Match host_buffer_importable. On Windows the driver retains
-            // its BAR allocation and cannot consume a Guest RAM offer.
-            let imports = self
-                .ram
-                .as_ref()
-                .filter(|r| !cfg!(windows) && p.args[0] & RETAINED_RAM != 0 && r.supports_import());
+            let pins = self.ram.as_ref().filter(|r| r.supports_import());
             let backend = Backend::staged(self.budget.clone());
             let backend = if self.video.is_some() {
                 backend.with_native_images()
@@ -610,34 +593,26 @@ impl Service {
             let entry = Arc::new(Binding {
                 context: Context::new(
                     backend
-                        .with_ram(imports.cloned())
+                        .with_ram(pins.cloned())
                         .with_wayland(self.display.as_ref().map(|d| d.server().clone())),
                 ),
                 jobs: Default::default(),
             });
-            p.args[1] = FENCE_FACTS
-                | if crate::Backend::fence_waits_supported() {
-                    FENCE_WAITS
-                } else {
-                    0
-                };
             self.bindings.lock().unwrap().insert(id, entry);
             p.context = id;
-            p.args[0] = MAPPING_PLAN
-                | CALL_BATCH
-                | if self.queue_kick.is_some()
-                    && self
-                        .events
-                        .as_ref()
-                        .is_some_and(|e| e.supports_completion())
-                {
-                    QUEUE_EVENTS
-                } else {
-                    0
-                }
-                | CLIENT_IDS
-                | if imports.is_some() { RETAINED_RAM } else { 0 }
-                | if self.ram.is_some() { DIRECT_DMA } else { 0 };
+            p.args[0] = 0;
+            // Windows keeps the original driver allocation and pins only
+            // the CPU view. Dedicated host-buffer imports are independent.
+            if pins.is_some() && !cfg!(windows) {
+                p.args[0] |= RETAINED_RAM;
+            }
+            if self.queue_kick.is_some() {
+                p.args[0] |= QUEUE_EVENTS;
+            }
+            if crate::Backend::fence_waits_supported() {
+                p.args[0] |= FENCE_WAITS;
+            }
+            p.args[1] = trames_memory::host_mapping_granule() as u64;
             p.args[2] = self.budget.max_allocation();
             p.finish(0);
             return;
@@ -671,13 +646,15 @@ impl Service {
                 }
                 return;
             };
-            tail
+            // The prefix has already executed. Never charge or retain its
+            // potentially large recording for an asynchronous terminal.
+            Cow::Borrowed(tail)
         } else {
             if !validate_records(input) {
                 p.finish(INVALID);
                 return;
             }
-            input
+            payload
         };
         self.uploads.fetch_add(p.input, Ordering::Relaxed);
         if p.action == BATCH {
@@ -690,18 +667,6 @@ impl Service {
             capacity,
         };
         match p.action {
-            PLAN => {
-                // The caller holds its ordinary device lease. No graph lock,
-                // borrowed memory or job registration crosses this return.
-                let call = binding.context.prepare_arguments(p.operation, Some(p.args));
-                if let Some(plan) = call.mapping_inputs(&image, image.capacity) {
-                    image.output = plan;
-                    p.finish(0);
-                } else {
-                    // Leave error selection to the actual Vulkan operation.
-                    p.finish(UNSUPPORTED);
-                }
-            }
             CALL | BATCH_CALL | CALL_PLAN | BATCH_CALL_PLAN => {
                 let check_plan = matches!(p.action, CALL_PLAN | BATCH_CALL_PLAN);
                 if !self.defer_submission(&binding, p, &mut image, check_plan) {
@@ -773,7 +738,7 @@ impl Service {
         }
         for item in items {
             let mut item_image = Image {
-                input: item.payload,
+                input: Cow::Borrowed(item.payload),
                 output: Vec::new(),
                 capacity,
             };
@@ -824,13 +789,6 @@ impl Service {
         let Some(kick) = self.queue_kick else {
             return false;
         };
-        if !self
-            .events
-            .as_ref()
-            .is_some_and(|e| e.supports_completion())
-        {
-            return false;
-        }
         if check_plan {
             let call = binding.context.prepare_arguments(p.operation, Some(p.args));
             if let Some(plan) = call.mapping_inputs(image, image.capacity) {
@@ -842,14 +800,26 @@ impl Service {
                 }
             }
         }
-        let Some(charge) = self.budget.charge(image.input.len() as u64) else {
+        let retained = match &image.input {
+            Cow::Owned(v) => v.capacity(),
+            Cow::Borrowed(bytes) => bytes.len(),
+        };
+        let Some(charge) = self.budget.charge(retained as u64) else {
             return false;
         };
-        let mut input = Vec::new();
-        if input.try_reserve_exact(image.input.len()).is_err() {
-            return false;
-        }
-        input.extend_from_slice(image.input);
+        // DMA and reassembled inputs are already private to the monitor.
+        // A borrowed window, however, expires when the doorbell returns.
+        let input = match &mut image.input {
+            Cow::Owned(v) => core::mem::take(v),
+            Cow::Borrowed(bytes) => {
+                let mut v = Vec::new();
+                if v.try_reserve_exact(bytes.len()).is_err() {
+                    return false;
+                }
+                v.extend_from_slice(bytes);
+                v
+            }
+        };
         let item = Arc::new(Submission {
             packet: *p,
             input,
@@ -883,7 +853,7 @@ impl Service {
             self.queued_submissions.fetch_add(1, Ordering::Relaxed);
             let mut packet = item.packet;
             let mut image = Image {
-                input: &item.input,
+                input: Cow::Borrowed(&item.input),
                 output: Vec::new(),
                 capacity: 0,
             };
@@ -894,9 +864,7 @@ impl Service {
                 LOST
             };
             self.events
-                .as_ref()
-                .unwrap()
-                .post_done(item.packet.job, value, packet.deadline_ns);
+                .post(WakeItem::done(item.packet.job, value, packet.deadline_ns));
         });
         let mut queued = self.queued.lock().unwrap();
         if queued
@@ -992,11 +960,15 @@ impl Service {
         match result {
             Ok(Invocation::Pending(id)) => {
                 let token = core::mem::replace(&mut p.job, id);
+                if token == 0 {
+                    binding.context.abandon(id);
+                    p.finish(INVALID);
+                    return;
+                }
                 self.advance(binding, op, p, image, token);
             }
             Ok(Invocation::Complete(value)) => {
-                if op == 14
-                    && p.args[7] == 0
+                if ((op == 14 && p.args[7] == 0) || (op == 17 && p.args[5] != MAP_SHARED))
                     && p.args[8] != 0
                     && !self.ram.as_ref().is_some_and(|r| r.retained(p.args[8]))
                 {
@@ -1039,7 +1011,7 @@ impl Service {
             }
             let old = binding.jobs.lock().unwrap().remove(&p.job);
             let Some(old) = old else { return };
-            let token = old.wake.as_ref().map_or(0, |wake| wake.token);
+            let token = old.wake.token;
             let op = old.op;
             drop(old);
             self.polls.fetch_add(1, Ordering::Relaxed);
@@ -1048,36 +1020,21 @@ impl Service {
         }
         let old = binding.jobs.lock().unwrap().remove(&p.job);
         let Some(old) = old else { return };
-        let token = old.wake.as_ref().map_or(0, |wake| wake.token);
+        let token = old.wake.token;
         let op = old.op;
         drop(old);
         self.polls.fetch_add(1, Ordering::Relaxed);
         self.advance(binding, op, p, image, token);
     }
-    #[cfg(test)]
-    fn subscribe(&self, context: u64, token: u64) -> (Arc<IoSignal>, Option<Arc<JobWake>>) {
-        self.subscribe_job(context, token, None)
-    }
-    fn subscribe_job(
-        &self,
-        context: u64,
-        token: u64,
-        route: Option<JobRoute>,
-    ) -> (Arc<IoSignal>, Option<Arc<JobWake>>) {
-        if let Some(events) = self.events.as_ref().filter(|_| token != 0) {
-            let wake = Arc::new(JobWake {
-                events: events.clone(),
-                token,
-                state: AtomicU8::new(0),
-                route,
-            });
-            let target: Arc<dyn IoWake> = wake.clone();
-            return (IoSignal::new(0, Arc::downgrade(&target)), Some(wake));
-        }
-        (
-            IoSignal::new((context % 64) as u32, Arc::downgrade(&self.irq)),
-            None,
-        )
+    fn subscribe_job(&self, token: u64, route: Option<JobRoute>) -> (Arc<IoSignal>, Arc<JobWake>) {
+        let wake = Arc::new(JobWake {
+            events: self.events.clone(),
+            token,
+            state: AtomicU8::new(0),
+            route,
+        });
+        let target: Arc<dyn IoWake> = wake.clone();
+        (IoSignal::new(0, Arc::downgrade(&target)), wake)
     }
     fn advance(
         &self,
@@ -1105,7 +1062,7 @@ impl Service {
             job: p.job,
             op,
         };
-        let (signal, wake) = self.subscribe_job(p.context, token, Some(route));
+        let (signal, wake) = self.subscribe_job(token, Some(route));
         let subscription = lease.subscribe_compile(p.job, &signal);
         match lease.poll(image, p.job) {
             Ok(Some(value)) => {
@@ -1138,9 +1095,7 @@ impl Service {
                 // inline completion never contends with or deadlocks this thread.
                 drop(lease);
                 drop(displaced);
-                if let Some(wake) = wake {
-                    wake.arrive(JobWake::ARMED);
-                }
+                wake.arrive(JobWake::ARMED);
                 p.status = PENDING;
                 p.value = is_compile;
             }
@@ -1152,14 +1107,8 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Quiet;
-    impl IoWake for Quiet {
-        fn wake_io(&self, _: &Arc<IoSignal>) {
-            panic!("no native work was submitted");
-        }
-    }
     fn device() -> Service {
-        Service::new(Budget::for_guest_memory(4096), Arc::new(Quiet))
+        Service::new(Budget::for_guest_memory(4096), Arc::new(Queue::default()))
     }
     fn packet(action: u64, context: u64) -> Packet {
         Packet {
@@ -1180,12 +1129,12 @@ mod tests {
     #[derive(Default)]
     struct Queue(Mutex<Vec<u64>>);
     impl trames_wayland::device::Events for Queue {
-        fn post(&self, token: u64) {
-            self.0.lock().unwrap().push(token);
+        fn post(&self, item: WakeItem) {
+            self.0.lock().unwrap().push(item.token);
         }
         fn overflow(&self, out: &mut Vec<u8>) -> trames_shared::io::Result<()> {
             for token in self.0.lock().unwrap().drain(..) {
-                out.extend_from_slice(&token.to_le_bytes());
+                out.extend_from_slice(&WakeItem::wake(token).to_le_bytes());
             }
             Ok(())
         }
@@ -1196,14 +1145,9 @@ mod tests {
         #[derive(Default)]
         struct Completions(Mutex<Vec<(u64, u64)>>);
         impl trames_wayland::device::Events for Completions {
-            fn supports_completion(&self) -> bool {
-                true
-            }
-            fn post(&self, _: u64) {
-                panic!("must carry a result")
-            }
-            fn post_done(&self, token: u64, value: u64, _: u64) {
-                self.0.lock().unwrap().push((token, value));
+            fn post(&self, item: WakeItem) {
+                assert_eq!(item.flags, trames_shared::display_wire::WAKE_FLAG_DONE);
+                self.0.lock().unwrap().push((item.token, item.value));
             }
             fn overflow(&self, _: &mut Vec<u8>) -> trames_shared::io::Result<()> {
                 Ok(())
@@ -1212,7 +1156,7 @@ mod tests {
         extern "C" fn kick() {}
         let events = Arc::new(Completions::default());
         let mut s = device();
-        s.events = Some(events.clone());
+        s.events = events.clone();
         s.queue_kick = Some(kick);
         for op in [52, 56, 120, 271] {
             let id = open(&s);
@@ -1222,11 +1166,24 @@ mod tests {
             let mut input = [0u8; 24];
             input[8] = 8;
             p.input = input.len() as u64;
-            s.submit(&mut Lane::default(), &mut p, &mut input);
+            let allocation = if op == 120 {
+                let mut owned = Vec::with_capacity(64);
+                owned.extend_from_slice(&input);
+                let allocation = (owned.as_ptr(), owned.capacity());
+                s.dispatch(&mut p, Cow::Owned(owned), &mut Vec::new());
+                Some(allocation)
+            } else {
+                s.submit(&mut Lane::default(), &mut p, &mut input);
+                None
+            };
             assert_eq!(p.status, PENDING);
             input.fill(255);
             let retained = s.queued.lock().unwrap()[&id].clone();
             assert_eq!(retained.input[8], 8);
+            if let Some((ptr, capacity)) = allocation {
+                assert_eq!(retained.input.as_ptr(), ptr);
+                assert_eq!(s.budget.used(), capacity as u64);
+            }
             assert!(events.0.lock().unwrap().is_empty());
             if op % 2 == 0 {
                 s.service_submissions();
@@ -1248,37 +1205,34 @@ mod tests {
     fn job_wake_requires_both_a_pending_reply_and_a_callback() {
         let queue = Arc::new(Queue::default());
         let mut service = device();
-        service.events = Some(queue.clone());
-        let (early, first) = service.subscribe(1, 11);
-        let (late, second) = service.subscribe(1, 12);
-        let (done, inline) = service.subscribe(65, 13);
-        let (cancelled, removed) = service.subscribe(65, 14);
+        service.events = queue.clone();
+        let (early, first) = service.subscribe_job(11, None);
+        let (late, second) = service.subscribe_job(12, None);
+        let (done, inline) = service.subscribe_job(13, None);
+        let (cancelled, removed) = service.subscribe_job(14, None);
         early.notify();
         done.notify();
         drop(inline);
         drop(removed);
         cancelled.notify();
-        let second = second.unwrap();
         second.arrive(JobWake::ARMED);
         assert!(queue.0.lock().unwrap().is_empty());
-        first.unwrap().arrive(JobWake::ARMED);
+        first.arrive(JobWake::ARMED);
         late.notify();
         late.notify();
         second.arrive(JobWake::FIRED);
         assert_eq!(*queue.0.lock().unwrap(), [11, 12]);
-        assert!(service.subscribe(1, 0).1.is_none());
     }
 
     #[test]
     fn old_callback_cannot_consume_or_wake_a_rearmed_job() {
         let queue = Arc::new(Queue::default());
         let mut service = device();
-        service.events = Some(queue.clone());
+        service.events = queue.clone();
         let id = open(&service);
         let binding = service.bindings.lock().unwrap()[&id].clone();
         let install = |token| {
             let (signal, wake) = service.subscribe_job(
-                id,
                 token,
                 Some(JobRoute {
                     binding: Arc::downgrade(&binding),
@@ -1286,13 +1240,12 @@ mod tests {
                     op: 9,
                 }),
             );
-            let wake = wake.unwrap();
             let source = Arc::new(trames_shared::Readiness::default());
             let old = binding.jobs.lock().unwrap().insert(
                 7,
                 PendingJob {
                     op: 9,
-                    wake: Some(wake.clone()),
+                    wake: wake.clone(),
                     _subscription: (source.subscribe(&signal), None),
                     _signal: signal,
                 },
@@ -1316,7 +1269,7 @@ mod tests {
     #[test]
     fn compute_only_overflow_can_fragment_without_granting_a_display() {
         let mut service = device();
-        service.events = Some(Arc::new(Queue(Mutex::new(vec![10, 15, 18]))));
+        service.events = Arc::new(Queue(Mutex::new(vec![10, 15, 18])));
         let mut p = packet(DISPLAY, 0);
         p.operation = trames_shared::display_wire::OVERFLOW;
         let mut lane = Lane::default();
@@ -1328,7 +1281,12 @@ mod tests {
             })
             .unwrap()
         };
-        assert_eq!(read(), [10u64, 15, 18].map(u64::to_le_bytes).concat());
+        assert_eq!(
+            read(),
+            [10u64, 15, 18]
+                .map(|t| WakeItem::wake(t).to_le_bytes())
+                .concat()
+        );
         assert!(read().is_empty());
         p.operation = trames_shared::display_wire::CONNECT;
         service.submit(&mut lane, &mut p, &mut [0; 8]);
@@ -1481,7 +1439,7 @@ mod tests {
             .unwrap()
             .copy_from_slice(b"abcd");
         let mut m = Image {
-            input: &input,
+            input: Cow::Borrowed(&input),
             output: Vec::new(),
             capacity: 128,
         };
@@ -1496,12 +1454,12 @@ mod tests {
     }
 
     #[test]
-    fn open_advertises_batch_and_host_validates_batch_prefixes() {
+    fn host_validates_batch_prefixes_before_dispatch() {
         let service = device();
         let mut p = packet(OPEN, 0);
         service.submit(&mut Lane::default(), &mut p, &mut [0; 8]);
         assert_eq!((p.status, p.value), (DONE, 0));
-        assert_eq!(p.args[0], MAPPING_PLAN | CALL_BATCH | CLIENT_IDS);
+        assert_eq!(p.args[1], trames_memory::host_mapping_granule() as u64);
         assert!(p.args[2] > 0);
         let ctx = p.context;
 
@@ -1688,16 +1646,13 @@ mod tests {
             floor: 4096,
         });
 
-        // 1. OPEN advertises DIRECT_DMA iff Service has GuestRam.
+        // Direct DMA works independently of long-lived buffer imports.
         let mut service = device();
         service.ram = Some(ram.clone());
         let mut open = packet(OPEN, 0);
         service.submit(&mut Lane::default(), &mut open, &mut [0; 64]);
         assert_eq!((open.status, open.value), (DONE, 0));
-        assert_eq!(
-            open.args[0],
-            MAPPING_PLAN | CALL_BATCH | DIRECT_DMA | CLIENT_IDS
-        );
+        assert_eq!(open.args[0] & RETAINED_RAM, 0);
         assert!(open.args[2] > 0);
         let ctx = open.context;
 
@@ -1732,7 +1687,7 @@ mod tests {
             p2.transfer_dma(
                 &expected_in,
                 0,
-                DMA_BATCH_BYTE_LIMIT,
+                BATCH_BYTE_LIMIT,
                 &mut window,
                 |ptr, len| {
                     if ptr == expected_in.as_ptr() && len == expected_in.len() {
@@ -1792,7 +1747,7 @@ mod tests {
             p3.transfer_dma(
                 &[],
                 reply_len,
-                DMA_BATCH_BYTE_LIMIT,
+                BATCH_BYTE_LIMIT,
                 &mut window,
                 |ptr, _len| Some(ptr.expose_provenance() as u64),
                 |pkt, win| {

@@ -123,8 +123,8 @@ mod tests {
     }
     #[test]
     fn suspended_stores_hold_off_other_queries_until_the_last_publication() {
-        use super::super::{fences::Facts, Packet, DONE, FENCE_FACTS};
-        let facts = Facts::new(FENCE_FACTS);
+        use super::super::{fences::Facts, Packet, DONE};
+        let facts = Facts::new(false);
         let mut args = [0; 16];
         args[..2].copy_from_slice(&[7, 1]);
         let mut created = Vec::new();

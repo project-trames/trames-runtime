@@ -1498,3 +1498,71 @@ fn hardware_mapping_plans_follow_recording_lifetime_and_pending_readback() {
     ok(&mut b, &mut m, 12, &[dev, buf]);
     ok(&mut b, &mut m, 15, &[dev, mem]);
 }
+
+#[test]
+#[ignore = "requires a native Vulkan coherent-memory driver"]
+fn hardware_pinned_view_merges_partial_ranges_without_a_wire_snapshot() {
+    struct Ram(trames_memory::SharedMapping);
+    impl crate::transport::GuestRam for Ram {
+        fn pin_buffer(
+            &self,
+            token: u64,
+            offset: u64,
+            len: usize,
+        ) -> Option<trames_memory::SharedMapping> {
+            assert_eq!((token, offset, len), (7, 65536, self.0.allocation_len()));
+            Some(self.0.clone())
+        }
+        fn read_range(&self, _: u64, _: &mut [u8]) -> bool {
+            unreachable!()
+        }
+        fn write_range(&self, _: u64, _: &[u8]) -> bool {
+            unreachable!()
+        }
+    }
+    let (mut b, mut m, _) = setup();
+    let dev = b.device_id;
+    let (buf, mem, _) = host_buffer_memory(&mut b, &mut m, 8192, false);
+    let size = 8192usize.next_multiple_of(trames_memory::host_mapping_granule());
+    let mut bytes = vec![0x5a; size];
+    let view = bytes.as_mut_ptr();
+    // SAFETY: the mock pin owns initialized storage for the entire mapping.
+    let pages = unsafe { trames_memory::SharedMapping::from_allocation(view, size, bytes) };
+    b.staged_only = true;
+    b.guest_ram = Some(Arc::new(Ram(pages)));
+    m.map(0x10000, 8192, Permissions::RW).unwrap();
+    ok(
+        &mut b,
+        &mut m,
+        17,
+        &[dev, mem, 64, 8000, 0x10040, 0, 0, 0, 7, 65536],
+    );
+    assert!(b.mappings[&mem].coherent.as_ref().unwrap().pinned());
+    // Queue dispatch and completion have no serialized CPU view.
+    m.unmap(0x10000, 8192).unwrap();
+    let native = b.mappings[&mem].memory.mapped.get() as *mut u8;
+    let scope = coherent::Scope::resources(&[b.object(buf, Kind::Buffer).unwrap()]);
+    b.coherent_submitted(&scope);
+    let mut args = [0; 16];
+    args[0] = dev;
+    assert!(b.mapping_inputs(&m, 51, args, 32).unwrap().is_empty());
+    // SAFETY: both allocations stay mapped and no device work is in flight.
+    unsafe {
+        assert_eq!(view.add(63).read(), 0x5a);
+        assert_eq!(view.add(8064).read(), 0x5a);
+        let cpu = view.add(4095).read() ^ 1;
+        let gpu = native.add(4096).read_volatile() ^ 2;
+        view.add(4095).write(cpu);
+        native.add(4096).write_volatile(gpu);
+        b.coherent_download(&mut m).unwrap();
+        assert_eq!(view.add(4095).read(), cpu);
+        assert_eq!(view.add(4096).read(), gpu);
+        b.coherent_sync_scope(&mut m, &scope, true).unwrap();
+        assert_eq!(native.add(4095).read_volatile(), cpu);
+        assert_eq!(native.add(4096).read_volatile(), gpu);
+    }
+    ok(&mut b, &mut m, 18, &[dev, mem]);
+    assert_eq!(b.shadow_mappings, 0);
+    ok(&mut b, &mut m, 12, &[dev, buf]);
+    ok(&mut b, &mut m, 15, &[dev, mem]);
+}

@@ -38,6 +38,9 @@ int main(void) {
     // Bit 0 is negotiated independently for retained coherent buffers.
     // This compute-only session must never advertise virtual presentation.
     check((bridge & 12) == 8);
+    // Exercise the ICD's shared CPU view and an ordinary staged view in
+    // the same graph. A driver can decline the pin without changing bytes.
+    word shared=(bridge&1) ? 0x534841524544ul : 0;
     VK(10,dev,family,0,PTR(&queue));
     VK(11,dev,FILLS*4,2,PTR(&buffer));
     VK(13,dev,buffer,PTR(req));
@@ -82,9 +85,11 @@ int main(void) {
         tape[n++]=0; tape[n++]=0; tape[n++]=6;
         tape[n++]=FRAME(39,2); tape[n++]=dev; tape[n++]=cmd;
         VK(277,dev,cmd,PTR(tape),n);
-        word submit[7]={0,0,0,PTR(&cmd),1,0,0};
+        word submit[9]={0,0,0,PTR(&cmd),1,0,0,0,0};
         if (round==5) {
             VK(52,dev,queue,PTR(&cmd),1,fence);
+        } else if (round==6) {
+            VK(120,dev,queue,PTR(submit),1,fence);
         } else {
             VK(56,dev,queue,PTR(submit),1,fence);
         }
@@ -105,7 +110,8 @@ int main(void) {
         if (round<=4) {
             // Also protect a disjoint page in the very same allocation.
             // Only the buffer binding can participate in rounds 5 through 7.
-            VK(17,dev,memory,0,round && round<4 ? req[0] : ~0ul,PTR(mapped));
+            VK(17,dev,memory,0,round && round<4 ? req[0] : ~0ul,PTR(mapped),
+               round==0 || round==4 ? shared : 0);
             if (round==4 && req[0]<=sizeof mapped-4096)
                 check(!call(226,&mapped[31744],4096,0));
         }

@@ -2,12 +2,9 @@
 // Optional monitor endpoint. The monitor fixes each lane before starting
 // any vCPU, never deriving a host address from a submitted packet.
 extern uint64_t session_gpu_version(void);
-extern void *session_gpu_open(size_t, void (*)(uint32_t));
+extern void *session_gpu_open(void *, size_t, size_t, void (*)(void));
 extern uint64_t session_gpu_display(void *, void *, size_t);
-extern void session_gpu_events(void *, void *);
-extern void session_gpu_ring(void *, void *);
 extern void session_gpu_extend(void *, size_t);
-extern uint64_t session_gpu_memory(void *, void *, size_t, size_t);
 extern void *session_gpu_lane(void);
 extern void session_gpu_free(void *);
 extern void session_gpu_submit(void *, void *, void *, size_t);
@@ -23,21 +20,7 @@ static WHV_PARTITION_HANDLE gpu_vm;
 #elif !defined(__APPLE__)
 static int gpu_vm;
 #endif
-static uint64_t *gpu_ready;
-static void gpu_irq(uint32_t slot) {
-    // Legacy hints (0..63) and token event groups (64..127) share a physical
-    // IRQ through summary bitmaps; WakeRing (128) coalesces via its own state.
-    if (slot < 128) {
-        uint64_t *summary = gpu_ready + (slot >= 64 ? 3 : 0);
-        uint64_t bit = UINT64_C(1) << (slot & 63);
-        // A nonempty bitmap already has an interrupt in flight. A racing
-        // exchange to zero makes this publication responsible for the next one.
-#ifdef _WIN32
-        if (InterlockedOr64((volatile LONG64 *)summary, (LONG64)bit)) return;
-#else
-        if (__atomic_fetch_or(summary, bit, __ATOMIC_RELEASE)) return;
-#endif
-    }
+static void gpu_irq(void) {
 #ifdef _WIN32
     WHV_INTERRUPT_CONTROL irq = {0};
     irq.Type = WHvX64InterruptTypeFixed;
@@ -78,9 +61,6 @@ static int gpu_attach(void *ram) {
     gpu_lanes = calloc(session_cpus, sizeof(*gpu_lanes));
     if (!gpu_lanes) return 0;
     for (unsigned i = 0; i < session_cpus; ++i) gpu_lanes[i] = session_gpu_lane();
-    gpu_ready = h + 35;
-    gpu_device = session_gpu_open(h[2], gpu_irq);
-    if (!gpu_device) return 0;
     // The graphics command device alone grants no display access.
 #ifdef _WIN32
     int display = GetEnvironmentVariableA("TRAMES_SESSION_DISPLAY", enabled, 2) == 1 && enabled[0] == '1';
@@ -88,13 +68,8 @@ static int gpu_attach(void *ram) {
     const char *setting = getenv("TRAMES_SESSION_DISPLAY");
     int display = setting && !strcmp(setting, "1");
 #endif
-    // Reserve event page (4 KiB), per-CPU windows, and shared WakeRing (8 KiB).
-    if (limit - h[5] < 12288 + (uint64_t)session_cpus * gpu_stride) return 0;
-    // One shared event page, including for compute without a display.
-    // Keep word 37 exclusive to display for older Guest images.
-    h[39] = h[5];
-    h[5] += 4096;
-    session_gpu_events(gpu_device, (unsigned char *)ram + h[39]);
+    // One lane per vCPU and one completion ring for every device.
+    if (limit - h[5] < 8192 + (uint64_t)session_cpus * gpu_stride) return 0;
     gpu_windows = (unsigned char *)ram + h[5];
     h[32] = session_gpu_version();
     h[33] = h[5];
@@ -102,10 +77,9 @@ static int gpu_attach(void *ram) {
     h[5] += session_cpus * gpu_stride;
     h[40] = h[5];
     h[5] += 8192;
-    session_gpu_ring(gpu_device, (unsigned char *)ram + h[40]);
-    if (!session_gpu_memory(gpu_device, ram, (size_t)h[2], (size_t)h[5])) return 0;
+    gpu_device = session_gpu_open(ram, (size_t)h[2], (size_t)h[40], gpu_irq);
+    if (!gpu_device) return 0;
     if (display) {
-        h[37] = h[39];
         h[36] = session_gpu_display(gpu_device, ram, (size_t)h[2]);
         if (!h[36]) return 0;
     }

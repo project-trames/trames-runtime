@@ -24,8 +24,8 @@ static int job_probe(uint64_t *p) {
         p[24] = 2;
         p[25] = 0;
         p[26] = 50000000;
-        // Inject a legacy hint for another context with the same bit.
-        gpu_irq((uint32_t)((p[2] + 64) % 64));
+        // An unrelated physical IRQ carries no completion for this job.
+        gpu_irq();
         return 1;
     }
     if (p[1] == 3 && p[3] == 0x12345678) {

@@ -67,9 +67,12 @@ impl PageBacking for ImportedPage {
         true
     }
     fn write_tracking(&self) -> WriteTracking {
+        // Imported bytes are canonical. With no device epoch, aliases see
+        // the SharedPage writer clock just like other shared RAM. There is
+        // no file or secondary copy to publish on every hardware entry.
         self.bytes
             .external_write_epoch()
-            .map_or(WriteTracking::Exact, WriteTracking::Allocation)
+            .map_or(WriteTracking::Ram, WriteTracking::Allocation)
     }
     fn publish_write(&self, _: usize, _: usize) -> Result<(), MemoryError> {
         backing_changed();
@@ -239,6 +242,48 @@ mod tests {
             )
         }
     }
+    #[test]
+    fn canonical_import_uses_one_live_clock_without_a_file_write_list() {
+        let pages = mapping(Arc::new(AtomicUsize::new(0)));
+        let mut memory = Memory::unprojected(DEFAULT_MEMORY_LIMIT);
+        let mut writes = crate::HardwareWrites::with_dirty_tracking();
+        let entry = writes.tracked_entry();
+        for base in [0x10000, 0x20000] {
+            memory.map(base, 4 * PAGE_SIZE, Permissions::RW).unwrap();
+            memory
+                .import_mapping(base, 4 * PAGE_SIZE, pages.clone())
+                .unwrap();
+        }
+        let mut view = memory.task_memory().unwrap();
+        for i in 0..4 {
+            let address = 0x10000 + i * PAGE_SIZE;
+            view.write_array(address, [i as u8]).unwrap();
+            let frame = view
+                .mm()
+                .hosted_root()
+                .hardware_write_frame(address)
+                .unwrap();
+            writes.replace(address, Some(frame));
+        }
+        let mut bytes = [0; 8];
+        let reservation = view.exclusive_read(0x20000, &mut bytes).unwrap();
+        let page = pages.shared_page();
+        let before = page.revision();
+        assert_eq!(writes.publication_sizes(), (0, 0));
+        assert!(!writes.tracks_files());
+        assert_eq!(writes.tracked_chunks().count(), 0);
+        assert!(entry.try_publish());
+        assert_ne!(page.revision(), before);
+        assert!(!view
+            .exclusive_write(0x20000, &bytes, Some(reservation))
+            .unwrap());
+        assert!(!view.mm().file_writes.pending());
+        writes.remove_range(0x10000..0x14000);
+        let retired = page.revision();
+        assert!(entry.try_publish());
+        assert_eq!(page.revision(), retired);
+    }
+
     #[test]
     fn safe_mapping_clones_share_one_borrow_domain_across_memories() {
         let mapping = mapping(Arc::new(AtomicUsize::new(0)));

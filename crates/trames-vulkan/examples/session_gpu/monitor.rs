@@ -4,11 +4,12 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
 };
-use trames_shared::{display_wire as wire, IoSignal, IoWake};
+use trames_shared::display_wire as wire;
 use trames_vulkan::{
     transport::{GuestRam, Lane, Packet, Service, HEADER, VERSION},
     Budget,
 };
+use trames_wayland::device::Events;
 
 struct Interrupt {
     state: Mutex<Notification>,
@@ -30,18 +31,20 @@ impl Interrupt {
     }
     // Reserve the interrupt while publishing to the live board. A monitor
     // callback may synchronously drain events, so invoke it outside the gate.
-    fn publish(&self, post: impl FnOnce(&mut Delivery) -> Option<u32>) {
-        let (notify, slot) = {
+    fn publish(&self, item: wire::WakeItem) {
+        let notify = {
             let mut state = self.state.lock().unwrap();
             let Some(target) = &mut state.delivery else {
                 return;
             };
-            let Some(slot) = post(target) else { return };
+            if !target.push(item) {
+                return;
+            }
             let notify = target.notify;
             state.active += 1;
-            (notify, slot)
+            notify
         };
-        notify(slot);
+        notify();
         let mut state = self.state.lock().unwrap();
         state.active -= 1;
         if state.active == 0 && state.delivery.is_none() {
@@ -56,76 +59,29 @@ impl Interrupt {
     }
 }
 struct Delivery {
-    notify: extern "C" fn(u32),
-    page: Option<usize>,
-    ring: Option<usize>,
-    cursor: usize,
+    notify: extern "C" fn(),
+    ring: usize,
     spill: Vec<u8>,
 }
 
-const WAKE_RING_SLOT: u32 = 128;
-
 impl Delivery {
-    fn active_ring(&self) -> Option<&wire::WakeRing> {
-        let address = self.ring?;
-        // SAFETY: the board reserved this 2-page ring before CPU release. The
-        // delivery lock serializes publication and teardown revocation.
-        let ring = unsafe { &*std::ptr::with_exposed_provenance::<wire::WakeRing>(address) };
-        ring.is_active().then_some(ring)
-    }
-    fn post_ring(&mut self, item: wire::WakeItem) -> Result<Option<u32>, ()> {
-        let Some(address) = self.ring else {
-            return Err(());
-        };
-        // SAFETY: the board reserved this 2-page ring before CPU release. The
-        // delivery lock serializes publication and teardown revocation.
-        let ring = unsafe { &*std::ptr::with_exposed_provenance::<wire::WakeRing>(address) };
-        if !ring.is_active() {
-            return Err(());
-        }
-        let notify = match ring.push(item) {
+    fn push(&mut self, item: wire::WakeItem) -> bool {
+        // SAFETY: the board reserves this ring before starting vCPUs.
+        // The delivery gate serializes producers and excludes revocation.
+        let ring = unsafe { &*std::ptr::with_exposed_provenance::<wire::WakeRing>(self.ring) };
+        match ring.push(item) {
             Ok(notify) => notify,
             Err(_) => {
                 self.spill.extend_from_slice(&item.to_le_bytes());
                 ring.mark_spilled()
             }
-        };
-        Ok(notify.then_some(WAKE_RING_SLOT))
-    }
-    fn post(&mut self, item: wire::WakeItem) -> Option<u32> {
-        if let Ok(slot) = self.post_ring(item) {
-            return slot;
         }
-        let address = self.page?;
-        // SAFETY: the delivery gate serializes page access with revocation.
-        let page = unsafe { &*std::ptr::with_exposed_provenance::<wire::EventPage>(address) };
-        let group = page.publish(item.token, &mut self.cursor);
-        if group == wire::SPILL {
-            let pending = !self.spill.is_empty();
-            self.spill.extend_from_slice(&item.token.to_le_bytes());
-            if pending {
-                return None;
-            }
-        }
-        Some(64 + group)
     }
 }
 
-impl trames_wayland::device::Events for Interrupt {
-    fn supports_completion(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .delivery
-            .as_ref()
-            .and_then(Delivery::active_ring)
-            .is_some()
-    }
-    fn post(&self, token: u64) {
-        self.publish(|target| target.post(wire::WakeItem::wake(token)));
-    }
-    fn post_done(&self, token: u64, value: u64, clean_device: u64) {
-        self.publish(|target| target.post(wire::WakeItem::done(token, value, clean_device)));
+impl Events for Interrupt {
+    fn post(&self, item: wire::WakeItem) {
+        self.publish(item);
     }
     fn overflow(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
         let mut state = self.state.lock().unwrap();
@@ -141,28 +97,46 @@ impl trames_wayland::device::Events for Interrupt {
 }
 pub struct Monitor {
     pub(super) service: Service,
-    ram: Option<Arc<Ram>>,
+    ram: Arc<Ram>,
     irq: Arc<Interrupt>,
-}
-impl IoWake for Interrupt {
-    fn wake_io(&self, signal: &Arc<IoSignal>) {
-        self.publish(|_| Some(signal.pid));
-    }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn session_gpu_version() -> u64 {
     VERSION
 }
+/// # Safety
+/// The board owns a zeroed, page-aligned ring at the given offset.
+/// RAM and the interrupt target remain live through session_gpu_close.
 #[unsafe(no_mangle)]
-pub extern "C" fn session_gpu_open(bytes: usize, notify: extern "C" fn(u32)) -> *mut Monitor {
+pub unsafe extern "C" fn session_gpu_open(
+    base: *mut u8,
+    bytes: usize,
+    ring_offset: usize,
+    notify: extern "C" fn(),
+) -> *mut Monitor {
+    let Some(floor) = ring_offset.checked_add(wire::WAKE_RING_BYTES) else {
+        return std::ptr::null_mut();
+    };
+    if base.is_null()
+        || floor > bytes
+        || !ring_offset.is_multiple_of(4096)
+        || !base.addr().is_multiple_of(4096)
+    {
+        return std::ptr::null_mut();
+    }
     let irq = Arc::new(Interrupt::new(Delivery {
         notify,
-        page: None,
-        ring: None,
-        cursor: 0,
+        ring: base.wrapping_add(ring_offset).expose_provenance(),
         spill: Vec::new(),
     }));
+    let ram = Arc::new(Ram {
+        pins: Arc::new(Pins::new(irq.clone())),
+        base: std::sync::RwLock::new(Some(base.expose_provenance())),
+        size: AtomicUsize::new(bytes),
+        floor,
+    });
     let mut service = Service::new(Budget::for_guest_memory(bytes), irq.clone());
+    service.ram = Some(ram.clone());
     if std::env::var("TRAMES_SESSION_VIDEO").as_deref() == Ok("1") {
         #[cfg(windows)]
         if std::env::var("TRAMES_SESSION_VULKAN").as_deref() != Ok("0") {
@@ -173,11 +147,7 @@ pub extern "C" fn session_gpu_open(bytes: usize, notify: extern "C" fn(u32)) -> 
     if std::env::var("TRAMES_SESSION_VULKAN").as_deref() == Ok("0") {
         service.restrict_to_display();
     }
-    Box::into_raw(Box::new(Monitor {
-        ram: None,
-        service,
-        irq,
-    }))
+    Box::into_raw(Box::new(Monitor { ram, service, irq }))
 }
 /// # Safety
 /// Called once before the event owner and vCPUs start.
@@ -192,72 +162,11 @@ pub unsafe extern "C" fn session_gpu_service(device: &Monitor) {
     device.service.service_submissions();
 }
 /// # Safety
-/// Called by the board before attaching the display. The zeroed, aligned
-/// page remains exclusively reserved for events through session_gpu_close.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn session_gpu_events(device: &mut Monitor, page: *mut wire::EventPage) {
-    device.service.events = Some(device.irq.clone());
-    device
-        .irq
-        .state
-        .lock()
-        .unwrap()
-        .delivery
-        .as_mut()
-        .unwrap()
-        .page = Some(page.expose_provenance());
-}
-/// # Safety
-/// Called by the board before starting vCPUs. The zeroed, page-aligned 2-page
-/// WakeRing remains exclusively reserved for events through session_gpu_close.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn session_gpu_ring(device: &mut Monitor, ring: *mut wire::WakeRing) {
-    device.service.events = Some(device.irq.clone());
-    device
-        .irq
-        .state
-        .lock()
-        .unwrap()
-        .delivery
-        .as_mut()
-        .unwrap()
-        .ring = Some(ring.expose_provenance());
-}
-/// # Safety
-/// Called by the board before starting vCPUs. The contiguous guest RAM buffer
-/// remains mapped until session_gpu_close revokes all DMA leases.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn session_gpu_memory(
-    device: &mut Monitor,
-    ram: *mut u8,
-    size: usize,
-    floor: usize,
-) -> u64 {
-    if ram.is_null() || floor > size || device.ram.is_some() {
-        return 0;
-    }
-    let mem = Arc::new(Ram {
-        pins: Some(Arc::new(Pins {
-            irq: device.irq.clone(),
-            active: Default::default(),
-            drained: Default::default(),
-        })),
-        base: std::sync::RwLock::new(Some(ram.expose_provenance())),
-        size: AtomicUsize::new(size),
-        floor,
-    });
-    device.service.ram = Some(mem.clone());
-    device.ram = Some(mem);
-    1
-}
-/// # Safety
 /// The monitor has already extended the same contiguous host reservation
 /// through this offset. All earlier pages and DMA leases remain valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn session_gpu_extend(device: &Monitor, end: usize) {
-    if let Some(memory) = &device.ram {
-        memory.size.fetch_max(end, Ordering::Release);
-    }
+    device.ram.size.fetch_max(end, Ordering::Release);
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn session_gpu_lane() -> *mut Lane {
@@ -298,42 +207,18 @@ impl Monitor {
         ram: *mut u8,
         size: usize,
     ) -> std::io::Result<trames_wayland::Server> {
-        if ram.is_null() || self.service.display.is_some() {
+        if self.service.display.is_some()
+            || self.ram.size.load(Ordering::Acquire) != size
+            || *self.ram.base.read().unwrap() != Some(ram.expose_provenance())
+        {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         let server = trames_wayland::Server::new()?;
-        let base_addr = ram.expose_provenance();
-        let ram = if let Some(existing) = &self.ram {
-            if existing.size.load(Ordering::Acquire) != size
-                || *existing.base.read().unwrap() != Some(base_addr)
-            {
-                return Err(std::io::ErrorKind::InvalidInput.into());
-            }
-            existing.clone()
-        } else {
-            let mem = Arc::new(Ram {
-                pins: None,
-                base: std::sync::RwLock::new(Some(base_addr)),
-                size: AtomicUsize::new(size),
-                floor: 0,
-            });
-            self.ram = Some(mem.clone());
-            mem
-        };
-        let mut display =
-            trames_wayland::device::Device::new(server.clone(), ram, self.irq.clone());
-        if self
-            .irq
-            .state
-            .lock()
-            .unwrap()
-            .delivery
-            .as_ref()
-            .is_some_and(|d| d.page.is_some() || d.ring.is_some())
-        {
-            display = display.with_events(self.irq.clone());
-        }
-        self.service.display = Some(display);
+        self.service.display = Some(trames_wayland::device::Device::new(
+            server.clone(),
+            self.ram.clone(),
+            self.irq.clone(),
+        ));
         Ok(server)
     }
 }
@@ -345,9 +230,7 @@ pub unsafe extern "C" fn session_gpu_close(device: *mut Monitor) {
     let monitor = unsafe { Box::from_raw(device) };
     monitor.service.service_submissions();
     monitor.irq.revoke();
-    if let Some(ram) = &monitor.ram {
-        *ram.base.write().unwrap() = None;
-    }
+    *monitor.ram.base.write().unwrap() = None;
     super::detach();
     let d = &monitor.service;
     let n = |v: &std::sync::atomic::AtomicU64| v.load(Ordering::Relaxed);
@@ -366,11 +249,9 @@ pub unsafe extern "C" fn session_gpu_close(device: *mut Monitor) {
     }
     // Stop admission before dropping contexts. Driver callbacks may retire
     // resources on another executor. Keep the VM reservation until then.
-    let pins = monitor.ram.as_ref().and_then(|r| r.pins.clone());
+    let pins = monitor.ram.pins.clone();
     drop(monitor);
-    if let Some(pins) = pins {
-        pins.drain();
-    }
+    pins.drain();
 }
 
 struct Pins {
@@ -379,6 +260,13 @@ struct Pins {
     drained: std::sync::Condvar,
 }
 impl Pins {
+    fn new(irq: Arc<Interrupt>) -> Self {
+        Self {
+            irq,
+            active: Default::default(),
+            drained: Default::default(),
+        }
+    }
     fn drain(&self) {
         let _all_returned = self
             .drained
@@ -395,42 +283,26 @@ impl Drop for Pin {
             self.0.drained.notify_all();
         }
         drop(pins);
-        self.0.irq.publish(|target| {
-            target
-                .post_ring(wire::WakeItem {
-                    token: self.1,
-                    flags: wire::WAKE_FLAG_RETIRE_RAM,
-                    ..Default::default()
-                })
-                .ok()
-                .flatten()
+        self.0.irq.post(wire::WakeItem {
+            token: self.1,
+            flags: wire::WAKE_FLAG_RETIRE_RAM,
+            ..Default::default()
         });
     }
 }
 
 struct Ram {
-    pins: Option<Arc<Pins>>,
+    pins: Arc<Pins>,
     base: std::sync::RwLock<Option<usize>>,
     size: AtomicUsize,
     floor: usize,
 }
 impl GuestRam for Ram {
     fn supports_import(&self) -> bool {
-        self.pins.as_ref().is_some_and(|pins| {
-            pins.irq
-                .state
-                .lock()
-                .unwrap()
-                .delivery
-                .as_ref()
-                .and_then(Delivery::active_ring)
-                .is_some()
-        })
+        true
     }
     fn retained(&self, token: u64) -> bool {
-        self.pins
-            .as_ref()
-            .is_some_and(|pins| pins.active.lock().unwrap().contains_key(&token))
+        self.pins.active.lock().unwrap().contains_key(&token)
     }
     fn pin_buffer(
         &self,
@@ -449,11 +321,10 @@ impl GuestRam for Ram {
             || len == 0
             || !address.is_multiple_of(granule)
             || !len.is_multiple_of(granule)
-            || !self.supports_import()
         {
             return None;
         }
-        let pins = self.pins.as_ref()?;
+        let pins = &self.pins;
         let mut active = pins.active.lock().unwrap();
         if active.contains_key(&token)
             || active
@@ -574,48 +445,44 @@ impl trames_wayland::device::Memory for Ram {
 mod event_tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
-    use trames_wayland::device::Events;
+    fn fixture(notify: extern "C" fn()) -> (Box<wire::WakeRing>, Interrupt) {
+        // SAFETY: ring fields are zero-valid atomics or padding. Tests
+        // revoke the board or stop all producers before releasing the ring.
+        let ring = unsafe { Box::<wire::WakeRing>::new_zeroed().assume_init() };
+        let irq = Interrupt::new(Delivery {
+            notify,
+            ring: std::ptr::from_ref(&*ring).expose_provenance(),
+            spill: Vec::new(),
+        });
+        (ring, irq)
+    }
 
     #[test]
     fn exact_tokens_survive_wrap_overflow_concurrent_drain_and_revocation() {
-        static GROUPS: AtomicU64 = AtomicU64::new(0);
-        static SPILLS: AtomicU64 = AtomicU64::new(0);
-        extern "C" fn notify(slot: u32) {
-            let group = slot - 64;
-            if group == wire::SPILL {
-                SPILLS.fetch_add(1, Ordering::Relaxed);
-            }
-            GROUPS.fetch_or(1 << group, Ordering::Release);
-        }
-        // SAFETY: every field is an AtomicU64 with a valid zero value.
-        let page = unsafe { Box::<wire::EventPage>::new_zeroed().assume_init() };
-        let irq = Interrupt::new(Delivery {
-            notify,
-            page: Some(std::ptr::from_ref(&*page).expose_provenance()),
-            ring: None,
-            cursor: 0,
-            spill: Vec::new(),
-        });
+        extern "C" fn notify() {}
+        let (ring, irq) = fixture(notify);
+        let consumer = wire::WakeConsumer::new();
         let drain = |ids: &mut Vec<u64>| {
-            let groups = GROUPS.swap(0, Ordering::Acquire);
-            page.take(groups, |id| ids.push(id));
-            if groups & (1 << wire::SPILL) != 0 {
-                let mut bytes = Vec::new();
-                irq.overflow(&mut bytes).unwrap();
-                ids.extend(
-                    bytes
-                        .chunks_exact(8)
-                        .map(|b| u64::from_le_bytes(b.try_into().unwrap())),
-                );
-            }
+            consumer.service(&ring, |items, spill| {
+                ids.extend(items.iter().map(|item| item.token));
+                if spill {
+                    let mut bytes = Vec::new();
+                    irq.overflow(&mut bytes).unwrap();
+                    ids.extend(
+                        bytes
+                            .chunks_exact(wire::WAKE_RECORD_BYTES)
+                            .map(|b| wire::WakeItem::from_le_bytes(b).unwrap().token),
+                    );
+                }
+            });
         };
         let mut ids = Vec::new();
         for round in 0..2 {
             for i in 1..=2048 {
-                irq.post(round * 2048 + i);
+                irq.post(wire::WakeItem::wake(round * 2048 + i));
             }
             drain(&mut ids);
-            assert_eq!(SPILLS.load(Ordering::Relaxed), round + 1);
+            assert_eq!(ids.len() as u64, 2048 * (round + 1));
         }
         std::thread::scope(|threads| {
             let workers = (0..4)
@@ -625,7 +492,7 @@ mod event_tests {
                     threads.spawn(move || {
                         let mut batch = Vec::new();
                         for i in 1..=8192 {
-                            irq.post(4096 + worker * 8192 + i);
+                            irq.post(wire::WakeItem::wake(4096 + worker * 8192 + i));
                             if i % 17 == 0 {
                                 drain(&mut batch);
                             }
@@ -642,51 +509,26 @@ mod event_tests {
         ids.sort_unstable();
         assert!(ids.into_iter().eq(1..=4096 + 4 * 8192));
         irq.revoke();
-        drop(page);
-        irq.post(1);
-        assert_eq!(GROUPS.load(Ordering::Relaxed), 0);
+        drop(ring);
+        irq.post(wire::WakeItem::wake(1));
     }
 
     #[test]
     fn wake_ring_delivers_completions_coalesces_irqs_spills_and_revokes() {
         static RING_IRQS: AtomicU64 = AtomicU64::new(0);
-        static PAGE_IRQS: AtomicU64 = AtomicU64::new(0);
-        extern "C" fn notify(slot: u32) {
-            if slot == WAKE_RING_SLOT {
-                RING_IRQS.fetch_add(1, Ordering::Relaxed);
-            } else {
-                PAGE_IRQS.fetch_add(1, Ordering::Relaxed);
-            }
+        extern "C" fn notify() {
+            RING_IRQS.fetch_add(1, Ordering::Relaxed);
         }
-        // SAFETY: every field is atomic or zero-valid padding.
-        let page = unsafe { Box::<wire::EventPage>::new_zeroed().assume_init() };
-        let ring = unsafe { Box::<wire::WakeRing>::new_zeroed().assume_init() };
-        let irq = Interrupt::new(Delivery {
-            notify,
-            page: Some(std::ptr::from_ref(&*page).expose_provenance()),
-            ring: Some(std::ptr::from_ref(&*ring).expose_provenance()),
-            cursor: 0,
-            spill: Vec::new(),
-        });
-        // Inactive ring falls back to legacy EventPage.
-        assert!(!irq.supports_completion());
-        irq.post_done(7, 0, 42);
-        assert_eq!(PAGE_IRQS.load(Ordering::Relaxed), 1);
-        assert_eq!(RING_IRQS.load(Ordering::Relaxed), 0);
-
-        // Once Guest activates WakeRing, events and completions flow via slot 128.
-        ring.activate();
-        assert!(irq.supports_completion());
+        let (ring, irq) = fixture(notify);
         for i in 1..=300u64 {
             if i % 2 == 0 {
-                irq.post_done(i, i * 10, i * 100);
+                irq.post(wire::WakeItem::done(i, i * 10, i * 100));
             } else {
-                irq.post(i);
+                irq.post(wire::WakeItem::wake(i));
             }
         }
         // All 300 posts (252 ring + 48 spill) coalesced into a single physical IRQ!
         assert_eq!(RING_IRQS.load(Ordering::Relaxed), 1);
-        assert_eq!(PAGE_IRQS.load(Ordering::Relaxed), 1);
 
         let mut received = Vec::new();
         let mut batch = [wire::WakeItem::default(); 16];
@@ -717,13 +559,11 @@ mod event_tests {
         }
 
         // Next post after clean drain raises a fresh IRQ; revocation drops posts.
-        irq.post(999);
+        irq.post(wire::WakeItem::wake(999));
         assert_eq!(RING_IRQS.load(Ordering::Relaxed), 2);
         irq.revoke();
         drop(ring);
-        drop(page);
-        assert!(!irq.supports_completion());
-        irq.post_done(1000, 0, 0);
+        irq.post(wire::WakeItem::done(1000, 0, 0));
         assert_eq!(RING_IRQS.load(Ordering::Relaxed), 2);
     }
 
@@ -733,7 +573,7 @@ mod event_tests {
         static ENTER: OnceLock<Barrier> = OnceLock::new();
         static LEAVE: OnceLock<Barrier> = OnceLock::new();
         static COUNT: AtomicU64 = AtomicU64::new(0);
-        extern "C" fn notify(_: u32) {
+        extern "C" fn notify() {
             if COUNT.fetch_add(1, Ordering::Relaxed) == 0 {
                 ENTER.get().unwrap().wait();
                 LEAVE.get().unwrap().wait();
@@ -741,15 +581,10 @@ mod event_tests {
         }
         let entered = ENTER.get_or_init(|| Barrier::new(2));
         let release = LEAVE.get_or_init(|| Barrier::new(2));
-        let irq = Interrupt::new(Delivery {
-            notify,
-            page: None,
-            ring: None,
-            cursor: 0,
-            spill: vec![7, 8],
-        });
+        let (_ring, irq) = fixture(notify);
+        irq.state.lock().unwrap().delivery.as_mut().unwrap().spill = vec![7, 8];
         std::thread::scope(|workers| {
-            workers.spawn(|| irq.publish(|_| Some(4)));
+            workers.spawn(|| irq.post(wire::WakeItem::wake(4)));
             entered.wait();
             // A monitor can drain the spill synchronously in an interrupt.
             let mut bytes = Vec::new();
@@ -760,8 +595,8 @@ mod event_tests {
                 std::thread::yield_now();
             }
             assert!(!closing.is_finished());
-            irq.publish(|_| Some(5));
-            irq.post_done(10, 0, 0);
+            irq.post(wire::WakeItem::wake(5));
+            irq.post(wire::WakeItem::done(10, 0, 0));
             assert!(irq.overflow(&mut bytes).is_err());
             release.wait();
             closing.join().unwrap();
@@ -772,20 +607,9 @@ mod event_tests {
 
     #[test]
     fn buffer_owner_survives_revocation_and_releases_once() {
-        extern "C" fn notify(_: u32) {}
-        // SAFETY: all ring fields are zero-valid atomics or padding.
-        let ring = unsafe { Box::<wire::WakeRing>::new_zeroed().assume_init() };
-        let pins = Arc::new(Pins {
-            irq: Arc::new(Interrupt::new(Delivery {
-                notify,
-                page: None,
-                ring: Some(std::ptr::from_ref(&*ring).expose_provenance()),
-                cursor: 0,
-                spill: Vec::new(),
-            })),
-            active: Default::default(),
-            drained: Default::default(),
-        });
+        extern "C" fn notify() {}
+        let (ring, irq) = fixture(notify);
+        let pins = Arc::new(Pins::new(Arc::new(irq)));
         let n = trames_memory::host_mapping_granule();
         let mut backing = vec![0u8; n * 5];
         let address = backing.as_mut_ptr().expose_provenance().next_multiple_of(n);
@@ -793,10 +617,8 @@ mod event_tests {
             base: std::sync::RwLock::new(Some(address)),
             floor: n,
             size: AtomicUsize::new(n * 4),
-            pins: Some(pins.clone()),
+            pins: pins.clone(),
         };
-        assert!(ram.pin_buffer(1, n as u64, n).is_none());
-        ring.activate();
         assert!(ram.pin_buffer(0, n as u64, n).is_none());
         assert!(ram.pin_buffer(1, 0, n).is_none());
         assert!(ram.pin_buffer(1, n as u64 + 1, n).is_none());
@@ -822,9 +644,11 @@ mod event_tests {
     }
     #[test]
     fn guest_ram_enforces_floor_bounds_and_revocation() {
+        extern "C" fn notify() {}
+        let (_ring, irq) = fixture(notify);
         let mut storage = vec![0u8; 8192];
         let ram = Ram {
-            pins: None,
+            pins: Arc::new(Pins::new(Arc::new(irq))),
             base: std::sync::RwLock::new(Some(storage.as_mut_ptr().expose_provenance())),
             size: AtomicUsize::new(storage.len()),
             floor: 4096,

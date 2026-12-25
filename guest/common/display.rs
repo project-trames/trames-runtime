@@ -69,16 +69,6 @@ pub(super) fn release(id: u64) {
     }
 }
 
-pub(super) fn retire() {
-    let Some(d) = DISPLAY.get() else { return };
-    if let Ok((_, ids)) = d.link.display(wire::RETIRED, 0, &mut [0; 16], &[]) {
-        for chunk in ids.chunks_exact(8) {
-            let id = u64::from_le_bytes(chunk.try_into().unwrap());
-            drop(d.pins.edit(|pins| pins.remove(&id)));
-        }
-    }
-}
-
 struct Device {
     link: Arc<Connector>,
     pins: Catalog<CatalogMap<u64, Arc<Grant>>>,
@@ -157,9 +147,6 @@ impl Device {
         let size = file.len();
         args[0] = size as u64;
         let id = self.link.events().grant()?;
-        if super::word(37) != 0 {
-            args[wire::EVENT] = id;
-        }
         args[1] = id;
         (args[2], args[3]) = file.key();
         let (pin, pages) = Self::map(file, size)?;
@@ -223,35 +210,23 @@ struct Pending {
     handles: Vec<Handle>,
     tokens: Vec<u8>,
 }
-// Register before CONNECT or PIPE so even a callback before the reply
-// advances the correct generation.
-fn routes(link: &Connector) -> io::Result<Option<Routes<2>>> {
-    (super::word(37) != 0)
-        .then(|| link.events().register())
-        .transpose()
-}
-
 struct Port {
     handle: Handle,
-    routes: Option<Routes<2>>,
+    routes: Routes<2>,
     blocked: [AtomicU64; 2],
     pending: Slot<Option<Pending>>,
     sizes: AtomicU64,
 }
 impl Port {
     fn open_reader(op: u64, args: &mut [u64; 16], link: &Arc<Connector>) -> io::Result<Stream> {
-        let routes = routes(link)?;
-        let before: [u64; wire::PORT_SLOTS] = if let Some(r) = &routes {
-            args[wire::EVENT] = r.first();
-            [0; wire::PORT_SLOTS]
-        } else {
-            // Older monitors only return a slot after connection.
-            core::array::from_fn(|i| link.generation(wire::slot(i as u64, false)))
-        };
-        args[wire::READ_HINT] = wire::WATCH_READ;
+        // Register before CONNECT or PIPE so an early callback advances
+        // this reader's generation even if it precedes the reply.
+        let routes = link.events().register::<2>()?;
+        let before = routes.generation(0);
+        args[wire::EVENT] = routes.first();
         let (id, _) = link.display(op, 0, args, &[])?;
-        let blocked = if args[wire::READ_HINT] == wire::READ_ARMED {
-            before[id as usize % wire::PORT_SLOTS]
+        let blocked = if args[wire::READ_ARMED] != 0 {
+            before
         } else {
             u64::MAX
         };
@@ -259,9 +234,9 @@ impl Port {
     }
     fn writer(id: u64, link: &Arc<Connector>) -> io::Result<Stream> {
         let handle = Handle(id, link.clone());
-        Ok(Self::open(handle, routes(link)?, u64::MAX))
+        Ok(Self::open(handle, link.events().register()?, u64::MAX))
     }
-    fn open(handle: Handle, routes: Option<Routes<2>>, read_blocked: u64) -> Stream {
+    fn open(handle: Handle, routes: Routes<2>, read_blocked: u64) -> Stream {
         Arc::new(Self {
             handle,
             routes,
@@ -271,10 +246,7 @@ impl Port {
         })
     }
     fn generation(&self, write: bool) -> u64 {
-        match &self.routes {
-            Some(r) => r.generation(write as usize),
-            None => self.handle.1.generation(wire::slot(self.handle.0, write)),
-        }
+        self.routes.generation(write as usize)
     }
     fn exchange(
         &self,
@@ -284,9 +256,7 @@ impl Port {
     ) -> io::Result<(usize, Vec<u8>)> {
         let Handle(id, link) = &self.handle;
         let before = self.generation(write);
-        if let Some(r) = &self.routes {
-            args[wire::EVENT] = r.first() + u64::from(write);
-        }
+        args[wire::EVENT] = self.routes.first() + u64::from(write);
         if self.blocked[write as usize].load(Ordering::Acquire) == before {
             return Err(err(11));
         }
@@ -297,9 +267,6 @@ impl Port {
                 self.sizes.store(sizes, Ordering::Relaxed);
             }
         }
-        if !write {
-            args[wire::READ_HINT] = wire::WATCH_READ;
-        }
         let result = link.display(
             if write { wire::SEND } else { wire::RECEIVE },
             *id,
@@ -308,7 +275,7 @@ impl Port {
         );
         // A completion can arrive on another CPU before we subscribe.
         let waiting = match &result {
-            Ok(_) => !write && args[wire::READ_HINT] == wire::READ_ARMED,
+            Ok(_) => !write && args[wire::READ_ARMED] != 0,
             Err(e) => e.raw_os_error() == Some(11),
         };
         self.blocked[write as usize].store(
@@ -399,10 +366,7 @@ impl DisplayPort for Port {
         Ok(n)
     }
     fn changes(&self, write: bool) -> &Arc<Readiness> {
-        match &self.routes {
-            Some(r) => r.changes(write as usize),
-            None => self.handle.1.changes(wire::slot(self.handle.0, write)),
-        }
+        self.routes.changes(write as usize)
     }
     fn ready(&self, write: bool) -> bool {
         self.blocked[write as usize].load(Ordering::Acquire) != self.generation(write)

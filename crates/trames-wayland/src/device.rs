@@ -12,42 +12,26 @@ use std::{
 };
 use trames_platform::fd::{AsFd, AsRawFd, OwnedFd};
 use trames_shared::{
-    display_wire as wire, IoSignal, IoWake, NativePipe, NativeSocket, SharedFile, MAX_BYTES_OUT,
-    MAX_FDS_OUT,
+    display_wire as wire, NativePipe, NativeSocket, SharedFile, MAX_BYTES_OUT, MAX_FDS_OUT,
 };
 
-/// The device only publishes opaque tokens. The monitor owns the event
-/// memory and revokes it along with the interrupt callback on shutdown.
+/// The monitor owns the ring and revokes delivery before unmapping it.
 pub trait Events: Send + Sync {
-    fn post(&self, token: u64);
+    fn post(&self, item: wire::WakeItem);
     fn overflow(&self, out: &mut Vec<u8>) -> io::Result<()>;
-    fn supports_completion(&self) -> bool {
-        false
-    }
-    fn post_done(&self, token: u64, _value: u64, _clean_device: u64) {
-        self.post(token);
-    }
-}
-#[derive(Clone)]
-struct Destination(Arc<dyn Events>, u64);
-enum Notification {
-    Direct(Destination),
-    Legacy(Arc<IoSignal>),
 }
 
 pub(crate) struct Watch {
     fd: OwnedFd,
     event: i16,
-    notification: Notification,
+    events: Arc<dyn Events>,
+    token: u64,
     armed: AtomicBool,
 }
 impl Watch {
     pub(crate) fn fire(&self) {
         if self.armed.swap(false, Ordering::AcqRel) {
-            match &self.notification {
-                Notification::Direct(Destination(sink, token)) => sink.post(*token),
-                Notification::Legacy(signal) => signal.notify(),
-            }
+            self.events.post(wire::WakeItem::wake(self.token));
         }
     }
 }
@@ -59,9 +43,6 @@ impl Watches {
             return false;
         }
         let mut map = self.0.get_or_init(Default::default).lock().unwrap();
-        if let Notification::Legacy(signal) = &w.notification {
-            signal.reset();
-        }
         map.insert(Arc::as_ptr(w).addr(), Arc::downgrade(w));
         w.armed.store(true, Ordering::Release);
         true
@@ -98,13 +79,11 @@ pub trait Memory: Send + Sync {
 type Key = (u64, u64);
 struct Loans {
     memory: Arc<dyn Memory>,
-    signal: Arc<IoSignal>,
-    retired: Mutex<Vec<u64>>,
+    events: Arc<dyn Events>,
     keys: Mutex<BTreeMap<Key, Key>>,
     live: Mutex<BTreeMap<u64, Weak<Scatter>>>,
 }
 struct Scatter {
-    retirement: Option<Destination>,
     id: u64,
     key: Key,
     client: u64,
@@ -119,12 +98,7 @@ impl Drop for Scatter {
     fn drop(&mut self) {
         self.loans.live.lock().unwrap().remove(&self.id);
         self.loans.keys.lock().unwrap().remove(&self.key);
-        if let Some(Destination(sink, id)) = &self.retirement {
-            sink.post(*id);
-        } else {
-            self.loans.retired.lock().unwrap().push(self.id);
-            self.loans.signal.notify();
-        }
+        self.loans.events.post(wire::WakeItem::wake(self.id));
     }
 }
 // Keep the native inode sparse. Never shrink its storage while earlier
@@ -191,13 +165,11 @@ struct Entry {
     watches: [Mutex<Option<Arc<Watch>>>; 2],
 }
 pub struct Device {
-    events: Option<Arc<dyn Events>>,
     server: Server,
     next: AtomicU64,
     entries: Mutex<BTreeMap<u64, Arc<Entry>>>,
     clients: Mutex<BTreeMap<u64, Weak<Entry>>>,
     loans: Arc<Loans>,
-    irq: Arc<dyn IoWake>,
 }
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidInput.into()
@@ -213,33 +185,19 @@ fn errno(e: io::Error) -> i32 {
     }
 }
 impl Device {
-    pub fn new(server: Server, memory: Arc<dyn Memory>, irq: Arc<dyn IoWake>) -> Self {
-        let signal = IoSignal::new(0, Arc::downgrade(&irq));
+    pub fn new(server: Server, memory: Arc<dyn Memory>, events: Arc<dyn Events>) -> Self {
         Self {
-            events: None,
             server,
             next: AtomicU64::new(1),
             entries: Default::default(),
             clients: Default::default(),
             loans: Arc::new(Loans {
                 memory,
-                signal,
-                retired: Default::default(),
+                events,
                 keys: Default::default(),
                 live: Default::default(),
             }),
-            irq,
         }
-    }
-    pub fn with_events(mut self, events: Arc<dyn Events>) -> Self {
-        self.events = Some(events);
-        self
-    }
-    fn destination(&self, token: u64) -> Option<Destination> {
-        if token == 0 {
-            return None;
-        }
-        Some(Destination(self.events.as_ref()?.clone(), token))
     }
     pub fn server(&self) -> &Server {
         &self.server
@@ -274,35 +232,20 @@ impl Device {
             .cloned()
             .ok_or_else(invalid)
     }
-    fn watch(
-        &self,
-        id: u64,
-        entry: &Entry,
-        write: bool,
-        fd: impl AsFd,
-        token: u64,
-    ) -> io::Result<()> {
+    fn watch(&self, entry: &Entry, write: bool, fd: impl AsFd, token: u64) -> io::Result<()> {
         let mut watch = entry.watches[write as usize].lock().unwrap();
         if watch.is_none() {
             *watch = Some(Arc::new(Watch {
                 fd: fd.as_fd().try_clone_to_owned()?,
                 event: if write { libc::POLLOUT } else { libc::POLLIN },
                 armed: AtomicBool::new(false),
-                notification: match self.destination(token) {
-                    Some(to) => Notification::Direct(to),
-                    None => Notification::Legacy(IoSignal::new(
-                        wire::slot(id, write) as u32,
-                        Arc::downgrade(&self.irq),
-                    )),
-                },
+                events: self.loans.events.clone(),
+                token,
             }));
         }
         self.server.arm(watch.as_ref().unwrap())
     }
-    fn watch_empty(&self, id: u64, entry: &Entry, fd: impl AsFd, args: &mut [u64; 16]) {
-        if args[wire::READ_HINT] != wire::WATCH_READ {
-            return;
-        }
+    fn watch_empty(&self, entry: &Entry, fd: impl AsFd, args: &mut [u64; 16]) {
         let mut descriptor = libc::pollfd {
             fd: fd.as_fd().as_raw_fd(),
             events: libc::POLLIN,
@@ -313,14 +256,13 @@ impl Device {
         // The existing level-triggered watch also observes arrivals between
         // this check and registration. A failed hint cannot undo a read.
         if unsafe { libc::poll(&mut descriptor, 1, 0) } == 0
-            && self.watch(id, entry, false, fd, args[wire::EVENT]).is_ok()
+            && self.watch(entry, false, fd, args[wire::EVENT]).is_ok()
         {
-            args[wire::READ_HINT] = wire::READ_ARMED;
+            args[wire::READ_ARMED] = 1;
         }
     }
     fn transfer(
         &self,
-        id: u64,
         entry: &Entry,
         write: bool,
         fd: impl AsFd,
@@ -331,7 +273,7 @@ impl Device {
             .as_ref()
             .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
         {
-            self.watch(id, entry, write, fd, event)?;
+            self.watch(entry, write, fd, event)?;
         }
         result
     }
@@ -353,6 +295,12 @@ impl Device {
         data: &[u8],
         out: &mut Vec<u8>,
     ) -> io::Result<u64> {
+        if matches!(op, wire::CONNECT | wire::PIPE | wire::SEND | wire::RECEIVE) {
+            if a[wire::EVENT] == 0 {
+                return Err(invalid());
+            }
+            a[wire::READ_ARMED] = 0;
+        }
         match op {
             wire::CONNECT => {
                 let [pid, uid, gid] = [a[0], a[1], a[2]].map(|n| n as u32);
@@ -365,7 +313,7 @@ impl Device {
                 let port = self.insert(Resource::Client(token, stream.into()))?;
                 let client = self.get(port)?;
                 if let Resource::Client(_, socket) = &client.resource {
-                    self.watch_empty(port, &client, socket, a);
+                    self.watch_empty(&client, socket, a);
                 }
                 if token != 0 {
                     self.clients
@@ -390,23 +338,9 @@ impl Device {
                 let id = self.insert(Resource::Reader(Mutex::new(r)))?;
                 let entry = self.get(id)?;
                 if let Resource::Reader(pipe) = &entry.resource {
-                    self.watch_empty(id, &entry, &*pipe.lock().unwrap(), a);
+                    self.watch_empty(&entry, &*pipe.lock().unwrap(), a);
                 }
                 Ok(id)
-            }
-            wire::OVERFLOW => {
-                self.events.as_ref().ok_or_else(invalid)?.overflow(out)?;
-                Ok(0)
-            }
-            wire::RETIRED => {
-                let mut ids = self.loans.retired.lock().unwrap();
-                self.loans.signal.reset();
-                out.try_reserve(ids.len() * 8)
-                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
-                for id in ids.drain(..) {
-                    out.extend_from_slice(&id.to_le_bytes());
-                }
-                Ok(0)
             }
             wire::SURFACE => {
                 let snapshot = self.server.snapshot();
@@ -466,7 +400,6 @@ impl Device {
                     return Err(invalid());
                 }
                 let view = Arc::new(Scatter {
-                    retirement: self.destination(a[wire::EVENT]),
                     id: a[1],
                     key,
                     client: id,
@@ -513,19 +446,12 @@ impl Device {
                         _ => return Err(invalid()),
                     });
                 }
-                self.transfer(
-                    id,
-                    &entry,
-                    true,
-                    socket,
-                    socket.send_msg(bytes, &rights),
-                    event,
-                )?
+                self.transfer(&entry, true, socket, socket.send_msg(bytes, &rights), event)?
             }
             Resource::Writer(pipe) if count == 0 => {
                 let mut writer = pipe.lock().unwrap();
                 let result = writer.write(bytes);
-                self.transfer(id, &entry, true, &*writer, result, event)?
+                self.transfer(&entry, true, &*writer, result, event)?
             }
             _ => return Err(invalid()),
         };
@@ -533,15 +459,14 @@ impl Device {
     }
     fn received(
         &self,
-        id: u64,
         entry: &Entry,
         fd: impl AsFd,
         result: io::Result<usize>,
         args: &mut [u64; 16],
     ) -> io::Result<usize> {
-        let n = self.transfer(id, entry, false, fd.as_fd(), result, args[wire::EVENT])?;
+        let n = self.transfer(entry, false, fd.as_fd(), result, args[wire::EVENT])?;
         if n != 0 {
-            self.watch_empty(id, entry, fd, args);
+            self.watch_empty(entry, fd, args);
         }
         Ok(n)
     }
@@ -555,12 +480,12 @@ impl Device {
         let n = match &entry.resource {
             Resource::Client(_, socket) => {
                 let result = socket.rcv_msg(&mut bytes, &mut rights);
-                self.received(id, &entry, socket, result, a)?
+                self.received(&entry, socket, result, a)?
             }
             Resource::Reader(pipe) => {
                 let mut reader = pipe.lock().unwrap();
                 let result = reader.read(&mut bytes);
-                self.received(id, &entry, &*reader, result, a)?
+                self.received(&entry, &*reader, result, a)?
             }
             _ => return Err(invalid()),
         };
@@ -608,10 +533,14 @@ mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
 
-    struct Board(mpsc::Sender<u32>);
-    impl IoWake for Board {
-        fn wake_io(&self, signal: &Arc<IoSignal>) {
-            let _ = self.0.send(signal.pid);
+    struct Board(mpsc::Sender<u64>);
+    impl Events for Board {
+        fn post(&self, item: wire::WakeItem) {
+            assert_eq!(item, wire::WakeItem::wake(item.token));
+            let _ = self.0.send(item.token);
+        }
+        fn overflow(&self, _: &mut Vec<u8>) -> io::Result<()> {
+            unreachable!()
         }
     }
     impl Memory for Board {
@@ -622,7 +551,7 @@ mod tests {
             panic!("registration must not read any pixels")
         }
     }
-    fn fixture() -> (Device, mpsc::Receiver<u32>) {
+    fn fixture() -> (Device, mpsc::Receiver<u64>) {
         let (tx, rx) = mpsc::channel();
         let board = Arc::new(Board(tx));
         (
@@ -638,26 +567,14 @@ mod tests {
     }
     #[test]
     fn late_watch_keeps_its_original_token_after_close() {
-        struct Sink(mpsc::Sender<u64>);
-        impl Events for Sink {
-            fn post(&self, token: u64) {
-                self.0.send(token).unwrap();
-            }
-            fn overflow(&self, _: &mut Vec<u8>) -> io::Result<()> {
-                unreachable!()
-            }
-        }
-        let (d, legacy) = fixture();
-        let (tx, rx) = mpsc::channel();
-        let d = d.with_events(Arc::new(Sink(tx)));
+        let (d, rx) = fixture();
         let open = |token| {
             let mut a = [0; 16];
-            a[wire::READ_HINT] = wire::WATCH_READ;
             a[wire::EVENT] = token;
             let id = d
                 .request(wire::PIPE, 0, &mut a, &[], &mut Vec::new())
                 .unwrap();
-            assert_eq!(a[wire::READ_HINT], wire::READ_ARMED);
+            assert_eq!(a[wire::READ_ARMED], 1);
             (id, a[0])
         };
         let (reader, writer) = open(1);
@@ -672,7 +589,7 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(1));
         close(&d, peer);
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(1 + (1 << 32)));
-        assert!(legacy.try_recv().is_err());
+        assert!(rx.try_recv().is_err());
         close(&d, other);
         close(&d, writer);
     }
@@ -681,38 +598,38 @@ mod tests {
         let (d, rx) = fixture();
         let mut a = [0; 16];
         let mut out = Vec::new();
-        a[wire::READ_HINT] = wire::WATCH_READ;
+        let slot = 1 << 33;
+        a[wire::EVENT] = slot;
+        let mut send = [0; 16];
+        send[wire::EVENT] = slot + 1;
         let reader = d.request(wire::PIPE, 0, &mut a, &[], &mut out).unwrap();
         let writer = a[0];
-        let slot = wire::slot(reader, false) as u32;
-        assert_eq!(a[wire::READ_HINT], wire::READ_ARMED);
+        assert_eq!(a[wire::READ_ARMED], 1);
         for i in 0..8 {
             assert_eq!(
-                d.request(wire::SEND, writer, &mut [0; 16], &[i, i + 1], &mut out),
+                d.request(wire::SEND, writer, &mut send, &[i, i + 1], &mut out),
                 Ok(2)
             );
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(slot));
-            for expected in [wire::WATCH_READ, wire::READ_ARMED] {
-                a[wire::READ_HINT] = wire::WATCH_READ;
+            for expected in [0, 1] {
                 a[0] = 1;
                 assert_eq!(
                     d.request(wire::RECEIVE, reader, &mut a, &[], &mut out),
                     Ok(1)
                 );
-                assert_eq!(a[wire::READ_HINT], expected);
+                assert_eq!(a[wire::READ_ARMED], expected);
             }
             assert_eq!(out, [i, i + 1]);
             out.clear();
         }
         close(&d, writer);
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(slot));
-        a[wire::READ_HINT] = wire::WATCH_READ;
         a[0] = 64;
         assert_eq!(
             d.request(wire::RECEIVE, reader, &mut a, &[], &mut out),
             Ok(0)
         );
-        assert_ne!(a[wire::READ_HINT], wire::READ_ARMED);
+        assert_ne!(a[wire::READ_ARMED], 1);
         close(&d, reader);
     }
     #[test]
@@ -720,9 +637,12 @@ mod tests {
         let (d, rx) = fixture();
         let mut a = [0; 16];
         let mut out = Vec::new();
+        let slot = 1 << 33;
+        a[wire::EVENT] = slot;
+        let mut send = [0; 16];
+        send[wire::EVENT] = slot + 1;
         let reader = d.request(wire::PIPE, 0, &mut a, &[], &mut out).unwrap();
         let writer = a[0];
-        let slot = wire::slot(reader, false) as u32;
         for i in 0..8 {
             a[0] = 64;
             assert_eq!(
@@ -730,7 +650,7 @@ mod tests {
                 Err(11)
             );
             assert_eq!(
-                d.request(wire::SEND, writer, &mut [0; 16], &[i], &mut out),
+                d.request(wire::SEND, writer, &mut send, &[i], &mut out),
                 Ok(1)
             );
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(slot));
@@ -761,6 +681,7 @@ mod tests {
         let (d, _) = fixture();
         let mut a = [0; 16];
         let mut out = Vec::new();
+        a[wire::EVENT] = 88;
         let client = d.request(wire::CONNECT, 0, &mut a, &[], &mut out).unwrap();
         let token = a[0];
         assert_eq!(d.authenticate(token).unwrap().1, token);
@@ -786,8 +707,10 @@ mod tests {
                 &mut out,
             )
             .unwrap();
+        let mut second = [0; 16];
+        second[wire::EVENT] = 90;
         let other = d
-            .request(wire::CONNECT, 0, &mut [0; 16], &[], &mut out)
+            .request(wire::CONNECT, 0, &mut second, &[], &mut out)
             .unwrap();
         let file = match &d.get(export).unwrap().resource {
             Resource::Export(_, file) => file.clone(),
