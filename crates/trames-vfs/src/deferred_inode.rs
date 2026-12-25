@@ -72,8 +72,8 @@ impl core::ops::Deref for Inode {
         // Guest publication can build competing candidates. Claim the cold
         // record once under its own metadata lock; registration has side effects.
         // No disk IO or parent inode lock is required here.
-        let mut pending = self.deferred.borrow_mut();
-        if let Some(file) = pending.take() {
+        let mut pending = self.cold.borrow_mut();
+        if let Some(file) = pending.file.take() {
             assert!(self.live.set(file.instantiate()).is_ok());
         }
         self.live.get().expect("published inode")
@@ -83,19 +83,22 @@ impl Inode {
     pub(super) fn deferred(header: Header, provider: Provider) -> Self {
         Self {
             live: Default::default(),
-            deferred: MetadataCell::new(Some(Box::new(File {
-                header,
-                provider,
-                quota: None,
-                links: Vec::new(),
-            }))),
+            cold: MetadataCell::new(ColdInode {
+                file: Some(Box::new(File {
+                    header,
+                    provider,
+                    quota: None,
+                    links: Vec::new(),
+                })),
+                ..Default::default()
+            }),
         }
     }
     pub(super) fn header(&self) -> Option<Header> {
         if self.live.get().is_some() {
             return None;
         }
-        self.deferred.borrow().as_ref().map(|f| f.header)
+        self.cold.borrow().file.as_ref().map(|f| f.header)
     }
     pub(super) fn number(&self) -> u64 {
         self.header()
@@ -109,7 +112,7 @@ impl Inode {
     }
     pub(super) fn add_restored_link(&self) {
         if self.live.get().is_none() {
-            if let Some(f) = self.deferred.borrow_mut().as_mut() {
+            if let Some(f) = self.cold.borrow_mut().file.as_mut() {
                 f.header.links += 1;
                 return;
             }
@@ -118,7 +121,7 @@ impl Inode {
     }
     pub(super) fn defer_link(&self, parent: &Arc<inotify::Source>, name: &[u8]) -> bool {
         if self.live.get().is_none() {
-            if let Some(f) = self.deferred.borrow_mut().as_mut() {
+            if let Some(f) = self.cold.borrow_mut().file.as_mut() {
                 if f.links.is_empty() {
                     f.links.reserve_exact(1);
                 }
@@ -130,7 +133,7 @@ impl Inode {
     }
     pub(super) fn bind_deferred(&self, quota: &Arc<file_accounting::FileQuota>) -> bool {
         if self.live.get().is_none() {
-            if let Some(f) = self.deferred.borrow_mut().as_mut() {
+            if let Some(f) = self.cold.borrow_mut().file.as_mut() {
                 if let Provider::Disk(b) = &f.provider {
                     b.account().expect("original disk").bind(quota);
                 }
@@ -149,8 +152,8 @@ impl Inode {
         if self.live.get().is_some() {
             return None;
         }
-        let pending = self.deferred.borrow();
-        let f = pending.as_ref()?;
+        let pending = self.cold.borrow();
+        let f = pending.file.as_ref()?;
         let mut h = f.header;
         match &f.provider {
             Provider::Disk(b) => Some((h, b.clone())),
@@ -190,7 +193,7 @@ impl Vfs {
             ..Default::default()
         };
         for node in fs.inodes.iter().filter_map(alloc::sync::Weak::upgrade) {
-            if let Some(f) = node.deferred.borrow().as_ref() {
+            if let Some(f) = node.cold.borrow().file.as_ref() {
                 match f.provider {
                     Provider::Disk(_) => stats.deferred_disk += 1,
                     Provider::Lower(_) => stats.deferred_lower += 1,

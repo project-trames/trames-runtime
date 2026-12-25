@@ -119,3 +119,22 @@ fn sparse_scatter_preserves_partial_tail_and_retires_whole_pages() {
     drop(range);
     assert_eq!(budget.available(), 2 * WINDOW);
 }
+
+#[test]
+fn first_full_write_publishes_initialized_bytes_and_reuses_the_alias() {
+    let file = SharedFile::anonymous().unwrap();
+    file.write_at(0, &[0x5a; WINDOW]).unwrap();
+    let page = file.map(0, WINDOW).unwrap().into_page().unwrap();
+    let mut data = [0; WINDOW];
+    page.read(0, &mut data).unwrap();
+    assert_eq!(data, [0x5a; WINDOW]);
+    file.write_at(0, &[0xa5; WINDOW]).unwrap();
+    page.read(0, &mut data).unwrap();
+    assert_eq!(data, [0xa5; WINDOW]);
+    file.write_at((WINDOW + 1) as u64, &[7; WINDOW]).unwrap();
+    file.set_len(3 * WINDOW).unwrap();
+    let tail = file.read_at(WINDOW as u64, 2 * WINDOW).unwrap();
+    assert_eq!(tail[0], 0);
+    assert_eq!(&tail[1..=WINDOW], &[7; WINDOW]);
+    assert!(tail[WINDOW + 1..].iter().all(|b| *b == 0));
+}

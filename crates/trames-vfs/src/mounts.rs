@@ -2070,6 +2070,7 @@ impl Vfs {
             let fs = FsHandle::new(Filesystem {
                 shared_budget: trames_shared::SharedBudget::default(),
                 paths: BTreeMap::from([(b"/".to_vec(), root.clone())]).into(),
+                live_inodes: Arc::new(()),
                 inodes: vec![Arc::downgrade(&root)],
                 next_inode: handle.id() + 1,
                 limits: StorageLimits::memory(),
@@ -2780,6 +2781,7 @@ pub(super) fn ram_filesystem_at(
         Filesystem {
             shared_budget: trames_shared::SharedBudget::default(),
             paths: BTreeMap::from([(b"/".to_vec(), root.clone())]).into(),
+            live_inodes: Arc::new(()),
             inodes: vec![Arc::downgrade(&root)],
             next_inode: inode + 1,
             limits: StorageLimits {

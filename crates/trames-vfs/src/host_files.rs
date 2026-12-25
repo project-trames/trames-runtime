@@ -287,7 +287,8 @@ impl HostEdit {
                 fs.paths.remove(&self.path.key);
             }
             fs.next_inode = previous_next;
-            fs.inodes.pop(); // Discard the staged registration after any admission sweep.
+            let previous = fs.inodes.len() - 1;
+            fs.rollback_inodes(previous); // Discard the staged registration after any admission sweep.
             return Err(error);
         }
         let inode = staged.borrow().inode;

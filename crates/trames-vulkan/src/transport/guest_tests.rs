@@ -171,6 +171,7 @@ fn retained_ram_maps_the_offered_pages_and_discards_user_tokens() {
     struct Pages([u8; 16384]);
     struct Lane {
         mapping: trames_memory::SharedMapping,
+        batches: AtomicU64,
     }
     impl Channel for Lane {
         fn capacity(&self) -> usize {
@@ -181,17 +182,27 @@ fn retained_ram_maps_the_offered_pages_and_discards_user_tokens() {
             Some((22, 65536, self.mapping.clone()))
         }
         fn exchange(&self, p: &mut Packet, bytes: &[u8]) -> Result<Vec<u8>, i32> {
-            assert!(bytes.is_empty());
+            if p.action != BATCH_CALL {
+                assert!(bytes.is_empty());
+            }
             let mut out = Vec::new();
             p.status = DONE;
             p.value = 0;
             match p.action {
                 OPEN => {
                     p.context = 8;
-                    p.args[0] = RETAINED_RAM;
+                    p.args[0] = RETAINED_RAM | CALL_BATCH | MAPPING_PLAN;
                     p.args[2] = 65536
                 }
                 CLOSE => (),
+                BATCH_CALL => {
+                    assert_eq!(word(bytes, 0), Some(1));
+                    let (unmap, rest) = next_batch_item(&bytes[8..]).unwrap();
+                    assert_eq!((unmap.op, &unmap.args[..2]), (18, &[1, 5][..]));
+                    assert!(unmap.payload.is_empty() && rest.is_empty());
+                    assert_eq!((p.operation, p.args[8]), (17, 22));
+                    self.batches.fetch_add(1, Ordering::Relaxed);
+                }
                 CALL => match p.operation {
                     14 => {
                         assert_eq!(p.args[8..10], [22, 65536]);
@@ -213,7 +224,10 @@ fn retained_ram_maps_the_offered_pages_and_discards_user_tokens() {
     let ptr = bytes.0.as_mut_ptr();
     // SAFETY: initialized page-aligned heap storage stays with the mapping.
     let mapping = unsafe { trames_memory::SharedMapping::from_allocation(ptr, 16384, bytes) };
-    let board = Arc::new(Lane { mapping });
+    let board = Arc::new(Lane {
+        mapping,
+        batches: AtomicU64::new(0),
+    });
     let device = Arc::new(Connector::new(board.clone(), true));
     let mut backend =
         Backend::with_budget(Budget::default()).with_display(Display::with_device(device));
@@ -233,6 +247,9 @@ fn retained_ram_maps_the_offered_pages_and_discards_user_tokens() {
     };
     call(14, &[1, 16384, 0, 0x10000, 0, 1, 77]);
     call(17, &[1, 5, 4096, 4096, 0x11000, MAP_SHARED]);
+    call(18, &[1, 5]);
+    call(17, &[1, 5, 4096, 4096, 0x12000, MAP_SHARED]);
+    assert_eq!(board.batches.load(Ordering::Relaxed), 1);
     call(18, &[1, 5]);
     call(15, &[1, 5]);
     drop(backend);

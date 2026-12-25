@@ -36,7 +36,29 @@ impl Snapshot<'_> {
         if !plan.len().is_multiple_of(32) {
             return Err(Bad);
         }
-        let commands = self.data.len();
+        if plan.is_empty() {
+            return Ok(());
+        }
+        // Build in wire order. Keep the frozen command graph intact even
+        // if a plan is invalid or a staging read faults.
+        let total = plan
+            .chunks_exact(32)
+            .try_fold(self.data.len(), |n, item| {
+                let len = usize::try_from(word(item, 24)?).ok()?;
+                if len == 0 {
+                    Some(n)
+                } else {
+                    n.checked_add(16)?.checked_add(len)
+                }
+            })
+            .filter(|&n| n <= self.limit)
+            .ok_or(Bad)?;
+        let mut staged = Snapshot {
+            data: Vec::new(),
+            limit: self.limit,
+            memory: self.memory,
+        };
+        staged.data.try_reserve_exact(total).map_err(|_| Bad)?;
         for item in plan.chunks_exact(32) {
             let id = word(item, 0).ok_or(Bad)?;
             let region = word(item, 8).ok_or(Bad)?;
@@ -50,11 +72,7 @@ impl Snapshot<'_> {
                     .checked_mul(104)
                     .and_then(|n| n.checked_add(16))
                     .ok_or(Bad)?;
-                let addr = word(
-                    &self.data[..commands],
-                    usize::try_from(index).map_err(|_| Bad)?,
-                )
-                .ok_or(Bad)?;
+                let addr = word(&self.data, usize::try_from(index).map_err(|_| Bad)?).ok_or(Bad)?;
                 (addr, start)
             } else {
                 let map = lookup(id).ok_or(Bad)?;
@@ -66,13 +84,12 @@ impl Snapshot<'_> {
             };
             let addr = base.checked_add(offset).ok_or(Bad)?;
             addr.checked_add(len).ok_or(Bad)?;
-            self.array(addr, len, 1)?;
+            staged.array(addr, len, 1)?;
         }
         // Image overlays records in order. An alias into an argument array
         // must not change the command graph between query and dispatch.
-        if commands != 0 && commands < self.data.len() {
-            self.data.rotate_left(commands);
-        }
+        staged.data.extend_from_slice(&self.data);
+        self.data = staged.data;
         Ok(())
     }
     pub(super) fn mapped_range(
@@ -548,7 +565,17 @@ mod tests {
         a[5] = 64;
         a[6] = 1;
         s.capture(259, &a).unwrap();
-        assert!(s.planned(259, &a, &plan(&[0, 1, 0, 8]), |_| None).is_err());
+        let frozen = s.data.clone();
+        assert!(s
+            .planned(259, &a, &plan(&[0, 0, 8, 8, 0, 1, 0, 8]), |_| None)
+            .is_err());
+        assert_eq!(s.data, frozen);
+        s.limit = frozen.len() + 47;
+        assert!(s
+            .planned(259, &a, &plan(&[0, 0, 8, 8, 0, 0, 24, 8]), |_| None)
+            .is_err());
+        assert_eq!(s.data, frozen);
+        s.limit += 1;
         s.planned(259, &a, &plan(&[0, 0, 8, 8, 0, 0, 24, 8]), |_| None)
             .unwrap();
         let (first, _, tail) = record(&s.data).unwrap();

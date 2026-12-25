@@ -727,7 +727,7 @@ impl HostFs {
             // its text. Ancestor DAC failure must not add a getcwd policy.
             match self.root.metadata(&key) {
                 Ok(meta) if (meta.st_dev as u64, meta.st_ino) != file.identity => {
-                    return Err(Errno(2))
+                    return Err(Errno(2));
                 }
                 Err(Errno(2)) => return Err(Errno(2)),
                 Err(Errno(13)) | Ok(_) => {}
@@ -1380,6 +1380,7 @@ impl Vfs {
         let mut filesystem = FsHandle::new(Filesystem {
             shared_budget: trames_shared::SharedBudget::default(),
             paths: BTreeMap::new().into(),
+            live_inodes: Arc::new(()),
             inodes: Vec::new(),
             next_inode: 1,
             limits: StorageLimits {

@@ -277,13 +277,20 @@ impl Packet {
         window: &mut [u8],
         notify: impl FnMut(&mut Self, &mut [u8]),
     ) -> Result<Vec<u8>, i32> {
-        self.transfer_dma(input, 0, limit, window, |_, _| None, notify)
+        // SAFETY: no DMA descriptors can be issued.
+        unsafe { self.transfer_dma(input, 0, limit, window, |_, _| None, notify) }
     }
 
     /// Like `transfer`, but uses single-exit Direct DMA descriptors whenever
     /// the payload exceeds the fixed window and `dma_offset` validates the
     /// Guest supervisor buffer in contiguous RAM.
-    pub fn transfer_dma(
+    ///
+    /// # Safety
+    /// Offsets must identify the supplied buffers for the synchronous call.
+    /// The endpoint must finish all DMA before returning and only acknowledge
+    /// DMA_OUT_WRITTEN after initializing the reported output (the remaining
+    /// suffix for DRAIN). It must never read uninitialized output storage.
+    pub unsafe fn transfer_dma(
         &mut self,
         input: &[u8],
         expected_out: usize,
@@ -301,8 +308,7 @@ impl Packet {
             && window.len() >= DMA_DESC_BYTES
             && pre_out.try_reserve_exact(expected_out).is_ok()
         {
-            pre_out.resize(expected_out, 0);
-            dma_offset(pre_out.as_ptr(), pre_out.len())
+            dma_offset(pre_out.as_mut_ptr(), expected_out)
         } else {
             None
         };
@@ -327,7 +333,7 @@ impl Packet {
                 },
                 out_offset: out_dma.unwrap_or(0),
                 out_cap: if out_dma.is_some() {
-                    pre_out.len() as u64
+                    expected_out as u64
                 } else {
                     0
                 },
@@ -365,10 +371,12 @@ impl Packet {
         }
         let total = self.output as usize;
         if used_dma_call && out_dma.is_some() && self.offset == DMA_OUT_WRITTEN {
-            if total > pre_out.len() {
+            if total > expected_out {
                 return Err(-4);
             }
-            pre_out.truncate(total);
+            // SAFETY: the synchronous write completed within the advertised
+            // capacity, which is at most the successful reservation.
+            unsafe { pre_out.set_len(total) };
             return Ok(pre_out);
         }
         drop(pre_out);
@@ -379,8 +387,7 @@ impl Packet {
             out.extend_from_slice(&window[..first]);
             if first < total && window.len() >= DMA_DESC_BYTES {
                 let rem = total - first;
-                out.resize(total, 0);
-                if let Some(off) = dma_offset(out[first..].as_ptr(), rem) {
+                if let Some(off) = dma_offset(out.spare_capacity_mut().as_mut_ptr().cast(), rem) {
                     DmaDesc {
                         in_offset: 0,
                         in_len: 0,
@@ -399,9 +406,11 @@ impl Packet {
                     {
                         return Err(-4);
                     }
+                    // SAFETY: the prefix was copied above. The acknowledged
+                    // drain initialized exactly the rest of this reservation.
+                    unsafe { out.set_len(total) };
                     return Ok(out);
                 }
-                out.truncate(first);
             }
         }
         while out.len() < total {

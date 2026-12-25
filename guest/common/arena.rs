@@ -1545,7 +1545,7 @@ mod objects {
         cell::UnsafeCell,
         ptr::{null_mut, NonNull},
     };
-    use trames_host::bomalloc_core::{Arena, Local, SegmentSource};
+    use trames_host::bomalloc_core::{Arena, BufferedLocal, SegmentSource};
 
     struct Frames;
     // SAFETY: bypass the global allocator. A segment is an exclusively owned
@@ -1559,14 +1559,13 @@ mod objects {
         }
     }
     static OBJECTS: Arena<Frames> = Arena::new(Frames, usize::MAX);
-    struct Slot(UnsafeCell<Local<'static, Frames>>);
+    struct Slot(UnsafeCell<BufferedLocal<'static, Frames>>);
     // SAFETY: normal kernel execution is non-reentrant on a CPU. Supervisor
     // stack growth uses the raw frame path, never a Local or the cache.
     unsafe impl Sync for Slot {}
     static LOCAL: [Slot; super::super::CPUS] =
-        [const { Slot(UnsafeCell::new(OBJECTS.local().with_automatic_collection())) };
-            super::super::CPUS];
-    fn local<T>(action: impl FnOnce(&mut Local<'static, Frames>) -> T) -> T {
+        [const { Slot(UnsafeCell::new(OBJECTS.local_buffered())) }; super::super::CPUS];
+    fn local<T>(action: impl FnOnce(&mut BufferedLocal<'static, Frames>) -> T) -> T {
         let slot = &LOCAL[super::super::trames_guest_cpu()];
         // SAFETY: the borrow ends before the CPU can switch tasks or park.
         action(unsafe { &mut *slot.0.get() })

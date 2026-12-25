@@ -412,6 +412,7 @@ impl Devpts {
             fs: FsHandle::new(Filesystem {
                 shared_budget: trames_shared::SharedBudget::default(),
                 paths: BTreeMap::new().into(),
+                live_inodes: Arc::new(()),
                 inodes: Vec::new(),
                 next_inode: 1,
                 limits: StorageLimits::memory(),
@@ -503,7 +504,7 @@ impl Devpts {
             self.sweep
                 .store(fs.inodes.len().saturating_mul(2).max(32), Ordering::Relaxed);
         }
-        fs.inodes.push(Arc::downgrade(&node));
+        fs.register_inode(&node);
         fs.paths.insert(path, node.clone());
         node
     }

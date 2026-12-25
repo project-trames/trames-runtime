@@ -215,8 +215,14 @@ struct LocalState {
 #[derive(Clone, Default)]
 struct Memory {
     sizes: CatalogMap<u64, u64>,
-    shared: CatalogMap<u64, (u64, trames_memory::SharedMapping)>,
+    shared: CatalogMap<u64, Retained>,
     active: CatalogMap<u64, Mapping>,
+}
+#[derive(Clone)]
+struct Retained {
+    token: u64,
+    mapping: trames_memory::SharedMapping,
+    mapped: bool,
 }
 struct Session {
     plans: bool,
@@ -600,21 +606,29 @@ impl Session {
                 })
             }
             18 => {
-                let map = self
-                    .devices
-                    .with_snapshot(|d| d.get(&a[0]).and_then(|m| m.active.get(&a[1]).copied()));
-                let Some(map) = map else {
-                    return Ok(None);
-                };
-                let est = map.len.saturating_add(16);
-                if usize::try_from(est)
-                    .ok()
-                    .is_none_or(|n| !Batch::item_fits(n, limit))
-                {
-                    return Ok(None);
+                let (map, coherent) = self.devices.with_snapshot(|d| {
+                    let mem = d.get(&a[0]);
+                    (
+                        mem.and_then(|m| m.active.get(&a[1]).copied()),
+                        mem.and_then(|m| m.shared.get(&a[1]))
+                            .is_some_and(|r| r.mapped),
+                    )
+                });
+                // An accepted direct map has no staging payload. Keep the
+                // unmap ordered with the next call, including re-map/free.
+                if let Some(map) = map {
+                    let est = map.len.saturating_add(16);
+                    if usize::try_from(est)
+                        .ok()
+                        .is_none_or(|n| !Batch::item_fits(n, limit))
+                    {
+                        return Ok(None);
+                    }
+                    snapshot.mapped_range(map, op, a)?;
+                    true
+                } else {
+                    coherent
                 }
-                snapshot.mapped_range(map, op, a)?;
-                true
             }
             33 | 216 | 250 => !self.has_active_mappings(a[0]) || !self.has_update_after_bind(a[0]),
             63 => {
@@ -787,10 +801,18 @@ impl Session {
                         if op == 15 {
                             mem.sizes.remove(&a[1]);
                             mem.shared.remove(&a[1]);
+                        } else if let Some(r) = mem.shared.get_mut(&a[1]) {
+                            r.mapped = false;
                         }
                     }
-                    17 if a[8] != 0 && mem.shared.contains_key(&a[1]) => (),
                     17 => {
+                        if let Some(r) = mem.shared.get_mut(&a[1]) {
+                            r.mapped = a[8] != 0 && r.token == a[8];
+                            if r.mapped {
+                                mem.active.remove(&a[1]);
+                                return;
+                            }
+                        }
                         if let Some(&size) = mem.sizes.get(&a[1]) {
                             mem.active.insert(
                                 a[1],
@@ -1011,7 +1033,7 @@ impl Graph for Remote {
         let direct = if r.operation == 17 && a[5] == MAP_SHARED {
             self.0.devices.with_snapshot(|devices| {
                 let mem = devices.get(&a[0])?;
-                let (token, mapping) = mem.shared.get(&a[1])?;
+                let retained = mem.shared.get(&a[1])?;
                 let size = *mem.sizes.get(&a[1])?;
                 let len = if a[3] == u64::MAX {
                     size.checked_sub(a[2])?
@@ -1024,8 +1046,8 @@ impl Graph for Remote {
                     return None;
                 }
                 let span = len.checked_add(pad)?.checked_next_multiple_of(page)?;
-                let view = mapping.with_offset((a[2] - pad) as usize)?;
-                Some((*token, a[4] - pad, span, view))
+                let view = retained.mapping.with_offset((a[2] - pad) as usize)?;
+                Some((retained.token, a[4] - pad, span, view))
             })
         } else {
             None
@@ -1223,11 +1245,14 @@ impl Graph for Remote {
                     if devices.get(&a[0]).is_none() {
                         devices.insert(a[0], Memory::default());
                     }
-                    devices
-                        .get_mut(&a[0])
-                        .unwrap()
-                        .shared
-                        .insert(id, (token, allocation.clone()));
+                    devices.get_mut(&a[0]).unwrap().shared.insert(
+                        id,
+                        Retained {
+                            token,
+                            mapping: allocation.clone(),
+                            mapped: false,
+                        },
+                    );
                 });
             } else if p.status == DONE && p.args[8] == 0 {
                 // Only a confirmed rejection permits immediate reclamation.

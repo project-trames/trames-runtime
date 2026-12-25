@@ -998,13 +998,7 @@ impl Overlay {
             Ok(())
         })();
         let over_nodes = backing.paths.len() > backing.limits.nodes
-            || (backing.inodes.len() > backing.limits.nodes
-                && backing
-                    .inodes
-                    .iter()
-                    .filter(|n| n.strong_count() != 0)
-                    .count()
-                    > backing.limits.nodes);
+            || backing.live_count() > backing.limits.nodes;
         let (used, budget, _) = Vfs::filesystem_bytes(&backing);
         let mut attr_bytes = 0usize;
         let invalid_attrs = validate_attrs
@@ -1038,7 +1032,7 @@ impl Overlay {
             });
         if let Err(error) = result {
             paths.apply(&mut backing.paths);
-            backing.inodes.truncate(tracked_before);
+            backing.rollback_inodes(tracked_before);
             for l in links.values() {
                 l.node.borrow_mut().links = l.before;
             }
@@ -1624,6 +1618,7 @@ impl Vfs {
         let fs = Filesystem {
             shared_budget: trames_shared::SharedBudget::default(),
             paths: paths.into(),
+            live_inodes: Arc::new(()),
             inodes: unique,
             next_inode: next,
             limits: budget,

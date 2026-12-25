@@ -165,6 +165,7 @@ impl FsHandle {
         let quota =
             file_accounting::FileQuota::new(used, data.limits.file_bytes, data.volume, tmpfs);
         for node in data.inodes.iter().filter_map(alloc::sync::Weak::upgrade) {
+            node.cold.borrow_mut().register(&data.live_inodes);
             node.bind_quota(&quota)
                 .expect("validated initial filesystem");
         }
@@ -187,6 +188,7 @@ impl FsHandle {
     pub fn with_overlay(data: Filesystem, overlay: Arc<overlay::Overlay>) -> Self {
         let quota = overlay.file_quota();
         for node in data.inodes.iter().filter_map(alloc::sync::Weak::upgrade) {
+            node.cold.borrow_mut().register(&data.live_inodes);
             node.bind_quota(&quota)
                 .expect("validated initial filesystem");
         }
@@ -299,7 +301,7 @@ impl<G: DerefMut<Target = Filesystem>> FsBorrow<'_, G> {
             let _ = node.symlink_page.set(charge);
         }
         node.bind_quota(self.quota)?;
-        self.inodes.push(Arc::downgrade(node));
+        self.register_inode(node);
         Ok(())
     }
 }

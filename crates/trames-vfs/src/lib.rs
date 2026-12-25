@@ -489,7 +489,38 @@ enum Content {
 type NodeRef = Arc<Inode>;
 struct Inode {
     live: trames_shared::Published<Box<LiveInode>>,
-    deferred: MetadataCell<Option<Box<deferred_inode::File>>>,
+    cold: MetadataCell<ColdInode>,
+}
+#[derive(Default)]
+struct ColdInode {
+    file: Option<Box<deferred_inode::File>>,
+    // One weak token per registration. Overlay and upper can share an
+    // inode. Only those aliases need storage beyond the first token.
+    primary: alloc::sync::Weak<()>,
+    aliases: Option<Box<Vec<alloc::sync::Weak<()>>>>,
+}
+impl ColdInode {
+    fn register(&mut self, counter: &Arc<()>) {
+        if self.primary.strong_count() == 0 {
+            self.primary = Arc::downgrade(counter);
+        } else {
+            let aliases = self.aliases.get_or_insert_with(Default::default);
+            aliases.retain(|w| w.strong_count() != 0);
+            aliases.push(Arc::downgrade(counter));
+        }
+    }
+    fn unregister(&mut self, counter: &Arc<()>) {
+        if self.primary.as_ptr() == Arc::as_ptr(counter) {
+            self.primary = alloc::sync::Weak::new();
+        } else {
+            let aliases = self.aliases.as_mut().expect("overlay registration");
+            let i = aliases
+                .iter()
+                .position(|w| w.as_ptr() == Arc::as_ptr(counter))
+                .expect("registered inode");
+            aliases.swap_remove(i);
+        }
+    }
 }
 struct LiveInode {
     text_users: core::sync::atomic::AtomicIsize,
@@ -557,7 +588,7 @@ impl Inode {
     fn new(node: Node) -> Self {
         Self {
             live: Box::new(LiveInode::new(node)).into(),
-            deferred: MetadataCell::default(),
+            cold: MetadataCell::default(),
         }
     }
     fn bind_quota(&self, quota: &Arc<file_accounting::FileQuota>) -> Result<()> {
@@ -851,6 +882,7 @@ struct PathWalk {
 struct Filesystem {
     shared_budget: trames_shared::SharedBudget,
     paths: path_cache::Index,
+    live_inodes: Arc<()>,
     inodes: Vec<alloc::sync::Weak<Inode>>,
     next_inode: u64,
     limits: StorageLimits,
@@ -858,18 +890,29 @@ struct Filesystem {
     volume: Option<(VolumeSpace, u64)>,
 }
 impl Filesystem {
+    // Only inode registrations hold weak references to this sentinel.
+    // Last close drops the token even if the namespace weak entry remains.
+    fn live_count(&self) -> usize {
+        Arc::weak_count(&self.live_inodes)
+    }
+    fn register_inode(&mut self, node: &NodeRef) {
+        self.inodes.push(Arc::downgrade(node));
+        node.cold.borrow_mut().register(&self.live_inodes);
+    }
+    fn rollback_inodes(&mut self, keep: usize) {
+        for node in self.inodes.drain(keep..).filter_map(|w| w.upgrade()) {
+            node.cold.borrow_mut().unregister(&self.live_inodes);
+        }
+    }
     fn admit_inode(&mut self) -> Result<()> {
-        // Dead weak registrations cannot exhaust the live inode quota. Collect
-        // only at the allocation boundary, never scan the whole image per memfd.
+        let live = self.live_count();
+        if live >= self.limits.nodes {
+            return Err(Errno(28));
+        }
         if self.inodes.len() >= self.limits.nodes || self.inodes.len() == self.inodes.capacity() {
             self.inodes.retain(|node| node.strong_count() != 0);
-            // With high turnover, leave room for the next group of admissions.
-            let live = self.inodes.len();
-            let spare = live.min(self.limits.nodes.saturating_sub(live));
+            let spare = live.min(self.limits.nodes - live).max(1);
             self.inodes.try_reserve(spare).map_err(|_| Errno(12))?;
-        }
-        if self.inodes.len() >= self.limits.nodes {
-            return Err(Errno(28));
         }
         Ok(())
     }
@@ -1332,6 +1375,7 @@ impl Default for Vfs {
         let mut v = Self::empty(FsHandle::new(Filesystem {
             shared_budget: trames_shared::SharedBudget::default(),
             paths: BTreeMap::new().into(),
+            live_inodes: Arc::new(()),
             inodes: Vec::new(),
             next_inode: 1,
             limits: StorageLimits::memory(),

@@ -99,9 +99,8 @@ impl Vfs {
                 let sw = node(Content::Device(Device::SwSync), 0o20666)?;
                 inotify::link(&sync, &root, b"sync");
                 inotify::link(&sw, &sync, b"sw_sync");
-                files
-                    .inodes
-                    .extend([Arc::downgrade(&sync), Arc::downgrade(&sw)]);
+                files.register_inode(&sync);
+                files.register_inode(&sw);
                 files.paths.insert(b"/sync".to_vec(), sync);
                 files.paths.insert(b"/sync/sw_sync".to_vec(), sw);
             }

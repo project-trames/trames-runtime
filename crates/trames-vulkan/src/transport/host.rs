@@ -1520,6 +1520,53 @@ mod tests {
     }
 
     #[test]
+    fn dma_rejects_oversize_ack_and_falls_back_when_not_mappable() {
+        let mut window = [0; 64];
+        let mut p = packet(CALL, 1);
+        // SAFETY: no output is read for a rejected length. The endpoint
+        // initializes the whole advertised range before reporting excess.
+        let result = unsafe {
+            p.transfer_dma(
+                &[],
+                65,
+                128,
+                &mut window,
+                |ptr, _| Some(ptr.expose_provenance() as u64),
+                |pkt, win| {
+                    let desc = DmaDesc::read_from(win).unwrap();
+                    assert_eq!(desc.out_cap, 65);
+                    core::ptr::write_bytes(
+                        core::ptr::with_exposed_provenance_mut::<u8>(desc.out_offset as usize),
+                        7,
+                        65,
+                    );
+                    pkt.offset = DMA_OUT_WRITTEN;
+                    pkt.output = 66;
+                    pkt.finish(0);
+                },
+            )
+        };
+        assert_eq!(result, Err(-4));
+        let mut p = packet(CALL, 1);
+        // SAFETY: no DMA buffer is offered, including for the final drain.
+        let result = unsafe {
+            p.transfer_dma(
+                &[],
+                80,
+                128,
+                &mut window,
+                |_, _| None,
+                |pkt, win| {
+                    win.fill(if pkt.action == DRAIN { 5 } else { 3 });
+                    pkt.output = 80;
+                    pkt.finish(0);
+                },
+            )
+        };
+        assert_eq!(result.unwrap(), [&[3; 64][..], &[5; 16]].concat());
+    }
+
+    #[test]
     fn direct_dma_transfers_large_uploads_and_downloads_without_fragmentation() {
         let mut backing = vec![0u8; 512 * 1024];
         let base = backing.as_mut_ptr().expose_provenance();
@@ -1568,8 +1615,9 @@ mod tests {
         let mut exits = 0usize;
         let mut p2 = packet(CALL, ctx);
         p2.input = input_len as u64;
-        let got = p2
-            .transfer_dma(
+        // SAFETY: this test writes exactly the descriptor range before acknowledging.
+        let got = unsafe {
+            p2.transfer_dma(
                 &expected_in,
                 0,
                 DMA_BATCH_BYTE_LIMIT,
@@ -1600,7 +1648,7 @@ mod tests {
                         let desc = DmaDesc::read_from(win).unwrap();
                         let rem = &lane.bytes[lane.sent..];
                         assert_eq!(desc.out_cap as usize, rem.len());
-                        unsafe {
+                        {
                             core::ptr::copy_nonoverlapping(
                                 rem.as_ptr(),
                                 core::ptr::with_exposed_provenance_mut::<u8>(
@@ -1618,7 +1666,8 @@ mod tests {
                     }
                 },
             )
-            .unwrap();
+        }
+        .unwrap();
         assert_eq!(exits, 2);
         assert_eq!(got, expected_out);
 
@@ -1626,8 +1675,9 @@ mod tests {
         let mut exits = 0usize;
         let mut p3 = packet(CALL, ctx);
         p3.input = 0;
-        let got_single = p3
-            .transfer_dma(
+        // SAFETY: this test writes exactly the descriptor range before acknowledging.
+        let got_single = unsafe {
+            p3.transfer_dma(
                 &[],
                 reply_len,
                 DMA_BATCH_BYTE_LIMIT,
@@ -1638,7 +1688,7 @@ mod tests {
                     assert_eq!(pkt.action, CALL | DMA_FLAG);
                     let desc = DmaDesc::read_from(win).unwrap();
                     assert_eq!(desc.out_cap as usize, reply_len);
-                    unsafe {
+                    {
                         core::ptr::copy_nonoverlapping(
                             expected_out.as_ptr(),
                             core::ptr::with_exposed_provenance_mut::<u8>(desc.out_offset as usize),
@@ -1650,7 +1700,8 @@ mod tests {
                     pkt.finish(0);
                 },
             )
-            .unwrap();
+        }
+        .unwrap();
         assert_eq!(exits, 1);
         assert_eq!(got_single, expected_out);
     }

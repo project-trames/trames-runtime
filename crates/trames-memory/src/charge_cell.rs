@@ -48,6 +48,11 @@ impl<T> Cell<T> {
     pub(super) fn read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
         self.state.with(|s| f(&s.value))
     }
+    // A pre-admitted lease needs no new reservation. Never bypass an
+    // in-flight admission or invalidate its snapshot on a failed attempt.
+    pub(super) fn edit_idle<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        self.state.with(|s| (!s.busy).then(|| f(&mut s.value)))
+    }
     // Synchronous reclaim must skip a page already attempting admission.
     pub(super) fn idle<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
         self.state.with(|s| (!s.busy).then(|| f(&s.value)))

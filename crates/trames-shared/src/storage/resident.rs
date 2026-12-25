@@ -3,7 +3,7 @@
 //! byte domain for each physical page. No second cache of file contents.
 use super::*;
 use crate::{collections::PageSlots, state::Catalog, sync};
-use alloc::alloc::{alloc_zeroed, dealloc, Layout};
+use alloc::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use core::{any::Any, ptr::NonNull};
 
 pub(super) const WINDOW: usize = 4096;
@@ -57,10 +57,18 @@ impl ResidentStorage {
     fn layout() -> Layout {
         Layout::from_size_align(WINDOW, WINDOW).unwrap()
     }
-    fn new(allocation: Arc<Allocation>) -> io::Result<Arc<Self>> {
+    fn new(allocation: Arc<Allocation>, initial: Option<&[u8; WINDOW]>) -> io::Result<Arc<Self>> {
         // SAFETY: positive page size and alignment, deallocated in Drop.
-        let pointer = NonNull::new(unsafe { alloc_zeroed(Self::layout()) })
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+        // Initialize the whole frame before exposing it to the factory.
+        let pointer = unsafe {
+            if let Some(bytes) = initial {
+                let p = NonNull::new(alloc(Self::layout())).ok_or(io::ErrorKind::OutOfMemory)?;
+                p.as_ptr().copy_from_nonoverlapping(bytes.as_ptr(), WINDOW);
+                p
+            } else {
+                NonNull::new(alloc_zeroed(Self::layout())).ok_or(io::ErrorKind::OutOfMemory)?
+            }
+        };
         Ok(Arc::new(Self {
             pointer,
             _allocation: allocation,
@@ -104,14 +112,14 @@ impl Physical {
     pub(super) fn grow(&self, _: usize, _: usize) -> io::Result<()> {
         Ok(())
     }
-    fn allocate(&self) -> io::Result<Page> {
-        let storage = ResidentStorage::new(self.allocation.clone())?;
+    fn allocate(&self, initial: Option<&[u8; WINDOW]>) -> io::Result<Page> {
+        let storage = ResidentStorage::new(self.allocation.clone(), initial)?;
         let bytes = (self.create)(storage.clone());
         Ok(Page { storage, bytes })
     }
     fn pages_for(&self, first: usize, last: usize) -> io::Result<Pages> {
         if last == first + 1 {
-            return Ok(Pages::One(self.get(first)?));
+            return Ok(Pages::One(self.get(first, None)?.0));
         }
         // Stage a complete range outside the catalog. A failed allocation
         // must leave no uncharged prefix. Recheck winners on publication so
@@ -124,7 +132,7 @@ impl Physical {
             for index in first..last {
                 staged.push(match pages.get(index as u64) {
                     Some(page) => page.clone(),
-                    None => self.allocate()?,
+                    None => self.allocate(None)?,
                 });
             }
             Ok(())
@@ -145,30 +153,36 @@ impl Physical {
         });
         Ok(Pages::Many(pages))
     }
-    fn get(&self, index: usize) -> io::Result<Page> {
+    // The flag denotes winning publication, not just staging a candidate.
+    fn get(&self, index: usize, initial: Option<&[u8; WINDOW]>) -> io::Result<(Page, bool)> {
         if let Some(page) = self.pages.inspect(|pages| pages.get(index as u64).cloned()) {
-            return Ok(page);
+            return Ok((page, false));
         }
-        let candidate = self.allocate()?;
+        let candidate = self.allocate(initial)?;
         if self
             .pages
             .try_edit_unique(|pages| pages.insert_spare(index as u64, || candidate.clone()))
             .is_some()
         {
-            return Ok(candidate);
+            return Ok((candidate, true));
         }
         Ok(self.pages.edit(|pages| {
             if let Some(page) = pages.get(index as u64) {
-                return page.clone();
+                return (page.clone(), false);
             }
             pages.insert(index as u64, candidate.clone());
-            candidate.clone()
+            (candidate.clone(), true)
         }))
     }
     pub(super) fn write(&self, offset: usize, bytes: &[u8]) -> io::Result<usize> {
         // SharedFile splits writes at backing boundaries before the charge.
-        let page = self.get(offset / WINDOW)?;
-        page.bytes.write(offset % WINDOW, bytes)?;
+        let initial = <&[u8; WINDOW]>::try_from(bytes).ok();
+        let (page, installed) = self.get(offset / WINDOW, initial)?;
+        // Existing pages (including a racing winner) already have aliases:
+        // always use their canonical byte domain and write notification.
+        if !installed || initial.is_none() {
+            page.bytes.write(offset % WINDOW, bytes)?;
+        }
         Ok(bytes.len())
     }
     pub(super) fn clear(&self, length: usize, _old: usize) -> io::Result<()> {
@@ -199,6 +213,8 @@ impl Physical {
 }
 
 impl SharedFile {
+    /// The factory receives fully initialized storage, either a zero page
+    /// or the complete first write. Later writes go through ResidentPage.
     pub fn resident_in(budget: SharedBudget, create: Factory) -> io::Result<Self> {
         let serial = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
         let physical = Physical {

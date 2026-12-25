@@ -223,12 +223,7 @@ impl Vfs {
         let Some(room) = fs.limits.nodes.checked_sub(required) else {
             return Err(Errno(28));
         };
-        // Weak registrations overestimate usage. Count live inodes only
-        // when the upper bound cannot prove the whole import fits.
-        if fs.paths.len() > room
-            || (fs.inodes.len() > room
-                && fs.inodes.iter().filter(|n| n.strong_count() != 0).count() > room)
-        {
+        if fs.paths.len() > room || fs.live_count() > room {
             return Err(Errno(28));
         }
         Ok((current, parents))

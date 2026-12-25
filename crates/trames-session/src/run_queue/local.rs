@@ -532,9 +532,20 @@ impl<C: Cpu> Epoch<C> {
         // Preserve the idle destination even when the waker's queue is empty:
         // that queue excludes the running task, and no other CPU will look
         // for a lone waiter while it sleeps.
-        let slot = self
-            .runnable
-            .destination(&affinity, previous, &active, &running);
+        // A local service callback can hand one I/O completion to its
+        // own *vacant* executor after returning the previous task. Never
+        // infer a future block from FUTEX_WAKE or a user-thread signal.
+        let handoff = here.filter(|&cpu| {
+            matches!(source, WakeSource::Signal(_))
+                && !running.contains(cpu)
+                && active.contains(cpu)
+                && affinity.contains(cpu)
+                && !self.runnable.local(cpu)
+        });
+        let slot = handoff.unwrap_or_else(|| {
+            self.runnable
+                .destination(&affinity, previous, &active, &running)
+        });
         let mut lane = self.lanes[slot].lock();
         let running = self.running();
         let affinity = job.affinity();
@@ -544,7 +555,12 @@ impl<C: Cpu> Epoch<C> {
             .map_or(self.active_slots(), |s| CpuSet::possible(s.capacity()));
         let sleeping = self.sleeping_slots.contains(slot, Ordering::Relaxed);
         if !affinity.contains(slot)
-            || if sleeping {
+            || if handoff.is_some() {
+                running == 0
+                    || lane.len != 0
+                    || running.contains(slot)
+                    || !self.active_slots().contains(slot)
+            } else if sleeping {
                 running == 0 || lane.len != 0
             } else {
                 !running.contains(slot) || affinity.intersects(&available.without(&running))

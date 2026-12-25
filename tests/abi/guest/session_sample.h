@@ -129,7 +129,10 @@ static struct service_sample *begin_service(struct sample_buffer *s, UINT32 cpu,
         // Packet::transfer_dma tags the action's high bit on the wire.
         UINT64 action = raw & ~(UINT64_C(1) << 63);
         if (action <= 15) item->action = (UINT16)(action | ((raw >> 63) << 15));
-        if ((action == 2 || action == 7 || action == 9) && operation <= UINT16_MAX)
+        // Record the terminal operation for plan and batch requests too.
+        // Never interpret a prefix payload or log an address.
+        if ((action == 2 || (action >= 7 && action <= 10) ||
+             (action >= 12 && action <= 15)) && operation <= UINT16_MAX)
             item->detail = (UINT32)operation;
     }
 #endif

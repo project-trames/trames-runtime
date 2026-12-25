@@ -1656,6 +1656,7 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
     Ok(Filesystem {
         shared_budget: trames_shared::SharedBudget::default(),
         paths: paths.into(),
+        live_inodes: Arc::new(()),
         inodes: nodes.values().map(Arc::downgrade).collect(),
         next_inode,
         limits,
@@ -1752,7 +1753,7 @@ impl Vfs {
                     }
                 }
                 fs.next_inode = previous_next;
-                fs.inodes.truncate(previous_inodes);
+                fs.rollback_inodes(previous_inodes);
                 old.borrow_mut().links = links;
                 drop(fs);
                 if let Some(pending) = pending {
@@ -1946,12 +1947,7 @@ impl Vfs {
             available_bytes: available,
             volume_total_bytes: fs.volume.map(|(v, _)| v.total_bytes),
             node_limit: fs.limits.nodes,
-            nodes_used: fs
-                .inodes
-                .iter()
-                .filter(|n| n.strong_count() != 0)
-                .count()
-                .max(fs.paths.len()),
+            nodes_used: fs.live_count().max(fs.paths.len()),
             persistent: fs.disk.is_some(),
         }
     }

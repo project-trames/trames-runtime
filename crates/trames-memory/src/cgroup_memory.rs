@@ -1032,6 +1032,51 @@ impl SharedCharge {
     pub(super) fn bind(&self, page: &Arc<crate::SharedPage>) {
         self.link(page, false);
     }
+    pub(super) fn bind_and_publish(
+        &self,
+        page: &Arc<crate::SharedPage>,
+    ) -> Result<(), MemoryError> {
+        // In cache -> bytes order, reuse an already admitted extent (including
+        // an explicit root lease) or a pinned alias. Neither needs a new
+        // controller transaction. Never infer root ownership from memory.max:
+        // even an unlimited group accounts bytes, and pressure may reclaim.
+        let bound = self
+            .owner
+            .edit_idle(|owner| {
+                page.cgroup
+                    .edit_idle(|slot| {
+                        let charge = match slot.as_ref().or(owner.charge.as_ref()) {
+                            Some(lease) => lease.clone(),
+                            None if SOURCE.with(|s| {
+                                matches!(s.borrow().as_ref(), None | Some(Binding::Root))
+                            }) =>
+                            {
+                                None
+                            }
+                            None => return None,
+                        };
+                        if slot.is_none() {
+                            *slot = Some(charge.clone());
+                        }
+                        let previous = core::mem::replace(&mut owner.bytes, Arc::downgrade(page));
+                        let old = owner.charge.replace(charge.clone());
+                        page.cgroup_ready
+                            .store(true, core::sync::atomic::Ordering::Release);
+                        Some((previous, old, charge))
+                    })
+                    .flatten()
+            })
+            .flatten();
+        if let Some((previous, old, charge)) = bound {
+            drop((previous, old));
+            if charge.is_some() {
+                self.register_resources(&charge);
+            }
+        } else {
+            self.resolve(Some(page))?;
+        }
+        Ok(())
+    }
     pub(super) fn publish(&self, page: &Arc<crate::SharedPage>) -> Result<(), MemoryError> {
         if !page.cgroup_ready.load(Relaxed) {
             self.resolve(Some(page))?;
@@ -1194,27 +1239,61 @@ mod tests {
         assert_eq!(group.current(), 0);
     }
     #[test]
+    fn combined_publication_preserves_root_and_live_group_ownership() {
+        let target = Arc::new(CgroupMemoryTarget::default());
+        let _scope = target.scope();
+        let root = Arc::new(crate::SharedPage::zero());
+        let owner = crate::MappedResidents::default();
+        owner.adopt_cache(&CgroupPageCharge::root_owned());
+        let group = MemoryCgroup::new(None);
+        target.set(Some(group.clone()));
+        owner.bind_and_publish_cache(&root).unwrap();
+        assert_eq!(group.current(), 0);
+        let alias = crate::MappedResidents::default();
+        alias.bind_and_publish_cache(&root).unwrap();
+        assert_eq!(group.current(), 0);
+        let charged = Arc::new(crate::SharedPage::zero());
+        let other = crate::MappedResidents::default();
+        other.bind_and_publish_cache(&charged).unwrap();
+        assert_eq!(group.current(), PAGE_SIZE as usize);
+        target.set(None);
+        alias.bind_and_publish_cache(&charged).unwrap();
+        assert!(Arc::ptr_eq(&alias.physical_owner().unwrap(), &group));
+        drop((other, charged, alias));
+        assert_eq!(group.current(), 0);
+    }
+
+    #[test]
     fn simultaneous_alias_admission_spends_one_page_at_the_exact_limit() {
         let group = MemoryCgroup::new(None);
         group.set_limit(PAGE_SIZE as usize);
         let bytes = Arc::new(crate::SharedPage::zero());
         let aliases: Vec<_> = (0..16)
-            .map(|_| {
+            .map(|i| {
                 let alias = crate::MappedResidents::default();
-                alias.bind_cache(&bytes);
+                if i % 2 == 0 {
+                    alias.bind_cache(&bytes);
+                }
                 alias
             })
             .collect();
         let gate = std::sync::Barrier::new(aliases.len());
         std::thread::scope(|scope| {
-            for alias in &aliases {
-                scope.spawn(|| {
+            for (i, alias) in aliases.iter().enumerate() {
+                let bytes = &bytes;
+                let group = &group;
+                let gate = &gate;
+                scope.spawn(move || {
                     let target = Arc::new(CgroupMemoryTarget::default());
                     target.set(Some(group.clone()));
                     let _scope = target.scope();
                     gate.wait();
-                    alias.reserve_cache().unwrap();
-                    assert!(Arc::ptr_eq(&alias.physical_owner().unwrap(), &group));
+                    if i % 2 == 0 {
+                        alias.reserve_cache().unwrap();
+                    } else {
+                        alias.bind_and_publish_cache(bytes).unwrap();
+                    }
+                    assert!(Arc::ptr_eq(&alias.physical_owner().unwrap(), group));
                 });
             }
         });

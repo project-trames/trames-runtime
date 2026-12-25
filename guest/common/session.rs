@@ -723,11 +723,21 @@ impl CpuEvents for Events {
         me.polling.store(true, core::sync::atomic::Ordering::SeqCst);
         loop {
             for _ in 0..16 {
-                if ready() || me.poll_wake.load(core::sync::atomic::Ordering::Acquire) {
+                let peer = me.poll_wake.load(core::sync::atomic::Ordering::Acquire);
+                if peer || ready() {
                     me.polling.store(false, Relaxed);
                     me.poll_wake.store(false, Relaxed);
-                    let next = budget.saturating_mul(2).clamp(min_ticks, max_ticks);
-                    history.store(next, Relaxed);
+                    // Only a peer notification predicts a useful spin. Aim
+                    // for twice the observed latency, smoothing brief bursts.
+                    let target = if peer {
+                        time::counter()
+                            .saturating_sub(start)
+                            .saturating_mul(2)
+                            .clamp(min_ticks, max_ticks)
+                    } else {
+                        min_ticks
+                    };
+                    history.store((3 * budget + target) / 4, Relaxed);
                     return true;
                 }
                 core::hint::spin_loop();
@@ -740,8 +750,8 @@ impl CpuEvents for Events {
                         .poll_wake
                         .swap(false, core::sync::atomic::Ordering::SeqCst)
                 {
-                    let next = budget.saturating_mul(2).clamp(min_ticks, max_ticks);
-                    history.store(next, Relaxed);
+                    // A wake racing disarm did not avoid a sleep by polling
+                    // early. Keep this budget instead of doubling it.
                     return true;
                 }
                 let shrunk = if budget <= min_ticks { 0 } else { budget / 2 };
@@ -804,8 +814,10 @@ impl CpuEvents for Events {
             let slept = time::counter().saturating_sub(sleep_start);
             let min_ticks = ns_to_ticks(IDLE_POLL_MIN_NS);
             let max_ticks = ns_to_ticks(IDLE_POLL_MAX_NS);
+            // A short sleep can seed polling but must not undo the
+            // preceding miss or include VM wake latency in the budget.
             let next = if slept <= max_ticks {
-                slept.clamp(min_ticks, max_ticks)
+                history.load(Relaxed).max(min_ticks)
             } else {
                 0
             };

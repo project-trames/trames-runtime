@@ -140,3 +140,34 @@ fn retained_memfd_uses_original_files_credentials_budget_flags_and_last_close_li
         FdKind::Node(b"/memfd:unrelated".to_vec())
     );
 }
+
+#[test]
+fn live_registration_survives_alias_rollback_and_reuses_quota_after_close() {
+    let mut v = Vfs::default();
+    let other = Vfs::default();
+    let before = v.capacity().nodes_used;
+    let mut limits = v.fs.borrow().limits;
+    limits.nodes = before + 1;
+    v.set_storage_limits(limits).unwrap();
+    let fd = v.memfd_create(b"alive", 0).unwrap();
+    let node = v.fs.borrow().inodes.last().unwrap().upgrade().unwrap();
+    v.close(fd).unwrap();
+    assert_eq!(v.memfd_create(b"full", 0), Err(Errno(28)));
+    {
+        let mut fs = other.fs.borrow_mut();
+        let count = fs.live_count();
+        let keep = fs.inodes.len();
+        fs.register_inode(&node);
+        assert_eq!(fs.live_count(), count + 1);
+        fs.rollback_inodes(keep);
+        assert_eq!(fs.live_count(), count);
+    }
+    assert_eq!(v.capacity().nodes_used, before + 1);
+    drop(node);
+    assert_eq!(v.capacity().nodes_used, before);
+    for _ in 0..32 {
+        let fd = v.memfd_create(b"reuse", 0).unwrap();
+        v.close(fd).unwrap();
+    }
+    assert_eq!(v.capacity().nodes_used, before);
+}

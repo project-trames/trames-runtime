@@ -621,6 +621,7 @@ impl Default for Cgroups {
             fs: FsHandle::new(Filesystem {
                 shared_budget: trames_shared::SharedBudget::default(),
                 paths: BTreeMap::new().into(),
+                live_inodes: Arc::new(()),
                 inodes: Vec::new(),
                 next_inode: ROOT,
                 limits: StorageLimits::memory(),

@@ -603,6 +603,10 @@ impl MappedResidents {
     pub fn bind_cache(&self, bytes: &Arc<SharedPage>) {
         self.1.bind(bytes);
     }
+    /// Atomically associate the delivered page and its admitted physical lease.
+    pub fn bind_and_publish_cache(&self, bytes: &Arc<SharedPage>) -> Result<(), MemoryError> {
+        self.1.bind_and_publish(bytes)
+    }
     pub fn publish_cache(&self, bytes: &Arc<SharedPage>) -> Result<(), MemoryError> {
         self.1.publish(bytes)
     }

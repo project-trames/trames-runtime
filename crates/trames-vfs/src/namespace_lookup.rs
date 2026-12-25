@@ -139,7 +139,8 @@ impl Vfs {
         fs.paths.insert(path.key.clone(), node.clone());
         if let Err(e) = parent_times.commit(now, || fs.checkpoint()) {
             fs.paths.remove(&path.key);
-            fs.inodes.pop();
+            let previous = fs.inodes.len() - 1;
+            fs.rollback_inodes(previous);
             fs.next_inode = old_next;
             return Err(e);
         }
