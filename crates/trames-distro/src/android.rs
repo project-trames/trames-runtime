@@ -140,6 +140,46 @@ pub fn environment() -> Vec<String> {
     .map(str::to_owned)
     .collect()
 }
+/// Init generates these paths after mounting the image's APEX packages.
+/// An exec session is not a child of init and cannot inherit its later
+/// exports. Read data only, never evaluate the file as a shell program.
+#[cfg(any(target_os = "none", test))]
+pub(crate) fn import_classpath(vfs: &mut Vfs, env: &mut Vec<String>) -> Result<bool> {
+    if env.iter().any(|s| s.starts_with("BOOTCLASSPATH=")) {
+        return Ok(true);
+    }
+    let Some(data) = optional_file(vfs, b"/data/system/environ/classpath")? else {
+        return Ok(false);
+    };
+    let text = core::str::from_utf8(&data)?;
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some("export"), Some(key), Some(value), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if matches!(
+            key,
+            "BOOTCLASSPATH"
+                | "DEX2OATBOOTCLASSPATH"
+                | "SYSTEMSERVERCLASSPATH"
+                | "STANDALONE_SYSTEMSERVER_JARS"
+        ) && value
+            .split(':')
+            .all(|path| path.starts_with('/') && !path.contains('\0'))
+        {
+            paths.push(format!("{key}={value}"));
+        }
+    }
+    if !paths.iter().any(|s| s.starts_with("BOOTCLASSPATH=")) {
+        return Ok(false);
+    }
+    env.extend(paths);
+    Ok(true)
+}
+
 fn prepare_network(vfs: &mut Vfs) -> Result<()> {
     let path = b"/data/misc/ethernet/ipconfig.txt";
     let current = b"/data/misc/apexdata/com.android.tethering/misc/ethernet/ipconfig.txt";
@@ -502,6 +542,38 @@ pub fn display(vfs: &mut Vfs, directory: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_classpath_is_imported_once_without_evaluating_unrelated_exports() {
+        let mut vfs = Vfs::default();
+        let mut env = environment();
+        let n = env.len();
+        assert!(!import_classpath(&mut vfs, &mut env).unwrap());
+        for dir in ["/data", "/data/system", "/data/system/environ"] {
+            directory(&mut vfs, dir.as_bytes(), 0o755).unwrap();
+        }
+        let path = b"/data/system/environ/classpath";
+        systemd::file(
+            &mut vfs,
+            path,
+            b"export PATH /tmp\nexport DEX2OATBOOTCLASSPATH /apex/art.jar\n",
+        )
+        .unwrap();
+        assert!(!import_classpath(&mut vfs, &mut env).unwrap());
+        assert_eq!(env.len(), n);
+        vfs.unlink_at(AT_FDCWD, path, false).unwrap();
+        systemd::file(&mut vfs, path, b"export PATH /tmp\nexport BOOTCLASSPATH /apex/art.jar:/system/framework/core.jar\nexport SYSTEMSERVERCLASSPATH /system/framework/services.jar\n").unwrap();
+        for _ in 0..2 {
+            assert!(import_classpath(&mut vfs, &mut env).unwrap());
+            assert_eq!(
+                &env[n..],
+                [
+                    "BOOTCLASSPATH=/apex/art.jar:/system/framework/core.jar",
+                    "SYSTEMSERVERCLASSPATH=/system/framework/services.jar"
+                ]
+            );
+        }
+    }
     #[test]
     fn package_rejects_foreign_init_missing_hal_and_incompatible_contract() {
         let mut vfs = Vfs::default();

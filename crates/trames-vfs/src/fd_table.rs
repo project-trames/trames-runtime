@@ -46,10 +46,12 @@ impl Slot {
                 .is_some_and(|p| p.open.as_ptr() == Arc::as_ptr(expected)),
         }
     }
-    fn flush_implicit(&self, owner: u32) {
+    pub(super) fn flush_implicit(&self, owner: u32) {
         if let SlotOpen::Shared(open) = &self.open {
-            if let Some(events::SharedControl::FuseFile(file)) = &open.control {
-                file.flush_implicit(owner);
+            match &open.control {
+                Some(events::SharedControl::FuseFile(file)) => file.flush_implicit(owner),
+                Some(events::SharedControl::Binder(process)) => process.flush(),
+                _ => {}
             }
         }
     }

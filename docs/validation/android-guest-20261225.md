@@ -131,10 +131,73 @@ operations and the final crash buffers were empty. The Mac monitor saw
 release-order regressions passed in a seven-test create group. Linux
 ARM64 cargo check and the two freestanding kernel builds also passed.
 
-Two observations remain open on both images. BootAnimation logged its
+The initial runs on both images left two questions for follow-up. BootAnimation logged its
 end and service.bootanim.exit was 1, but the sleeping bootanimation
 process remained. On reused stores, Icing reported a key mapper CRC
 mismatch at startup. The app_search service registered and the recurring
 system_server abort did not return. The Trames stop endpoint does not
 demonstrate clean Android framework shutdown or search index durability.
 No installed stable or development environment was replaced.
+
+## Follow-up on Binder close and Android shutdown
+
+The animation printed its final frame message but sometimes left Binder
+readers asleep. IPCThreadState closes the driver FD from another thread.
+A blocked ioctl still retains the open file, so waiting for the last
+reference to disappear can strand those readers. Closing any descriptor
+now asks each existing reader to return once. This preserves queued work
+and allows a duplicate to continue using the same connection. See the
+[Android 13 Binder flush](https://android.googlesource.com/kernel/common/+/refs/heads/android13-5.15/drivers/android/binder.c#6279)
+and [IPCThreadState shutdown](https://android.googlesource.com/platform/frameworks/native/+/refs/tags/android-13.0.0_r83/libs/binder/IPCThreadState.cpp#696).
+
+Before the fix, manually running svc power shutdown from a resident
+shell returned status 0 even though ART logged an empty boot classpath
+and failed to start. Supplying the classpath from the Android-generated
+file produced the framework shutdown broadcast, activity and package
+manager shutdown and the low-level power-off in an isolated guest. The
+Android Guest now imports the generated classpaths when available and
+submits the original svc command on STOP. PID 1 remains responsible for
+power-off. Early boot without ART still allows teardown, and a 30-second
+protocol deadline bounds the wait if the framework cannot finish.
+
+For the storage check, keep the writable store across boots. Check
+init.svc.bootanim and pidof bootanimation after sys.boot_completed.
+Check the boot classpath before testing Java commands. Record both
+AppSearch warnings and the outcome of an actual indexed query.
+
+The follow-up used the same writable ARM64 HVF store throughout.
+The test APK targeted Android 13 with no requested permissions. It
+created a database called qa with a Probe schema, a prefix-indexed
+plain text message field, namespace session and document ID 1. Write
+mode put the string tramespersist, checked the batch result and closed
+the mutated session. Read mode used a fresh session, searched for that
+term in the namespace and required exactly one matching document with
+the original message. It never re-created the schema or document.
+Check /data/system/shutdown-checkpoints after each Trames stop and
+restart to distinguish framework shutdown from monitor teardown.
+
+Android 13 [closes a modified session by requesting persistence](https://android.googlesource.com/platform/packages/modules/AppSearch/+/refs/tags/android-13.0.0_r83/framework/java/android/app/appsearch/AppSearchSession.java#632).
+The [service](https://android.googlesource.com/platform/packages/modules/AppSearch/+/refs/tags/android-13.0.0_r83/service/java/com/android/server/appsearch/AppSearchManagerService.java#1201)
+schedules a full writeback asynchronously. [Icing's lighter writeback](https://android.googlesource.com/platform/external/icing/+/refs/tags/android-13.0.0_r83/icing/store/document-store.cc#1316)
+persists the document log alone. These are different durability boundaries.
+
+| Before Guest stop | Next boot had a new Android shutdown checkpoint | Icing key mapper CRC warning | Search |
+| --- | --- | --- | --- |
+| Write and close | yes | absent | passed |
+| Read only and close | yes | present | passed |
+| Write and close again | yes | absent | passed |
+
+All four corrected HVF starts reached sys.boot_completed=1 and
+init.svc.bootanim=stopped with no remaining animation PID. All four
+monitor exits were clean, with zero GPU device losses. A Java command
+started directly through exec also returned successfully. The CRC
+warning is reproducible even after the framework's shutdown path.
+These observations are consistent with recovery of derived index data.
+They do not prove which background writer dirtied it or establish
+durability for all Android clients. No index was deleted or rewritten
+by Trames and no diagnostics were suppressed.
+
+The follow-up passed 31 Binder tests, 6 Android distro tests, the
+Linux ARM64 VFS and distro build check and both freestanding Guest
+builds. The WHPX device run in this report predates the close and
+shutdown follow-up.

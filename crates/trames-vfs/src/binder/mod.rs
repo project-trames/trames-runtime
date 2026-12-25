@@ -124,6 +124,7 @@ struct Thread {
     looper: bool,
     registered: bool,
     waiting: bool,
+    need_return: bool,
     error: (u32, u32, i32),
     return_error: bool,
 }
@@ -138,6 +139,7 @@ impl Default for Thread {
             looper: false,
             registered: false,
             waiting: false,
+            need_return: false,
             error: (0, BR_OK, 0),
             return_error: false,
         }
@@ -691,7 +693,7 @@ impl Connection {
         {
             return (0x18, [u64::MAX, 0]);
         }
-        let local = thread.is_some_and(|t| !t.queue.is_empty());
+        let local = thread.is_some_and(|t| t.need_return || !t.queue.is_empty());
         let process = thread.is_none_or(|t| t.stack.is_empty() && t.queue.is_empty());
         let ready = local || process && !state.queue.is_empty();
         (
@@ -1248,6 +1250,22 @@ impl Connection {
         drop(state);
         drop(buffer);
         Ok(())
+    }
+    // A blocked BINDER_WRITE_READ owns the open file. Waiting for its
+    // last reference to drop before waking the reader would deadlock
+    // IPCThreadState::stopProcess. Flush each descriptor close, including
+    // dup replacement, without retiring the connection or its transactions.
+    pub(super) fn flush(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.threads.is_empty() {
+            return;
+        }
+        for thread in state.threads.values_mut() {
+            thread.need_return = true;
+            thread.epoch = thread.epoch.wrapping_add(1);
+        }
+        drop(state);
+        self.notify();
     }
     fn thread_exit(&self, tid: u32) {
         let thread = self.state.lock().unwrap().threads.remove(&tid);

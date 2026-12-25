@@ -2178,6 +2178,7 @@ impl PathQueries {
                 return Ok(Some(work));
             }
             let Some(events::SharedControl::FuseFile(file)) = &open.control else {
+                slot.flush_implicit(owner);
                 return Ok(None);
             };
             let Some(flush) = file.flush(&self.view.borrow())? else {

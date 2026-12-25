@@ -105,6 +105,7 @@ impl Ioctl {
             }
             let thread = state.threads.entry(self.tid).or_default();
             thread.waiting = false;
+            let need_return = thread.need_return;
             let process_queue = thread.queue.is_empty();
             let candidate = if let Some(work) = thread.queue.front() {
                 Some(work)
@@ -126,6 +127,11 @@ impl Ioctl {
                 } else {
                     state.threads.get_mut(&self.tid).unwrap().queue.pop_front()
                 }
+            } else if need_return {
+                // The BR_NOOP already copied to userspace is a complete
+                // read when flush asks a looper to leave the driver.
+                self.phase = Phase::ReadDone;
+                return Ok(true);
             } else {
                 None
             }
@@ -249,10 +255,10 @@ impl Ioctl {
         put(&mut self.header, 32, self.read.cursor as u64);
         let spawn = {
             let mut state = self.process.state.lock().unwrap();
-            let looper = state
-                .threads
-                .get(&self.tid)
-                .is_some_and(|thread| thread.looper);
+            let looper = state.threads.get_mut(&self.tid).is_some_and(|thread| {
+                let flushed = core::mem::take(&mut thread.need_return);
+                thread.looper && !flushed
+            });
             let registered = state
                 .threads
                 .values()

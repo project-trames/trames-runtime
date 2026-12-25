@@ -1029,3 +1029,36 @@ fn concurrent_thread_retirement_preserves_unrelated_connections() {
     assert_eq!(peer.state.lock().unwrap().threads.len(), 16);
     assert_eq!(contexts.processes.get().unwrap().borrow().len(), 2);
 }
+
+#[test]
+fn closing_a_binder_fd_returns_blocked_readers_once_without_revoking_a_dup() {
+    let mut c = Client::new(&Vfs::default(), 10, b"/dev/binder");
+    let process = c.process();
+    let keep = c.vfs.dup(c.fd, 0, false).unwrap();
+    let mut first = c.start(&ENTER_LOOPER.to_le_bytes(), 4096).unwrap();
+    assert_eq!(first.finish(&mut c.memory), Ok(None));
+    c.tid = 11;
+    let mut second = c.start(&[], 4096).unwrap();
+    assert_eq!(second.finish(&mut c.memory), Ok(None));
+    let files = c.vfs.shared_files();
+    let paths = c.vfs.path_queries();
+    assert!(paths
+        .close_file(&files, c.fd, 10)
+        .unwrap()
+        .unwrap()
+        .is_none());
+    c.fd = keep;
+    for (tid, mut read) in [(10, first), (11, second)] {
+        assert_eq!(process.poll_for(tid, 1).0, 1);
+        assert_eq!(read.finish(&mut c.memory), Ok(Some(0)));
+        assert_eq!(c.memory.read_u64(0x1020).unwrap(), 4);
+        assert_eq!(c.memory.read_u64(0x8000).unwrap() as u32, BR_NOOP);
+        assert_eq!(process.poll_for(tid, 1).0, 0);
+    }
+    let mut next = c.start(&[], 4096).unwrap();
+    assert_eq!(next.finish(&mut c.memory), Ok(None));
+    process.bytes(c.tid, BR_COMPLETE);
+    c.vfs.close_range(keep, keep, 0).unwrap();
+    assert_eq!(next.finish(&mut c.memory), Ok(Some(0)));
+    assert_eq!(c.memory.read_u64(0x8004).unwrap() as u32, BR_COMPLETE);
+}

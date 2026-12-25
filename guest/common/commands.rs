@@ -8,11 +8,13 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+use core::time::Duration;
 use trames_host::{
     exec::Peer,
     multiplex::{Bus, Channel, CREDIT, DATA, DROP, OPEN, READY, STOP},
 };
-use trames_linux::ResidentControl;
+use trames_linux::{HostProcess, HostSpawn, ResidentControl};
+use trames_shared::time::Instant;
 use trames_shared::{
     io, state::Slot, EmbeddingWait, IoSignal, IoSubscription, IoWake, Protocol, ProtocolTurn,
     Readiness,
@@ -47,6 +49,7 @@ struct State {
     pid1: Arc<trames_kernel::signal::IoTask>,
     announced: bool,
     stopping: bool,
+    power_deadline: Option<Instant>,
     bus: Bus,
     peers: BTreeMap<u64, Peer<Channel>>,
     bindings: Vec<IoSubscription>,
@@ -74,6 +77,7 @@ impl Service {
                 pid1,
                 announced: false,
                 stopping: false,
+                power_deadline: None,
                 bus: Bus::default(),
                 peers: BTreeMap::new(),
                 bindings: Vec::new(),
@@ -103,24 +107,65 @@ impl Protocol for Service {
         let Some(mut state) = self.state.take() else {
             return Ok(ProtocolTurn::Observed((Vec::new(), None)));
         };
+        let mut deadline = None;
         if let Some(control) = self.control.upgrade() {
             match state.turn(&self.device, signal, &*control) {
                 Ok(true) => {
+                    deadline = state.power_deadline;
                     drop(self.state.replace(Some(state)));
                 }
                 _ => control.stop(),
             }
         }
-        Ok(ProtocolTurn::Observed((Vec::new(), None)))
+        Ok(ProtocolTurn::Observed((Vec::new(), deadline)))
     }
 }
 impl State {
+    // Ask the original framework to broadcast shutdown, stop services and
+    // power off through PID 1. This request outlives the console connection.
+    fn power_off(&mut self, control: &dyn ResidentControl) -> io::Result<()> {
+        if !super::android::import_classpath(&mut self.root, &mut self.launch.environment)
+            .unwrap_or(false)
+        {
+            return Err(io::Error::other("Android framework not ready"));
+        }
+        let mut vfs = self.root.host_control_view();
+        vfs.set_lock_owner(0);
+        let null = vfs
+            .open_at(trames_vfs::AT_FDCWD, b"/dev/null", 2, 0)
+            .map_err(|_| io::Error::other("Android shutdown stdio"))?;
+        for fd in 1..=2 {
+            vfs.dup3(null, fd, 0)
+                .map_err(|_| io::Error::other("Android shutdown stdio"))?;
+        }
+        // A partially started or unresponsive framework must not strand the
+        // monitor forever. The protocol timer needs no polling or extra worker.
+        self.power_deadline = Some(Instant::now() + Duration::from_secs(30));
+        control.submit(HostSpawn {
+            argv: ["/system/bin/svc", "power", "shutdown"]
+                .map(|s| s.as_bytes().to_vec())
+                .into(),
+            environment: self
+                .launch
+                .environment
+                .iter()
+                .map(|s| s.as_bytes().to_vec())
+                .collect(),
+            vfs,
+            process: Arc::new(HostProcess::default()),
+        });
+        Ok(())
+    }
+
     fn turn(
         &mut self,
         device: &Device,
         signal: &Arc<IoSignal>,
         control: &dyn ResidentControl,
     ) -> io::Result<bool> {
+        if self.power_deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(false);
+        }
         let mut progress = false;
         let mut buf = [0; 16384];
         match device.receive(&mut buf) {
@@ -152,11 +197,16 @@ impl State {
                     self.peers.remove(&frame.id);
                 }
                 STOP => {
-                    if !matches!(self.launch.owner, Owner::Systemd { .. }) {
-                        return Ok(false);
+                    if self.stopping {
+                        continue;
                     }
                     self.stopping = true;
                     self.peers.clear();
+                    match self.launch.owner {
+                        Owner::Shell { .. } => return Ok(false),
+                        Owner::Android => self.power_off(control)?,
+                        Owner::Systemd { .. } => {}
+                    }
                 }
                 _ => return Ok(false),
             }
@@ -188,6 +238,13 @@ impl State {
                 return false;
             }
             if peer.pending_request() {
+                if matches!(self.launch.owner, Owner::Android) {
+                    // Early diagnostic shells can run before ART is ready.
+                    let _ = super::android::import_classpath(
+                        &mut self.root,
+                        &mut self.launch.environment,
+                    );
+                }
                 if let Some(request) = peer.control(&self.root, &self.launch.environment) {
                     control.submit(request);
                 }
