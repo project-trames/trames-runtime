@@ -81,6 +81,8 @@ pub struct Metrics {
     pub rejected: u64,
     pub validation_hits: u64,
     pub validation_misses: u64,
+    /// Accepted calls suspended for a page. The worker retries the instruction.
+    pub page_waits: u64,
     pub faults: u64,
     pub bytes_read: u64,
     pub bytes_written: u64,
@@ -238,6 +240,7 @@ impl Metrics {
         self.validation_misses = self
             .validation_misses
             .saturating_add(other.validation_misses);
+        self.page_waits = self.page_waits.saturating_add(other.page_waits);
         self.faults = self.faults.saturating_add(other.faults);
         self.bytes_read = self.bytes_read.saturating_add(other.bytes_read);
         self.bytes_written = self.bytes_written.saturating_add(other.bytes_written);
@@ -701,6 +704,9 @@ impl Invocation<'_> {
             Err(Error::Checkpoint) => {
                 self.metrics.checkpoint_retries = self.metrics.checkpoint_retries.saturating_add(1)
             }
+            Err(Error::Memory(MemoryError::Pending(_))) => {
+                self.metrics.page_waits = self.metrics.page_waits.saturating_add(1)
+            }
             Err(_) => self.metrics.faults = self.metrics.faults.saturating_add(1),
             _ => {}
         }
@@ -940,6 +946,49 @@ mod tests {
             .unwrap();
         assert_eq!((solo.metrics.calls, solo.metrics.worker_calls), (1, 0));
     }
+    #[test]
+    fn native_page_wait_retries_without_masking_a_real_fault() {
+        let mut m = memory(23); // strspn
+        m.write(0x2000, b"x\0").unwrap();
+        m.memory_report()
+            .bind_read_waker(alloc::sync::Arc::new(|_| {}));
+        let file = m.userfaultfd(false);
+        file.initialize().unwrap();
+        let register = file.register(0x3000, PAGE_SIZE).unwrap();
+        assert!(m.activate_proc_reads());
+        register.result().unwrap().unwrap();
+
+        let mut registry = Registry::default();
+        let scan = |r: &mut Registry, m: &mut Memory, at| {
+            r.invoke(m, 0x100c, PROFILE, 23, [at, 0x2000, 0])
+        };
+        let Err(Error::Memory(MemoryError::Pending(page))) = scan(&mut registry, &mut m, 0x3000)
+        else {
+            panic!("expected a missing page");
+        };
+        assert_eq!(page.address, 0x3000);
+        assert_eq!(
+            (registry.metrics.page_waits, registry.metrics.faults),
+            (1, 0)
+        );
+        let fill = file.fill(0x3000, None, true).unwrap();
+        assert!(m.activate_proc_reads());
+        fill.result().unwrap().unwrap();
+        assert!(page.wait.ready());
+        m.write(0x3000, b"xxz\0").unwrap();
+        assert_eq!(scan(&mut registry, &mut m, 0x3000).unwrap().value, 2);
+        assert!(matches!(
+            scan(&mut registry, &mut m, 0x4000),
+            Err(Error::Memory(MemoryError::Unmapped(0x4000)))
+        ));
+        let mut total = Metrics::default();
+        total.merge(registry.metrics);
+        assert_eq!(
+            (total.page_waits, total.faults, total.checkpoint_retries),
+            (1, 1, 0)
+        );
+    }
+
     #[test]
     fn zero_length_fill_does_not_access_an_unmapped_destination() {
         let mut memory = memory(3);
