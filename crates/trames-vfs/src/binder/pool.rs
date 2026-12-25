@@ -9,7 +9,7 @@ pub(super) struct Pool {
     pub live: AtomicBool,
     identity: u64,
     pages: Vec<Arc<SharedPage>>,
-    allocated: Mutex<BTreeMap<usize, usize>>,
+    allocated: ControlMutex<BTreeMap<usize, usize>>,
 }
 impl Pool {
     pub fn new(base: u64, length: u64) -> Result<Arc<Self>> {
@@ -27,7 +27,7 @@ impl Pool {
             pages: (0..length / PAGE_SIZE as usize)
                 .map(|_| Arc::new(SharedPage::zero()))
                 .collect(),
-            allocated: Mutex::default(),
+            allocated: ControlMutex::default(),
         }))
     }
     pub fn allocate(&self, length: usize) -> Result<usize> {

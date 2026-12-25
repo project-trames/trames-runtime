@@ -73,7 +73,7 @@ fn a_link_wait_keeps_the_original_directory_after_fd_reuse_and_cwd_change() {
             .unwrap(),
         fd
     );
-    next(c, 29, 70, &mut forgotten);
+    answer(c, &next(c, 29, 70, &mut forgotten), &[]);
     v.mkdir_at(AT_FDCWD, b"/elsewhere", 0o755).unwrap();
     v.chdir(b"/elsewhere").unwrap();
     answer(c, &link, b"target");
@@ -389,6 +389,6 @@ fn bind_root_uses_its_retained_fuse_directory_and_dotdot_leaves_the_mount() {
     ));
     v.umount(b"/alias", 0).unwrap();
     v.shared_files().close_range(fd, fd, 0, 1).unwrap();
-    receive(c, 29, 70);
+    answer(c, &receive(c, 29, 70), &[]);
     balanced(c, Vec::new(), &[70]);
 }

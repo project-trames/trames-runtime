@@ -34,7 +34,9 @@ pub(crate) struct Contexts {
 }
 #[derive(Default)]
 struct Context {
-    manager: Mutex<Manager>,
+    // Context, node and reference bookkeeping can be entered concurrently
+    // (including from Drop). No task reservation precedes these short edits.
+    manager: ControlMutex<Manager>,
 }
 #[derive(Default)]
 struct Manager {
@@ -192,7 +194,7 @@ struct Node {
     flags: u32,
     dead: AtomicBool,
     is_manager: AtomicBool,
-    state: Mutex<NodeState>,
+    state: ControlMutex<NodeState>,
 }
 #[derive(Default)]
 struct NodeState {
@@ -423,7 +425,7 @@ struct Reference {
     node: Arc<Node>,
     receiver: Weak<Connection>,
     handle: u32,
-    counts: Mutex<[u64; 4]>, // user weak/strong, buffer weak/strong
+    counts: ControlMutex<[u64; 4]>, // user weak/strong, buffer weak/strong
 }
 impl Reference {
     // The caller holds the original receiving process's handle index. Update
@@ -782,7 +784,7 @@ impl Connection {
             flags,
             dead: AtomicBool::new(false),
             is_manager: AtomicBool::new(false),
-            state: Mutex::default(),
+            state: ControlMutex::default(),
         });
         state.nodes.insert(pointer, node.clone());
         Ok(node)
@@ -866,7 +868,7 @@ impl Connection {
             node,
             receiver: self.myself.clone(),
             handle,
-            counts: Mutex::default(),
+            counts: ControlMutex::default(),
         });
         state.handles.insert(handle, reference.clone());
         let notices = reference.change(index, true)?;

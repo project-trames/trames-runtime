@@ -7,13 +7,11 @@ use trames_memory::SyncResource;
 mod tests;
 
 struct SyncTask {
-    current: Arc<dyn SyncResource>,
     remaining: alloc::vec::IntoIter<Arc<dyn SyncResource>>,
     layouts: Weak<crate::FileLayouts>,
     result: Option<Arc<FileResult>>,
     close_value: Option<u64>,
     notify: Option<Box<dyn FnOnce() + Send>>,
-    registration: Option<crate::file_layouts::SyncRegistration>,
 }
 fn finish(result: &FileResult, value: u64) {
     result.complete(trames_vfs::FileOutcome::Complete(trames_vfs::FileReply {
@@ -25,12 +23,9 @@ fn finish(result: &FileResult, value: u64) {
 }
 impl Drop for SyncTask {
     fn drop(&mut self) {
-        drop(self.registration.take());
         // A closed native pool or callback unwind completes the accepted wait.
         // No guest pointer/FD is replayed and remaining backings are released.
         if let Some(result) = self.result.take() {
-            self.current
-                .failed(trames_memory::MemoryError::BackingIo(5));
             for resource in self.remaining.by_ref() {
                 resource.failed(trames_memory::MemoryError::BackingIo(5));
             }
@@ -45,46 +40,11 @@ impl Drop for SyncTask {
         }
     }
 }
-impl crate::HostFileTask for SyncTask {
-    fn layout(&self) -> Option<Arc<crate::HostFileLayout>> {
-        self.current.layout()
-    }
-    fn run(mut self: Box<Self>, admission: Option<crate::HostFileAdmission>) {
-        // This task has already left the queue with native admission. Retiring
-        // its layout owner cannot cancel accepted host work. Only an async
-        // provider which still needs that executor must retire its callback.
-        let layouts = self.layouts.upgrade();
-        self.registration = layouts
-            .as_ref()
-            .map(|layouts| layouts.retain_sync(&self.current));
-        let current = self.current.clone();
-        match current.sync_async(self) {
-            Ok(()) => {
-                drop(admission);
-                if layouts.is_none() {
-                    current.failed(trames_memory::MemoryError::BackingIo(5));
-                }
-            }
-            Err(completion) => {
-                let value = current.sync();
-                drop(admission);
-                completion.complete(value);
-            }
-        }
-    }
-    fn fail(self: Box<Self>) {
-        drop(self);
-    }
-}
+// Use the common executor for both msync and VMA close. It retains the same
+// writeback plan across Pending, parks outside layout admission and retries
+// only after its PageWait fires. This chain only sees terminal results.
 impl trames_memory::SyncCompletion for SyncTask {
-    fn retry(mut self: Box<Self>) {
-        drop(self.registration.take());
-        if let Some(layouts) = self.layouts.upgrade() {
-            layouts.submit_host(self);
-        }
-    }
     fn complete(mut self: Box<Self>, value: Result<(), trames_memory::MemoryError>) {
-        drop(self.registration.take());
         // Release this actual backing before requesting the next. A later
         // alias must not wait on a ticket retained by its own completed job.
         let result = self.result.take().expect("accepted sync result");
@@ -98,10 +58,11 @@ impl trames_memory::SyncCompletion for SyncTask {
 impl SyncTask {
     fn advance(mut self: Box<Self>, result: Arc<FileResult>) {
         if let Some(next) = self.remaining.next() {
-            self.current = next;
             self.result = Some(result);
             if let Some(layouts) = self.layouts.upgrade() {
-                layouts.submit_host(self);
+                layouts.sync_executor().submit(next, self);
+            } else {
+                next.failed(trames_memory::MemoryError::BackingIo(5));
             }
         } else {
             finish(&result, self.close_value.unwrap_or(0));
@@ -127,15 +88,16 @@ impl crate::FileLayouts {
         let result = Arc::new(FileResult::default());
         let mut remaining = resources.into_iter();
         if let Some(current) = remaining.next() {
-            self.submit_host(Box::new(SyncTask {
+            self.sync_executor().submit(
                 current,
-                remaining,
-                layouts: Arc::downgrade(self),
-                result: Some(result.clone()),
-                close_value: Some(value),
-                notify,
-                registration: None,
-            }));
+                Box::new(SyncTask {
+                    remaining,
+                    layouts: Arc::downgrade(self),
+                    result: Some(result.clone()),
+                    close_value: Some(value),
+                    notify,
+                }),
+            );
         } else {
             finish(&result, value);
             if let Some(notify) = notify {
@@ -217,15 +179,16 @@ impl DirectSyscalls {
         let subscriptions = vec![result.subscribe(&signal)];
         let mut remaining = work.into_resources().into_iter();
         let current = remaining.next().expect("nonempty sync");
-        layouts.submit_host(Box::new(SyncTask {
+        layouts.sync_executor().submit(
             current,
-            remaining,
-            layouts: Arc::downgrade(layouts),
-            result: Some(result.clone()),
-            close_value: None,
-            notify: None,
-            registration: None,
-        }));
+            Box::new(SyncTask {
+                remaining,
+                layouts: Arc::downgrade(layouts),
+                result: Some(result.clone()),
+                close_value: None,
+                notify: None,
+            }),
+        );
         Some(self.resume_file(
             FilePending::new(result, FileOutput::None, None),
             227,

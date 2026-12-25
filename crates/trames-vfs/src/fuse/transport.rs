@@ -33,6 +33,16 @@ enum Interrupt {
     Queued,
     Sent,
 }
+// A daemon can process requests concurrently. Sending RELEASE before FORGET
+// is insufficient: keep the node alive until RELEASE actually completes.
+pub(super) enum Background {
+    Flush(Arc<File>),
+    Release { _lookup: Arc<mount::LookupLease> },
+}
+enum Grant {
+    Entry(u32),
+    Open(Arc<mount::LookupLease>),
+}
 struct Entry {
     // Consumed when the daemon reads the request.
     message: Option<Vec<u8>>,
@@ -40,7 +50,7 @@ struct Entry {
     caller: Caller,
     reply: Option<Arc<Completion>>,
     one_way: bool,
-    flushing: Option<Arc<File>>,
+    background: Option<Background>,
     output: ReplySize,
 }
 #[derive(Clone, Copy)]
@@ -124,6 +134,7 @@ enum ReplyResource {
         kind: Option<u32>,
     },
     Open {
+        lookup: Option<Arc<mount::LookupLease>>,
         node: u64,
         flags: u32,
         directory: bool,
@@ -171,12 +182,12 @@ impl Drop for Completion {
                         c.release(
                             node,
                             *caller,
+                            Some(mount::LookupLease::new(&c, *caller, node)),
                             u64::from_le_bytes(fh.try_into().unwrap()),
                             *flags,
                             false,
                         );
                     }
-                    c.forget(node, *caller);
                 }
             }
             ReplyResource::Lookup { kind } => {
@@ -185,6 +196,7 @@ impl Drop for Completion {
                 }
             }
             ReplyResource::Open {
+                lookup,
                 node,
                 flags,
                 directory,
@@ -193,6 +205,7 @@ impl Drop for Completion {
                     c.release(
                         *node,
                         *caller,
+                        lookup.clone(),
                         u64::from_le_bytes(fh.try_into().unwrap()),
                         *flags,
                         *directory,
@@ -415,7 +428,7 @@ impl Connection {
             caller,
             reply: None,
             one_way: false,
-            flushing: None,
+            background: None,
             output: ReplySize::AtMost(64),
         };
         Arc::new(Self {
@@ -482,7 +495,7 @@ impl Connection {
         caller: Caller,
         body: &[u8],
     ) -> Result<Request> {
-        self.request_with_entry_kind(opcode, node, caller, body, None, None)
+        self.request_with_grant(opcode, node, caller, body, None, None)
     }
     pub(super) fn request_received(
         self: &Arc<Self>,
@@ -495,7 +508,7 @@ impl Connection {
         // Resource-granting replies need the ordinary abandoned-reply cleanup.
         // Page IO and timestamp writeback grant no daemon-owned resources.
         assert!(matches!(opcode, 4 | 15 | 16 | 20));
-        self.request_with_entry_kind(opcode, node, caller, body, None, Some(receiver))
+        self.request_with_grant(opcode, node, caller, body, None, Some(receiver))
     }
     pub(super) fn request_entry(
         self: &Arc<Self>,
@@ -505,15 +518,25 @@ impl Connection {
         body: &[u8],
         kind: u32,
     ) -> Result<Request> {
-        self.request_with_entry_kind(opcode, node, caller, body, Some(kind), None)
+        self.request_with_grant(opcode, node, caller, body, Some(Grant::Entry(kind)), None)
     }
-    fn request_with_entry_kind(
+    pub(super) fn request_open(
         self: &Arc<Self>,
         opcode: u32,
         node: u64,
         caller: Caller,
         body: &[u8],
-        kind: Option<u32>,
+        lookup: Arc<mount::LookupLease>,
+    ) -> Result<Request> {
+        self.request_with_grant(opcode, node, caller, body, Some(Grant::Open(lookup)), None)
+    }
+    fn request_with_grant(
+        self: &Arc<Self>,
+        opcode: u32,
+        node: u64,
+        caller: Caller,
+        body: &[u8],
+        grant: Option<Grant>,
         receiver: Option<alloc::sync::Weak<dyn ReplyReceiver>>,
     ) -> Result<Request> {
         let attr_version = if matches!(opcode, 1 | 3 | 4 | 6 | 8 | 9 | 13 | 35) {
@@ -548,14 +571,18 @@ impl Connection {
             attr_version,
             cleanup: match opcode {
                 1 | 6 | 8 | 9 | 13 => Some(ReplyResource::Lookup {
-                    kind: kind.or_else(|| match opcode {
-                        6 => Some(0o120000),
-                        8 => body
-                            .get(..4)
-                            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) & 0o170000),
-                        9 => Some(0o040000),
-                        _ => None,
-                    }),
+                    kind: if let Some(Grant::Entry(kind)) = grant {
+                        Some(kind)
+                    } else {
+                        match opcode {
+                            6 => Some(0o120000),
+                            8 => body
+                                .get(..4)
+                                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) & 0o170000),
+                            9 => Some(0o040000),
+                            _ => None,
+                        }
+                    },
                 }),
                 35 if body.len() >= 4 => Some(ReplyResource::Create {
                     flags: (u32::from_le_bytes(body[..4].try_into().unwrap())
@@ -563,6 +590,11 @@ impl Connection {
                         | O_LARGEFILE,
                 }),
                 14 | 27 if body.len() >= 4 => Some(ReplyResource::Open {
+                    lookup: if let Some(Grant::Open(lease)) = grant {
+                        Some(lease)
+                    } else {
+                        None
+                    },
                     node,
                     flags: u32::from_le_bytes(body[..4].try_into().unwrap()),
                     directory: opcode == 27,
@@ -597,7 +629,7 @@ impl Connection {
                 caller,
                 reply: Some(completion.clone()),
                 one_way: false,
-                flushing: None,
+                background: None,
                 output: ReplySize::for_request(opcode, body),
             },
         );
@@ -623,11 +655,25 @@ impl Connection {
     pub(super) fn forget(&self, node: u64, caller: Caller) {
         self.background(2, node, caller, &1u64.to_le_bytes(), None);
     }
-    pub(super) fn release(&self, node: u64, caller: Caller, fh: u64, flags: u32, directory: bool) {
+    pub(super) fn release(
+        &self,
+        node: u64,
+        caller: Caller,
+        lookup: Option<Arc<mount::LookupLease>>,
+        fh: u64,
+        flags: u32,
+        directory: bool,
+    ) {
         let mut body = [0; 24];
         body[..8].copy_from_slice(&fh.to_le_bytes());
         body[8..12].copy_from_slice(&flags.to_le_bytes());
-        self.background(if directory { 29 } else { 18 }, node, caller, &body, None);
+        self.background(
+            if directory { 29 } else { 18 },
+            node,
+            caller,
+            &body,
+            lookup.map(|lease| Background::Release { _lookup: lease }),
+        );
     }
     pub(super) fn data_limit(&self) -> usize {
         self.max_write.load(Ordering::Relaxed)
@@ -638,11 +684,11 @@ impl Connection {
         node: u64,
         caller: Caller,
         body: &[u8],
-        flushing: Option<Arc<File>>,
+        background: Option<Background>,
     ) {
         if let Some(native) = self.native.get() {
             if native.request(opcode, node, body) == Err(Errno(38)) {
-                if let Some(file) = flushing {
+                if let Some(Background::Flush(file)) = background {
                     file.disable_flush();
                 }
             }
@@ -667,7 +713,7 @@ impl Connection {
                 caller,
                 reply: None,
                 one_way: opcode == 2,
-                flushing,
+                background,
                 output: ReplySize::Exact(0),
             },
         );
@@ -868,7 +914,7 @@ impl Connection {
             } else {
                 bytes.len() != 16
             };
-            if let Some(file) = entry.flushing {
+            if let Some(Background::Flush(file)) = entry.background {
                 if !malformed && err == -38 {
                     file.disable_flush();
                 }

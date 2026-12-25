@@ -599,3 +599,97 @@ mod descriptors {
         assert!(!defer(&s, 33, &[1, 32], Vec::new()));
     }
 }
+
+#[test]
+fn gralloc_holds_display_allocation_across_binder_and_consumes_only_import_fd() {
+    use trames_graphics::{Image, ImageFds};
+    use trames_shared::{display_wire as wire, io};
+    #[derive(Default)]
+    struct Files(Slot<BTreeMap<u32, Arc<dyn Image>>>);
+    impl ImageFds for Files {
+        fn lookup(&self, fd: u32) -> io::Result<Arc<dyn Image>> {
+            self.0
+                .with(|files| files.get(&fd).cloned())
+                .ok_or_else(|| io::Error::from_raw_os_error(9))
+        }
+        fn insert(&self, image: Arc<dyn Image>) -> io::Result<u32> {
+            self.0.with(|files| {
+                files.insert(7, image);
+            });
+            Ok(7)
+        }
+        fn close(&self, fd: u32) {
+            drop(self.0.with(|files| files.remove(&fd)));
+        }
+    }
+    #[derive(Default)]
+    struct Lane(AtomicU64);
+    impl Channel for Lane {
+        fn capacity(&self) -> usize {
+            4096
+        }
+        fn exchange(&self, p: &mut Packet, _: &[u8], _: usize) -> Result<Vec<u8>, i32> {
+            p.status = DONE;
+            let mut out = Vec::new();
+            match p.action {
+                OPEN => p.context = 8,
+                CLOSE => (),
+                DISPLAY if p.operation == wire::IMAGE_CREATE => {
+                    assert_eq!(p.args[..3], [37, 65, 37]);
+                    p.args[3] = 320;
+                    p.args[4] = 320 * 37;
+                    p.value = 64;
+                }
+                DISPLAY if p.operation == wire::CLOSE => {
+                    assert_eq!(p.context, 64);
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+                CALL => {
+                    assert_eq!((p.job, p.args[15]), (64, u64::MAX));
+                    match p.operation {
+                        275 => assert_eq!(p.args[2], 0),
+                        14 => {
+                            assert_eq!(p.args[7], 1);
+                            append(&mut out, self.capacity(), p.args[3], 8)
+                                .unwrap()
+                                .copy_from_slice(&8u64.to_le_bytes());
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                _ => unreachable!(),
+            }
+            Ok(out)
+        }
+    }
+    let lane = Arc::new(Lane::default());
+    let device = Arc::new(Connector::new(lane.clone()));
+    let mut backend =
+        Backend::with_budget(Budget::default()).with_display(Display::with_device(device));
+    let files = Arc::new(Files::default());
+    let images: Arc<dyn ImageFds> = files.clone();
+    let mut memory = AddressSpace::default();
+    memory
+        .map(0x10000, 0x8000, trames_memory::Permissions::RW)
+        .unwrap();
+    let mut call = |op, fields: &[u64]| {
+        let mut args = [0; 16];
+        args[..fields.len()].copy_from_slice(fields);
+        assert!(matches!(
+            backend.invoke_graph(&mut memory, op, args, None, Some(&images), None),
+            Ok(Invocation::Complete(0))
+        ));
+    };
+    call(272, &[37, 65, 37, 0x10000]);
+    let received = files.lookup(7).unwrap();
+    files.0.with(|f| f.insert(12, received));
+    files.close(7);
+    call(273, &[12, 0x10100]);
+    call(275, &[1, 5, 12]);
+    call(14, &[1, 16384, 0, 0x10200, 0, 0, 5, 13, 320]);
+    assert_eq!(memory.read_u64(0x10000).unwrap(), 7);
+    assert_eq!(memory.read_u64(0x10100).unwrap(), 12);
+    assert_eq!(memory.read_u64(0x10120).unwrap(), 320);
+    assert!(files.lookup(12).is_err());
+    assert_eq!(lane.0.load(Ordering::Relaxed), 1);
+}

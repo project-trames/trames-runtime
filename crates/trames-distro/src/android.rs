@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cold preparation for the original Waydroid init. This supplies container
 //! inputs only: init, properties, logging, Binder and ART remain guest programs.
+extern crate alloc;
+use self::alloc::{boxed::Box, format, string::String, vec::Vec};
+use super::systemd;
 use trames_vfs::{Errno, Vfs, AT_FDCWD};
 // A stock desktop already uses about 1,000 sleeping/runnable guest tasks.
 // Leave room for application worker pools (including nested codec pools).
 // Admission is atomic metadata only: no RAM or host threads are preallocated.
+#[cfg(not(target_os = "none"))]
 pub const TASK_LIMIT: usize = trames_vfs::MAX_TASKS;
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Result<T> = core::result::Result<T, Box<dyn core::error::Error>>;
+#[cfg(not(target_os = "none"))]
 pub fn command() -> Vec<String> {
     vec!["/system/bin/init".into(), "second_stage".into()]
 }
 /// Validate a cold Android image before publishing an environment. Ordinary
 /// syscalls, buffer access and frame presentation never consult this metadata.
+#[cfg(not(target_os = "none"))]
 pub fn validate_image(vfs: &mut Vfs) -> Result<()> {
     // The existing Waydroid package contract is explicitly ARM64, independent
     // of the selected Linux distribution profile used by a cold image manager.
@@ -85,10 +91,10 @@ fn optional_file(vfs: &mut Vfs, path: &[u8]) -> Result<Option<Vec<u8>>> {
 }
 fn overlay(vfs: &mut Vfs, name: &str, target: &[u8], bytes: &[u8]) -> Result<()> {
     let source = format!("/run/trames-android/{name}");
-    crate::systemd::file(vfs, source.as_bytes(), bytes)
+    systemd::file(vfs, source.as_bytes(), bytes)
         .map_err(|error| format!("write Android overlay {name}: {error}"))?;
     if vfs.stat_at(AT_FDCWD, target).is_err_and(|e| e.0 == 2) {
-        crate::systemd::file(vfs, target, b"")
+        systemd::file(vfs, target, b"")
             .map_err(|error| format!("create Android overlay target {name}: {error}"))?;
     }
     vfs.mount(Some(source.as_bytes()), target, None, 4096, None)
@@ -96,7 +102,7 @@ fn overlay(vfs: &mut Vfs, name: &str, target: &[u8], bytes: &[u8]) -> Result<()>
     Ok(())
 }
 fn audio_launcher(bytes: &[u8]) -> Result<Vec<u8>> {
-    let text = std::str::from_utf8(bytes)?;
+    let text = core::str::from_utf8(bytes)?;
     let mut selected = false;
     let mut lines = Vec::new();
     for line in text.lines() {
@@ -117,6 +123,7 @@ fn audio_launcher(bytes: &[u8]) -> Result<Vec<u8>> {
     }
     Ok((lines.join("\n") + "\n").into_bytes())
 }
+#[cfg(not(target_os = "none"))]
 pub fn environment() -> Vec<String> {
     [
         "PATH=/system/bin:/system/xbin:/vendor/bin",
@@ -168,7 +175,7 @@ fn prepare_network(vfs: &mut Vfs) -> Result<()> {
     }
     directory(vfs, b"/data/misc", 0o771)?;
     directory(vfs, b"/data/misc/ethernet", 0o770)?;
-    crate::systemd::file(vfs, path, &bytes)?;
+    systemd::file(vfs, path, &bytes)?;
     vfs.chown_at(AT_FDCWD, b"/data/misc/ethernet", 1000, 1000, false)?;
     vfs.chmod_at(AT_FDCWD, b"/data/misc/ethernet", 0o770)?;
     vfs.chown_at(AT_FDCWD, path, 1000, 1000, false)?;
@@ -226,6 +233,7 @@ pub fn prepare(vfs: &mut Vfs) -> Result<()> {
             ("urandom", 1, 9, 0o666),
             ("tty", 5, 0, 0o666),
             ("kmsg", 1, 11, 0o600),
+            ("fuse", 10, 229, 0o666),
             ("binder", 241, 0, 0o666),
             ("hwbinder", 241, 1, 0o666),
             ("vndbinder", 241, 2, 0o666),
@@ -259,13 +267,13 @@ pub fn prepare(vfs: &mut Vfs) -> Result<()> {
         )?;
         vfs.symlink_at(b"pts/ptmx", AT_FDCWD, b"/dev/ptmx")?;
         vfs.symlink_at(b"/proc/self/fd", AT_FDCWD, b"/dev/fd")?;
-        Ok::<_, Box<dyn std::error::Error>>(())
+        Ok::<_, Box<dyn core::error::Error>>(())
     })();
     vfs.set_umask(umask);
     result?;
     // All container devices are provisioned above; there is no asynchronous
     // physical-device enumeration for guest ueventd to complete.
-    crate::systemd::file(vfs, b"/dev/.coldboot_done", b"")?;
+    systemd::file(vfs, b"/dev/.coldboot_done", b"")?;
     // The immutable vendor image contains a dummy Waydroid overlay. Retain
     // caller settings, fill absent container defaults, and bind a per-boot
     // copy over it without changing the original image inode.
@@ -302,8 +310,24 @@ pub fn prepare(vfs: &mut Vfs) -> Result<()> {
     // cursor readback path. Explicit caller settings still win over defaults.
     // No camera device is forwarded. Android's own no-camera mode makes camera
     // enumeration return zero instead of waiting forever for an absent HAL.
-    let defaults = b"ro.lmk.use_new_strategy=true\nro.cold_boot_done=true\nro.zygote=zygote64\ndalvik.vm.dex2oat64.enabled=true\nro.product.cpu.abilist=arm64-v8a\nro.product.cpu.abilist64=arm64-v8a\nro.product.cpu.abilist32=\nsys.use_memfd=true\nconfig.disable_cameraservice=true\nwaydroid.stub_sensors_hal=true\nwaydroid.xdg_runtime_dir=/run/trames-wayland\nwaydroid.wayland_display=wayland-0\npersist.waydroid.cursor_on_subsurface=true\n";
+    // ART's x86-64 collector reserves twice Xmx plus alignment below 2 GiB.
+    // The boot image splits MAP_32BIT's [1 GiB, 2 GiB) range. Keep the
+    // device profile here, including dex2oat, without changing Linux mmap.
+    // As with other Waydroid defaults, explicit vendor choices win.
+    let (abi, heap) = if cfg!(any(
+        feature = "guest-amd64",
+        all(target_os = "none", target_arch = "x86_64")
+    )) {
+        (
+            "x86_64",
+            "dalvik.vm.heapsize=256m\ndalvik.vm.dex2oat-Xmx=256m\n",
+        )
+    } else {
+        ("arm64-v8a", "")
+    };
+    let defaults = format!("{heap}ro.lmk.use_new_strategy=true\nro.cold_boot_done=true\nro.zygote=zygote64\ndalvik.vm.dex2oat64.enabled=true\nro.product.cpu.abilist={abi}\nro.product.cpu.abilist64={abi}\nro.product.cpu.abilist32=\nsys.use_memfd=true\nconfig.disable_cameraservice=true\nwaydroid.stub_sensors_hal=true\nwaydroid.xdg_runtime_dir=/run/trames-wayland\nwaydroid.wayland_display=wayland-0\npersist.waydroid.cursor_on_subsurface=true\n");
     for line in defaults
+        .as_bytes()
         .split(|b| *b == b'\n')
         .filter(|line| !line.is_empty())
     {
@@ -426,7 +450,7 @@ pub fn prepare(vfs: &mut Vfs) -> Result<()> {
             configured.as_bytes(),
         )?;
     }
-    crate::systemd::file(
+    systemd::file(
         vfs,
         b"/run/trames-android/cmdline",
         b"selinux=0 androidboot.hardware=waydroid androidboot.container=trames\n",
@@ -438,7 +462,7 @@ pub fn prepare(vfs: &mut Vfs) -> Result<()> {
         4096,
         None,
     )?;
-    crate::systemd::file(vfs, b"/run/trames-android/waydroid.prop", &properties)?;
+    systemd::file(vfs, b"/run/trames-android/waydroid.prop", &properties)?;
     vfs.mount(
         Some(b"/run/trames-android/waydroid.prop"),
         b"/vendor/waydroid.prop",
@@ -497,7 +521,7 @@ mod tests {
             vfs.import_executable(path, elf.clone()).unwrap();
         }
         validate_image(&mut vfs).unwrap();
-        crate::systemd::file(&mut vfs, b"/.trames-android.json", br#"{"schema":1,"target":"android","abi":"arm64-v8a","graphics_contract":2,"android_api":33}"#).unwrap();
+        systemd::file(&mut vfs, b"/.trames-android.json", br#"{"schema":1,"target":"android","abi":"arm64-v8a","graphics_contract":2,"android_api":33}"#).unwrap();
         assert!(validate_image(&mut vfs).is_err());
         elf[18..20].copy_from_slice(&62u16.to_le_bytes());
         let mut foreign = Vfs::default();
@@ -535,14 +559,14 @@ mod tests {
         let rc = optional_file(&mut vfs, b"/system/etc/init/trames-media.rc")
             .unwrap()
             .unwrap();
-        let rc = std::str::from_utf8(&rc).unwrap();
+        let rc = core::str::from_utf8(&rc).unwrap();
         assert!(rc.contains("service trames-media /system/bin/trames-media-service\n"));
         assert!(rc.contains("interface android.hardware.media.omx@1.0::IOmxStore default"));
         assert!(rc.contains("stop vendor.media.omx"));
         let props = optional_file(&mut vfs, b"/vendor/waydroid.prop")
             .unwrap()
             .unwrap();
-        assert!(std::str::from_utf8(&props)
+        assert!(core::str::from_utf8(&props)
             .unwrap()
             .contains("config.disable_cameraservice=true\n"));
     }
@@ -556,15 +580,15 @@ mod tests {
             vfs.import_executable(file, b"fixture".to_vec()).unwrap();
         }
         vfs.mkdir_at(AT_FDCWD, b"/vendor", 0o755).unwrap();
-        crate::systemd::file(
+        systemd::file(
             &mut vfs,
             b"/vendor/waydroid.prop",
             b"custom\npersist.waydroid.cursor_on_subsurface=false\n",
         )
         .unwrap();
         prepare(&mut vfs).unwrap();
-        crate::systemd::file(&mut vfs, b"/dev/socket/old", b"old").unwrap();
-        crate::systemd::file(&mut vfs, b"/data/retained", b"data").unwrap();
+        systemd::file(&mut vfs, b"/dev/socket/old", b"old").unwrap();
+        systemd::file(&mut vfs, b"/data/retained", b"data").unwrap();
         prepare(&mut vfs).unwrap();
         assert!(vfs.stat_at(AT_FDCWD, b"/dev/socket/old").is_err());
         for (file, expected) in [
@@ -580,6 +604,8 @@ mod tests {
             b"pts/ptmx"
         );
         assert!(vfs.open_at(AT_FDCWD, b"/dev/binder", 2, 0).is_ok());
+        let fuse = vfs.open_at(AT_FDCWD, b"/dev/fuse", 2, 0).unwrap();
+        vfs.close(fuse).unwrap();
         let properties = optional_file(&mut vfs, b"/vendor/waydroid.prop")
             .unwrap()
             .unwrap();
@@ -617,8 +643,8 @@ mod tests {
             vfs.mkdir_at(AT_FDCWD, path, 0o755).unwrap();
         }
         vfs.symlink_at(b"/data/cache", AT_FDCWD, b"/cache").unwrap();
-        crate::systemd::file(&mut vfs, b"/system/etc/init/hw/init.zygote64.rc", b"").unwrap();
-        crate::systemd::file(&mut vfs,b"/system/etc/init/hw/init.zygote64_32.rc",b"service zygote /system/bin/app_process64\n    class main\n\nservice zygote_secondary /system/bin/app_process32\n    class main\n").unwrap();
+        systemd::file(&mut vfs, b"/system/etc/init/hw/init.zygote64.rc", b"").unwrap();
+        systemd::file(&mut vfs,b"/system/etc/init/hw/init.zygote64_32.rc",b"service zygote /system/bin/app_process64\n    class main\n\nservice zygote_secondary /system/bin/app_process32\n    class main\n").unwrap();
         for path in [
             b"/system_ext".as_slice(),
             b"/system_ext/etc",
@@ -626,7 +652,7 @@ mod tests {
         ] {
             vfs.mkdir_at(AT_FDCWD, path, 0o755).unwrap();
         }
-        crate::systemd::file(
+        systemd::file(
             &mut vfs,
             b"/system_ext/etc/init/init.lineage-system_ext.rc",
             b"service bugreport /system/bin/dumpstate\n    keycodes 114 115 116\n    disabled\n",
@@ -649,7 +675,7 @@ mod tests {
         );
         vfs.close(fd).unwrap();
         directory(&mut vfs, b"/run/display", 0o755).unwrap();
-        crate::systemd::file(&mut vfs, b"/run/display/wayland-0", b"").unwrap();
+        systemd::file(&mut vfs, b"/run/display/wayland-0", b"").unwrap();
         display(&mut vfs, b"/run/display").unwrap();
         let props = optional_file(&mut vfs, b"/vendor/waydroid.prop")
             .unwrap()
@@ -668,8 +694,8 @@ mod tests {
             .unwrap();
         directory(&mut vfs, b"/mnt/user", 0o755).unwrap();
         directory(&mut vfs, b"/mnt/user/0", 0o755).unwrap();
-        crate::systemd::file(&mut vfs, b"/mnt/user/0/live", b"volatile").unwrap();
-        crate::systemd::file(&mut vfs, b"/data/live", b"persistent").unwrap();
+        systemd::file(&mut vfs, b"/mnt/user/0/live", b"volatile").unwrap();
+        systemd::file(&mut vfs, b"/data/live", b"persistent").unwrap();
         assert!(matches!(
             vfs.open_at(AT_FDCWD, b"/system/new", 0x41, 0o600),
             Err(Errno(30))
@@ -681,6 +707,6 @@ mod tests {
             vfs.open_at(AT_FDCWD, b"/data/fs-wide", 0x41, 0o600),
             Err(Errno(30))
         ));
-        crate::systemd::file(&mut vfs, b"/mnt/user/0/separate", b"volatile").unwrap();
+        systemd::file(&mut vfs, b"/mnt/user/0/separate", b"volatile").unwrap();
     }
 }

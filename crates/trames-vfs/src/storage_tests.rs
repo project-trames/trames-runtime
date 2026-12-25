@@ -1138,6 +1138,10 @@ fn new_volume_tracks_native_space_without_implicit_quota() {
     assert!(cap.available_bytes <= cap.budget_bytes);
     assert_eq!(cap.node_limit, u32::MAX as usize);
     let fd = v.open_at(AT_FDCWD, b"/sparse", 0x42, 0o600).unwrap();
+    for stat in [v.statfs_at(b"/").unwrap(), v.statfs_fd(fd).unwrap()] {
+        let blocks = u64::from_le_bytes(stat[16..24].try_into().unwrap());
+        assert_eq!(blocks, cap.budget_bytes / 4096);
+    }
     let offset = 17u64 << 30;
     v.pwrite(fd, b"ok", offset).unwrap();
     v.set_storage_limits(StorageLimits {

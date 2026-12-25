@@ -113,7 +113,7 @@ fn proc_fuse_chdir_keeps_the_original_directory_through_rename_and_fd_reuse() {
             .unwrap(),
         fd
     );
-    receive(c, 29, 70);
+    answer(c, &receive(c, 29, 70), &[]);
     let mut attr = [0; 104];
     attr[16..].copy_from_slice(&entry(70, 170, 0o40755)[40..]);
     answer(c, &getattr, &attr);
@@ -171,7 +171,7 @@ fn proc_fuse_chdir_denial_or_cancellation_does_not_publish_a_cwd() {
         let work = waiting(work);
         let access = receive(c, 34, 70);
         v.shared_files().close_range(fd, fd, 0, 1).unwrap();
-        receive(c, 29, 70);
+        answer(c, &receive(c, 29, 70), &[]);
         if cancel {
             drop(work);
             answer(c, &access, &[]);
@@ -299,7 +299,7 @@ fn joined_proc_directory_can_return_to_a_daemon_and_survive_fd_reuse() {
             .unwrap(),
         fd
     );
-    receive(c, 29, 70);
+    answer(c, &receive(c, 29, 70), &[]);
     answer(c, &leaf, &entry(72, 172, 0o100600));
     assert!(matches!(finish(work), Ok(FileValue::FuseStat(..))));
     let mut forgotten = Vec::new();

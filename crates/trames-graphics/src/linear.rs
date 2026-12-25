@@ -55,7 +55,12 @@ impl Context {
             cpu,
         }))
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(windows)]
+    pub fn display_texture(image: &dyn Image) -> io::Result<Arc<Texture>> {
+        // SAFETY: display selection passes no external handles.
+        unsafe { image.native_texture(NativeDevice::Display) }
+    }
+    #[cfg(target_os = "linux")]
     pub fn display_texture(_: &dyn Image) -> io::Result<Arc<Texture>> {
         Err(io::Error::from_raw_os_error(95))
     }

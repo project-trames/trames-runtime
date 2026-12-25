@@ -60,7 +60,7 @@ fn proc_directory_access_uses_the_retained_node_after_source_fd_reuse() {
             .unwrap(),
         fd
     );
-    receive(c, 29, 70);
+    answer(c, &receive(c, 29, 70), &[]);
     assert_eq!(
         c.read(8192),
         Err(Errno(11)),

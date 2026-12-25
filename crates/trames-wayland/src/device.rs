@@ -159,6 +159,7 @@ enum Resource {
     Reader(Mutex<NativePipe>),
     Writer(Mutex<NativePipe>),
     Export(u64, SharedFile),
+    Image(Arc<dyn trames_graphics::Image>),
 }
 struct Entry {
     resource: Resource,
@@ -207,6 +208,12 @@ impl Device {
         let client = self.clients.lock().unwrap().get(&token)?.upgrade()?;
         matches!(client.resource,Resource::Client(id,_) if id==token)
             .then(|| (self.server.clone(), token))
+    }
+    pub fn image(&self, id: u64) -> io::Result<Arc<dyn trames_graphics::Image>> {
+        match &self.get(id)?.resource {
+            Resource::Image(image) => Ok(image.clone()),
+            _ => Err(invalid()),
+        }
     }
     fn insert(&self, resource: Resource) -> io::Result<u64> {
         let id = self
@@ -302,6 +309,48 @@ impl Device {
             a[wire::READ_ARMED] = 0;
         }
         match op {
+            wire::IMAGE_CREATE => {
+                let [format, width, height] = [a[0], a[1], a[2]].map(u32::try_from);
+                let format = trames_graphics::Format::from_vk(format.map_err(|_| invalid())?)
+                    .ok_or_else(invalid)?;
+                let image = trames_graphics::display_image(
+                    format,
+                    width.map_err(|_| invalid())?,
+                    height.map_err(|_| invalid())?,
+                )?;
+                let info = image.info();
+                a[3] = info.pitch;
+                a[4] = info.size;
+                self.insert(Resource::Image(image))
+            }
+            wire::IMAGE_EXPORT => {
+                let entry = self.get(id)?;
+                let Resource::Client(token, _) = &entry.resource else {
+                    return Err(invalid());
+                };
+                let file = SharedFile::anonymous()?;
+                file.attach(trames_graphics::ImageAttachment(self.image(a[0])?))?;
+                let (_, lease) = file.export()?;
+                self.server.retain_exports(*token, vec![lease])?;
+                self.insert(Resource::Export(id, file))
+            }
+            wire::IMAGE_READ | wire::IMAGE_WRITE => {
+                let image = self.image(id)?;
+                let write = op == wire::IMAGE_WRITE;
+                let len = usize::try_from(a[1]).map_err(|_| invalid())?;
+                if len > 65536 || (write && len != data.len()) {
+                    return Err(invalid());
+                }
+                out.resize(len, 0);
+                if write {
+                    out.copy_from_slice(data);
+                }
+                image.transfer(a[0], out, write)?;
+                if write {
+                    out.clear();
+                }
+                Ok(0)
+            }
             wire::CONNECT => {
                 let [pid, uid, gid] = [a[0], a[1], a[2]].map(|n| n as u32);
                 let (token, stream) = if a[3] == 0 {
@@ -565,6 +614,32 @@ mod tests {
             Ok(0)
         );
     }
+    #[test]
+    fn gralloc_display_plane_roundtrip_and_last_reference() {
+        let (d, _) = fixture();
+        let mut args = [0; 16];
+        args[..3].copy_from_slice(&[37, 65, 37]);
+        let mut out = Vec::new();
+        let id = d
+            .request(wire::IMAGE_CREATE, 0, &mut args, &[], &mut out)
+            .unwrap();
+        let image = d.image(id).unwrap();
+        assert_eq!(args[3], image.info().pitch);
+        assert_eq!(args[4], image.info().size);
+        let mut range = [0; 16];
+        range[1] = 4133;
+        let pattern = vec![0x57; 4133];
+        d.request(wire::IMAGE_WRITE, id, &mut range, &pattern, &mut out)
+            .unwrap();
+        assert!(out.is_empty());
+        d.request(wire::IMAGE_READ, id, &mut range, &[], &mut out)
+            .unwrap();
+        assert_eq!(out, pattern);
+        close(&d, id);
+        assert!(d.image(id).is_err());
+        assert_eq!(image.info().width, 65);
+    }
+
     #[test]
     fn late_watch_keeps_its_original_token_after_close() {
         let (d, rx) = fixture();

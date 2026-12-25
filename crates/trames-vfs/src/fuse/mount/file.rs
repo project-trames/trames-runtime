@@ -57,8 +57,14 @@ impl Drop for File {
     fn drop(&mut self) {
         if let Some(fh) = self.fh {
             let r = &self.reference;
-            r.fs.connection
-                .release(r.node, r.caller, fh, self.current_flags(), self.directory);
+            r.fs.connection.release(
+                r.node,
+                r.caller,
+                Some(r.lease.clone()),
+                fh,
+                self.current_flags(),
+                self.directory,
+            );
         }
     }
 }
@@ -718,8 +724,13 @@ impl File {
         let mut body = [0; 24];
         body[..8].copy_from_slice(&fh.to_le_bytes());
         body[16..24].copy_from_slice(&u64::from(owner).to_le_bytes());
-        r.fs.connection
-            .background(25, r.node, r.caller, &body, Some(self.clone()));
+        r.fs.connection.background(
+            25,
+            r.node,
+            r.caller,
+            &body,
+            Some(transport::Background::Flush(self.clone())),
+        );
     }
     pub(crate) fn flush(self: &Arc<Self>, v: &Vfs) -> Result<Option<Metadata>> {
         let Some(fh) = self.fh else { return Ok(None) };

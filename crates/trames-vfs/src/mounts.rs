@@ -1948,6 +1948,14 @@ impl Vfs {
             let _change = self.path_change();
             return self.change_propagation(&target, flags);
         }
+        let lazytime = flags & policy::MS_LAZYTIME != 0;
+        let flags = if (flags & REMOUNT != 0 && parent.kind == Kind::Fuse)
+            || (flags & (REMOUNT | BIND | 8192) == 0 && kind == Some(b"fuse"))
+        {
+            flags & !policy::MS_LAZYTIME
+        } else {
+            flags
+        };
         if flags & REMOUNT != 0 {
             let _change = self.path_change();
             #[cfg(all(feature = "hostfs", unix))]
@@ -1998,6 +2006,9 @@ impl Vfs {
                     &parameters,
                     Some(attrs & MS_RDONLY != 0),
                 )?;
+                if let Some(fuse) = &parent.fs.fuse {
+                    fuse.lazytime.store(lazytime, Ordering::Relaxed);
+                }
             }
             parent.flags.set(attrs);
             let events = self.mounts.as_ref().unwrap().0.borrow().events.clone();
@@ -2176,6 +2187,11 @@ impl Vfs {
                     // The first mount creates the superblock; a reused FUSE
                     // connection keeps its existing state across aliases.
                     if binding.as_ref().is_some_and(|b| b.is_new()) {
+                        fs.fuse
+                            .as_ref()
+                            .unwrap()
+                            .lazytime
+                            .store(lazytime, Ordering::Relaxed);
                         fs.super_readonly
                             .as_ref()
                             .unwrap()
@@ -2890,6 +2906,14 @@ impl Mount {
         })
     }
     fn super_options(&self) -> String {
+        if self
+            .fs
+            .fuse
+            .as_ref()
+            .is_some_and(|f| f.lazytime.load(Ordering::Relaxed))
+        {
+            return "lazytime".to_owned();
+        }
         if matches!(self.kind, Kind::Ramfs | Kind::Debugfs) {
             let root = self.root.borrow();
             let mut options = Vec::new();
@@ -3185,7 +3209,9 @@ impl Vfs {
             return query.defer();
         }
         let capacity = if matches!(m.kind, Kind::Root | Kind::Tmpfs | Kind::Overlay) {
-            Self::filesystem_capacity(&m.fs.borrow()).statfs()
+            // Root and its bind mounts report the actual backing volume,
+            // capped by any explicit quota. Query outside the namespace loan.
+            Self::capacity_for(&m.fs).statfs()
         } else {
             Default::default()
         };

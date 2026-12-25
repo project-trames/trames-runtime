@@ -10,6 +10,10 @@ pub const PIPE: u64 = 5;
 pub const MAP: u64 = 6;
 pub const SURFACE: u64 = 8;
 pub const RESIZE: u64 = 9;
+pub const IMAGE_CREATE: u64 = 11;
+pub const IMAGE_EXPORT: u64 = 12;
+pub const IMAGE_READ: u64 = 13;
+pub const IMAGE_WRITE: u64 = 14;
 pub const FILE: u64 = 1;
 pub const WRITER: u64 = 2;
 /// The host sets this reply flag only after arming an empty reader.

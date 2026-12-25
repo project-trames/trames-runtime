@@ -202,7 +202,7 @@ fn data_fd_setattr_retains_the_original_open_until_completion_without_wire_fh() 
     assert_eq!(&request[48..56], &[0; 8]);
     answer(c, &request, &attr(0o100600));
     assert!(matches!(finish(work), Ok(FileValue::Count(0))));
-    receive(c, 18, 70);
+    answer(c, &receive(c, 18, 70), &[]);
     receive(c, 2, 70);
 }
 

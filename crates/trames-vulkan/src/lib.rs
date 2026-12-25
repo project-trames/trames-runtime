@@ -53,8 +53,7 @@ pub type JobSubscription = (
     Option<trames_shared::IoSubscription>,
 );
 
-#[cfg(any(test, target_os = "none"))]
+mod android_image;
 mod buffers;
-#[cfg(any(test, target_os = "none"))]
 pub use buffers::Buffers;
 pub mod transport;

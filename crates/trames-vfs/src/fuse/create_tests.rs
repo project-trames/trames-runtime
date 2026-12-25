@@ -82,7 +82,8 @@ fn atomic_create_masks_only_in_the_live_callback_and_resamples_on_fallback() {
     v.close(fd as u32).unwrap();
     let flush = receive(c, 25, 80);
     answer(c, &flush, &[]);
-    receive(c, 18, 80);
+    let release = receive(c, 18, 80);
+    answer(c, &release, &[]);
     let mut forgotten = Vec::new();
     for _ in 0..2 {
         let request = c.read(8192).unwrap();
@@ -167,8 +168,53 @@ fn canceled_create_balances_both_resources_before_or_after_reply_arrives() {
         }
         let release = receive(&c, 18, 80);
         assert_eq!(&release[40..48], &9876u64.to_le_bytes());
+        assert_eq!(c.read(8192), Err(Errno(11)));
         answer(&c, &release, &[]);
         receive(&c, 2, 80);
         assert_eq!(c.read(8192), Err(Errno(11)));
     }
+}
+
+#[test]
+fn another_daemon_reader_cannot_forget_a_node_while_release_is_in_flight() {
+    for (node, opcode, error) in [(10, 18, 0), (70, 29, -5)] {
+        let (v, dev) = mounted();
+        let c = dev.connection().unwrap();
+        let (_, fd) = if opcode == 18 {
+            open_file(&v, c, 0)
+        } else {
+            open_directory(&v, c, false)
+        };
+        v.shared_files().close_range(fd, fd, 0, 1).unwrap();
+        if opcode == 18 {
+            answer(c, &receive(c, 25, node), &[]);
+        }
+        let release = receive(c, opcode, node);
+        assert_eq!(c.read(8192), Err(Errno(11)));
+        c.write(&reply(id(&release), error, &[])).unwrap();
+        receive(c, 2, node);
+        assert_eq!(c.read(8192), Err(Errno(11)));
+    }
+}
+
+#[test]
+fn late_open_after_cancel_keeps_lookup_until_release_reply() {
+    let (v, dev) = mounted();
+    let c = dev.connection().unwrap();
+    let paths = v.path_queries();
+    let files = FileEpoch::default().capture(&v, true);
+    assert!(paths
+        .open_at_resolve(AT_FDCWD, b"/mnt/data", 0, 0, 0, &files)
+        .is_none());
+    let work = paths.take_open_work().unwrap();
+    answer(c, &receive(c, 1, 1), &entry(10, 210, 0o100600));
+    let work = waiting(work);
+    let open = receive(c, 14, 10);
+    drop(work);
+    answer(c, &open, &[0; 16]);
+    let release = receive(c, 18, 10);
+    assert_eq!(c.read(8192), Err(Errno(11)));
+    answer(c, &release, &[]);
+    receive(c, 2, 10);
+    assert_eq!(c.read(8192), Err(Errno(11)));
 }

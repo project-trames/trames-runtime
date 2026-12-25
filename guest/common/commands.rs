@@ -24,6 +24,7 @@ pub(super) struct Launch {
     pub owner: Owner,
 }
 pub(super) enum Owner {
+    Android,
     Shell {
         _launcher: (Vfs, u32),
     },
@@ -151,7 +152,7 @@ impl State {
                     self.peers.remove(&frame.id);
                 }
                 STOP => {
-                    if matches!(self.launch.owner, Owner::Shell { .. }) {
+                    if !matches!(self.launch.owner, Owner::Systemd { .. }) {
                         return Ok(false);
                     }
                     self.stopping = true;
@@ -164,7 +165,7 @@ impl State {
         // Shutdown is a request to PID 1. It may receive signals only after
         // announcing its signal protocol. Monitor emits at most one request.
         let ready = match &self.launch.owner {
-            Owner::Shell { .. } => true,
+            Owner::Android | Owner::Shell { .. } => true,
             Owner::Systemd { driver, .. } => {
                 let (ready, request) = driver.control(signal, self.stopping)?;
                 if let Some(sig) = request {

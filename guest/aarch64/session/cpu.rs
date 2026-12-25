@@ -382,7 +382,9 @@ impl User {
             }
             let access = match esr >> 26 {
                 0x20 => Access::Execute,
-                0x24 if esr & 64 != 0 => Access::Write,
+                // IC IVAU may report WnR on the RX alias of a JIT mapping.
+                // Like Hosted HVF/KVM, resolve cache maintenance as a read.
+                0x24 if esr & (1 << 6) != 0 && esr & (1 << 8) == 0 => Access::Write,
                 0x24 => Access::Read,
                 _ => {
                     return Ok(match esr >> 26 {

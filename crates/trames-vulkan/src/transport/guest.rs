@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod image;
 use super::{
     batch::Batch,
     reply::Reply,
@@ -1128,6 +1129,9 @@ impl Graph for Remote {
         None
     }
     fn invoke(&self, r: &mut Request<'_>, m: &mut dyn Buffers) -> Result<Submission, MemoryError> {
+        if matches!(r.operation, 272..=274) {
+            return image::invoke(&self.0.device, r, m);
+        }
         if let Some(value) = self.0.try_local_query(r.operation, &r.args, m)? {
             return Ok(Submission::Complete(value));
         }
@@ -1213,21 +1217,32 @@ impl Graph for Remote {
         // Pin the actual open file across the synchronous request. Replace the
         // Linux descriptor with a single-entry monitor view. Only a successful
         // vkAllocateMemory consumes the caller's descriptor.
-        let import = if r.operation == 241 || (r.operation == 14 && a[7] != 0) {
-            let fd = if r.operation == 241 { a[1] } else { a[7] - 1 };
+        let import = if matches!(r.operation, 241 | 275) || (r.operation == 14 && a[7] != 0) {
+            let fd = match r.operation {
+                241 => a[1],
+                275 => a[2],
+                _ => a[7] - 1,
+            };
             let resolve = || {
                 let fd = u32::try_from(fd).ok()?;
                 let files = r.images?;
                 let image = files.lookup(fd).ok()?;
-                let (token, plane) = image.video_plane()?;
+                let (token, plane) = if let Some(token) = image.display_token() {
+                    (token, u64::MAX)
+                } else {
+                    let (token, plane) = image.video_plane()?;
+                    (token, u64::from(plane))
+                };
                 Some((files, fd, image, token, plane))
             };
             let Some((files, fd, image, token, plane)) = resolve() else {
                 return Ok(Submission::Complete((-1000072003i64) as u64));
             };
             p.job = token;
-            p.args[15] = u64::from(plane);
-            if r.operation == 241 {
+            p.args[15] = plane;
+            if r.operation == 275 {
+                p.args[2] = 0;
+            } else if r.operation == 241 {
                 p.args[1] = 0;
             } else {
                 p.args[7] = 1;

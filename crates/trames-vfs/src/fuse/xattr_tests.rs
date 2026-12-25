@@ -249,7 +249,7 @@ fn data_fd_read_keeps_original_inode_after_close_reuse_and_flush() {
     assert_eq!(c.read(8192), Err(Errno(11)));
     answer(c, &request, b"original");
     assert!(matches!(finish(work),Ok(FileValue::Bytes(b))if b==b"original"));
-    receive(c, 18, 70);
+    answer(c, &receive(c, 18, 70), &[]);
     receive(c, 2, 70);
 }
 

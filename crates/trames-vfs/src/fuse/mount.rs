@@ -21,6 +21,9 @@ pub(crate) struct Mounted {
     gid: u32,
     allow_other: bool,
     pub(crate) default_permissions: bool,
+    // FUSE timestamp persistence belongs to the daemon. Keep the writeback
+    // policy on the shared superblock, not on individual bind aliases.
+    pub(crate) lazytime: core::sync::atomic::AtomicBool,
     access_unsupported: core::sync::atomic::AtomicBool,
     flush_unsupported: core::sync::atomic::AtomicBool,
     sync_unsupported: core::sync::atomic::AtomicU8,
@@ -116,7 +119,7 @@ impl Options {
         let (mut fd, mut uid, mut gid, mut mode) = (None, None, None, None);
         let mut allow_other = false;
         let mut default_permissions = false;
-        for word in text.split(',') {
+        for word in text.split(',').filter(|field| !field.is_empty()) {
             if word == "allow_other" {
                 allow_other = true;
                 continue;
@@ -221,6 +224,7 @@ pub(crate) fn prepare(v: &Vfs, data: &[u8]) -> Result<(FsHandle, Option<Binding>
         gid: opts.gid,
         allow_other: opts.allow_other,
         default_permissions: opts.default_permissions,
+        lazytime: Default::default(),
         access_unsupported: Default::default(),
         flush_unsupported: Default::default(),
         sync_unsupported: Default::default(),
@@ -285,10 +289,19 @@ pub(crate) enum PathOperation {
     ResolveDirectory,
     ResolveEntry,
 }
-struct LookupLease {
+pub(super) struct LookupLease {
     connection: Arc<Connection>,
     caller: Caller,
     node: u64,
+}
+impl LookupLease {
+    pub(super) fn new(connection: &Arc<Connection>, caller: Caller, node: u64) -> Arc<Self> {
+        Arc::new(Self {
+            connection: connection.clone(),
+            caller,
+            node,
+        })
+    }
 }
 impl Drop for LookupLease {
     fn drop(&mut self) {
@@ -326,11 +339,7 @@ impl LookupRef {
     fn new(fs: &Arc<Mounted>, caller: Caller, node: u64) -> Self {
         Self {
             fs: fs.clone(),
-            lease: Arc::new(LookupLease {
-                connection: fs.connection.clone(),
-                caller,
-                node,
-            }),
+            lease: LookupLease::new(&fs.connection, caller, node),
             directory: None,
             leaf: None,
             entry: None,
@@ -1686,6 +1695,7 @@ impl Metadata {
                             r.fs.connection.release(
                                 r.node,
                                 r.caller,
+                                Some(r.lease.clone()),
                                 u64::from_le_bytes(fh.try_into().unwrap()),
                                 self.open.as_ref().unwrap().flags,
                                 u32::from_le_bytes(attr[60..64].try_into().unwrap()) & 0o170000

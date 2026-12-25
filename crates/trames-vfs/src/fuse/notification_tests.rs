@@ -340,7 +340,10 @@ fn open_tree_path_and_cloned_leaf_keep_the_original_name_without_opening_another
         };
         assert_eq!(u64::from_le_bytes(request[16..24].try_into().unwrap()), 10);
         match u32::from_le_bytes(request[4..8].try_into().unwrap()) {
-            18 => releases += 1,
+            18 => {
+                answer(c, &request, &[]);
+                releases += 1;
+            }
             2 => forgets += 1,
             opcode => panic!("unexpected path descriptor request {opcode}"),
         }

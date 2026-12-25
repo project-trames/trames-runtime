@@ -71,6 +71,19 @@ fn executable_features(mut features: u128, moltenvk: bool, vendor: u32) -> u128 
 }
 
 impl Capabilities {
+    // Some clients enable the extension by name and supply explicit depth
+    // clipping state without a feature node. The bridge owns VkDevice: enable
+    // the actual native bit before translating that state. Never advertise a
+    // new feature or infer support for dynamic depth clipping.
+    pub(super) fn native_features(&self, extensions: u64, requested: u128) -> u128 {
+        const EXT_DEPTH_CLIP_ENABLE: u64 = 1 << 45;
+        if extensions & EXT_DEPTH_CLIP_ENABLE != 0 {
+            requested | (self.features & DEPTH_CLIP_ENABLE)
+        } else {
+            requested
+        }
+    }
+
     pub fn query(
         instance: &Instance,
         physical: vk::PhysicalDevice,
@@ -226,6 +239,28 @@ impl Capabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_depth_clip_needs_matching_native_device_enablement() {
+        let extensions = 1 << 45;
+        let mut caps = Capabilities {
+            extensions,
+            ..Default::default()
+        };
+        assert_eq!(caps.native_features(extensions, 0), 0);
+        assert!(Selected::new(
+            &caps,
+            extensions,
+            caps.native_features(extensions, DEPTH_CLIP_ENABLE)
+        )
+        .is_err());
+        caps.features = DEPTH_CLIP_ENABLE | EXTENDED_DYNAMIC_STATE3_DEPTH_CLIP_ENABLE;
+        assert_eq!(caps.native_features(0, 0), 0);
+        let bits = caps.native_features(extensions, 0);
+        assert_eq!(bits, DEPTH_CLIP_ENABLE);
+        let selected = Selected::new(&caps, extensions, bits).unwrap();
+        assert_eq!(selected.depth_clip_enable.depth_clip_enable, vk::TRUE);
+        assert!(Selected::new(&caps, 0, DEPTH_CLIP_ENABLE).is_err());
+    }
     #[test]
     fn dynamic_depth_clip_requires_the_executable_base_feature() {
         let dynamic = EXTENDED_DYNAMIC_STATE3_DEPTH_CLIP_ENABLE;

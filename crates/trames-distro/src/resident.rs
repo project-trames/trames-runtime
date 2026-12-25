@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Explicit foreground or resident deployment of an existing Linux environment.
+//! Explicit foreground or resident deployment of an existing environment.
 //! The product holds the registry owner lock through final monitor retirement.
 //! Only the installed executable's directory may supply executable assets.
 use crate::environment::{memory_mib, Init, Manifest, NetworkMode, ResolvedLogin, Result};
@@ -28,7 +28,6 @@ pub struct Foreground<'a> {
 }
 
 struct Launch {
-    systemd: bool,
     cpus: usize,
     memory: u64,
     monitor: PathBuf,
@@ -233,11 +232,8 @@ impl<'a> Foreground<'a> {
 
     fn prepare(&self, config: &Manifest, directory: &Path, available: usize) -> Result<Launch> {
         config.validate()?;
-        let systemd = self.service && config.boot.mode == Init::Systemd;
-        if config.environment.kind != crate::boot::Target::Linux
-            || !(systemd || config.boot.mode == Init::Shell)
-        {
-            return Err("Guest requires a Linux environment. Use env start for systemd".into());
+        if !self.service && config.boot.mode != Init::Shell {
+            return Err("Use env start to boot systemd or Android".into());
         }
         let (cpus, memory) = self.profile(config, available)?;
         let mut endpoints = std::collections::BTreeSet::new();
@@ -279,7 +275,6 @@ impl<'a> Foreground<'a> {
             .into());
         }
         Ok(Launch {
-            systemd,
             cpus,
             memory,
             monitor,
@@ -324,7 +319,6 @@ impl<'a> Foreground<'a> {
         forward: impl FnOnce(trames_platform::local_net::UnixStream) -> io::Result<()>,
     ) -> Result<u8> {
         let Launch {
-            systemd,
             cpus,
             memory,
             monitor,
@@ -343,7 +337,12 @@ impl<'a> Foreground<'a> {
             io::stdin().lock().read_to_end(&mut input)?;
         }
         let launcher;
-        let argv = if systemd {
+        let android = config.boot.mode == Init::Android;
+        let argv = if android {
+            launcher = crate::android::command();
+            vfs.open_executable(launcher[0].as_bytes())?;
+            &launcher[..]
+        } else if config.boot.mode == Init::Systemd {
             launcher = crate::systemd::manager_argv();
             vfs.open_executable(launcher[0].as_bytes())?;
             &launcher[..]
@@ -366,9 +365,9 @@ impl<'a> Foreground<'a> {
                     .unwrap_or_else(|| std::path::Path::new("."))
                     .join("guest")
             });
-        let video = crate::prepare_vaapi(&bundle, &mut vfs, &config.components.vaapi)?;
+        let video = !android && crate::prepare_vaapi(&bundle, &mut vfs, &config.components.vaapi)?;
         let record = self.record(
-            systemd,
+            config.boot.mode,
             argv,
             &login,
             config.kernel.sysctl.get("kernel.threads-max").copied(),
@@ -376,7 +375,7 @@ impl<'a> Foreground<'a> {
             video,
         )?;
         drop(input);
-        if self.network != Network::Offline {
+        if !android && self.network != Network::Offline {
             crate::install_resolver(&mut vfs, b"nameserver 169.254.0.53\n")?;
         }
         vfs.sync()?;
@@ -393,6 +392,21 @@ impl<'a> Foreground<'a> {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         self.configure_devices(&mut command, video);
+        // Android's SurfaceFlinger needs the Wayland endpoint even when
+        // the monitor consumes the scene offscreen.
+        if android && config.display.windows && self.desktop.is_none() {
+            command
+                .env("TRAMES_SESSION_GPU", "1")
+                .env("TRAMES_SESSION_DISPLAY", "1")
+                .env(
+                    "TRAMES_SESSION_VULKAN",
+                    if config.components.vulkan.resolve(true)? {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                );
+        }
         let link = (self.pty || self.service)
             .then(|| terminal::Link::new(&mut command, size))
             .transpose()
@@ -454,37 +468,39 @@ impl<'a> Foreground<'a> {
 
     fn record(
         &self,
-        systemd: bool,
+        init: Init,
         argv: &[String],
         login: &ResolvedLogin,
         threads: Option<u32>,
         input: &[u8],
         video: bool,
     ) -> Result<Vec<u8>> {
-        // D5 carries the login profile for exec clients. PID 1 retains its
-        // own root identity and uses the distribution's container policy.
-        let mut buf = if systemd {
-            b"TRAMESD5"
-        } else if self.service {
-            b"TRAMESD4"
-        } else {
-            b"TRAMESD3"
+        // The store owner selects PID 1 independently of the user command.
+        let mut buf = match init {
+            Init::Android => b"TRAMESD6",
+            Init::Systemd => b"TRAMESD5",
+            Init::Shell if self.service => b"TRAMESD4",
+            Init::Shell => b"TRAMESD3",
         }
         .to_vec();
-        let mut env = vec![
-            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
-            "LANG=C.UTF-8".into(),
-            if self.pty || self.service {
-                "TERM=xterm-256color"
-            } else {
-                "TERM=dumb"
-            }
-            .into(),
-            format!("HOME={}", login.home),
-            format!("USER={}", login.user),
-            format!("LOGNAME={}", login.user),
-            format!("SHELL={}", login.shell),
-        ];
+        let mut env = if init == Init::Android {
+            crate::android::environment()
+        } else {
+            vec![
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+                "LANG=C.UTF-8".into(),
+                if self.pty || self.service {
+                    "TERM=xterm-256color"
+                } else {
+                    "TERM=dumb"
+                }
+                .into(),
+                format!("HOME={}", login.home),
+                format!("USER={}", login.user),
+                format!("LOGNAME={}", login.user),
+                format!("SHELL={}", login.shell),
+            ]
+        };
         if let Some(desktop) = &self.desktop {
             env.extend_from_slice(&desktop.environment);
         }
@@ -545,6 +561,36 @@ mod tests {
 
     fn strings(s: &[&str]) -> Vec<String> {
         s.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn android_uses_its_own_init_record_and_environment() {
+        let config = Manifest::new("android");
+        let args = strings(&["--offline"]);
+        let service = Foreground::service(&args).unwrap();
+        let login = config.resolve_login(&mut Vfs::default());
+        let record = service
+            .record(
+                config.boot.mode,
+                &crate::android::command(),
+                &login,
+                None,
+                &[],
+                false,
+            )
+            .unwrap();
+        assert!(record.starts_with(b"TRAMESD6"));
+        for field in [
+            "/system/bin/init",
+            "second_stage",
+            "ANDROID_ROOT=/system",
+            "ANDROID_DATA=/data",
+        ] {
+            assert!(record
+                .windows(field.len())
+                .any(|window| window == field.as_bytes()));
+        }
+        assert!(!record.windows(6).any(|window| window == b"SHELL="));
     }
 
     #[test]

@@ -151,7 +151,7 @@ static int disk_launch(void *ram, uint64_t *h) {
     unsigned char *payload = (unsigned char *)ram + h[5];
     if (fread(payload, 1, request[2], stdin) != request[2] ||
         (memcmp(payload, "TRAMESD3", 8) && memcmp(payload, "TRAMESD4", 8) &&
-         memcmp(payload, "TRAMESD5", 8))) return 0;
+         memcmp(payload, "TRAMESD5", 8) && memcmp(payload, "TRAMESD6", 8))) return 0;
     int tag = fgetc(stdin);
     if (payload[7] != '3' && tag != 'T') return 0;
 #ifdef SESSION_CONSOLE

@@ -874,3 +874,33 @@ fn native_mount_closes_device_and_dispatches_without_a_daemon() {
     let attr = c.request(3, 1, Caller::default(), &[0; 16]).unwrap();
     assert_eq!(attr.take(), Some(Err(Errno(5))));
 }
+
+#[test]
+fn fuse_lazytime_and_trailing_mount_separator_reach_the_daemon() {
+    let mut v = Vfs::default();
+    v.set_runtime_info(1, RuntimeInfo::default());
+    v.mkdir_at(AT_FDCWD, b"/mnt", 0o755).unwrap();
+    let fd = v.open_at(AT_FDCWD, b"/dev/fuse", 2, 0).unwrap();
+    let device = v.fuse_device(fd).unwrap().unwrap();
+    let data = format!("fd={fd},rootmode=40000,allow_other,user_id=0,group_id=0,");
+    use trames_kernel_files::mount::*;
+    v.mount(
+        Some(b"/dev/fuse"),
+        b"/mnt",
+        Some(b"fuse"),
+        MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_LAZYTIME,
+        Some(data.as_bytes()),
+    )
+    .unwrap();
+    let init = device.connection().unwrap().read(8192).unwrap();
+    assert_eq!(u32::from_le_bytes(init[4..8].try_into().unwrap()), 26);
+    let text = String::from_utf8(crate::mounts::table_text(
+        &v.namespace_snapshot(),
+        true,
+        b"/",
+    ))
+    .unwrap();
+    assert!(text
+        .lines()
+        .any(|line| line.contains(" /mnt ") && line.contains("lazytime")));
+}

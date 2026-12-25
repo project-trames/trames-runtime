@@ -17,6 +17,7 @@ fn balanced(c: &Connection, mut forgotten: Vec<u64>, expected: &[u64], release: 
     let mut released = 0;
     while let Ok(request) = c.read(8192) {
         if op(&request) == 29 {
+            answer(c, &request, &[]);
             released += 1;
         } else {
             assert_eq!(op(&request), 2);

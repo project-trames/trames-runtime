@@ -11,6 +11,7 @@ pub const MS_NOSYMFOLLOW: u64 = 256;
 pub const MS_NOATIME: u64 = 1 << 10;
 pub const MS_NODIRATIME: u64 = 1 << 11;
 pub const MS_STRICTATIME: u64 = 1 << 24;
+pub const MS_LAZYTIME: u64 = 1 << 25;
 pub const ATIME_FLAGS: u64 = MS_NOATIME | MS_NODIRATIME | MS_RELATIME;
 pub const MS_RELATIME: u64 = 1 << 21;
 

@@ -10,6 +10,7 @@ struct Probe {
     page: Arc<SharedPage>,
     calls: AtomicUsize,
     result: i32,
+    wait: Option<Arc<trames_memory::PageWait>>,
     close: Option<Arc<dyn trames_memory::SyncResource>>,
 }
 impl Probe {
@@ -19,6 +20,7 @@ impl Probe {
             layout: Some(Arc::default()),
             page: Arc::new(SharedPage::zero()),
             calls: AtomicUsize::new(0),
+            wait: None,
             result,
             close: None,
         })
@@ -52,6 +54,9 @@ impl PageBacking for Probe {
     }
     fn sync(&self) -> Result<(), MemoryError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(wait) = self.wait.as_ref().filter(|wait| !wait.ready()) {
+            return Err(wait.fault(0));
+        }
         match self.result {
             0 => Ok(()),
             -1 => panic!("injected backing failure"),
@@ -335,6 +340,7 @@ fn msync_missing_original_layout_capability_defers_before_callback_effects() {
     let probe = Arc::new(Probe {
         id: trames_memory::new_backing_identity(),
         layout: None,
+        wait: None,
         page: Arc::new(SharedPage::zero()),
         calls: AtomicUsize::new(0),
         result: 0,
@@ -493,4 +499,38 @@ fn failed_close_executor_releases_waiters_without_changing_the_completed_vma_res
         panic!("close failure wakes task")
     };
     assert!(matches!(reply.result, Ok(trames_vfs::FileValue::Count(77))));
+}
+
+#[test]
+fn msync_parks_pending_writeback_and_reacquires_the_original_layout() {
+    let gate = Arc::<trames_memory::PageWait>::default();
+    let mut file = Probe::new(0);
+    Arc::get_mut(&mut file).unwrap().wait = Some(gate.clone());
+    let mut memory = Memory::default();
+    file.map(&mut memory, 0x1000);
+    let queue = Arc::new(Queue::default());
+    let layouts = crate::FileLayouts::new(queue.clone());
+    let source = DirectSyscalls::default().with_file_layouts(layouts.clone());
+    let target = target();
+    let args = [0x1000, PAGE_SIZE, 4, 0, 0, 0];
+    let mut view = memory.task_memory().unwrap();
+    let Some(IoAttempt::Blocked(wait)) =
+        source.start_file_call(227, args, &mut view, 1, &Arc::downgrade(&target))
+    else {
+        panic!("accepted msync")
+    };
+    drop(view);
+    memory.publish_joined().unwrap();
+    let (work, admission) = queue.take(&layouts);
+    work.run(admission);
+    assert!(!wait.signal.ready());
+    assert!(queue.0.lock().unwrap().is_empty());
+    assert!(file.layout.as_ref().unwrap().write().try_enter().is_ok());
+    gate.finish();
+    let (work, admission) = queue.take(&layouts);
+    assert!(admission.is_some());
+    work.run(admission);
+    assert!(wait.signal.ready());
+    assert_eq!(file.calls.load(Ordering::Relaxed), 2);
+    assert!(!layouts.pending());
 }

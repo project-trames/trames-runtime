@@ -8,6 +8,8 @@ use core::{
     sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed},
 };
 use trames_session::RuntimeOptions;
+#[path = "../../crates/trames-distro/src/android.rs"]
+mod android;
 #[path = "commands.rs"]
 mod commands;
 #[path = "console.rs"]

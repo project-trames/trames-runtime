@@ -139,11 +139,12 @@ impl Metadata {
             }
         }
         body[..4].copy_from_slice(&open_flags.to_le_bytes());
-        self.request = Some(Arc::new(fs.connection.request(
+        self.request = Some(Arc::new(fs.connection.request_open(
             if kind == 0o040000 { 27 } else { 14 },
             node,
             caller,
             &body,
+            reference.lease.clone(),
         )?));
         self.kind = ResultKind::Open(attr.try_into().unwrap());
         Ok(None)

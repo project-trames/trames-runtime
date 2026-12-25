@@ -2169,12 +2169,13 @@ impl Backend {
                 self.capabilities
                     .compute
                     .extension_names(a[6], &mut names)?;
-                let mut compute = compute::Selected::new(
-                    &self.capabilities.compute,
-                    a[6],
-                    a[7] as u128 | ((a[8] as u128) << 64),
-                )?;
-                compute.core12_features(a[7] as u128 | ((a[8] as u128) << 64), a[5]);
+                let compute_features = self
+                    .capabilities
+                    .compute
+                    .native_features(a[6], a[7] as u128 | ((a[8] as u128) << 64));
+                let mut compute =
+                    compute::Selected::new(&self.capabilities.compute, a[6], compute_features)?;
+                compute.core12_features(compute_features, a[5]);
                 let core12 = self.capabilities.compute.api >= vk::API_VERSION_1_2;
                 let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default()
                     .timeline_semaphore(a[5] & 2 != 0);
@@ -2300,7 +2301,7 @@ impl Backend {
                     max_color_attachments: limits.max_color_attachments,
                     compute_workgroup_count: limits.max_compute_work_group_count,
                     compute_extensions: a[6],
-                    compute_features: a[7] as u128 | ((a[8] as u128) << 64),
+                    compute_features,
                 }));
                 self.device_id = self.id();
                 self.queue_id = *self.queues.first_key_value().unwrap().0;
@@ -3300,11 +3301,19 @@ fn load_entry() -> std::result::Result<Entry, ash::LoadingError> {
             name: *const std::ffi::c_char,
         ) -> vk::PFN_vkVoidFunction;
     }
-    Ok(unsafe {
-        Entry::from_static_fn(ash::StaticFn {
-            get_instance_proc_addr: vkGetInstanceProcAddr,
+    // MoltenVK lazily reads its global configuration on first use. Concurrent
+    // first callers can observe a zero API version and lose core entry points.
+    // Initialize once before publishing the loader to independent contexts.
+    static ENTRY: std::sync::OnceLock<Entry> = std::sync::OnceLock::new();
+    Ok(ENTRY
+        .get_or_init(|| unsafe {
+            let entry = Entry::from_static_fn(ash::StaticFn {
+                get_instance_proc_addr: vkGetInstanceProcAddr,
+            });
+            let _ = entry.try_enumerate_instance_version();
+            entry
         })
-    })
+        .clone())
 }
 #[cfg(not(trames_moltenvk))]
 fn load_entry() -> std::result::Result<Entry, ash::LoadingError> {

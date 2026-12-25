@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Import retained Y and UV resources after their D3D11 completion event.
+//! Import retained D3D11 decoder planes and Android display targets.
 //! No Win32 handle, Vulkan allocation or native pitch is sent over the wire.
 use super::*;
 
@@ -64,7 +64,13 @@ pub(super) fn bind(
             .get_physical_device_properties2(device.physical, &mut props)
     };
     if id.device_luid_valid == 0
-        || !matches!(shape.format, vk::Format::R8_UNORM | vk::Format::R8G8_UNORM)
+        || !matches!(
+            shape.format,
+            vk::Format::R8_UNORM
+                | vk::Format::R8G8_UNORM
+                | vk::Format::R8G8B8A8_UNORM
+                | vk::Format::B8G8R8A8_UNORM
+        )
     {
         return Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE.into());
     }

@@ -11,6 +11,8 @@ pub enum NativeDevice {
     Metal(usize),
     #[cfg(windows)]
     D3D11([u8; 8]),
+    #[cfg(windows)]
+    Display,
     Vulkan {
         instance: u64,
         physical: u64,

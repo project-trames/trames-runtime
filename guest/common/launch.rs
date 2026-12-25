@@ -91,7 +91,8 @@ pub(super) fn load(
     // argv or a variable inherited from the booted process.
     let mut login = None;
     let manager = existing && image.starts_with(b"TRAMESD5");
-    let resident = manager || (existing && image.starts_with(b"TRAMESD4"));
+    let android = existing && image.starts_with(b"TRAMESD6");
+    let resident = manager || android || (existing && image.starts_with(b"TRAMESD4"));
     if resident && !super::console::enabled() {
         return Err("resident launch requires private transport".into());
     }
@@ -109,7 +110,7 @@ pub(super) fn load(
                 _ => return Err("unknown init policy".into()),
             }
         }
-        Some(b"TRAMESD3" | b"TRAMESD4" | b"TRAMESD5") if existing => {
+        Some(b"TRAMESD3" | b"TRAMESD4" | b"TRAMESD5" | b"TRAMESD6") if existing => {
             input.take(8)?;
             let uid = u32::try_from(input.word()?)?;
             let gid = u32::try_from(input.word()?)?;
@@ -175,15 +176,25 @@ pub(super) fn load(
         if threads != 0 {
             vfs.task_limit_control().set(threads)?;
         }
-        if !manager {
+        if android {
+            super::android::prepare(&mut vfs)?;
+        } else if !manager {
             shell::prepare_runtime_mounts(&mut vfs)?;
         }
-        shell::prepare_hostname(&mut vfs)?;
+        if !android {
+            shell::prepare_hostname(&mut vfs)?;
+        }
     }
     disk::attach_exports(&mut vfs)?;
     // The shell and system manager install /run at different stages.
     let (uid, gid) = login.map_or((0, 0), |(uid, gid, _, _)| (uid, gid));
-    if !manager {
+    if android {
+        if super::word(36) == trames_shared::display_wire::VERSION {
+            envp.push("XDG_RUNTIME_DIR=/run/trames-wayland".into());
+            super::display::attach(&mut vfs, 0, 0, &mut envp)?;
+            super::android::display(&mut vfs, b"/run/trames-wayland")?;
+        }
+    } else if !manager {
         super::display::attach(&mut vfs, uid, gid, &mut envp)?;
         if let Some((_, _, _, cwd)) = login {
             vfs.credentials = trames_vfs::Credentials::user(uid, gid);
@@ -220,7 +231,9 @@ pub(super) fn load(
         super::display::attach(&mut vfs, uid, gid, client_env.as_mut().unwrap_or(&mut envp))?;
     }
     let commands = if let Some(environment) = client_env {
-        let owner = if let Some(driver) = &monitor {
+        let owner = if android {
+            super::commands::Owner::Android
+        } else if let Some(driver) = &monitor {
             let (uid, gid, cwd) = client.expect("resident login");
             super::commands::Owner::Systemd {
                 driver: driver.clone(),

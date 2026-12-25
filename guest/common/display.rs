@@ -316,7 +316,16 @@ impl DisplayPort for Port {
                             .ok_or_else(|| err(9))?;
                         port.handle.0
                     }
-                    DisplayRight::Image(_) => return Err(err(95)),
+                    DisplayRight::Image(image) => {
+                        let mut a = [0; 16];
+                        a[0] = image.display_token().ok_or_else(|| err(95))?;
+                        let (id, _) =
+                            device
+                                .link
+                                .display(wire::IMAGE_EXPORT, self.handle.0, &mut a, &[])?;
+                        pending.handles.push(Handle(id, device.link.clone()));
+                        id
+                    }
                 };
                 pending.tokens.extend_from_slice(&token.to_le_bytes());
                 prepared = pending.tokens.len();

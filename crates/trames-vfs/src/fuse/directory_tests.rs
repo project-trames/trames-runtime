@@ -77,7 +77,7 @@ fn directory_identity_supports_fchdir_dot_parent_and_original_relative_lookup() 
     assert_eq!(replacement, fd);
     v.chdir(b"/").unwrap();
     // The file handle closes; the accepted path operation still owns nlookup.
-    receive(c, 29, 70);
+    answer(c, &receive(c, 29, 70), &[]);
     answer(c, &request, &entry(80, 280, 0o100644));
     assert!(matches!(finish(work), Ok(FileValue::FuseStat(..))));
     let mut forgotten = [0; 2];
@@ -113,7 +113,7 @@ fn opening_dot_from_fuse_cwd_uses_original_directory_and_balances_lookup() {
     answer(c, &access, &[]);
     assert!(matches!(finish(work), Ok(FileValue::Count(0))));
     v.shared_files().close_range(fd, fd, 0, 1).unwrap();
-    receive(c, 29, 70);
+    answer(c, &receive(c, 29, 70), &[]);
     assert_eq!(c.read(8192), Err(Errno(11)), "cwd still owns lookup");
 
     let files = FileEpoch::default().capture(&v, true);
@@ -135,7 +135,7 @@ fn opening_dot_from_fuse_cwd_uses_original_directory_and_balances_lookup() {
     v.shared_files()
         .close_range(new_fd as u32, new_fd as u32, 0, 1)
         .unwrap();
-    receive(c, 29, 70);
+    answer(c, &receive(c, 29, 70), &[]);
     receive(c, 2, 70);
     assert_eq!(c.read(8192), Err(Errno(11)), "one LOOKUP, one final FORGET");
 }
@@ -163,14 +163,14 @@ fn fresh_directory_lookup_keeps_identity_without_caching_the_path_result() {
     drop(first);
     drop(second);
     v.shared_files().close_range(a, a, 0, 1).unwrap();
-    receive(c, 29, 70);
+    answer(c, &receive(c, 29, 70), &[]);
     assert_eq!(
         c.read(8192),
         Err(Errno(11)),
         "second OFD retains the first inode lease"
     );
     v.shared_files().close_range(b, b, 0, 1).unwrap();
-    receive(c, 29, 70);
+    answer(c, &receive(c, 29, 70), &[]);
     receive(c, 2, 70);
     receive(c, 2, 70);
     assert!(weak.upgrade().is_none());
@@ -265,7 +265,7 @@ fn renamed_cwd_keeps_directory_identity_and_removed_cwd_can_climb_to_parent() {
     assert!(matches!(finish(work), Ok(FileValue::Count(0))));
     assert_eq!(v.cwd().unwrap(), b"/mnt");
     v.shared_files().close_range(fd, fd, 0, 1).unwrap();
-    receive(c, 29, 70);
+    answer(c, &receive(c, 29, 70), &[]);
     receive(c, 2, 70);
     assert_eq!(c.read(8192), Err(Errno(11)));
 }
@@ -284,7 +284,7 @@ fn cold_cwd_projection_does_not_keep_unmounted_daemon_alive() {
     assert_eq!(cold.view.borrow().cwd().unwrap(), b"/mnt/directory");
     v.chdir(b"/").unwrap();
     v.shared_files().close_range(fd, fd, 0, 1).unwrap();
-    receive(c, 29, 70);
+    answer(c, &receive(c, 29, 70), &[]);
     receive(c, 2, 70);
     v.umount(b"/mnt", 0).unwrap();
     assert_eq!(

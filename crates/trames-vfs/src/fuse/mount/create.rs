@@ -168,10 +168,14 @@ impl Metadata {
                 Ok(inode) => inode,
                 Err(error) => {
                     if let Some(fh) = fh {
-                        create
-                            .fs
-                            .connection
-                            .release(node, create.caller, fh, flags, false);
+                        create.fs.connection.release(
+                            node,
+                            create.caller,
+                            Some(reference.lease.clone()),
+                            fh,
+                            flags,
+                            false,
+                        );
                     }
                     return Err(error);
                 }
@@ -195,11 +199,12 @@ impl Metadata {
                 let reference = self.reference.as_ref().unwrap();
                 let mut body = [0; 8];
                 body[..4].copy_from_slice(&flags.to_le_bytes());
-                self.request = Some(Arc::new(reference.fs.connection.request(
+                self.request = Some(Arc::new(reference.fs.connection.request_open(
                     14,
                     node,
                     reference.caller,
                     &body,
+                    reference.lease.clone(),
                 )?));
                 self.kind = ResultKind::Open(attr);
                 Ok(None)

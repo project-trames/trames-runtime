@@ -9,6 +9,20 @@ use alloc::vec::Vec;
 use trames_shared::io;
 #[cfg(not(target_os = "none"))]
 mod resource;
+#[cfg(windows)]
+mod windows;
+#[cfg(not(target_os = "none"))]
+pub fn display_image(format: Format, width: u32, height: u32) -> io::Result<Arc<dyn Image>> {
+    #[cfg(windows)]
+    {
+        windows::allocate(format, width, height)
+    }
+    #[cfg(not(windows))]
+    #[allow(clippy::default_constructed_unit_structs)]
+    {
+        Context::default().allocate(format, width, height)
+    }
+}
 #[cfg(not(target_os = "none"))]
 pub use resource::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +117,10 @@ pub unsafe trait Image: Send + Sync {
     fn video_plane(&self) -> Option<(u64, u32)> {
         None
     }
+    /// The original display allocation held by this file, never a user FD.
+    fn display_token(&self) -> Option<u64> {
+        None
+    }
     fn shared_mapping(&self) -> Option<trames_memory::SharedMapping> {
         None
     }
@@ -129,9 +147,42 @@ pub unsafe trait Image: Send + Sync {
             })
         })
     }
+    fn transfer(&self, offset: u64, bytes: &mut [u8], write: bool) -> io::Result<()> {
+        self.cpu_access(true)?;
+        let result = plane_bytes(self, offset, bytes, write);
+        let unlock = self.cpu_access(false);
+        result.and(unlock)
+    }
     fn cpu_access(&self, _begin: bool) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(95))
     }
+}
+/// Transfer only the CPU-visible portion of a plane at gralloc lock/unlock.
+/// GPU consumers retain the original device resource throughout.
+pub fn plane_bytes(
+    image: &(impl Image + ?Sized),
+    offset: u64,
+    bytes: &mut [u8],
+    write: bool,
+) -> io::Result<()> {
+    use trames_memory::PAGE_SIZE;
+    if !offset.is_multiple_of(PAGE_SIZE)
+        || offset
+            .checked_add(bytes.len() as u64)
+            .is_none_or(|end| end > image.info().size)
+    {
+        return Err(io::Error::from_raw_os_error(22));
+    }
+    for (i, chunk) in bytes.chunks_mut(PAGE_SIZE as usize).enumerate() {
+        let page = image.cpu_source(offset + i as u64 * PAGE_SIZE, PAGE_SIZE)?;
+        if write {
+            page.write(0, chunk)
+        } else {
+            page.read(0, chunk)
+        }
+        .map_err(|_| io::Error::from_raw_os_error(5))?;
+    }
+    Ok(())
 }
 /// A native bridge marker contains ownership only, never pixel copies or a
 /// guest-supplied pointer. Its original SharedFile export proves provenance.
