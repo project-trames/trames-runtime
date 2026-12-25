@@ -996,7 +996,9 @@ impl DiskStore {
             }
             self.join_directory(current)?;
         }
-        Ok(())
+        // Guest barriers can suspend once per dirty file. Drain before scanning
+        // inode metadata or encoding the manifest, still under the same claim.
+        self.sync_dirty_objects()
     }
     fn commit_snapshot(
         &self,
@@ -1012,13 +1014,11 @@ impl DiskStore {
                 .as_mut()
                 .filter(|s| s.checkpointed && image.matches(&s.image))
             {
-                self.sync_dirty_objects()?;
                 self.flush_journal(current)?;
                 self.wal_records.store(0, Ordering::Relaxed);
                 return Ok(());
             }
         }
-        self.sync_dirty_objects()?;
         self.publish(state, image, bytes)
     }
     /// A clean path journal identifies exactly the namespace in the accepted
@@ -1070,7 +1070,6 @@ impl DiskStore {
             && changes.is_empty()
             && self.io.can_reuse_manifest(current.image.encoded_len)
         {
-            self.sync_dirty_objects()?;
             self.flush_journal(state.as_mut().unwrap())?;
             self.wal_records.store(0, Ordering::Relaxed);
             return Ok(true);
@@ -1183,10 +1182,11 @@ impl Filesystem {
         if disk.wal_bytes.load(Ordering::Relaxed) >= CHECKPOINT_BYTES
             || disk.wal_records.load(Ordering::Relaxed) >= CHECKPOINT_RECORDS
         {
+            disk.prepare_snapshot(&mut checkpoint)?;
             let bytes = checkpoint.as_ref().unwrap().image.encode()?;
             // Only prior accepted state is compacted; the current namespace
             // mutation can still fail and roll back after an admission wait.
-            disk.commit_current(&mut checkpoint, bytes)?;
+            disk.commit_snapshot(&mut checkpoint, bytes, publication::Source::Current)?;
         }
         let mut pending = self.paths.journal()?;
         let state = checkpoint.as_mut().unwrap();
