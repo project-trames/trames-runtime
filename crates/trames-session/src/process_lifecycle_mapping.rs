@@ -166,21 +166,19 @@ impl<C: Cpu> Lifecycle<C> {
                 }
                 if call.mapping() {
                     let args = args(&*job.work.cpu);
-                    if let Err(layout) = p
+                    if let Err(wait) = p
                         .linux
                         .admit_mmap_for::<crate::profile::GuestAbi>(args, &p.memory)
                     {
                         let signal = trames_shared::IoSignal::new(job.work.pid, route.target());
-                        let subscription = layout.subscribe(&signal);
-                        if p.linux
-                            .admit_mmap_for::<crate::profile::GuestAbi>(args, &p.memory)
-                            .is_err()
-                        {
-                            return Some(tasks::AdmissionWait {
-                                signal,
-                                subscriptions: vec![subscription],
-                            });
+                        let subscriptions = wait.subscribe(&signal);
+                        if wait.ready() {
+                            signal.notify();
                         }
+                        return Some(tasks::AdmissionWait {
+                            signal,
+                            subscriptions,
+                        });
                     }
                 }
                 job.complete_checkpoint();

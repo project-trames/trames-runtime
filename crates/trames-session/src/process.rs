@@ -2519,16 +2519,15 @@ impl<C: Cpu> Kernel<C> {
                     }
                 }
                 if number == 222 {
-                    if let Err(layout) = p.linux.admit_mmap_for::<crate::profile::GuestAbi>(a, &p.memory) {
+                    if let Err(wait) = p.linux.admit_mmap_for::<crate::profile::GuestAbi>(a, &p.memory) {
                         let signal =
                             trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target));
-                        let mut subscriptions = vec![layout.subscribe(&signal)];
+                        let mut subscriptions = wait.subscribe(&signal);
                         subscriptions.push(p.memory.subscribe_last_task(&signal));
                         p.memory.publish_retiring().map_err(|_| Errno(5))?;
-                        if p.linux.admit_mmap_for::<crate::profile::GuestAbi>(a, &p.memory).is_err() {
-                            p.linux.retain_mmap_wait(signal, subscriptions);
-                            return Ok(None);
-                        }
+                        if wait.ready() { signal.notify(); }
+                        p.linux.retain_mmap_wait(signal, subscriptions);
+                        return Ok(None);
                     }
                 }
                 let outcome = p.linux.dispatch_task_untraced(pid, &mut *p.cpu, &mut p.memory, io);

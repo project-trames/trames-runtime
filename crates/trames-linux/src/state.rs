@@ -32,6 +32,7 @@ pub struct MmapPlan {
     reservation: bool,
     advance_cursor: bool,
     file: Option<trames_vfs::MappingFile>,
+    source: Option<alloc::sync::Arc<dyn trames_memory::PageBacking>>,
     layout: Option<alloc::sync::Arc<trames_memory::layout::Layout>>,
     lease: Option<trames_memory::layout::LayoutRead>,
 }
@@ -58,6 +59,37 @@ impl MmapPlan {
     }
     pub fn layout(&self) -> Option<&alloc::sync::Arc<trames_memory::layout::Layout>> {
         self.layout.as_ref()
+    }
+    // Resolve regular file storage before a fixed mapping can withdraw PTEs.
+    // A busy allocation returns its own wait, never a userspace EAGAIN.
+    fn admit_source(
+        &mut self,
+        memory: &Memory,
+    ) -> core::result::Result<Result<()>, alloc::sync::Arc<trames_memory::PageWait>> {
+        if self.layout.is_none() {
+            return Ok(Ok(()));
+        }
+        if !self.try_admit(memory.memory_report()) {
+            return Err(self.layout.as_ref().unwrap().wait_for_reader());
+        }
+        let file = self.file.as_ref().expect("layout has a file");
+        if self.source.is_none() && file.is_regular_mapping() {
+            let shared = self.flags & 3 != 2;
+            let source = trames_vfs::resource_attempt(|| {
+                file.source_for_memory(
+                    self.offset,
+                    self.length,
+                    shared,
+                    self.permissions.write,
+                    memory,
+                )
+            })?;
+            match source {
+                Ok(source) => self.source = Some(source),
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        Ok(Ok(()))
     }
     pub fn try_admit(&mut self, owner: trames_memory::MemoryReport) -> bool {
         let Some(layout) = &self.layout else {
@@ -1150,13 +1182,12 @@ impl Linux {
         let mut plan = self.take_mmap_plan::<A>(a, memory)?;
         let (address, length) = (plan.address, plan.length);
         if memory.hardware_mappings() {
-            if !plan.try_admit(memory.memory_report()) {
-                let wait = plan
-                    .layout()
-                    .expect("conflicting original source")
-                    .wait_for_reader();
-                self.keep_mmap_plan(a, plan);
-                return Ok(Some(MappingProgress::Retry(wait)));
+            match plan.admit_source(memory) {
+                Ok(result) => result?,
+                Err(wait) => {
+                    self.keep_mmap_plan(a, plan);
+                    return Ok(Some(MappingProgress::Retry(wait)));
+                }
             }
             let mut accepted = Some(plan);
             // The Linux plan owns population, lock policy, source and cursor.
@@ -1218,6 +1249,7 @@ impl Linux {
 
     fn keep_mmap_plan(&mut self, args: [u64; 6], mut plan: MmapPlan) {
         plan.lease = None;
+        plan.source = None;
         self.mmap_pending = Some(PendingMmap {
             args,
             plan: Ok(plan),
@@ -1380,14 +1412,14 @@ impl Linux {
         &mut self,
         a: [u64; 6],
         memory: &Memory,
-    ) -> core::result::Result<(), alloc::sync::Arc<trames_memory::layout::Layout>> {
+    ) -> core::result::Result<(), alloc::sync::Arc<trames_memory::PageWait>> {
         self.admit_mmap_for::<Aarch64Abi>(a, memory)
     }
     pub fn admit_mmap_for<A: LinuxMemoryAbi>(
         &mut self,
         a: [u64; 6],
         memory: &Memory,
-    ) -> core::result::Result<(), alloc::sync::Arc<trames_memory::layout::Layout>> {
+    ) -> core::result::Result<(), alloc::sync::Arc<trames_memory::PageWait>> {
         if self.mmap_pending.is_none() {
             self.mmap_pending = Some(PendingMmap {
                 args: a,
@@ -1401,12 +1433,19 @@ impl Linux {
         let Ok(plan) = &mut pending.plan else {
             return Ok(());
         };
-        if plan.layout().is_none() || plan.try_admit(memory.memory_report()) {
-            pending.wake = None;
-            Ok(())
-        } else {
-            pending.waited = true;
-            Err(plan.layout().expect("pending original layout").clone())
+        match plan.admit_source(memory) {
+            Ok(result) => {
+                if let Err(error) = result {
+                    pending.plan = Err(error);
+                }
+                pending.wake = None;
+                Ok(())
+            }
+            Err(wait) => {
+                plan.lease = None;
+                pending.waited = true;
+                Err(wait)
+            }
         }
     }
     pub fn retain_mmap_wait(
@@ -1523,6 +1562,7 @@ impl Linux {
             reservation,
             advance_cursor: !fixed && !hinted && !reservation,
             file,
+            source: None,
             layout,
             lease: None,
         })
@@ -1541,6 +1581,12 @@ impl Linux {
         } = plan;
         let lock = self.admit_locked_mapping(memory, address, len, flags & 0x2000 != 0)?;
         let shared = flags & 3 != 2;
+        if let Some(source) = plan.source.take() {
+            memory
+                .map_linear(address, len, source, shared, permissions, flags & 0x10 != 0)
+                .map_err(Self::memory_errno)?;
+            return Ok(self.finish_mmap(plan, memory, lock));
+        }
         let zero_access = match &file {
             Some(file) => file.zero_mapping_may_write(shared, permissions.write)?,
             None => None,

@@ -2023,6 +2023,17 @@ pub(super) fn uring_pages(budget: trames_shared::SharedBudget, length: u64) -> R
 #[derive(Clone)]
 pub struct MappingFile(Descriptor, Option<perf::Policy>);
 impl MappingFile {
+    /// Device mappings (including Binder) can depend on the final address.
+    pub fn is_regular_mapping(&self) -> bool {
+        let open = self.0.open.borrow();
+        open.native_image.is_none()
+            && open.anonymous.is_none()
+            && open.socket.is_none()
+            && open.control.is_none()
+            && open
+                .data_node()
+                .is_some_and(|node| matches!(node.borrow().content, Content::File(_)))
+    }
     pub fn accepts_hint(&self) -> bool {
         !matches!(
             self.0.open.borrow().anonymous,
