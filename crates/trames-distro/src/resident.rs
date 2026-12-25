@@ -264,7 +264,9 @@ impl<'a> Foreground<'a> {
                 return Err("duplicate Guest publication".into());
             }
         }
-        let root = std::env::current_exe()?
+        let exe = std::env::current_exe()?;
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        let root = exe
             .parent()
             .ok_or("missing executable directory")?
             .join("kernel");

@@ -149,7 +149,9 @@ pub(super) fn select_template(
     let explicit = req_cpus.is_some() && req_bytes.is_some();
 
     let mut best: Option<(usize, u64, usize, u64, PathBuf)> = None;
-    for entry in fs::read_dir(root)? {
+    let entries = fs::read_dir(root)
+        .map_err(|e| format!("cannot read Guest kernel directory {}: {e}", root.display()))?;
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -234,6 +236,7 @@ pub(super) fn select_template(
         })
 }
 
+#[cfg(test)]
 pub(super) fn template(root: &Path, cpus: usize, bytes: u64, devices: bool) -> Result<PathBuf> {
     select_template(
         root,
