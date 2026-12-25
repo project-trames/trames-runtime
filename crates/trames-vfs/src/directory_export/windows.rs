@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use core::ptr;
 use std::{
     fs::OpenOptions,
     os::windows::{
         fs::{FileExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle},
     },
-    ptr,
 };
 pub(super) use windows_sys::{
     Wdk::{Foundation::OBJECT_ATTRIBUTES, Storage::FileSystem as nt},
@@ -49,7 +49,7 @@ pub(super) fn last() -> Errno {
     errno(io::Error::last_os_error())
 }
 pub(super) fn component(name: &[u8]) -> Result<Vec<u16>> {
-    let s = std::str::from_utf8(name).map_err(|_| Errno(84))?;
+    let s = core::str::from_utf8(name).map_err(|_| Errno(84))?;
     if s.is_empty()
         || s.ends_with(['.', ' '])
         || s.contains(['/', '\\', ':', '\0', '*', '?', '"', '<', '>', '|'])
@@ -232,13 +232,13 @@ pub(super) fn directory(file: &File) -> Result<Vec<Vec<u8>>> {
                     .add(at)
                     .cast::<FILE_ID_BOTH_DIR_INFO>()
             };
-            let start = at + std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+            let start = at + core::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
             let bytes = row.FileNameLength as usize;
             if start + bytes > 65536 || bytes % 2 != 0 {
                 return Err(Errno(5));
             }
             let raw = unsafe {
-                std::slice::from_raw_parts(
+                core::slice::from_raw_parts(
                     buf.as_ptr().cast::<u8>().add(start).cast::<u16>(),
                     bytes / 2,
                 )

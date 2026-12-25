@@ -379,26 +379,6 @@ impl Providers {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn contiguous_provider_runs_split_on_a_hole_and_merge_in_both_directions() {
-        let mut runs = Runs::default();
-        for n in (0..1024).rev() {
-            assert_eq!(runs.replace(n * PAGE_SIZE, Some(7)), None);
-        }
-        assert_eq!(runs.0.len(), 1);
-        assert_eq!(runs.replace(10 * PAGE_SIZE, None), Some(7));
-        assert_eq!(runs.0.len(), 2);
-        assert_eq!(runs.replace(10 * PAGE_SIZE, Some(9)), None);
-        assert_eq!(runs.0.len(), 3);
-        assert_eq!(runs.replace(10 * PAGE_SIZE, Some(7)), Some(9));
-        assert_eq!(runs.0.get(&0), Some(&(1024 * PAGE_SIZE, 7)));
-        assert_eq!(runs.0.len(), 1);
-    }
-}
-
 // A sparse file fault retains the actual inode layout until a conflicting
 // writer requests it. No task owns this registration. Intervals are reverse
 // mappings for withdrawal only, never a second VA -> physical page index.
@@ -543,5 +523,25 @@ impl FileMappings {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn contiguous_provider_runs_split_on_a_hole_and_merge_in_both_directions() {
+        let mut runs = Runs::default();
+        for n in (0..1024).rev() {
+            assert_eq!(runs.replace(n * PAGE_SIZE, Some(7)), None);
+        }
+        assert_eq!(runs.0.len(), 1);
+        assert_eq!(runs.replace(10 * PAGE_SIZE, None), Some(7));
+        assert_eq!(runs.0.len(), 2);
+        assert_eq!(runs.replace(10 * PAGE_SIZE, Some(9)), None);
+        assert_eq!(runs.0.len(), 3);
+        assert_eq!(runs.replace(10 * PAGE_SIZE, Some(7)), Some(9));
+        assert_eq!(runs.0.get(&0), Some(&(1024 * PAGE_SIZE, 7)));
+        assert_eq!(runs.0.len(), 1);
     }
 }

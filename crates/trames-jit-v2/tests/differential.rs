@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![recursion_limit = "512"]
 use trames_engine::{Cpu as Backend, SliceOutcome};
 use trames_execution::{Aarch64State, Registers};
 use trames_jit_v2::{Cpu, Engine, NATIVE_COMPILED};

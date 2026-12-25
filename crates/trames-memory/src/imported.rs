@@ -698,13 +698,13 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
-    enum ReleaseOrder {
-        DeviceFirst,
-        CpusFirst,
-        WaitCancelledFirst,
+    enum ReleaseFirst {
+        Device,
+        Cpus,
+        WaitCancelled,
     }
 
-    fn check_imported_lifecycle(mut memory: Memory, order: ReleaseOrder) {
+    fn check_imported_lifecycle(mut memory: Memory, order: ReleaseFirst) {
         let base = 0x10000;
         let pages = 4;
         let len = pages * PAGE_SIZE;
@@ -842,7 +842,7 @@ mod tests {
         // 8. Verify release ordering: old allocation must never drop before the last
         // live holder releases it, and must drop exactly once afterward.
         match order {
-            ReleaseOrder::DeviceFirst => {
+            ReleaseFirst::Device => {
                 drop(old_device);
                 assert_eq!(old_drops.load(Ordering::Relaxed), 0);
                 assert!(!wait.ready());
@@ -853,7 +853,7 @@ mod tests {
                 assert!(wait.ready());
                 assert_eq!(old_drops.load(Ordering::Relaxed), 1);
             }
-            ReleaseOrder::CpusFirst => {
+            ReleaseFirst::Cpus => {
                 users.leave(0);
                 assert_eq!(old_drops.load(Ordering::Relaxed), 0);
                 assert!(!wait.ready());
@@ -863,7 +863,7 @@ mod tests {
                 drop(old_device);
                 assert_eq!(old_drops.load(Ordering::Relaxed), 1);
             }
-            ReleaseOrder::WaitCancelledFirst => {
+            ReleaseFirst::WaitCancelled => {
                 struct NoopWake;
                 impl trames_shared::IoWake for NoopWake {
                     fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {}
@@ -908,9 +908,9 @@ mod tests {
     #[test]
     fn imported_lifecycle_withdrawal_reimport_and_release_orders() {
         for order in [
-            ReleaseOrder::DeviceFirst,
-            ReleaseOrder::CpusFirst,
-            ReleaseOrder::WaitCancelledFirst,
+            ReleaseFirst::Device,
+            ReleaseFirst::Cpus,
+            ReleaseFirst::WaitCancelled,
         ] {
             check_imported_lifecycle(Memory::default(), order);
             check_imported_lifecycle(Memory::unprojected(DEFAULT_MEMORY_LIMIT), order);

@@ -13,6 +13,10 @@ mod propagation;
 // A pending unmount owns only writeback cursors, never the admin lease or
 // borrowed topology. Each retry recomputes the live propagation set.
 #[derive(Default)]
+#[expect(
+    clippy::box_collection,
+    reason = "Only a pending unmount needs a map. Keep the inactive cursor one word."
+)]
 pub(super) struct UnmountSync(Option<Box<BTreeMap<usize, storage::FilesystemSync>>>);
 impl UnmountSync {
     pub(super) fn started(&self) -> bool {

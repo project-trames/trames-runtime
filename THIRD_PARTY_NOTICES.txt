@@ -107,6 +107,20 @@ Selected: MIT
 Original notice: sha256:a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5 (https://static.crates.io/crates/block-buffer/block-buffer-0.10.4.crate!LICENSE-APACHE)
 Original notice: sha256:d5c22aa3118d240e877ad41c5d9fa232f9c77d757d4aac0c2f943afc0a95e0ef (https://static.crates.io/crates/block-buffer/block-buffer-0.10.4.crate!LICENSE-MIT)
 
+bomalloc 0.1.0
+Source: https://github.com/project-trames/bomalloc
+Declared: MIT OR Apache-2.0
+Selected: MIT
+Original notice: sha256:c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4 (https://github.com/project-trames/bomalloc/blob/91812effd67bb69ba1a0d607e520763c87fb0b5d/LICENSE-APACHE)
+Original notice: sha256:d05f2df80319e471af93267f56c47f3028d3a5a19a136bbf91bfeb5e739df4e5 (https://github.com/project-trames/bomalloc/blob/91812effd67bb69ba1a0d607e520763c87fb0b5d/LICENSE-MIT)
+
+bomalloc-core 0.1.0
+Source: https://github.com/project-trames/bomalloc
+Declared: MIT OR Apache-2.0
+Selected: MIT
+Original notice: sha256:c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4 (https://github.com/project-trames/bomalloc/blob/91812effd67bb69ba1a0d607e520763c87fb0b5d/LICENSE-APACHE)
+Original notice: sha256:d05f2df80319e471af93267f56c47f3028d3a5a19a136bbf91bfeb5e739df4e5 (https://github.com/project-trames/bomalloc/blob/91812effd67bb69ba1a0d607e520763c87fb0b5d/LICENSE-MIT)
+
 bumpalo 3.20.3
 Source: https://github.com/fitzgen/bumpalo
 Declared: MIT OR Apache-2.0
@@ -9439,7 +9453,7 @@ Applies to: anstream 1.0.0, anstyle 1.0.14, anstyle-parse 1.0.0, anstyle-query 1
 
 
 ===== sha256:c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4 =====
-Applies to: concat-idents 1.1.5
+Applies to: bomalloc 0.1.0, bomalloc-core 0.1.0, concat-idents 1.1.5
 
                                  Apache License
                            Version 2.0, January 2004
@@ -10092,6 +10106,36 @@ AUTHORS: (ordered alphabetically)
         Rob Bradford <robert.bradford@intel.com>, <rbradford@rivosinc.com>
         Tom Gundersen <teg@jklm.no>
         Trevor Gross <tmgross@umich.edu>
+
+
+===== sha256:d05f2df80319e471af93267f56c47f3028d3a5a19a136bbf91bfeb5e739df4e5 =====
+Applies to: bomalloc 0.1.0, bomalloc-core 0.1.0
+
+Copyright (c) 2026 bomalloc contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 
 ===== sha256:d2a809eafabba137f508bea16a1b93d8ff24df7da6f38129d830db9bc118bdfe =====

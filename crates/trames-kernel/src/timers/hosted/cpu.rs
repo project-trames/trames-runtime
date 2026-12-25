@@ -62,8 +62,7 @@ impl CpuClock {
         timer: &Arc<Timer>,
         mut state: MutexGuard<'_, State>,
         new: Option<(Times, bool)>,
-        output: Option<u64>,
-        memory: &mut Output,
+        output: Option<(u64, &mut Output)>,
     ) -> Result<u64, Errno> {
         let now = self.now();
         let new = new
@@ -73,7 +72,7 @@ impl CpuClock {
                 Ok::<_, Errno>((arm, now))
             })
             .transpose()?;
-        if let Some(out) = output {
+        if let Some((out, memory)) = output {
             let prior = match now {
                 Some(now) if state.deadline.is_some() => {
                     state.read(now, self.schedule.is_none(), Duration::from_nanos(1))

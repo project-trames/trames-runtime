@@ -34,6 +34,8 @@ that every entry is linked into each product. Project-owned packages are exclude
 | bitflags | 2.13.1 | MIT OR Apache-2.0 | MIT | Auxiliary only |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 | MIT | Main |
 | block-buffer | 0.10.4 | MIT OR Apache-2.0 | MIT | Main |
+| bomalloc | 0.1.0 | MIT OR Apache-2.0 | MIT | Main |
+| bomalloc-core | 0.1.0 | MIT OR Apache-2.0 | MIT | Main |
 | bumpalo | 3.20.3 | MIT OR Apache-2.0 | MIT | Main |
 | byteorder | 1.5.0 | Unlicense OR MIT | MIT | Main |
 | cc | 1.4.3 | MIT OR Apache-2.0 | MIT | Auxiliary only |

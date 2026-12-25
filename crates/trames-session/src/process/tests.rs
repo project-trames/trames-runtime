@@ -4570,7 +4570,7 @@ fn stop_continue_preserves_a_blocked_timer() {
     let mut k = kernel();
     let deadline = Instant::now() + Duration::from_secs(1);
     p.state = State::Waiting(crate::run_queue::WaitState::Sleep {
-        deadline: deadline,
+        deadline,
         remaining: 0,
     });
     Kernel::queue_one(1, &mut p, 19, 1);

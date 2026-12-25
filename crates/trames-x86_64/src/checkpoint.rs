@@ -87,9 +87,11 @@ mod tests {
     use super::*;
     #[test]
     fn bad_return_address_does_not_hide_a_broken_checkpoint() {
-        let mut s = X86_64UserState::default();
-        s.cs = USER_CS;
-        s.ss = USER_SS;
+        let mut s = X86_64UserState {
+            cs: USER_CS,
+            ss: USER_SS,
+            ..Default::default()
+        };
         s.regs.rflags = 2;
         assert!(restorable(&s));
         assert_eq!(return_vector(&s), None);

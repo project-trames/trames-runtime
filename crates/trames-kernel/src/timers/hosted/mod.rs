@@ -413,8 +413,7 @@ impl Timers {
                                 &timer,
                                 state,
                                 new.map(|t| (t, absolute)),
-                                address,
-                                &mut output,
+                                address.map(|out| (out, &mut output)),
                             )?;
                         } else {
                             let index = &self.schedules[usize::from(timer.clock == 1)];

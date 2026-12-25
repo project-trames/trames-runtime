@@ -170,6 +170,10 @@ fn prepare(
     };
     Ok(Operation::Reply(out))
 }
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Consume the inline reply immediately without allocating a message receipt."
+)]
 enum Operation {
     Reply(FileCopyout),
     Request(RetainedMessage),

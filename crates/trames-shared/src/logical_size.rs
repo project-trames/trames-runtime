@@ -129,12 +129,9 @@ impl LogicalSize {
     }
     fn refresh(&self, source: &Self, resize: bool) {
         let changed = self.0.parent.with(|parent| {
-            let Some(bound) = parent
+            let bound = parent
                 .as_mut()
-                .filter(|p| Arc::ptr_eq(&p.source.0, &source.0))
-            else {
-                return None;
-            };
+                .filter(|p| Arc::ptr_eq(&p.source.0, &source.0))?;
             let revision = source.0.revision.load(Ordering::Acquire);
             if revision == bound.revision {
                 return None;

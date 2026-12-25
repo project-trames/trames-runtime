@@ -945,7 +945,7 @@ mod tests {
             );
             assert!(copy.context.resolver().is_none());
             assert!(!copy.host_work());
-            assert_eq!(transfer_count(copy.run()), n as u64);
+            assert_eq!(transfer_count(copy.run()), n);
         }
         assert_eq!(v.pread(w, 1, 0).unwrap(), b"k");
     }

@@ -436,12 +436,13 @@ pub(crate) fn message(
         Err(error) => Some(Err(error)),
     }
 }
+type PreparedSend<R> = (smallvec::SmallVec<[u8; 256]>, R, [u32; 3], bool);
 #[derive(Clone)]
 pub(crate) struct PreparedMessage<R> {
     frame: Message,
     args: [u64; 6],
     receive: bool,
-    send: Option<(smallvec::SmallVec<[u8; 256]>, R, [u32; 3], bool)>,
+    send: Option<PreparedSend<R>>,
     pending: Option<alloc::sync::Arc<trames_shared::sync::Mutex<replay::Receive<R>>>>,
 }
 fn resolve_credentials(

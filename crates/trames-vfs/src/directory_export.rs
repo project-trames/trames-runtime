@@ -2,16 +2,20 @@
 //! Handle-relative directory exports shared by Hosted and the Guest monitor.
 //! Only native handles, never caller-supplied host paths, reach FUSE operations.
 use crate::{fuse::NativeFilesystem, Errno};
+use alloc::sync::Arc;
+use core::time::Duration;
 use std::{
-    collections::HashMap,
-    fs::File,
-    io,
+    fs::{File, FileTimes},
     path::Path,
-    prelude::v1::*,
-    sync::{Arc, Mutex},
-    vec,
 };
-type Result<T> = std::result::Result<T, Errno>;
+use trames_shared::{
+    collections::HashMap,
+    io,
+    prelude::*,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+type Result<T> = core::result::Result<T, Errno>;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -33,8 +37,8 @@ fn dirent(ino: u64, off: u64, kind: u32, name: &[u8]) -> Vec<u8> {
     out
 }
 
-fn put(b: &mut [u8], i: usize, n: u64) {
-    b[i..i + 8].copy_from_slice(&n.to_le_bytes())
+fn put(b: &mut [u8], i: usize, n: impl Into<u64>) {
+    b[i..i + 8].copy_from_slice(&n.into().to_le_bytes())
 }
 fn put32(b: &mut [u8], i: usize, n: u32) {
     b[i..i + 4].copy_from_slice(&n.to_le_bytes())
@@ -230,20 +234,20 @@ impl NativeFilesystem for Share {
                             .map_err(errno)?;
                     }
                     if valid & 0x1b0 != 0 {
-                        let mut times = std::fs::FileTimes::new();
+                        let mut times = FileTimes::new();
                         for (bit, at, ns) in [(16, 32, 56), (32, 40, 60)] {
                             if valid & bit == 0 {
                                 continue;
                             }
                             let t = if valid & (bit << 3) != 0 {
-                                std::time::SystemTime::now()
+                                SystemTime::now()
                             } else {
                                 let nanos = word(b, ns)?;
                                 if nanos >= 1_000_000_000 {
                                     return Err(Errno(22));
                                 }
-                                std::time::UNIX_EPOCH
-                                    .checked_add(std::time::Duration::new(long(b, at)?, nanos))
+                                UNIX_EPOCH
+                                    .checked_add(Duration::new(long(b, at)?, nanos))
                                     .ok_or(Errno(75))?
                             };
                             times = if bit == 16 {

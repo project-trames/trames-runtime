@@ -671,17 +671,15 @@ impl Vfs {
             && !Self::cgroup_mount(&p)
             && oom.is_none()
             && network_control.is_none();
-        if self.query.is_none() {
-            if truncate {
-                let mut n = node.borrow_mut();
-                if let Content::File(b) = &mut n.content {
-                    b.truncate(0)?;
-                    n.times[1] = storage::Timestamp::now();
-                    n.times[2] = n.times[1];
-                    drop(n);
-                    p.filesystem(self).checkpoint_metadata(&node)?;
-                    inotify::notify(&node, inotify::MODIFY, None);
-                }
+        if self.query.is_none() && truncate {
+            let mut n = node.borrow_mut();
+            if let Content::File(b) = &mut n.content {
+                b.truncate(0)?;
+                n.times[1] = storage::Timestamp::now();
+                n.times[2] = n.times[1];
+                drop(n);
+                p.filesystem(self).checkpoint_metadata(&node)?;
+                inotify::notify(&node, inotify::MODIFY, None);
             }
         }
         if flags & O_PATH == 0

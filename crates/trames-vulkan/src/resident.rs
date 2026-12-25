@@ -165,7 +165,7 @@ impl Jobs {
             t.closed = true;
             core::mem::take(&mut t.entries)
         });
-        for (_, job) in old.iter() {
+        for job in old.values() {
             job.cancel();
         }
     }
@@ -321,14 +321,15 @@ impl Backend {
                         return None;
                     }
                     let mut n = self.next_job;
-                    loop {
+                    let id = loop {
                         n = n.wrapping_add(1).max(1);
                         let id = (self.domain << 32) | u64::from(n);
                         if !t.entries.contains_key(&id) {
-                            t.entries.insert(id, job.clone());
-                            return Some(id);
+                            break id;
                         }
-                    }
+                    };
+                    t.entries.insert(id, job.clone());
+                    Some(id)
                 });
                 if let Some(id) = id {
                     self.next_job = id as u32;

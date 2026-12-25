@@ -1355,10 +1355,10 @@ impl Store {
                 }
                 owner = Owner::Described(after);
             }
-            return Resident::try_new(Mutable {
+            Resident::try_new(Mutable {
                 charge,
                 owner: owner.into(),
-            });
+            })
         };
         if let Some(old) = self.lookup(base) {
             return rebind(old, change);

@@ -218,6 +218,10 @@ impl FileOutput {
 /// A synchronous operand has one owner. Its cursor is never cloned into
 /// a file service receipt, even when a user fault interrupts signal delivery.
 pub struct TaskCopy(Operand);
+#[expect(
+    clippy::large_enum_variant,
+    reason = "TaskCopy already boxes the active operand."
+)]
 enum Operand {
     Input(super::file_input::Accepted),
     Output(FileCopyout),
@@ -2180,6 +2184,10 @@ fn fd_error(number: u32, a: [u64; 6], error: Errno) -> Errno {
     }
     error
 }
+#[expect(
+    clippy::large_enum_variant,
+    reason = "A transient writeback moves the inline offsets directly into the next step."
+)]
 enum CopyStep {
     Adapter(FileCheckpoint),
     Ready(trames_vfs::FileTarget, trames_vfs::FileCommand, FileOutput),

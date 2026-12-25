@@ -497,6 +497,10 @@ struct ColdInode {
     // One weak token per registration. Overlay and upper can share an
     // inode. Only those aliases need storage beyond the first token.
     primary: alloc::sync::Weak<()>,
+    #[expect(
+        clippy::box_collection,
+        reason = "Most inodes have no aliases. Keep the optional field one word."
+    )]
     aliases: Option<Box<Vec<alloc::sync::Weak<()>>>>,
 }
 impl ColdInode {

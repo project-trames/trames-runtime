@@ -1,6 +1,6 @@
 # Vulkan 的 Guest RAM 映射与完成通知 · 2026-12-25
 
-对照为 Runtime `f97374d7`。[上轮](op250-and-idle-20261225.md)合并了描述符更新。本轮检查一次队列提交还要经过几次 Guest 与监视器之间的往返，以及 CPU 映射的开销是否随驻留页数增长。
+本次性能对照使用 Runtime `f97374d7` 和 `3ebbcaf1`。[上轮](op250-and-idle-20261225.md)合并了描述符更新。本轮检查一次队列提交还要经过几次 Guest 与监视器之间的往返，以及 CPU 映射的开销是否随驻留页数增长。
 
 **结论**　Windows Dev 的两种视口下，每次 GPU 提交平均携带的上传数据都减少约 97%，B 站滚动的高分屏窗口回执提高 11.6%。首页首绘和 PNG 加载没有一致改善。新版本只支持配套的 Guest 和监视器，更新时须同时重建两者。
 
@@ -117,6 +117,7 @@ Windows Dev，RTX 4070 SUPER，4 vCPU、4 GiB，Alpine Firefox 142，独立临�
 
 ## 其他平台与正确性
 
+- 后续回归测试 `mismatched_wire_version_cannot_open_or_renegotiate` 在 macOS 和 Linux ARM64 上通过。修改请求中的版本号后，首次 OPEN 即返回设备丢失，未创建上下文，也未发起第二次请求。
 - macOS 相关单测 162 项通过，Metal 实驱另测 9 项，包含非页对齐映射、跨页的 CPU 和 GPU 写入合并。Linux ARM64 相关测试 76 项通过，含 3 项 lavapipe 设备测试。Linux x86-64 musl 测试和监视器通过编译检查。两个 Guest 架构均重新构建并检查。
 - HVF 与 KVM 的 ARM64 Guest 均完成八轮计算及读回。夹具在同一分配上两次请求共享视图，覆盖解除后重映射、普通分段传输和尾部保护。两种窗口路径各显示三帧，Vulkan 和共享内存校验和均为 26292105040896。Linux 使用软件驱动，仅验证行为。HVF 另测八次异步等待，注入无关中断后均按自己的 token 完成。
 - HVF 的 `session_gpu_fences` 和 `session_gpu_sources` 通过，包含 fence 重置与销毁、跨线程时间线及多源等待，合计 5 次提交、0 次轮询。关闭 Vulkan 和显示、只开视频设备，`session_video` 通过 4 次 H.264 解码的 eventfd 通知、320 × 240 NV12 逐字节读回和双平面句柄检查。

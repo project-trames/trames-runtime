@@ -602,7 +602,7 @@ fn concurrent_first_faults_share_one_charge_and_one_rss_mask() {
     target.set(Some(group.clone()));
     let task = mm.task_memory().unwrap();
     let barrier = std::sync::Barrier::new(8);
-    let successes = std::sync::atomic::AtomicUsize::new(0);
+    let successes = core::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..8 {
             scope.spawn(|| {
@@ -620,7 +620,7 @@ fn concurrent_first_faults_share_one_charge_and_one_rss_mask() {
                 }
                 .unwrap();
                 if grant.is_some() {
-                    successes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    successes.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 }
             });
         }

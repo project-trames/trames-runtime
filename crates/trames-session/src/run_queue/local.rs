@@ -1173,9 +1173,7 @@ impl<C: Cpu> Epoch<C> {
         }
         let index = lane.select(slot)?;
         let next = lane.jobs().nth(index).unwrap();
-        if next.work.memory.is_none() {
-            return None;
-        }
+        next.work.memory.as_ref()?;
         let domain = next.domain.as_ref().expect("registered job");
         if !domain.admit_local() {
             return None;

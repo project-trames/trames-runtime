@@ -311,7 +311,11 @@ impl Default for DeviceCache {
 struct LocalState {
     devices: BTreeMap<u64, DeviceCache>,
     format_props: BTreeMap<(u64, u64), [u8; 12]>,
-    image_format_props: BTreeMap<(u64, u64, u64, u64, u64, u64), (u64, [u8; 32])>,
+    image_format_props: BTreeMap<[u64; 6], (u64, [u8; 32])>,
+}
+fn image_format_key(args: &[u64; 16]) -> [u64; 6] {
+    let [device, format, kind, tiling, usage, flags, ..] = *args;
+    [device, format, kind, tiling, usage, flags]
 }
 #[derive(Clone, Default)]
 struct Memory {
@@ -425,7 +429,7 @@ impl Session {
                 }
             }
             59 if a[7] == 0 && a[8] == 0 => {
-                let key = (a[0], a[1], a[2], a[3], a[4], a[5]);
+                let key = image_format_key(a);
                 let cached = self
                     .local
                     .lock()
@@ -1021,7 +1025,7 @@ impl Session {
                         arr.copy_from_slice(bytes);
                         local
                             .image_format_props
-                            .insert((a[0], a[1], a[2], a[3], a[4], a[5]), (0, arr));
+                            .insert(image_format_key(a), (0, arr));
                     }
                 }
             }
@@ -1425,12 +1429,9 @@ impl Graph for Remote {
         {
             let mut local = self.0.local.lock().unwrap();
             if local.image_format_props.len() < 1024 {
-                local.image_format_props.insert(
-                    (
-                        p.args[0], p.args[1], p.args[2], p.args[3], p.args[4], p.args[5],
-                    ),
-                    (p.value, [0u8; 32]),
-                );
+                local
+                    .image_format_props
+                    .insert(image_format_key(&p.args), (p.value, [0u8; 32]));
             }
         }
         let result = if pending {

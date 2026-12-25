@@ -715,7 +715,7 @@ mod tests {
         parent.memory.write(0x1000, &[0; 88]).unwrap();
         parent
             .memory
-            .write_array(0x1000, (trames_vfs::CLONE_NEWNS as u64).to_le_bytes())
+            .write_array(0x1000, trames_vfs::CLONE_NEWNS.to_le_bytes())
             .unwrap();
         let mut cpu = trames_cpu::Cpu::new(0x4000, 0x9000);
         cpu.set_x(8, 435);

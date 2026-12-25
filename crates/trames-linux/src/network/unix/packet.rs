@@ -18,6 +18,10 @@ impl DatagramState {
     }
 }
 #[derive(Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Short messages intentionally own up to 256 inline bytes across waits."
+)]
 pub(crate) enum PreparedTransfer<R> {
     Message(PreparedMessage<R>),
     Packet(PreparedPacket<R>),

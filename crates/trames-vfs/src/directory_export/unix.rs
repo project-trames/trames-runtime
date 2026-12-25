@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hold each inode by descriptor. Never rebuild a host path from FUSE names.
 use super::*;
+use alloc::ffi::CString;
+use core::{ffi::CStr, mem::MaybeUninit};
 use std::{
-    ffi::{CStr, CString},
     fs::{Metadata, OpenOptions},
-    mem::MaybeUninit,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
@@ -244,7 +244,7 @@ pub(super) fn volume(file: &File) -> Result<Vec<u8>> {
     .into_iter()
     .enumerate()
     {
-        put(&mut out, 8 * i, n as u64);
+        put(&mut out, 8 * i, n);
     }
     put32(&mut out, 40, stat.f_bsize as u32);
     put32(&mut out, 44, stat.f_namemax as u32);

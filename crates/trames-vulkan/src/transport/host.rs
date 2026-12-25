@@ -1141,6 +1141,21 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_wire_version_cannot_open_or_renegotiate() {
+        let service = device();
+        let mut open = packet(OPEN, 0);
+        open.version ^= 1;
+        let mut calls = 0;
+        let result = open.transfer(&[], 4096, &mut [0; 8], |p, data| {
+            calls += 1;
+            service.submit(&mut Lane::default(), p, data);
+        });
+        assert_eq!(result, Err(-4));
+        assert_eq!((calls, open.value, open.context), (1, LOST, 0));
+        assert!(service.bindings.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn queue_admission_owns_input_and_finishes_once_before_close() {
         #[derive(Default)]
         struct Completions(Mutex<Vec<(u64, u64)>>);

@@ -28,6 +28,10 @@ pub struct IoResources {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep the accepted socket state inline across waits without an allocation per call."
+)]
 pub enum IoRequest {
     #[default]
     None,
