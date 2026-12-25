@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Real Runtime ELF/syscalls/signals through the product Cpu<X86_64Abi> backend.
-#![recursion_limit = "512"]
+#![recursion_limit = "1024"]
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn main() {
     eprintln!("requires Linux/amd64 KVM");
@@ -32,24 +32,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // The existing resource graph has recursive Send/Sync obligations.
         fn shared_task_graph<T: Send + Sync>() {}
         let _ = shared_task_graph::<IoTask>;
+        let credentials = trames_vfs::Credentials::user(1000, 1000);
         let routes = IoRoutes {
             directory: Arc::default(),
             namespace: Default::default(),
-            uid: 1000,
-            euid: 1000,
+            uid: credentials.uid,
+            euid: credentials.euid,
         };
         let tracer = Arc::new(IoTask::default());
         let task = &signals.io;
-        routes.directory.publish(&tracer, 42, 42, 1, 1000, 1000);
-        routes.directory.publish(task, 7, 7, 42, 1000, 1000);
+        for (member, pid, group) in [(&tracer, 42, 1), (task, 7, 42)] {
+            member.credentials().publish(&credentials);
+            routes.directory.publish_task(member, pid, pid, group);
+        }
         let parentage = Arc::new(trames_kernel::task_parent::Parentage::default());
         parentage.set_parent_thread(42);
         task.bind_parentage(&parentage);
         let child = Arc::new(trames_kernel::children::Child::default());
         let waits = Arc::new(trames_kernel::children::Children::default());
         task.lifecycle()
-            .bind(&child, Some(tracer.lifecycle()), 7, 1000);
-        child.attach(Some(&waits), 7, 42, 1000);
+            .bind(&child, Some(tracer.lifecycle()), 7, credentials.uid);
+        child.attach(Some(&waits), 7, 42, credentials.uid);
         let mut memory = Memory::default();
         memory.map(0x1000, PAGE_SIZE, Permissions::RW)?;
         routes.ptrace(task, [0; 6], &mut memory)?; // TRACEME binds original parent.
