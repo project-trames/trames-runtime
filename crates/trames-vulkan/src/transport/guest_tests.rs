@@ -349,3 +349,149 @@ fn video_import_uses_file_identity_and_consumes_only_successful_allocations() {
     call(14, &[1, 4096, 0, 0x10000, 0, 0, 7, 10, 512], 0);
     assert_eq!(files.0.with(core::mem::take), [9]);
 }
+
+mod descriptors {
+    use super::*;
+
+    fn args(fields: &[u64]) -> [u64; 16] {
+        let mut args = [0; 16];
+        args[..fields.len()].copy_from_slice(fields);
+        args
+    }
+    fn array(at: u64, words: &[u64]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let bytes = append(&mut out, 4096, at, words.len() * 8).unwrap();
+        for (dst, word) in bytes.chunks_exact_mut(8).zip(words) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+    fn fixture() -> (Session, Arc<DeviceLane>) {
+        let lane = Arc::new(DeviceLane::default());
+        let s = Session {
+            plans: true,
+            batching: true,
+            queue_events: false,
+            direct_dma: false,
+            retained_ram: false,
+            client_ids: false,
+            max_alloc: 65536,
+            next_client_id: AtomicU64::new(1),
+            batch: Slot::default(),
+            devices: Catalog::new(Default::default()),
+            local: Mutex::new(LocalState::default()),
+            device: Connector::new(lane.clone(), true),
+            fences: fences::Facts::new(FENCE_FACTS),
+            id: 1,
+        };
+        s.committed(14, &args(&[1, 4096, 0, 800]), &[], &array(800, &[99]));
+        s.committed(17, &args(&[1, 99, 0, 4096, 4096]), &[], &[]);
+        assert!(s.has_active_mappings(1));
+        for (layout, flags, binding) in [(10, 0, 0), (11, 2, 0), (12, 0, 2)] {
+            s.committed(
+                23,
+                &args(&[1, 100, 1, 200, flags, 6]),
+                &array(100, &[0, 6, 1, 1, binding, 0]),
+                &array(200, &[layout]),
+            );
+        }
+        let mut reply = Vec::new();
+        for (i, set) in [20, 21, 22].into_iter().enumerate() {
+            reply.extend(array(300 + i as u64 * 8, &[set]));
+        }
+        s.committed(
+            31,
+            &args(&[1, 7, 100, 3, 300]),
+            &array(100, &[10, 11, 12]),
+            &reply,
+        );
+        (s, lane)
+    }
+    fn defer(s: &Session, op: u64, fields: &[u64], data: Vec<u8>) -> bool {
+        let memory = Output::default();
+        let mut snapshot = Snapshot {
+            memory: &memory,
+            data,
+            limit: 4096,
+        };
+        s.try_defer(
+            op,
+            &args(fields),
+            &mut snapshot,
+            &mut TransferMetrics::default(),
+        )
+        .unwrap()
+            == Some(0)
+    }
+    #[test]
+    fn only_ordinary_writes_and_copies_are_batched_during_submissions() {
+        let (s, lane) = fixture();
+        assert!(!defer(&s, 33, &[1, 21], Vec::new()));
+        assert!(!defer(&s, 216, &[1, 20, 0, 0, 22], Vec::new()));
+        let mut p = Packet::new(CALL, 1, 0);
+        p.status = DONE;
+        p.deadline_ns = 1;
+        s.fences
+            .response((54, &args(&[1])), &p, &[], &[], &[], true);
+        assert!(s.fences.is_clean(1));
+        assert!(defer(&s, 33, &[1, 21], Vec::new()));
+        assert!(!defer(&s, 56, &[1], Vec::new()));
+        // Even an apparently clean read-only queue may still use this set.
+        assert!(!defer(&s, 33, &[1, 21], Vec::new()));
+        assert!(defer(&s, 33, &[1, 20], Vec::new()));
+        assert!(defer(&s, 216, &[1, 21, 0, 0, 20], Vec::new()));
+        let mut rows = [33, 1, 20, 0, 0, 0, 0, 0, 0, 216, 1, 21, 0, 0, 20, 0, 0, 0];
+        assert!(defer(&s, 250, &[1, 400, 2], array(400, &rows)));
+        rows[14] = 22;
+        assert!(!defer(&s, 250, &[1, 400, 2], array(400, &rows)));
+        rows[14] = 20;
+        rows[2] = 21;
+        assert!(!defer(&s, 250, &[1, 400, 2], array(400, &rows)));
+        assert!(lane.actions.with(core::mem::take).is_empty());
+        let bytes = s.take_batch().take_prefix();
+        assert_eq!(word(&bytes, 0), Some(4));
+    }
+    #[test]
+    fn sets_outlive_layouts_and_are_retired_by_their_own_pool() {
+        for op in [30, 129] {
+            let (s, _) = fixture();
+            s.committed(
+                31,
+                &args(&[1, 8, 100, 1, 300]),
+                &array(100, &[11]),
+                &array(300, &[23]),
+            );
+            assert!(defer(&s, 24, &[1, 11], Vec::new()));
+            assert!(!defer(&s, 33, &[1, 21], Vec::new()));
+            s.committed(32, &args(&[1, 7, 100, 1]), &array(100, &[21]), &[]);
+            assert!(defer(&s, 33, &[1, 21], Vec::new()));
+            assert!(!defer(&s, 33, &[1, 22], Vec::new()));
+            if op == 30 {
+                assert!(defer(&s, op, &[1, 7], Vec::new()));
+            } else {
+                s.committed(op, &args(&[1, 7]), &[], &[]);
+            }
+            assert!(defer(&s, 33, &[1, 22], Vec::new()));
+            assert!(!defer(&s, 33, &[1, 23], Vec::new()));
+            s.committed(9, &args(&[1]), &[], &[]);
+            assert!(s.local.lock().unwrap().devices.is_empty());
+        }
+    }
+    #[test]
+    fn invalid_rows_or_incomplete_allocations_do_not_certify_updates() {
+        let (s, _) = fixture();
+        for (address, row) in [(500, [33, 1, 20]), (400, [33, 2, 20]), (400, [34, 1, 20])] {
+            let mut words = [0; 9];
+            words[..3].copy_from_slice(&row);
+            assert!(!defer(&s, 250, &[1, 400, 1], array(address, &words)));
+        }
+        assert!(!defer(&s, 250, &[1, 400, 1], array(400, &[33, 1, 20])));
+        s.committed(
+            31,
+            &args(&[1, 7, 100, 2, 300]),
+            &array(100, &[10, 11]),
+            &array(300, &[31]),
+        );
+        assert!(!defer(&s, 33, &[1, 32], Vec::new()));
+    }
+}

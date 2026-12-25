@@ -5,7 +5,7 @@ use super::{cpu, time, DIRECT};
 use alloc::sync::Arc;
 use core::{
     num::NonZeroUsize,
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed},
 };
 use trames_session::RuntimeOptions;
 #[path = "commands.rs"]
@@ -135,8 +135,10 @@ pub(super) struct Local {
     pub(super) translations: TranslationProbe,
     pin: Preemption,
     pub(super) timer: core::sync::atomic::AtomicU64,
-    poll_ticks: core::sync::atomic::AtomicU64,
-    control_ticks: core::sync::atomic::AtomicU64,
+    poll_ticks: AtomicU64,
+    control_ticks: AtomicU64,
+    poll_misses: AtomicU8,
+    control_misses: AtomicU8,
     polling: core::sync::atomic::AtomicBool,
     poll_wake: core::sync::atomic::AtomicBool,
     pub(super) exec_state: core::sync::atomic::AtomicU8,
@@ -198,8 +200,10 @@ static LOCAL: [Local; CPUS] = [const {
         handoff: [const { AtomicUsize::new(0) }; trames_session::handoff::Event::COUNT],
         pin: Preemption::new(),
         timer: core::sync::atomic::AtomicU64::new(0),
-        poll_ticks: core::sync::atomic::AtomicU64::new(0),
-        control_ticks: core::sync::atomic::AtomicU64::new(0),
+        poll_ticks: AtomicU64::new(0),
+        control_ticks: AtomicU64::new(0),
+        poll_misses: AtomicU8::new(0),
+        control_misses: AtomicU8::new(0),
         polling: core::sync::atomic::AtomicBool::new(false),
         poll_wake: core::sync::atomic::AtomicBool::new(false),
         exec_state: core::sync::atomic::AtomicU8::new(EXEC_KERNEL),
@@ -644,23 +648,30 @@ fn idle_report(cpu: usize) -> Option<&'static [core::sync::atomic::AtomicU64; 12
     Some(unsafe { &*(base as *const _) })
 }
 
-// Adaptive idle poll bounds (P5): starts at 0 so idle CPUs never spin;
-// grows only after short peer wakeups, capped at 40 us, and resets to 0
-// immediately on any sleep > 40 us or after consecutive misses.
+// Train control handoffs separately from runnable queues. Cold CPUs
+// never poll, and a sleep longer than the respective cap resets history.
 const IDLE_POLL_MIN_NS: u64 = 4_000;
-const IDLE_POLL_MAX_NS: u64 = 40_000;
+const IDLE_CONTROL_MAX_NS: u64 = 16_000;
+const IDLE_QUEUE_MAX_NS: u64 = 40_000;
+const IDLE_SLEEP_SEED_MIN_NS: u64 = 10_000;
 fn ns_to_ticks(ns: u64) -> u64 {
     ((u128::from(time::frequency()) * u128::from(ns)) / 1_000_000_000).max(1) as u64
 }
 // Keep short lock handoffs independent from idle task queues. Neither
 // should train the other to delay sleeping after a long wait.
-fn idle_budget(reason: IdleReason) -> Option<&'static core::sync::atomic::AtomicU64> {
+fn idle_budget(reason: IdleReason) -> Option<(&'static AtomicU64, &'static AtomicU8, u64)> {
     if CPUS == 1 {
         return None;
     }
     match reason {
-        IdleReason::Control => Some(&local().control_ticks),
-        IdleReason::Executor | IdleReason::Queue { .. } => Some(&local().poll_ticks),
+        IdleReason::Control => Some((
+            &local().control_ticks,
+            &local().control_misses,
+            IDLE_CONTROL_MAX_NS,
+        )),
+        IdleReason::Executor | IdleReason::Queue { .. } => {
+            Some((&local().poll_ticks, &local().poll_misses, IDLE_QUEUE_MAX_NS))
+        }
         IdleReason::Resource => None,
     }
 }
@@ -698,7 +709,7 @@ impl CpuEvents for Events {
         reason: IdleReason,
         ready: &dyn Fn() -> bool,
     ) -> bool {
-        let Some(history) = idle_budget(reason) else {
+        let Some((history, misses, cap_ns)) = idle_budget(reason) else {
             return false;
         };
         let budget = history.load(Relaxed);
@@ -717,7 +728,7 @@ impl CpuEvents for Events {
             None => budget,
         };
         let min_ticks = ns_to_ticks(IDLE_POLL_MIN_NS);
-        let max_ticks = ns_to_ticks(IDLE_POLL_MAX_NS);
+        let max_ticks = ns_to_ticks(cap_ns);
         let me = local();
         #[cfg(session_write_probe)]
         let _poll = me.idle.poll(start);
@@ -729,17 +740,16 @@ impl CpuEvents for Events {
                 if peer || ready() {
                     me.polling.store(false, Relaxed);
                     me.poll_wake.store(false, Relaxed);
-                    // Only a peer notification predicts a useful spin. Aim
-                    // for twice the observed latency, smoothing brief bursts.
-                    let target = if peer {
-                        time::counter()
+                    misses.store(0, Relaxed);
+                    // The queue may become ready before the peer sets its
+                    // wake bit. Keep that hit without training on local work.
+                    if peer {
+                        let target = time::counter()
                             .saturating_sub(start)
                             .saturating_mul(2)
-                            .clamp(min_ticks, max_ticks)
-                    } else {
-                        min_ticks
-                    };
-                    history.store((3 * budget + target) / 4, Relaxed);
+                            .clamp(min_ticks, max_ticks);
+                        history.store((3 * budget + target) / 4, Relaxed);
+                    }
                     return true;
                 }
                 core::hint::spin_loop();
@@ -754,9 +764,17 @@ impl CpuEvents for Events {
                 {
                     // A wake racing disarm did not avoid a sleep by polling
                     // early. Keep this budget instead of doubling it.
+                    misses.store(0, Relaxed);
                     return true;
                 }
-                let shrunk = if budget <= min_ticks { 0 } else { budget / 2 };
+                let shrunk = if budget > min_ticks {
+                    (3 * budget / 4).max(min_ticks)
+                } else if misses.load(Relaxed) == 0 {
+                    misses.store(1, Relaxed);
+                    min_ticks
+                } else {
+                    0
+                };
                 history.store(shrunk, Relaxed);
                 return false;
             }
@@ -812,14 +830,17 @@ impl CpuEvents for Events {
         } else {
             time::sleep(until);
         }
-        if let Some((history, sleep_start)) = learning {
+        if let Some(((history, misses, cap_ns), sleep_start)) = learning {
             let slept = time::counter().saturating_sub(sleep_start);
-            let min_ticks = ns_to_ticks(IDLE_POLL_MIN_NS);
-            let max_ticks = ns_to_ticks(IDLE_POLL_MAX_NS);
-            // A short sleep can seed polling but must not undo the
-            // preceding miss or include VM wake latency in the budget.
+            let max_ticks = ns_to_ticks(cap_ns);
+            misses.store(0, Relaxed);
+            // Seed at half the sleep to discount VM wake latency. Control
+            // is capped at 8 us even though the queue floor is 10 us.
             let next = if slept <= max_ticks {
-                history.load(Relaxed).max(min_ticks)
+                let seed = (slept / 2)
+                    .max(ns_to_ticks(IDLE_SLEEP_SEED_MIN_NS))
+                    .min((max_ticks / 2).max(1));
+                history.load(Relaxed).max(seed)
             } else {
                 0
             };

@@ -7,7 +7,11 @@ use super::{
 };
 use crate::resident::{Device, DisplaySession, Graph, Job, Request, Submission, SurfaceLease};
 use crate::{Budget, Buffers, JobSubscription, TransferMetrics};
-use alloc::{borrow::Cow, collections::BTreeMap, sync::Arc};
+use alloc::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use core::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -206,6 +210,101 @@ struct TexelMeta {
     elem_gcd: u64,
     max_range: u64,
 }
+/// Only layouts that allow updates while bound or pending need a set
+/// index. A set keeps that property after its layout is destroyed.
+#[derive(Default)]
+struct DescriptorSets {
+    layouts: BTreeSet<u64>,
+    pending_capable: BTreeSet<u64>,
+    pools: BTreeMap<u64, BTreeSet<u64>>,
+}
+
+impl DescriptorSets {
+    fn array(data: &[u8], at: u64, count: u64, stride: u64) -> Option<&[u8]> {
+        if count == 0 {
+            return Some(&[]);
+        }
+        let (address, bytes, _) = record(data)?;
+        (address == at && count.checked_mul(stride)? == bytes.len() as u64).then_some(bytes)
+    }
+
+    // Inputs are the same frozen bytes used by the driver, including when
+    // command capture was followed by staging or a guest writeback fault.
+    fn commit(&mut self, op: u64, a: &[u64; 16], input: &[u8], reply: &[u8]) -> Option<()> {
+        match op {
+            23 => {
+                let id = word(Self::array(reply, a[3], 1, 8)?, 0)?;
+                let flags = match a[5] {
+                    0 => false,
+                    6 => Self::array(input, a[1], a[2], 48)?
+                        .chunks_exact(48)
+                        .any(|r| word(r, 32).unwrap() & 3 != 0),
+                    _ => return None,
+                };
+                if a[4] & 2 != 0 || flags {
+                    self.layouts.insert(id);
+                }
+            }
+            24 => {
+                self.layouts.remove(&a[1]);
+            }
+            31 if !self.layouts.is_empty() => {
+                let layouts = Self::array(input, a[2], a[3], 8)?;
+                let mut rest = reply;
+                for (index, layout) in layouts.chunks_exact(8).enumerate() {
+                    let (at, bytes, tail) = record(rest)?;
+                    if bytes.len() != 8 || at != a[4].checked_add(index as u64 * 8)? {
+                        return None;
+                    }
+                    if self.layouts.contains(&word(layout, 0)?) {
+                        let id = word(bytes, 0)?;
+                        self.pending_capable.insert(id);
+                        self.pools.entry(a[1]).or_default().insert(id);
+                    }
+                    rest = tail;
+                }
+            }
+            32 => {
+                if let Some(pool) = self.pools.get_mut(&a[1]) {
+                    for bytes in Self::array(input, a[2], a[3], 8)?.chunks_exact(8) {
+                        let id = word(bytes, 0)?;
+                        if pool.remove(&id) {
+                            self.pending_capable.remove(&id);
+                        }
+                    }
+                    if pool.is_empty() {
+                        self.pools.remove(&a[1]);
+                    }
+                }
+            }
+            30 | 129 => {
+                if let Some(pool) = self.pools.remove(&a[1]) {
+                    for id in pool {
+                        self.pending_capable.remove(&id);
+                    }
+                }
+            }
+            _ => (),
+        }
+        Some(())
+    }
+    fn ordinary(&self, op: u64, a: &[u64; 16], rows: &[u8]) -> bool {
+        if self.pending_capable.is_empty() {
+            return true;
+        }
+        let ordinary = |id| !self.pending_capable.contains(&id);
+        match op {
+            33 => ordinary(a[1]),
+            216 => ordinary(a[4]),
+            250 => rows.chunks_exact(72).all(|row| {
+                let offset = if word(row, 0) == Some(33) { 16 } else { 40 };
+                ordinary(word(row, offset).unwrap())
+            }),
+            _ => false,
+        }
+    }
+}
+
 struct DeviceCache {
     mems: BTreeMap<u64, MemMeta>,
     buffers: BTreeMap<u64, BufMeta>,
@@ -213,7 +312,9 @@ struct DeviceCache {
     buf_reqs: BTreeMap<u32, (u64, u32)>,
     texel_formats: BTreeMap<(u64, u32), TexelMeta>,
     texel_offset_gcd: u64,
-    has_update_after_bind: bool,
+    // None means the monitor returned an unrecognised layout or set list.
+    descriptors: Option<DescriptorSets>,
+    submitted: bool,
     allowed_buffer_usage: u32,
 }
 impl Default for DeviceCache {
@@ -225,7 +326,8 @@ impl Default for DeviceCache {
             buf_reqs: BTreeMap::new(),
             texel_formats: BTreeMap::new(),
             texel_offset_gcd: 0,
-            has_update_after_bind: false,
+            descriptors: Some(DescriptorSets::default()),
+            submitted: false,
             allowed_buffer_usage: BASE_BUFFER_USAGE,
         }
     }
@@ -269,13 +371,40 @@ impl Session {
         let seq = self.next_client_id.fetch_add(1, Ordering::Relaxed);
         (seq > 0 && seq < CLIENT_ID_BIT).then_some(CLIENT_ID_BIT | seq)
     }
-    fn has_update_after_bind(&self, device: u64) -> bool {
-        self.local
-            .lock()
-            .unwrap()
-            .devices
-            .get(&device)
-            .is_some_and(|d| d.has_update_after_bind)
+    fn can_batch_update(&self, op: u64, a: &[u64; 16], input: &[u8]) -> bool {
+        // Check the same wire shape as Backend::read_updates. A bad row
+        // must fail on this call, not on the next submission.
+        let rows = if op == 250 {
+            let Some(rows) = DescriptorSets::array(input, a[1], a[2], 72) else {
+                return false;
+            };
+            if a[2] > 128
+                || !rows
+                    .chunks_exact(72)
+                    .all(|r| matches!(word(r, 0), Some(33 | 216)) && word(r, 8) == Some(a[0]))
+            {
+                return false;
+            }
+            rows
+        } else {
+            &[]
+        };
+        let submitted = {
+            let local = self.local.lock().unwrap();
+            let Some(dev) = local.devices.get(&a[0]) else {
+                return false;
+            };
+            let Some(sets) = dev.descriptors.as_ref() else {
+                return false;
+            };
+            if sets.ordinary(op, a, rows) {
+                return true;
+            }
+            dev.submitted
+        };
+        // A coherent-clean token says nothing about a read-only submission
+        // still using a set. Only rely on it before the first queue handoff.
+        !self.has_active_mappings(a[0]) || (!submitted && self.fences.is_clean(a[0]))
     }
     fn push_batch_item(
         &self,
@@ -597,6 +726,15 @@ impl Session {
         snapshot: &mut Snapshot<'_>,
         metrics: &mut TransferMetrics,
     ) -> Result<Option<u64>, MemoryError> {
+        if self.batching && queue_call(op) {
+            self.local
+                .lock()
+                .unwrap()
+                .devices
+                .entry(a[0])
+                .or_default()
+                .submitted = true;
+        }
         if !self.batching || !batchable_prefix(op) || a[0] == 0 {
             return Ok(None);
         }
@@ -654,7 +792,7 @@ impl Session {
                     coherent
                 }
             }
-            33 | 216 | 250 => !self.has_active_mappings(a[0]) || !self.has_update_after_bind(a[0]),
+            33 | 216 | 250 => self.can_batch_update(op, a, &snapshot.data),
             63 => {
                 let local = self.local.lock().unwrap();
                 local.devices.get(&a[0]).is_some_and(|dev| {
@@ -707,7 +845,7 @@ impl Session {
                     dev.buffers.remove(&a[1]);
                 }
             }
-            15 | 18 => self.committed(op, a, &[]),
+            15 | 18 | 24 | 30 => self.committed(op, a, &snapshot.data, &[]),
             16 => {
                 if let Some(buf) = self
                     .local
@@ -801,7 +939,7 @@ impl Session {
             Ok(())
         })
     }
-    fn committed(&self, op: u64, a: &[u64; 16], reply: &[u8]) {
+    fn committed(&self, op: u64, a: &[u64; 16], input: &[u8], reply: &[u8]) {
         if matches!(op, 9 | 14 | 15 | 17 | 18) {
             self.devices.edit(|devices| {
                 if op == 9 {
@@ -919,8 +1057,13 @@ impl Session {
                     buf.bound = true;
                 }
             }
-            23 if a[4] & 2 != 0 => {
-                local.devices.entry(a[0]).or_default().has_update_after_bind = true;
+            23 | 24 | 30 | 31 | 32 | 129 if self.batching => {
+                let dev = local.devices.entry(a[0]).or_default();
+                if let Some(sets) = &mut dev.descriptors {
+                    if sets.commit(op, a, input, reply).is_none() {
+                        dev.descriptors = None;
+                    }
+                }
             }
             58 => {
                 if let Some(bytes) = record(reply).map(|(_, b, _)| b).filter(|b| b.len() == 12) {
@@ -1341,7 +1484,8 @@ impl Graph for Remote {
                     files.close(*fd);
                 }
             }
-            self.0.committed(p.operation, &p.args, &reply);
+            self.0
+                .committed(p.operation, &p.args, command_slice, &reply);
         } else if p.status == DONE
             && p.operation == 59
             && p.args[7] == 0
@@ -1590,7 +1734,7 @@ impl Ticket {
         }
         current.deadline = None;
         if p.value == 0 {
-            self.session.committed(self.op, &self.args, &reply)
+            self.session.committed(self.op, &self.args, &[], &reply)
         }
         let result = self.publish(current, Reply::new(reply, Some(p.value), metrics), m);
         self.session.fences.response(
