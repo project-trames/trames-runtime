@@ -111,9 +111,46 @@ type PageIdentity = ((u64, u64, u64), (u64, u64, u64));
 #[derive(Clone, Default)]
 struct CodePage {
     address: u64,
-    // Sorted, unique source words. Unknown providers must still validate bytes,
-    // but need neither a hash lookup per instruction nor overlapping rechecks.
-    words: Vec<(u16, u32)>,
+    // Keep raw instruction runs ready for repeated byte validation. An
+    // unobserved hardware page must be compared at every cold boundary.
+    offsets: Vec<u16>,
+    words: Vec<u32>,
+    runs: std::sync::OnceLock<Vec<std::ops::Range<usize>>>,
+}
+impl CodePage {
+    fn position(&self, offset: u16, word: u32) -> Result<usize, usize> {
+        let mut at = self.offsets.partition_point(|&o| o < offset);
+        while self.offsets.get(at) == Some(&offset) {
+            if self.words[at] == word {
+                return Ok(at);
+            }
+            at += 1;
+        }
+        Err(at)
+    }
+    fn insert(&mut self, at: usize, offset: u16, word: u32) {
+        self.runs.take();
+        self.offsets.insert(at, offset);
+        self.words.insert(at, word);
+    }
+    fn runs(&self) -> impl Iterator<Item = (u16, &[u32])> {
+        self.runs
+            .get_or_init(|| {
+                let mut spans = Vec::new();
+                let mut start = 0;
+                for end in 1..=self.offsets.len() {
+                    // Overlapping, contradictory observations are distinct
+                    // comparisons. Never silently replace the earlier source.
+                    if end == self.offsets.len() || self.offsets[end] != self.offsets[end - 1] + 4 {
+                        spans.push(start..end);
+                        start = end;
+                    }
+                }
+                spans
+            })
+            .iter()
+            .map(|range| (self.offsets[range.start], &self.words[range.clone()]))
+    }
 }
 const SOURCE_CHUNK: usize = 256;
 #[derive(Clone, Default)]
@@ -250,6 +287,9 @@ impl Cache {
     pub fn generation(&self) -> Arc<Generation> {
         self.pool.lock().unwrap().generation.clone()
     }
+    pub fn has_active(&self, pc: u64) -> bool {
+        self.active.read().unwrap().blocks.contains_key(&pc)
+    }
     pub fn active(&self, pc: u64) -> Option<Arc<Block>> {
         self.active.read().unwrap().blocks.get(&pc).cloned()
     }
@@ -329,18 +369,9 @@ impl Cache {
         // compare the original words before retiring the whole generation.
         // A new page has no proof yet. Custom/raw hardware providers may
         // retain this byte path for their entire lifetime.
-        let mut expected = [0u32; trames_memory::PAGE_SIZE as usize / 4];
-        let mut i = 0;
-        while i < code.words.len() {
-            let offset = code.words[i].0;
-            let mut count = 0;
-            while i < code.words.len() && code.words[i].0 as usize == offset as usize + count * 4 {
-                expected[count] = code.words[i].1;
-                count += 1;
-                i += 1;
-            }
+        for (offset, words) in code.runs() {
             if memory
-                .instruction_words_equal(page.wrapping_add(offset as u64), &expected[..count])
+                .instruction_words_equal(page.wrapping_add(offset as u64), words)
                 .ok()
                 != Some(true)
             {
@@ -615,16 +646,15 @@ impl Cache {
                     pool.code_page_indices.insert(page, index);
                     Arc::make_mut(&mut pool.code_pages).push(Arc::new(CodePage {
                         address: page,
-                        words: Vec::new(),
+                        ..CodePage::default()
                     }));
                     index
                 };
-                let source = ((at - page) as u16, word);
-                if let Err(position) = pool.code_pages[index].words.binary_search(&source) {
+                let offset = (at - page) as u16;
+                if let Err(position) = pool.code_pages[index].position(offset, word) {
                     Arc::make_mut(&mut pool.code_pages)
                         .page_mut(index)
-                        .words
-                        .insert(position, source);
+                        .insert(position, offset, word);
                 }
             }
             new_targets.push(key.0);
@@ -871,6 +901,32 @@ mod tests {
                 loop_entry: None,
             },
         }
+    }
+    #[test]
+    fn page_runs_preserve_gaps_conflicts_and_published_snapshots() {
+        let mut page = CodePage::default();
+        let record = |page: &mut CodePage, offset, word| {
+            if let Err(at) = page.position(offset, word) {
+                page.insert(at, offset, word);
+            }
+        };
+        let runs = |page: &CodePage| {
+            page.runs()
+                .map(|(at, data)| (at, data.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        record(&mut page, 12, 4);
+        record(&mut page, 0, 1);
+        record(&mut page, 4, 2);
+        record(&mut page, 4, 2);
+        assert_eq!(runs(&page), [(0, vec![1, 2]), (12, vec![4])]);
+        let old = page.clone();
+        record(&mut page, 8, 3);
+        assert_eq!(runs(&page), [(0, vec![1, 2, 3, 4])]);
+        assert_eq!(runs(&old), [(0, vec![1, 2]), (12, vec![4])]);
+        record(&mut page, 4, 7);
+        record(&mut page, 4, 2);
+        assert_eq!(runs(&page), [(0, vec![1, 2]), (4, vec![7, 3, 4])]);
     }
     #[test]
     fn unproved_code_pages_validate_overlapping_sources_and_page_crossings() {

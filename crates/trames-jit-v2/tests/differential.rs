@@ -2056,3 +2056,30 @@ fn guarded_indices_and_adjacent_cold_consumers_match_the_reference() {
         compare_cooperative_data(&[0xb400004c, 0x5280054f, 0x8b0f01ec, 0xd4000001], &s);
     }
 }
+
+#[test]
+fn loop_address_created_inside_the_trace_does_not_check_an_incoming_scalar() {
+    for first in [0x91004028, 0x9100402f] {
+        // ADD x8/x15, x1, #16
+        let rn = first & 31;
+        let words = [
+            first,
+            0xf9400002 | (rn << 5), // LDR x2, [Rn]
+            0xf1000400,             // SUBS x0, x0, #1
+            0x54ffffa1,             // B.NE -12
+            0xd4000001,
+        ];
+        let mut s = initial();
+        s.registers[0] = 9;
+        s.registers[1] = 0x2000;
+        s.registers[rn as usize] = u64::MAX;
+        let engine = compare_cooperative_data(&words, &s);
+        #[cfg(all(
+            feature = "native-aarch64",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        assert_eq!(engine.stats.fallback_instructions, 0);
+        let _ = engine;
+    }
+}

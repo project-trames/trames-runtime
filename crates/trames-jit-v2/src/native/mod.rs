@@ -651,6 +651,8 @@ fn fetch_words(
     stitch: bool,
 ) -> Result<Vec<u32>, trames_memory::MemoryError> {
     let mut words = Vec::with_capacity(80);
+    let mut prefix = [0u32; 80];
+    let mut filled = 0;
     let mut exclusive = None;
     let mut blocks = 1;
     let mut resume = 0;
@@ -667,11 +669,25 @@ fn fetch_words(
         if i >= 64 && exclusive.is_none_or(|start| i >= start + 17) {
             break;
         }
-        let word = match memory.fetch_u32(here) {
-            Ok(word) => word,
-            Err(error) if i == 0 => return Err(error),
-            Err(_) => break,
-        };
+        // Only the provider may offer a longer side-effect-free prefix.
+        // Writable, external and custom sources can still return one word.
+        if i == filled {
+            let tail = &mut prefix[i..];
+            match memory.fetch_instruction_words(here, tail) {
+                Ok(count) if count != 0 && count <= tail.len() => filled += count,
+                Ok(_) => match memory.fetch_u32(here) {
+                    Ok(word) => {
+                        tail[0] = word;
+                        filled += 1;
+                    }
+                    Err(error) if i == 0 => return Err(error),
+                    Err(_) => break,
+                },
+                Err(error) if i == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        let word = prefix[i];
         words.push(word);
         // Keep a contiguous byte proof even over skipped instructions.
         // Padding cannot open an exclusive window or terminate the trace.
@@ -695,9 +711,11 @@ fn fetch_words(
             continue;
         }
         if stitch && blocks < flow::MAX_BLOCKS && exclusive.is_none() {
-            if let Some(step) =
-                flow::forward_step(word, here, pc, blocks, |at| memory.fetch_u32(at).ok())
-            {
+            if let Some(step) = flow::forward_step(word, here, pc, blocks, |at| {
+                prefix[..filled]
+                    .get((at.wrapping_sub(pc) / 4) as usize)
+                    .copied()
+            }) {
                 let next = here.wrapping_add(step as u64 * 4);
                 if i + step < 64 && (pc ^ next) < trames_memory::PAGE_SIZE {
                     blocks += 1;
@@ -747,14 +765,16 @@ fn compile_batch_mode(
         let Some(pc) = pending.pop_front() else {
             break;
         };
-        if !seen.insert(pc) {
+        // Speculation only. An already published successor is resolved
+        // under the normal publication lock, with all source proofs intact.
+        if !seen.insert(pc) || (linked && cache.has_active(pc)) {
             continue;
         }
         let Ok(source) = fetch_words(memory, pc, fast && linked) else {
             continue;
         };
         fetched += source.len();
-        if cache.get(pc, &source).is_some() {
+        if !linked && cache.get(pc, &source).is_some() {
             continue;
         }
         let translation = emit::compile_execution(pc, &source, linked, fast);

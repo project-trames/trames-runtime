@@ -195,6 +195,7 @@ fn compile_loop(
             .filter(|&target| stitch && target > pc && (pc ^ end) < trames_memory::PAGE_SIZE)
     });
     let mut label = None;
+    let mut used_preheader = base.is_none();
     let mut previous = None;
     for (i, word, follow) in path(source_words, pc, stitch) {
         // Adjacent producer facts are strictly local. A branch may bypass
@@ -306,10 +307,10 @@ fn compile_loop(
                 fp_loaded = true;
                 base_cache = BaseCache::default();
             }
-            sites.push((
-                word,
-                memory.emit(&mut a, here, retired, &mut base_cache, producer),
-            ));
+            let site = memory.emit(&mut a, here, retired, &mut base_cache, producer);
+            used_preheader |=
+                site.bounds.is_none() && !memory.literal && !memory.zero && Some(memory.rn) == base;
+            sites.push((word, site));
         } else {
             let effect =
                 if let Some(op) = vector_ops::decode(word).filter(|op| host_permits(op.required)) {
@@ -348,6 +349,12 @@ fn compile_loop(
                     break;
                 };
             base_cache.apply(effect);
+        }
+        // A loop can overwrite Rn, then establish a fresh proof for it.
+        // That does not justify checking its unrelated incoming value: a
+        // scalar in Rn could force an exit before the very first instruction.
+        if !used_preheader && base_cache.base != base {
+            return compile_loop(pc, source_words, linked, fast, None, preload_fp);
         }
         previous = Some(word);
         retired += 1;
