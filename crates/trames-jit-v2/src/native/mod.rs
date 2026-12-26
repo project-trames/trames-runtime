@@ -13,7 +13,6 @@ mod shared_tests;
 use super::*;
 use abi::Context;
 use std::mem::offset_of;
-use std::sync::Mutex;
 
 std::arch::global_asm!(include_str!("trampoline.S"),
     host_sp = const offset_of!(Context, host_sp),
@@ -44,8 +43,9 @@ unsafe extern "C" {
 #[derive(Default)]
 pub struct Engine {
     cache: Arc<code_cache::Cache>,
-    arena: Option<Arc<Mutex<fastmem::Arena>>>,
-    shared: Option<(u64, std::sync::Weak<shared::Vm>)>,
+    arena: Option<Arc<fastmem::Arena>>,
+    shared: Option<shared::Binding>,
+    local_stop: Option<Arc<Stop>>,
     membase: Option<Arc<std::sync::atomic::AtomicUsize>>,
     // Dormant/private IBTC metadata must not retain an entire retired RX pool.
     // A strong generation owner exists only around an actual native entry.
@@ -122,18 +122,16 @@ pub fn run(
             .native
             .shared
             .as_ref()
-            .filter(|(id, _)| *id == vm)
-            .and_then(|(_, vm)| vm.upgrade());
+            .filter(|binding| binding.id == vm)
+            .and_then(|binding| binding.vm.upgrade());
+        let rebind = previous.is_none();
         let shared = previous
             .or_else(|| memory.fastmem_view()?.mm().execution_state::<shared::Vm>())
             .unwrap_or_else(|| shared::acquire(vm));
-        if engine
-            .native
-            .shared
-            .as_ref()
-            .is_none_or(|(old, weak)| *old != vm || weak.as_ptr() != Arc::as_ptr(&shared))
-            || engine.native.fast != fast
-        {
+        if rebind {
+            engine.native.shared = Some(shared.bind(vm));
+        }
+        if rebind || engine.native.fast != fast {
             engine.native.ibtc.clear();
             engine.native.generation = None;
             engine.native.source_proof = None;
@@ -141,7 +139,6 @@ pub fn run(
         engine.native.cache = shared.caches[fast as usize].clone();
         engine.native.arena = shared.arena.clone();
         engine.native.membase = Some(shared.membase.clone());
-        engine.native.shared = Some((vm, Arc::downgrade(&shared)));
         Some(shared)
     } else {
         if engine.native.shared.take().is_some() {
@@ -154,18 +151,18 @@ pub fn run(
             engine.native.arena_attempted = true;
             engine.native.arena = fastmem::Arena::new().ok().map(|a| {
                 engine.native.membase = Some(a.membase.clone());
-                Arc::new(Mutex::new(a))
+                Arc::new(a)
             });
         }
         None
     };
     // Only custom CpuMemory providers retain entry-scoped loans. A shared VM
     // owns persistent hardware bindings; this guard never clears those aliases.
-    struct Loans(Option<Arc<Mutex<fastmem::Arena>>>);
+    struct Loans(Option<Arc<fastmem::Arena>>);
     impl Drop for Loans {
         fn drop(&mut self) {
             if let Some(arena) = &self.0 {
-                arena.lock().unwrap().clear();
+                arena.clear();
             }
         }
     }
@@ -199,13 +196,21 @@ fn run_inner(
     let mut retired = 0;
     let mut pending: Option<(u64, u64, bool)> = None;
     let fast = budget == u64::MAX && engine.deadline.is_none();
-    let token = engine.interrupt.clone().unwrap_or_default();
+    let token = engine.interrupt.clone().unwrap_or_else(|| {
+        // Direct cooperative calls have no externally retained interrupt.
+        // Reuse their context, preserving a separate stop lifetime per call.
+        let local = engine
+            .native
+            .local_stop
+            .get_or_insert_with(Default::default);
+        local.flag.store(0, Ordering::Relaxed);
+        local.clone()
+    });
     let _execution = engine
         .native
         .shared
-        .as_ref()
-        .and_then(|(_, vm)| vm.upgrade())
-        .map(|vm| vm.enter(&token));
+        .as_mut()
+        .map(|binding| binding.enter(&token));
     let guard = stack_guard();
     let mut validate = true;
     let mut identity = None;
@@ -396,14 +401,7 @@ fn run_inner(
             pending = None;
             validate = true;
             if !persistent {
-                engine
-                    .native
-                    .arena
-                    .as_ref()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .clear();
+                engine.native.arena.as_ref().unwrap().clear();
             }
             if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
                 return outcome;
@@ -416,8 +414,6 @@ fn run_inner(
                 .native
                 .arena
                 .as_ref()
-                .unwrap()
-                .lock()
                 .unwrap()
                 .project(memory, address, write)
             {
@@ -450,22 +446,13 @@ fn run_inner(
                         .arena
                         .as_ref()
                         .unwrap()
-                        .lock()
-                        .unwrap()
                         .wait_for_access(memory, address);
                     if engine.native.wait.is_some() {
                         break;
                     }
                 }
                 if !persistent {
-                    engine
-                        .native
-                        .arena
-                        .as_ref()
-                        .unwrap()
-                        .lock()
-                        .unwrap()
-                        .clear();
+                    engine.native.arena.as_ref().unwrap().clear();
                 }
                 validate = true;
                 drop(generation);
@@ -511,14 +498,7 @@ fn run_inner(
         // while this worker waits, interprets, or keeps stale private IBTC rows.
         drop(generation);
         if !linked && !persistent {
-            engine
-                .native
-                .arena
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .clear();
+            engine.native.arena.as_ref().unwrap().clear();
         }
         cpu.inner.pc = context.pc;
         cpu.inner.set_sp(context.sp_guest);
@@ -576,14 +556,7 @@ fn run_inner(
                     }
                 }
                 if !persistent {
-                    engine
-                        .native
-                        .arena
-                        .as_ref()
-                        .unwrap()
-                        .lock()
-                        .unwrap()
-                        .clear();
+                    engine.native.arena.as_ref().unwrap().clear();
                 }
                 validate = true;
                 if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
@@ -959,7 +932,7 @@ mod tests {
         registry.use_fastmem();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_fastmem();
-        let mut arena = fastmem::Arena::new().unwrap();
+        let arena = fastmem::Arena::new().unwrap();
         arena.sync(&mut view);
         assert!(arena.project(&mut view, 0x2000, false));
         let mut state = Aarch64State::default();

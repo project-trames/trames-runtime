@@ -40,10 +40,13 @@ impl Gate {
 pub struct FastmemStorage {
     mapping: SharedMapping,
     gate: Arc<Mutex<Gate>>,
+    // Only allocator-owned storage has a proven contiguous source mapping.
+    slab: Option<Arc<Slab>>,
 }
 pub struct FastmemAllocation {
     mapping: SharedMapping,
     gate: Arc<Mutex<Gate>>,
+    slab: Arc<Slab>,
 }
 const SLAB: usize = 1024 * 1024;
 #[derive(Default)]
@@ -52,6 +55,7 @@ struct Slots {
 }
 struct Slab {
     allocation: Allocation,
+    read_only: std::sync::OnceLock<Option<Allocation>>,
     slots: Mutex<Slots>,
 }
 impl Slab {
@@ -74,8 +78,40 @@ impl Slab {
                 pointer: p as usize,
                 len: SLAB,
             },
+            read_only: Default::default(),
             slots: Mutex::default(),
         }))
+    }
+    // mremap inherits the source's protections. Never expose a speculative
+    // read grant as writable, even briefly, to an already executing peer.
+    // This second source view shares all bytes and faults in no new pages.
+    fn read_source(&self) -> Option<usize> {
+        self.read_only
+            .get_or_init(|| unsafe {
+                let p = libc::mmap(
+                    core::ptr::null_mut(),
+                    SLAB,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                if p == libc::MAP_FAILED {
+                    return None;
+                }
+                let mirror = Allocation {
+                    pointer: p as usize,
+                    len: SLAB,
+                };
+                if !crate::mmu::host::clone_alias(self.allocation.pointer as *mut _, p, SLAB)
+                    || libc::mprotect(p, SLAB, libc::PROT_READ) != 0
+                {
+                    return None;
+                }
+                Some(mirror)
+            })
+            .as_ref()
+            .map(|alias| alias.pointer)
     }
     fn take_at(self: &Arc<Self>, offset: usize, len: usize) -> Option<Slot> {
         let mut slots = self.slots.lock().unwrap();
@@ -115,11 +151,13 @@ impl Drop for Slot {
 impl FastmemAllocation {
     fn from_slot(slot: Slot) -> Self {
         let len = slot.len;
+        let slab = slot.slab.clone();
         let pointer = slot.slab.allocation.pointer + slot.offset;
         let mapping = unsafe { SharedMapping::from_allocation(pointer as *mut u8, len, slot) };
         Self {
             mapping,
             gate: Arc::default(),
+            slab,
         }
     }
     /// # Safety
@@ -139,6 +177,7 @@ impl FastmemAllocation {
         Arc::new(FastmemStorage {
             mapping,
             gate: self.gate.clone(),
+            slab: Some(self.slab.clone()),
         })
     }
 }
@@ -274,7 +313,25 @@ impl FastmemStorage {
         Ok(Arc::new(Self {
             mapping,
             gate: Arc::default(),
+            slab: None,
         }))
+    }
+    /// A hint only. A candidate must still be pinned and checked by the mm.
+    pub fn has_next_granule(&self) -> bool {
+        let Some(slab) = &self.slab else { return false };
+        let len = crate::host_mapping_granule();
+        let next = (self.pointer() as usize - slab.allocation.pointer) / len + 1;
+        next < SLAB / len
+            && slab.slots.lock().unwrap().occupied[next / 64] & (1 << (next % 64)) != 0
+    }
+    fn source(&self, writable: bool) -> Option<usize> {
+        let pointer = self.pointer() as usize;
+        if !writable {
+            if let Some(slab) = &self.slab {
+                return Some(slab.read_source()? + (pointer - slab.allocation.pointer));
+            }
+        }
+        Some(pointer)
     }
     /// # Safety
     /// Owner is this storage; target is a host-granule-aligned reservation that
@@ -291,24 +348,79 @@ impl FastmemStorage {
             return None;
         }
         let len = crate::host_mapping_granule();
-        if !unsafe {
-            crate::mmu::host::clone_alias(self.mapping.pointer().cast(), target as *mut _, len)
-        } {
+        let source = self.source(writable)?;
+        if !unsafe { crate::mmu::host::clone_alias(source as *mut _, target as *mut _, len) } {
             return None;
         }
-        let alias = Arc::new(Alias {
-            target,
-            len,
-            writable: AtomicBool::new(writable),
-            active: AtomicBool::new(false),
-            retired: AtomicBool::new(false),
-        });
+        let alias = Alias::new(target, writable, self.slab.is_some());
         if !alias.protect(true) {
             alias.retire();
             return None;
         }
         gate.aliases.push(alias.clone());
         Some(Arc::new(FastmemMapping { owner, alias }))
+    }
+    /// Clone a contiguous run once while keeping independent host-borrow,
+    /// exclusive, write-upgrade and retirement state for each granule.
+    ///
+    /// # Safety
+    /// As for `bind`, for every consecutive granule starting at `target`.
+    /// The first page of each granule must pin that granule's complete gate.
+    pub unsafe fn bind_batch(
+        owners: &[Arc<dyn HardwareStorage>],
+        target: usize,
+        writable: bool,
+    ) -> Option<Vec<Arc<FastmemMapping>>> {
+        let first = owners.first()?.fastmem_storage()?;
+        let slab = first.slab.as_ref()?;
+        let start = first.pointer() as usize;
+        let len = crate::host_mapping_granule();
+        let bytes = owners.len().checked_mul(len)?;
+        if !start.is_multiple_of(len) || start.checked_add(bytes)? > slab.allocation.pointer + SLAB
+        {
+            return None;
+        }
+        let mut gates = Vec::with_capacity(owners.len());
+        for (i, owner) in owners.iter().enumerate() {
+            let storage = owner.fastmem_storage()?;
+            if !Arc::ptr_eq(slab, storage.slab.as_ref()?)
+                || storage.pointer() as usize != start + i * len
+            {
+                return None;
+            }
+            gates.push((i, &storage.gate));
+        }
+        // Same order as retire_batch, even for disjoint VM reservations.
+        gates.sort_unstable_by_key(|(_, gate)| Arc::as_ptr(gate));
+        if gates.windows(2).any(|w| Arc::ptr_eq(w[0].1, w[1].1)) {
+            return None;
+        }
+        let mut locked = Vec::with_capacity(gates.len());
+        for (i, gate) in gates {
+            let guard = gate.lock().unwrap();
+            if guard.borrows != 0 || guard.software_exclusive != 0 {
+                return None;
+            }
+            locked.push((i, guard));
+        }
+        let source = first.source(writable)?;
+        if !unsafe { crate::mmu::host::clone_alias(source as *mut _, target as *mut _, bytes) } {
+            return None;
+        }
+        let mappings: Vec<_> = owners
+            .iter()
+            .enumerate()
+            .map(|(i, owner)| {
+                Arc::new(FastmemMapping {
+                    owner: owner.clone(),
+                    alias: Alias::new(target + i * len, writable, true),
+                })
+            })
+            .collect();
+        for (i, mut gate) in locked {
+            gate.aliases.push(mappings[i].alias.clone());
+        }
+        Some(mappings)
     }
 }
 // SAFETY: stable canonical allocation. Host borrows synchronously mprotect all
@@ -362,6 +474,15 @@ struct Alias {
     retired: AtomicBool,
 }
 impl Alias {
+    fn new(target: usize, writable: bool, active: bool) -> Arc<Self> {
+        Arc::new(Self {
+            target,
+            len: crate::host_mapping_granule(),
+            writable: AtomicBool::new(writable),
+            active: AtomicBool::new(active),
+            retired: AtomicBool::new(false),
+        })
+    }
     fn protect(&self, active: bool) -> bool {
         if self.retired.load(Ordering::Relaxed) {
             return !active;
@@ -530,6 +651,59 @@ impl Drop for FastmemMapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adjacent_aliases_preserve_independent_gates_and_access_modes() {
+        let g = crate::host_mapping_granule();
+        let arena = crate::FastmemReservation::new(33).unwrap();
+        let mut allocator = FastmemAllocator::default();
+        let owners: Vec<_> = (0..4)
+            .map(|i| {
+                let slot = allocator.allocate((i * g) as u64).unwrap();
+                unsafe { slot.page(0, None) }
+            })
+            .collect();
+        let target = arena.base();
+        let perms = |at: usize| {
+            std::fs::read_to_string("/proc/self/maps")
+                .unwrap()
+                .lines()
+                .find_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let (start, end) = fields.next()?.split_once('-')?;
+                    let range = usize::from_str_radix(start, 16).ok()?
+                        ..usize::from_str_radix(end, 16).ok()?;
+                    range
+                        .contains(&at)
+                        .then(|| fields.next().unwrap()[..2].to_owned())
+                })
+                .unwrap()
+        };
+        let bind = || unsafe { FastmemStorage::bind_batch(&owners, target, false) };
+        owners[1].begin_host_access();
+        assert!(bind().is_none());
+        owners[1].end_host_access();
+        assert_eq!(perms(target), "--");
+        let mappings = bind().unwrap();
+        assert_eq!(perms(target + g), "r-");
+        assert!(unsafe { mappings[1].upgrade_write() });
+        assert_eq!(perms(target + g), "rw");
+        assert_eq!(perms(target), "r-");
+        owners[1].begin_host_access();
+        assert_eq!(perms(target + g), "--");
+        assert_eq!(perms(target + 2 * g), "r-");
+        assert!(!mappings[1].activate());
+        owners[1].end_host_access();
+        assert!(mappings[1].activate());
+        assert_eq!(perms(target + g), "rw");
+        assert_eq!(FastmemMapping::retire_batch(&mappings), 1);
+        assert_eq!(perms(target + 2 * g), "--");
+        owners[3]
+            .fastmem_storage()
+            .unwrap()
+            .use_software_exclusives();
+        assert!(bind().is_none());
+        assert_eq!(perms(target), "--");
+    }
     #[test]
     fn batched_retirement_coalesces_ranges_and_cannot_revoke_reused_targets() {
         let granule = crate::host_mapping_granule();

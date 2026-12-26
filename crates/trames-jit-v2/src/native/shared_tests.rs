@@ -152,6 +152,49 @@ fn host_borrow_waits(wrapped: bool) {
 }
 
 #[test]
+fn six_workers_leave_native_loops_on_one_invalidation() {
+    let mut memory = memory(&[0x91000442, 0x17ffffff]);
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
+    let vm = memory.execution_state::<shared::Vm>().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut cancel = Vec::new();
+    let mut workers = Vec::new();
+    for _ in 0..6 {
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        Cpu::bind_access(&mut view);
+        let mut engine = super::super::Engine::default();
+        cancel.push(Cpu::begin_execution(&mut engine).unwrap().unwrap());
+        let send = send.clone();
+        workers.push(std::thread::spawn(move || {
+            let mut cpu = Cpu::new(0x10000, 0x23ff0);
+            let outcome = cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
+            send.send(outcome).unwrap();
+        }));
+    }
+    let limit = std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + limit;
+    while (vm.active_workers() != 6 || vm.caches[1].active(0x10000).is_none())
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let active = vm.active_workers();
+    vm.invalidate();
+    let exited =
+        (0..6).all(|_| matches!(receive.recv_timeout(limit), Ok(SliceOutcome::Yield { .. })));
+    for handle in cancel {
+        handle.request_exit();
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert_eq!(active, 6);
+    assert!(exited);
+    assert_eq!(vm.active_workers(), 0);
+}
+
+#[test]
 fn shared_code_write_stops_a_peer_running_old_direct_links() {
     let mut memory = memory(&[0x91000442, 0x17ffffff]); // ADD x2,#1; B loop
     memory
@@ -288,6 +331,47 @@ fn shared_publication_and_llsc_stress_1000_cohorts() {
             ],
             true,
         );
+    }
+}
+
+#[test]
+fn four_workers_reacquire_private_pages_in_different_shards_after_fork() {
+    let mut memory = memory(&[0xf9000001, 0xd4000001]); // STR x1,[x0]; SVC
+    let addresses = [0x20000, 0x200000, 0x400000, 0x600000];
+    for &address in &addresses[1..] {
+        memory.map(address, 16384, Permissions::RW).unwrap();
+    }
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
+    let mut wave = |value: u64| {
+        let barrier = std::sync::Barrier::new(addresses.len());
+        std::thread::scope(|scope| {
+            for address in addresses {
+                let mut view = memory.parallel_view(&mut registry).unwrap();
+                Cpu::bind_access(&mut view);
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut engine = super::super::Engine::default();
+                    let mut cpu = Cpu::new(0x10000, 0x23ff0);
+                    cpu.set_x(0, address);
+                    cpu.set_x(1, value + address);
+                    barrier.wait();
+                    let outcome = cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
+                    assert!(
+                        matches!(outcome, SliceOutcome::Syscall { .. }),
+                        "{outcome:?}"
+                    );
+                });
+            }
+        });
+        memory.publish_joined().unwrap();
+        memory.try_fork().unwrap()
+    };
+    let child = wave(1);
+    let updated = wave(2);
+    for address in addresses {
+        assert_eq!(child.read_array(address), Ok((address + 1).to_le_bytes()));
+        assert_eq!(updated.read_array(address), Ok((address + 2).to_le_bytes()));
     }
 }
 
@@ -436,7 +520,7 @@ fn unchanged_vm_sync_and_active_lookup_do_not_take_mutation_locks() {
     Cpu::bind_access(&mut view);
     let vm = memory.execution_state::<shared::Vm>().unwrap();
     vm.sync(&mut view);
-    let guard = vm.arena.as_ref().unwrap().lock().unwrap();
+    let guard = vm.arena.as_ref().unwrap().editor.lock().unwrap();
     let (send, recv) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let vm = vm.clone();
@@ -465,12 +549,11 @@ fn persistent_writable_fastmem_renews_once_per_join_without_remapping() {
         let before = memory.revision();
         vm.sync(&mut view);
         vm.sync(&mut view);
-        let mut loan = arena.lock().unwrap();
-        assert_eq!(loan.sync_calls, i);
+        assert_eq!(arena.sync_calls.load(Ordering::Relaxed), i);
         if i == 1 {
-            assert!(loan.project(&mut view, 0x20000, true));
+            assert!(arena.project(&mut view, 0x20000, true));
         }
-        let address = loan.base().unwrap() + 0x20000;
+        let address = arena.membase.load(Ordering::Relaxed) + 0x20000;
         let now = (
             view.mm().hardware_generation(),
             view.fastmem_write_round(),
@@ -487,7 +570,6 @@ fn persistent_writable_fastmem_renews_once_per_join_without_remapping() {
         unsafe {
             (address as *mut u8).write_volatile(i as u8);
         }
-        drop(loan);
         drop(view);
         memory.publish_joined().unwrap();
         assert!(memory.revision() > before);
@@ -507,7 +589,7 @@ fn concurrent_sync_rechecks_the_published_version_after_the_mutex() {
         })
         .collect();
     let vm = memory.execution_state::<shared::Vm>().unwrap();
-    let guard = vm.arena.as_ref().unwrap().lock().unwrap();
+    let guard = vm.arena.as_ref().unwrap().editor.lock().unwrap();
     let barrier = std::sync::Barrier::new(7);
     std::thread::scope(|scope| {
         let threads: Vec<_> = views
@@ -527,7 +609,14 @@ fn concurrent_sync_rechecks_the_published_version_after_the_mutex() {
             thread.join().unwrap();
         }
     });
-    assert_eq!(vm.arena.as_ref().unwrap().lock().unwrap().sync_calls, 1);
+    assert_eq!(
+        vm.arena
+            .as_ref()
+            .unwrap()
+            .sync_calls
+            .load(Ordering::Relaxed),
+        1
+    );
 }
 
 #[test]

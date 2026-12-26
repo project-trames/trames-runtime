@@ -20,7 +20,7 @@ pub fn step(
             .native
             .shared
             .as_ref()
-            .and_then(|(_, vm)| vm.upgrade())
+            .and_then(|binding| binding.vm.upgrade())
         {
             vm.invalidate();
         }
