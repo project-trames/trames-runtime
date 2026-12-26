@@ -68,6 +68,9 @@ pub trait TaskAccess: NativeMemory + Clone + Send + 'static {
     /// dormant address loans. These hooks are paired at worker boundaries.
     fn resume_mappings(&mut self) {}
     fn park_mappings(&mut self) {}
+    fn needs_memory_checkpoint(&self) -> bool {
+        false
+    }
 
     /// # Safety
     /// Every structural owner is stopped and covered by the caller. No
@@ -341,6 +344,10 @@ mod software {
         }
         fn park_mappings(&mut self) {
             View::park_mappings(self)
+        }
+        #[cfg(target_arch = "aarch64")]
+        fn needs_memory_checkpoint(&self) -> bool {
+            self.raw_checkpoint_requested()
         }
         unsafe fn admit_group(group: &mut [&mut Self], raw: bool, context: &mut Registry) {
             // SAFETY: the task cohort covers all owners; the software

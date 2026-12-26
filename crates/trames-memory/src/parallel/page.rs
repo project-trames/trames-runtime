@@ -2,8 +2,8 @@
 //! Audited bytes: region locks, or proven exclusive/immutable epoch ownership.
 use crate::PAGE_SIZE;
 use core::{
-    cell::UnsafeCell, sync::atomic::AtomicBool, sync::atomic::AtomicU32, sync::atomic::AtomicU64,
-    sync::atomic::Ordering,
+    cell::UnsafeCell,
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
 };
 use trames_shared::prelude::*;
 use trames_shared::{state::Slot as StateSlot, Published};
@@ -153,7 +153,7 @@ pub struct MutablePage {
     unmaterialized: AtomicBool,
     unmonitored: AtomicBool,
     pub(crate) cgroup_ready: AtomicBool,
-    raw: AtomicBool,
+    raw: AtomicU8,
     pub(crate) writers: AtomicU32,
     pub(crate) identity: u64,
     observation: Observation,
@@ -872,8 +872,21 @@ impl MutablePage {
             }
         }
     }
+    // Staging is permanent, but a page can stop lending raw pointers. A
+    // request leaves every current reader/writer on the same backend until
+    // the complete idle cohort invalidates its cached capabilities together.
+    #[cfg(any(feature = "software-execution", test))]
+    const RAW: u8 = 1;
+    #[cfg(any(feature = "software-execution", test))]
+    const RETIRING: u8 = 2;
+    #[cfg(any(feature = "software-execution", test))]
+    const RETIRED: u8 = 3;
     pub(super) fn raw_compatible(&self) -> bool {
-        self.raw.load(Ordering::Relaxed)
+        self.raw.load(Ordering::Relaxed) != 0
+    }
+    #[cfg(all(target_arch = "aarch64", any(feature = "software-execution", test)))]
+    pub(super) fn request_raw_retirement(&self) {
+        self.raw.store(Self::RETIRING, Ordering::Relaxed);
     }
     // A logical zero is immutable static storage. A first writer may publish a
     // real allocation concurrently; observing the old zero is an ordinary read
@@ -884,7 +897,9 @@ impl MutablePage {
     }
     #[cfg(any(feature = "software-execution", test))]
     pub(super) fn supports_raw_read(&self) -> bool {
-        self.raw_compatible() && !self.has_reservations() && self.storage().private_ram()
+        matches!(self.raw.load(Ordering::Relaxed), Self::RAW | Self::RETIRING)
+            && !self.has_reservations()
+            && self.storage().private_ram()
     }
     #[cfg(any(feature = "software-execution", test))]
     pub(super) fn supports_raw(&self) -> bool {
@@ -914,6 +929,10 @@ impl MutablePage {
     /// this admitted epoch. Permanent staging prevents future guest references.
     #[cfg(any(feature = "software-execution", test))]
     pub(super) unsafe fn prepare_raw(&self) -> bool {
+        if self.raw.load(Ordering::Relaxed) == Self::RETIRING {
+            self.raw.store(Self::RETIRED, Ordering::Relaxed);
+            return true;
+        }
         if self.raw_compatible()
             || self.has_reservations()
             || (!self.unmaterialized_zero()
@@ -922,7 +941,7 @@ impl MutablePage {
         {
             return false;
         }
-        self.raw.store(true, Ordering::Relaxed);
+        self.raw.store(Self::RAW, Ordering::Relaxed);
         true
     }
     #[cfg(any(feature = "software-execution", test))]
@@ -1093,7 +1112,7 @@ impl MutablePage {
             unmonitored: AtomicBool::new(true),
             bytes: UnsafeCell::new(bytes),
             readers: Default::default(),
-            raw: AtomicBool::new(false),
+            raw: AtomicU8::new(0),
             writers: AtomicU32::new(0),
             identity: crate::new_backing_identity(),
             observation: Observation {

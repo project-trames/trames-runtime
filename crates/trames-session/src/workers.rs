@@ -748,11 +748,12 @@ impl<C: Cpu> Starter<C> {
                                     break SliceOutcome::Yield { instructions: 0 };
                                 }
                                 if let Some(snapshot) = &work.syscalls {
-                                    if snapshot.io_signals.cgroup().is_some_and(trames_vfs::CgroupTask::memory_controlled)
-                                        && work.memory.as_ref().is_some_and(|memory| memory.mm().hardware_ranges_enabled()) {
-                                        // A live migration/controller update revokes the
-                                        // original mm's coarse exports at its existing
-                                        // joined checkpoint before executing new bytes.
+                                    if work.memory.as_deref().is_some_and(|memory|
+                                        memory.needs_memory_checkpoint()
+                                        || snapshot.io_signals.cgroup().is_some_and(trames_vfs::CgroupTask::memory_controlled)
+                                            && memory.mm().hardware_ranges_enabled()) {
+                                        // Revoke raw software loans or coarse cgroup
+                                        // exports only at the original mm's joined checkpoint.
                                         memory_policy_checkpoint = true;
                                         vm_checkpoint = true;
                                         break SliceOutcome::Yield { instructions: 0 };

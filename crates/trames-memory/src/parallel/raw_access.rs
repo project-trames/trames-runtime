@@ -186,9 +186,62 @@ impl View {
         }
         let mut value = [0; 16];
         value[..bytes.len()].copy_from_slice(bytes);
-        Ok(unsafe {
+        let stored = unsafe {
             crate::atomic::hardware::store(pointer, bytes.len(), u128::from_le_bytes(value))
-        })
+        };
+        // Even an unrelated guarded operand between LR and SC can issue a
+        // host RMW and destroy the local monitor on every retry. Never retry
+        // SC here or compare just the value: both would miss guest ABA.
+        if !self.raw_checkpoint_requested() {
+            if stored {
+                self.raw_failures = 0;
+            } else {
+                self.failed_raw_store(address, (current >> 64) as u64);
+            }
+        }
+        Ok(stored)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    const RAW_FAILURE_LIMIT: u8 = 16;
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn raw_checkpoint_requested(&self) -> bool {
+        self.raw_failures == Self::RAW_FAILURE_LIMIT
+    }
+
+    #[cold]
+    #[cfg(target_arch = "aarch64")]
+    fn failed_raw_store(&mut self, address: u64, identity: u64) {
+        if self.failed_page != identity {
+            self.failed_page = identity;
+            self.raw_failures = 0;
+        }
+        self.raw_failures += 1;
+        if !self.raw_checkpoint_requested() {
+            return;
+        }
+        let frame = self
+            .frame(address & 0x00ff_ffff_ffff_ffff, Access::Write)
+            .expect("checked SC frame");
+        frame
+            .bytes
+            .mutable()
+            .expect("raw RAM")
+            .request_raw_retirement();
+        // As for a new software reservation, force the next idle admission
+        // to revisit already cached frames as well as new anonymous pages.
+        let epoch = self
+            .snapshot
+            .translations()
+            .tlb_epoch
+            .load(Ordering::Relaxed);
+        self.snapshot
+            .interpreter
+            .as_ref()
+            .expect("raw interpreter")
+            .striped_tlb_epoch
+            .store(epoch.wrapping_sub(1), Ordering::Relaxed);
     }
 }
 
@@ -363,6 +416,38 @@ mod tests {
             let value = u64::from_le_bytes(a.read_array(0x10000).unwrap());
             assert!(matches!(value, 100 | 101), "lost typed RMW: {value}");
         }
+    }
+    #[test]
+    fn repeated_monitor_loss_retires_only_the_affected_page_at_admission() {
+        use crate::TaskAccess;
+        let mut m = source();
+        let mut a = m.parallel_view(&mut Default::default()).unwrap();
+        let mut b = a.clone();
+        a.read_array::<8>(0x11000).unwrap();
+        admit(&mut a, &mut b);
+        let mut out = [0; 8];
+        for _ in 0..View::RAW_FAILURE_LIMIT {
+            assert!(!a.needs_memory_checkpoint());
+            let token = a.exclusive_read(0x10000, &mut out).unwrap();
+            // Make failure deterministic even on machines with no contention.
+            unsafe { core::arch::asm!("clrex", options(nostack, preserves_flags)) };
+            assert!(!a.exclusive_write(0x10000, &[1; 8], Some(token)).unwrap());
+        }
+        assert!(a.needs_memory_checkpoint());
+        assert!(a.raw_concurrent(0x10000) && b.raw_concurrent(0x10000));
+        b.write_array(0x10000, [0; 8]).unwrap();
+        // SAFETY: both views are idle, with no loans outside the cohort.
+        assert!(unsafe { View::try_shared_raw_epoch(&mut [&mut a, &mut b]) });
+        assert!(!a.needs_memory_checkpoint());
+        assert!(!a.raw_concurrent(0x10000) && !b.raw_concurrent(0x10000));
+        assert!(a.raw_concurrent(0x11000) && b.raw_concurrent(0x11000));
+        let token = a.exclusive_read(0x10000, &mut out).unwrap();
+        b.write_array(0x10000, [2; 8]).unwrap();
+        b.write_array(0x10000, out).unwrap();
+        assert!(!a.exclusive_write(0x10000, &[1; 8], Some(token)).unwrap());
+        let token = a.exclusive_read(0x10000, &mut out).unwrap();
+        assert!(a.exclusive_write(0x10000, &[1; 8], Some(token)).unwrap());
+        assert_eq!(b.read_array::<8>(0x10000).unwrap(), [1; 8]);
     }
     #[test]
     fn hardware_exclusives_make_progress_and_reject_same_value_aba() {

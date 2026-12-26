@@ -1050,6 +1050,62 @@ mod tests {
         assert_eq!(memory.read_u64(0x4040).unwrap(), 2);
     }
 
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn exclusive_progress_across_guarded_reload_and_colliding_spill() {
+        use trames_memory::{parallel::View, TaskAccess};
+        // Firefox 142 reloads the CAS address through a protected stack page
+        // between LDAXR and STLXR. A different stack can evict the lock's raw
+        // translation on a spill. Neither access changes the reserved bytes.
+        for (stack, access) in [(0x4000, 0xf94007eb), (0x800000, 0xf90007eb)] {
+            let mut m = code(&[
+                0xf94007e8, 0x927bf92a, 0xea13013f, 0x9a8a028a, 0xc85ffd08, 0xeb09011f, 0x54000081,
+                access, 0xc80cfd6a, 0x35fffeec, 0x14000000,
+            ]);
+            m.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+            m.map(stack, PAGE_SIZE, Permissions::RW).unwrap();
+            m.write_array(0x2000, 0x111u64.to_le_bytes()).unwrap();
+            m.write_array(stack + 8, 0x2000u64.to_le_bytes()).unwrap();
+            let mut registry = Default::default();
+            let mut a = m.parallel_view(&mut registry).unwrap();
+            let mut b = a.clone();
+            a.read_array::<8>(0x2000).unwrap();
+            if stack == 0x4000 {
+                a.exclusive_read(stack + 8, &mut [0; 8]).unwrap();
+            }
+            // SAFETY: these are the only two actors, both idle at admission.
+            assert!(unsafe { View::try_shared_raw_epoch(&mut [&mut a, &mut b]) });
+            assert!(a.raw_concurrent(0x2000));
+            let mut cpu = Cpu::new(0x1000, stack);
+            cpu.set_interpreter_data_tlb(true);
+            cpu.set_x(9, 0x111);
+            cpu.set_x(11, 0x2000);
+            cpu.set_x(19, 0xffffffffffffff08);
+            let mut engine = Engine::default();
+            for _ in 0..3 {
+                assert!(matches!(
+                    cpu.run_with_engine(&mut engine, &mut a, 10000),
+                    SliceOutcome::Yield { .. }
+                ));
+                if cpu.pc == 0x1028 {
+                    break;
+                }
+                assert!(a.needs_memory_checkpoint());
+                cpu.clear_exclusive();
+                // SAFETY: no loans survive the slice. Recreate the workers'
+                // views as the scheduler does on a joined memory checkpoint.
+                drop((a, b));
+                m.publish_joined().unwrap();
+                a = m.parallel_view(&mut registry).unwrap();
+                b = a.clone();
+                assert!(unsafe { View::try_shared_raw_epoch(&mut [&mut a, &mut b]) });
+            }
+            assert_eq!(cpu.pc, 0x1028, "stuck with stack {stack:#x}");
+            assert_eq!(cpu.x(12), 0);
+            assert_eq!(b.read_array::<8>(0x2000).unwrap(), 0x101u64.to_le_bytes());
+        }
+    }
+
     #[test]
     fn rcpc_load_does_not_create_an_exclusive_reservation() {
         let mut memory = code(&[0xf8bfc020, 0xc8037c24]); // LDAPR X0 / STXR W3,X4

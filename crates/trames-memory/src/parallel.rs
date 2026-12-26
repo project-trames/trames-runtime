@@ -770,6 +770,10 @@ pub struct View {
     private_mode: PrivateMode,
     fastmem: bool,
     raw_enabled: bool,
+    #[cfg(target_arch = "aarch64")]
+    raw_failures: u8,
+    #[cfg(target_arch = "aarch64")]
+    failed_page: u64,
     stack_limits: Option<Arc<regions::MemoryPolicy>>,
     publication: Option<Arc<layout::Publication>>,
     // Cold borrowed metadata survives row collisions until the mutable scope
@@ -848,6 +852,10 @@ impl View {
             fastmem: false,
             operands,
             raw_enabled: false,
+            #[cfg(target_arch = "aarch64")]
+            raw_failures: 0,
+            #[cfg(target_arch = "aarch64")]
+            failed_page: 0,
             scoped_frames: Default::default(),
         }
     }
@@ -927,6 +935,10 @@ impl View {
             }
             view.retire_raw_writes();
             view.raw_enabled = false;
+            #[cfg(target_arch = "aarch64")]
+            {
+                view.raw_failures = 0;
+            }
             view.private_mode = PrivateMode::Guarded;
         }
         let Some(first) = views.first() else {
@@ -1017,6 +1029,7 @@ impl View {
             view.private_mode = mode;
             view.operands.as_mut().unwrap().loans.scope = Some(crate::InterpreterScope::new());
             view.raw_enabled = RAW
+                && mode != PrivateMode::Exclusive
                 && view.snapshot.fast_reads()
                 && cfg!(target_arch = "aarch64")
                 && !view.userfaults_active();
