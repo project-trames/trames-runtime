@@ -79,20 +79,32 @@ impl super::Fabric {
         if inner.external.is_some() {
             return Err(NetError(16));
         }
-        let path = directory.join(format!("p{id}"));
-        inner.external = Some(super::link::External {
-            link: Box::new(
-                Wire::bind_named(path, id, name)
-                    .map_err(|e| NetError(e.raw_os_error().unwrap_or(5) as u32))?,
-            ),
-            nat,
-        });
-        let directory = directory.to_owned();
-        inner.gateway.discovery = Some(Box::new(move |name| {
-            super::discovery::resolve(&directory, name)
-        }));
+        let link = inner.open_wire(directory, id, name)?;
+        inner.external = Some(super::link::External { link, nat });
         inner.uplink_changed();
         Ok(())
+    }
+}
+impl super::Inner {
+    pub(super) fn open_wire(
+        &mut self,
+        directory: &Path,
+        id: u8,
+        name: Option<&str>,
+    ) -> super::Result<Box<Wire>> {
+        let path = directory.join(format!("p{id}"));
+        let wire = Wire::bind_named(path, id, name).map_err(|e| {
+            NetError(match e.kind() {
+                io::ErrorKind::AddrInUse => 98,
+                io::ErrorKind::InvalidInput => 22,
+                _ => e.raw_os_error().unwrap_or(5) as u32,
+            })
+        })?;
+        let directory = directory.to_owned();
+        self.gateway.discovery = Some(Box::new(move |name| {
+            super::discovery::resolve(&directory, name)
+        }));
+        Ok(Box::new(wire))
     }
 }
 const MAX_FRAME: usize = 65597;

@@ -283,3 +283,64 @@ fn publication_has_one_live_owner_and_releases_the_port_on_drop() {
         assert_eq!(second.publish(addr, 8081, kind).unwrap(), addr);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn attached_devices_route_peer_frames_by_lease_and_wake_the_monitor() {
+    let root = std::env::temp_dir().join(format!("trames-wire-gate-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut left = EthernetGateway::new(2, NetworkMode::Outbound).unwrap();
+    let mut right = EthernetGateway::new(3, NetworkMode::Outbound).unwrap();
+    left.attach_named(&root, Some("left")).unwrap();
+    right.attach_named(&root, Some("right")).unwrap();
+    assert_eq!(discovery::resolve(&root, "RIGHT.trames"), Some(3));
+    let mut other = EthernetGateway::new(4, NetworkMode::Full).unwrap();
+    assert_eq!(other.attach_named(&root, Some("RIGHT")), Err(NetError(98)));
+    assert!(!root.join("p4").exists());
+    let mut wait = trames_shared::HostWait::new().unwrap();
+    let poll = |dev: &mut EthernetGateway, wait: &mut trames_shared::HostWait| {
+        let end = Instant::now() + Duration::from_secs(2);
+        loop {
+            wait.begin();
+            let frames = dev.poll();
+            if !frames.is_empty() {
+                return frames;
+            }
+            assert!(Instant::now() < end, "no peer packet");
+            wait.until(end);
+            dev.interest(wait).unwrap();
+            wait.wait().unwrap();
+        }
+    };
+    let frame = Frame::build(left.mac, right.mac, 0x88b5, b"direct");
+    wait.begin();
+    right.interest(&mut wait).unwrap();
+    let end = Instant::now() + Duration::from_secs(2);
+    wait.until(end);
+    assert!(left.ingress(&frame).is_none());
+    assert!(left.poll().is_empty());
+    wait.wait().unwrap();
+    assert!(Instant::now() < end, "monitor was not notified");
+    assert_eq!(poll(&mut right, &mut wait)[0].0, frame.0);
+    let frame = Frame::build(right.mac, [255; 6], 0x88b5, b"broadcast");
+    right.ingress(&frame);
+    assert!(right.poll().is_empty());
+    assert_eq!(poll(&mut left, &mut wait)[0].0, frame.0);
+
+    let mut peer = wire::Wire::bind(root.join("p4"), 4).unwrap();
+    let own = [2, 0x54, 0x72, 0x61, 0, 4];
+    for (src, dst) in [(left.mac, right.mac), (own, left.mac), (own, right.mac)] {
+        assert!(peer.enqueue(3, Frame::build(src, dst, 0x88b5, b"filter")));
+    }
+    assert_eq!(peer.flush(), 0);
+    let drops = right.stats().dropped;
+    let frames = poll(&mut right, &mut wait);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].source(), own);
+    assert_eq!(right.stats().dropped, drops + 2);
+    drop(peer);
+    drop(right);
+    assert_eq!(discovery::resolve(&root, "right.trames"), None);
+    drop(left);
+    std::fs::remove_dir_all(root).unwrap();
+}

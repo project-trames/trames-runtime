@@ -17,6 +17,10 @@ pub struct EthernetGateway {
     network: Network,
     mac: Mac,
     serial: u32,
+    // The hardware endpoint owns its actual IP stack. Peer frames
+    // bypass the empty host interface, just like NAT replies.
+    #[cfg(unix)]
+    peers: Option<Box<wire::Wire>>,
 }
 
 impl EthernetGateway {
@@ -37,7 +41,21 @@ impl EthernetGateway {
             network,
             mac: [2, 0x54, 0x72, 0x61, 0, id],
             serial: 0,
+            #[cfg(unix)]
+            peers: None,
         })
+    }
+
+    /// Connect this virtual NIC to an explicitly granted Trames segment.
+    /// The endpoint keeps its existing router, publication and egress policy.
+    #[cfg(unix)]
+    pub fn attach_named(&mut self, directory: &std::path::Path, name: Option<&str>) -> Result<()> {
+        if self.peers.is_some() {
+            return Err(NetError(16));
+        }
+        let mut inner = self.network.0.fabric.0.borrow_mut();
+        self.peers = Some(inner.open_wire(directory, self.mac[5], name)?);
+        Ok(())
     }
 
     /// Give this private fabric an explicit host loopback alias. Direct
@@ -92,6 +110,22 @@ impl EthernetGateway {
         }
         if let Some(reply) = crate::netdev::ethernet_gateway(frame, ROUTER, v4(1), v6(1)) {
             return Some(reply);
+        }
+        #[cfg(unix)]
+        if let Some(peers) = self
+            .peers
+            .as_mut()
+            .filter(|_| frame.destination() != ROUTER)
+        {
+            let dest = frame.destination();
+            if frame.multicast() {
+                inner.stats.dropped += peers.send(None, frame.clone()) as u64;
+            } else if dest[..5] == ROUTER[..5] && (2..=254).contains(&dest[5]) && dest != self.mac {
+                inner.stats.dropped += peers.send(Some(dest[5]), frame.clone()) as u64;
+            } else {
+                inner.stats.dropped += 1;
+            }
+            return None;
         }
         if frame.destination() != ROUTER || !self.accept_ip(&mut inner, key, frame) {
             inner.stats.dropped += 1;
@@ -148,6 +182,29 @@ impl EthernetGateway {
     /// Application callbacks run outside the fabric transaction.
     pub fn poll(&mut self) -> Vec<Frame> {
         let mut out = Vec::new();
+        #[cfg(unix)]
+        if let Some(peers) = &mut self.peers {
+            // Acknowledge the nested poller before rearming individual
+            // interests. Each turn is bounded even on a busy segment.
+            peers.wait.drain();
+            let mut frames = Vec::new();
+            peers.receive_into(64, &mut frames);
+            let mut dropped = peers.flush();
+            for (id, frame) in frames {
+                if (14..=FRAME).contains(&frame.0.len())
+                    && frame.source() == [2, 0x54, 0x72, 0x61, 0, id]
+                    && frame.outer_protocol() != 0x8100
+                    && (frame.multicast() || frame.destination() == self.mac)
+                {
+                    out.push(frame);
+                } else {
+                    dropped += 1;
+                }
+            }
+            if dropped > 0 {
+                self.network.0.fabric.0.borrow_mut().stats.dropped += dropped as u64;
+            }
+        }
         let packets = {
             let mut inner = self.network.0.fabric.0.borrow_mut();
             inner.tick();
@@ -171,6 +228,13 @@ impl EthernetGateway {
     /// Register the gateway alongside other devices on the owner's wait.
     /// The owner services every queue after a wake, including timer expiry.
     pub fn interest(&self, wait: &mut trames_shared::HostWait) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(peers) = &self.peers {
+            wait.watch(peers.wait.as_fd(), false)?;
+            if peers.runnable() {
+                wait.wake().notify();
+            }
+        }
         let mut inner = self.network.0.fabric.0.borrow_mut();
         if let Some(delay) = Fabric::protocol_delay(&mut inner) {
             if let Some(at) = Instant::now().checked_add(delay) {
@@ -223,6 +287,13 @@ impl EthernetGateway {
         };
         let mut timeout = delay.unwrap_or(Duration::MAX);
         let mut extra = events.to_vec();
+        #[cfg(unix)]
+        if let Some(peers) = &self.peers {
+            extra.push(peers.wait.as_fd());
+            if peers.runnable() {
+                timeout = Duration::ZERO;
+            }
+        }
         if let Some((signal, expiry)) = &dns {
             timeout = timeout.min(expiry.saturating_duration_since(Instant::now()));
             extra.push(signal.receiver()?.as_fd());

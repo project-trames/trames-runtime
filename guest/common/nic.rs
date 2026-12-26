@@ -23,6 +23,9 @@ pub(crate) fn interrupt() {
     }
 }
 pub(super) fn configure(vfs: &mut Vfs) -> Result<(), Box<dyn core::error::Error>> {
+    configure_node(vfs, 2)
+}
+pub(super) fn configure_node(vfs: &mut Vfs, id: u8) -> Result<(), Box<dyn core::error::Error>> {
     if word(19) == 0 {
         vfs.configure_local_fabric(NetworkMode::Loopback)?;
         return Ok(());
@@ -64,9 +67,9 @@ pub(super) fn configure(vfs: &mut Vfs) -> Result<(), Box<dyn core::error::Error>
     let fabric = Fabric::new().map_err(|e| trames_vfs::Errno(e.0))?;
     // The caller grants a two-way Ethernet segment. Ingress and egress
     // policies belong to the supplied attachment, not an outbound NAT.
-    vfs.configure_virtual_network(&fabric, 2, NetworkMode::Full)?;
+    vfs.configure_virtual_network(&fabric, id, NetworkMode::Full)?;
     fabric
-        .attach_link(Box::new(nic), false)
+        .attach_link(Box::new(nic.with_id(id)), false)
         .map_err(|e| trames_vfs::Errno(e.0))?;
     Ok(())
 }
