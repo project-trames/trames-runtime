@@ -336,6 +336,7 @@ impl Arena {
             }
             self.retire(&retired);
             drop(locked);
+            FastmemMapping::release_batch(retired);
             if self.writable.load(Ordering::Acquire) != 0 {
                 view.mm().mark_private_writes();
             }
@@ -359,6 +360,7 @@ impl Arena {
                 .drain(&mut retired);
         }
         self.retire(&retired);
+        FastmemMapping::release_batch(retired);
         *self.writable.get_mut() = 0;
         *self.publishing.get_mut() = 0;
     }

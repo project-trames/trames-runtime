@@ -4,7 +4,10 @@
 //! existing HardwareStorage gate; mapping changes use the View journal.
 use crate::{HardwareStorage, MemoryError, SharedMapping};
 use alloc::{sync::Arc, sync::Weak};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::{
+    cell::RefCell,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use std::sync::Mutex;
 use trames_shared::prelude::*;
 struct Allocation {
@@ -138,18 +141,79 @@ struct Slot {
     offset: usize,
     len: usize,
 }
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let pointer = (self.slab.allocation.pointer + self.offset) as *mut libc::c_void;
-        // No storage or alias owns this granule now. Discard its physical pages
-        // without splitting the slab VMA; reused slots must start demand-zero.
-        if unsafe { libc::madvise(pointer, self.len, libc::MADV_REMOVE) } != 0 {
+impl Slab {
+    fn discard(&self, offset: usize, len: usize) {
+        let pointer = (self.allocation.pointer + offset) as *mut libc::c_void;
+        // Each Slot has already lost its final canonical owner. Keep all
+        // bits occupied until discard (or explicit zeroing) has completed.
+        if unsafe { libc::madvise(pointer, len, libc::MADV_REMOVE) } != 0 {
             unsafe {
-                core::ptr::write_bytes(pointer.cast::<u8>(), 0, self.len);
+                core::ptr::write_bytes(pointer.cast::<u8>(), 0, len);
             }
         }
-        let index = self.offset / self.len;
-        self.slab.slots.lock().unwrap().occupied[index / 64] &= !(1 << (index % 64));
+        let g = crate::host_mapping_granule();
+        let mut slots = self.slots.lock().unwrap();
+        for index in offset / g..(offset + len) / g {
+            slots.occupied[index / 64] &= !(1 << (index % 64));
+        }
+    }
+}
+struct Discard {
+    slab: Arc<Slab>,
+    start: usize,
+    end: usize,
+}
+impl Drop for Discard {
+    fn drop(&mut self) {
+        self.slab.discard(self.start, self.end - self.start);
+    }
+}
+#[derive(Default)]
+struct Batch {
+    run: Option<Discard>,
+    #[cfg(test)]
+    runs: usize,
+}
+impl Batch {
+    fn append(&mut self, slot: &Slot) {
+        if let Some(run) = &mut self.run {
+            if Arc::ptr_eq(&run.slab, &slot.slab) && run.end == slot.offset {
+                run.end += slot.len;
+                return;
+            }
+        }
+        self.run = Some(Discard {
+            slab: slot.slab.clone(),
+            start: slot.offset,
+            end: slot.offset + slot.len,
+        });
+        #[cfg(test)]
+        {
+            self.runs += 1;
+        }
+    }
+}
+// Only a synchronous Vec drop on this thread can collect final Slot
+// releases. A live owner in another VM, an escaped handle or a hole
+// cannot contribute to the run. No storage survives the scope.
+trames_shared::thread_local! {
+    static RECLAIM: RefCell<Option<Batch>> = const { RefCell::new(None) };
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let queued = RECLAIM
+            .try_with(|current| {
+                let mut current = current.borrow_mut();
+                let Some(batch) = current.as_mut() else {
+                    return false;
+                };
+                batch.append(self);
+                true
+            })
+            .unwrap_or(false);
+        if !queued {
+            self.slab.discard(self.offset, self.len);
+        }
     }
 }
 impl FastmemAllocation {
@@ -567,6 +631,23 @@ impl Alias {
 }
 
 impl FastmemMapping {
+    /// Release the retired handles, coalescing only consecutive final
+    /// storage drops. Reclaim is independent of the alias/gate lock order.
+    pub fn release_batch(mappings: Vec<Arc<Self>>) {
+        if mappings.len() < 2 {
+            return;
+        }
+        let _ = RECLAIM.try_with(|current| {
+            struct Restore<'a>(&'a RefCell<Option<Batch>>, Option<Batch>);
+            impl Drop for Restore<'_> {
+                fn drop(&mut self) {
+                    self.0.replace(self.1.take());
+                }
+            }
+            let _restore = Restore(current, current.replace(Some(Batch::default())));
+            drop(mappings);
+        });
+    }
     /// Retire these alias grants with one PROT_NONE replacement per contiguous
     /// target range. Retained handles cannot reactivate or later revoke a reused
     /// target. Returns the number of range mmap operations.
@@ -849,6 +930,69 @@ mod tests {
             .use_software_exclusives();
         assert!(bind().is_none());
         assert_eq!(perms(target), "--");
+    }
+    #[test]
+    fn release_runs_keep_unpublished_slots_busy_and_never_discard_holes() {
+        let g = crate::host_mapping_granule();
+        let slab = Slab::new().unwrap();
+        let slots: Vec<_> = (0..72).map(|i| slab.take_at(i * g, g).unwrap()).collect();
+        let other = Slab::new().unwrap();
+        let other_slot = other.take_at(72 * g, g).unwrap();
+        unsafe {
+            core::ptr::write_bytes(slab.allocation.pointer as *mut u8, 0xa4, 72 * g);
+        }
+        RECLAIM.with(|current| {
+            assert!(current.replace(Some(Batch::default())).is_none());
+            let mut it = slots.into_iter();
+            drop(it.by_ref().take(3).collect::<Vec<_>>());
+            assert!(slab.take_at(0, g).is_none());
+            let live = it.next().unwrap();
+            drop(it.collect::<Vec<_>>());
+            drop(other_slot);
+            let batch = current.take().unwrap();
+            assert_eq!(batch.runs, 3);
+            drop(batch);
+            for i in 0..72 {
+                let value = unsafe { ((slab.allocation.pointer + i * g) as *const u8).read() };
+                if i == 3 {
+                    assert_eq!(value, 0xa4);
+                    assert!(slab.take_at(i * g, g).is_none());
+                } else {
+                    assert_eq!(value, 0);
+                    assert!(slab.take_at(i * g, g).is_some());
+                }
+            }
+            drop(live);
+        });
+    }
+    #[test]
+    fn retired_alias_release_does_not_reclaim_retained_owners() {
+        let arena = crate::FastmemReservation::new(33).unwrap();
+        let g = crate::host_mapping_granule();
+        let mut allocator = FastmemAllocator::default();
+        let owners: Vec<_> = (0..8)
+            .map(|i| {
+                let allocation = allocator.allocate((i * g) as u64).unwrap();
+                unsafe { allocation.page(0, Some(&[0x42; 4096])) }
+            })
+            .collect();
+        let live = owners[4].clone();
+        let mappings = unsafe { FastmemStorage::bind_batch(&owners, arena.base(), true) }.unwrap();
+        let retained = mappings[2].clone();
+        let start = owners[0].pointer() as usize;
+        drop(owners);
+        assert_eq!(FastmemMapping::retire_batch(&mappings), 1);
+        FastmemMapping::release_batch(mappings);
+        assert!(RECLAIM.with(|v| v.borrow().is_none()));
+        assert_eq!(unsafe { live.pointer().read() }, 0x42);
+        assert_eq!(unsafe { retained.owner.pointer().read() }, 0x42);
+        assert!(!retained.activate());
+        for i in [0, 1, 3, 5, 6, 7] {
+            let allocation = allocator.allocate((i * g) as u64).unwrap();
+            let page = unsafe { allocation.page(0, None) };
+            assert_eq!(page.pointer() as usize, start + i * g);
+            assert_eq!(unsafe { page.pointer().read() }, 0);
+        }
     }
     #[test]
     fn batched_retirement_coalesces_ranges_and_cannot_revoke_reused_targets() {
