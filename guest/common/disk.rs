@@ -5,17 +5,19 @@ use super::{active_cpus, time, trames_guest_cpu, word, DIRECT};
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use trames_shared::{state::Slot, Published};
+use trames_shared::Published;
 use trames_vfs::{
-    disk_provider::device::{Channel, Packet, Payload, Remote, Request, Submission, VERSION},
+    disk_provider::device::{
+        Channel, LaneQueue, Packet, Payload, Remote, Request, Submission, PAGE_LANE, VERSION,
+    },
     Errno, Vfs,
 };
 
-const PAGE_LANE: usize = 8192;
 // The grant, not vCPU affinity or a machine word, bounds outstanding IO.
 // Submission and completion maps occupy separate words before the payload.
 struct Lanes {
-    slots: Box<[Slot<Option<Arc<Submission>>>]>,
+    board: Board,
+    queue: LaneQueue,
     base: usize,
     payload: usize,
     words: usize,
@@ -28,24 +30,26 @@ impl Lanes {
     fn packet(&self, index: usize) -> *mut Packet {
         (self.payload + index * PAGE_LANE) as *mut Packet
     }
-    fn reserve(&self, cpu: usize, operation: &Arc<Submission>) -> Result<usize, Arc<Submission>> {
-        let mut busy = None;
-        let start = cpu * self.slots.len() / active_cpus();
-        for index in (start..self.slots.len()).chain(0..start) {
-            if self.slots[index].with(|slot| match slot {
-                Some(peer) => {
-                    busy.get_or_insert_with(|| peer.clone());
-                    false
-                }
-                None => {
-                    *slot = Some(operation.clone());
-                    true
-                }
-            }) {
-                return Ok(index);
+    fn hint(&self, cpu: usize) -> usize {
+        cpu * self.queue.slots() / active_cpus()
+    }
+    fn post(&self, index: usize, request: Request, len: usize, input: &[u8]) {
+        assert!(input.is_empty() || input.len() == len);
+        // SAFETY: a fresh reservation or handoff owns this entire range.
+        unsafe {
+            let packet = self.packet(index);
+            if !input.is_empty() {
+                core::ptr::copy_nonoverlapping(input.as_ptr(), packet.add(1).cast::<u8>(), len);
             }
+            packet.write_volatile(Packet {
+                request,
+                length: len as u64,
+                error: 5,
+                reply: [0; 3],
+            });
         }
-        Err(busy.expect("nonempty IO grant"))
+        self.board
+            .publish(self, trames_guest_cpu(), index / 64, 1 << (index % 64));
     }
 }
 static LANES: Published<Lanes> = Published::new();
@@ -55,25 +59,25 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 pub(super) fn quiesce() -> trames_shared::io::Result<()> {
     running(false);
     if let Some(lanes) = LANES.get() {
-        for lane in &lanes.slots {
-            let active = lane.with(|slot| slot.clone());
-            if let Some(request) = active {
-                trames_shared::EmbeddingWait::new()?.resource(request.as_ref())?;
-            }
-        }
+        lanes.queue.drain()?;
     }
     Ok(())
 }
 
 struct Reply {
-    lane: &'static Slot<Option<Arc<Submission>>>,
+    lanes: &'static Lanes,
+    index: usize,
     request: Arc<Submission>,
 }
 impl Drop for Reply {
     fn drop(&mut self) {
         // Accepted writes also settle on executor teardown. The lane is
         // visible to quiesce until all inode-side effects are published.
-        self.request.settle(|| drop(self.lane.replace(None)));
+        self.request.settle(|| {
+            if let Some(close) = self.lanes.queue.release(self.index) {
+                self.lanes.post(self.index, close, 0, &[]);
+            }
+        });
     }
 }
 
@@ -89,10 +93,7 @@ pub(super) fn interrupt() {
         while done != 0 {
             let index = group * 64 + done.trailing_zeros() as usize;
             done &= done - 1;
-            let Some(lane) = lanes.slots.get(index) else {
-                continue;
-            };
-            let Some(operation) = lane.with(|slot| slot.clone()) else {
+            let Some(operation) = lanes.queue.get(index) else {
                 continue;
             };
             let packet = lanes.packet(index);
@@ -106,7 +107,8 @@ pub(super) fn interrupt() {
             };
             if completed {
                 let reply = Reply {
-                    lane,
+                    lanes,
+                    index,
                     request: operation,
                 };
                 if reply.request.deferred() {
@@ -143,7 +145,20 @@ impl Channel for Board {
         RUNNING.load(Ordering::Acquire) && LANES.get().is_some()
     }
     fn async_writes(&self) -> bool {
-        self.async_pages() && word(49) == 0x54524d5357525433
+        self.async_pages() && word(49) == 0x54524d5357525434
+    }
+    fn max_write_payload(&self) -> usize {
+        LANES.get().unwrap().queue.max_write_payload()
+    }
+    fn retire_writer(&self, id: u64) -> bool {
+        if !self.async_writes() {
+            return false;
+        }
+        let lanes = LANES.get().unwrap();
+        if let Some((index, request)) = lanes.queue.retire(lanes.hint(trames_guest_cpu()), id) {
+            lanes.post(index, request, 0, &[]);
+        }
+        true
     }
     fn submit(
         &self,
@@ -154,45 +169,18 @@ impl Channel for Board {
         let cpu = trames_guest_cpu();
         let len = operation.length();
         let lanes = LANES.get().unwrap();
-        assert!(len <= PAGE_LANE - size_of::<Packet>() && (input.is_empty() || input.len() == len));
-        let index = lanes.reserve(cpu, &operation)?;
-        // SAFETY: reserve transferred the packet and its payload to us.
-        unsafe {
-            let packet = lanes.packet(index);
-            if !input.is_empty() {
-                core::ptr::copy_nonoverlapping(input.as_ptr(), packet.add(1).cast::<u8>(), len);
-            }
-            packet.write_volatile(Packet {
-                request,
-                length: len as u64,
-                error: 5,
-                reply: [0; 3],
-            });
-        }
-        self.publish(lanes, cpu, index / 64, 1 << (index % 64));
+        let (index, _) = lanes
+            .queue
+            .reserve(lanes.hint(cpu), core::slice::from_ref(&operation))?;
+        lanes.post(index, request, len, input);
         Ok(())
     }
     fn submit_reads(&self, reads: &[Arc<Submission>]) -> Result<usize, Arc<Submission>> {
         let cpu = trames_guest_cpu();
         let lanes = LANES.get().unwrap();
-        let first = lanes.reserve(cpu, &reads[0])?;
+        let (first, count) = lanes.queue.reserve(lanes.hint(cpu), reads)?;
         // One release and at most one doorbell for the entire prefix.
-        // A concurrent reader owns its slots until the original replies.
-        let group = first / 64;
-        let limit = lanes.slots.len().min((group + 1) * 64);
-        let mut bits = 0u64;
-        for (index, read) in (first..limit).zip(reads) {
-            if index != first
-                && !lanes.slots[index].with(|slot| {
-                    if slot.is_some() {
-                        return false;
-                    }
-                    *slot = Some(read.clone());
-                    true
-                })
-            {
-                break;
-            }
+        for (index, read) in (first..).zip(&reads[..count]) {
             // SAFETY: all selected slots are still private to this submitter.
             unsafe {
                 lanes.packet(index).write_volatile(Packet {
@@ -202,10 +190,10 @@ impl Channel for Board {
                     reply: [0; 3],
                 });
             }
-            bits |= 1 << (index % 64);
         }
-        self.publish(lanes, cpu, group, bits);
-        Ok(bits.count_ones() as usize)
+        let bits = (u64::MAX >> (64 - count)) << (first % 64);
+        self.publish(lanes, cpu, first / 64, bits);
+        Ok(count)
     }
     fn max_payload(&self) -> usize {
         self.stride - size_of::<Packet>()
@@ -297,6 +285,10 @@ fn checked_board() -> Result<Board, Box<dyn core::error::Error>> {
     {
         return Err("invalid disk grant".into());
     }
+    let board = Board {
+        start: (DIRECT + start) as usize,
+        stride: stride as usize,
+    };
     if has_async_lanes() {
         let base = start + stride * active_cpus() as u64;
         let n = word(45) as usize;
@@ -310,25 +302,19 @@ fn checked_board() -> Result<Board, Box<dyn core::error::Error>> {
         {
             return Err("invalid page read grant".into());
         }
-        let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(n)
-            .map_err(|_| "page queue allocation")?;
-        slots.resize_with(n, || Slot::new(None));
+        let queue = LaneQueue::new(n).map_err(|_| "page queue allocation")?;
         let base = (DIRECT + base) as usize;
         assert!(LANES
             .set(Lanes {
-                slots: slots.into_boxed_slice(),
+                board,
+                queue,
                 base,
                 payload: base + maps,
                 words
             })
             .is_ok());
     }
-    Ok(Board {
-        start: (DIRECT + start) as usize,
-        stride: stride as usize,
-    })
+    Ok(board)
 }
 
 #[cfg(session_product)]

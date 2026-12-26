@@ -18,7 +18,7 @@ static void session_disk_submit(void *device, void *base, size_t size) {
     for (size_t i = 0; i < p[11]; ++i)
         ((unsigned char *)base)[128 + i] = (unsigned char)(1 + i / 4096);
 }
-#include "session_disk_read.h"
+#include "session_disk_lanes.h"
 
 static unsigned char lanes[17 * PAGE_LANE];
 static void init(void) {
@@ -30,6 +30,16 @@ static void init(void) {
     calls = failure = 0;
 }
 int main(void) {
+    assert(!disk_write_window(0, 1, 0, 1));
+    assert(!disk_write_window(UINT64_MAX, 9, 0, 1));
+    assert(!disk_write_window(DISK_RANGE_BYTES + 1, 9, 0, 1));
+    assert(!disk_write_window(DISK_RANGE_BYTES, 8, 0, 1));
+    assert(!disk_write_window(DISK_RANGE_BYTES, 9, 0, 257));
+    assert(disk_write_window(DISK_RANGE_BYTES, 9, 0, 513) == DISK_RANGE_BYTES + 128);
+    assert(disk_write_window(DISK_RANGE_BYTES, 9, 55, UINT64_C(1) << 55) == DISK_RANGE_BYTES + 128);
+    assert(!disk_write_window(DISK_RANGE_BYTES, 9, 56, UINT64_C(1) << 56));
+    assert(disk_write_window(PAGE_LANE - 128, 1, 63, UINT64_MAX) == PAGE_LANE);
+    assert(!disk_write_window(PAGE_LANE - 127, 2, 63, UINT64_MAX));
     init();
     assert(!disk_read_run(lanes, 1, 3));
     assert(!disk_read_run(lanes, 3, 5));

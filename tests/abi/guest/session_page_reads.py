@@ -27,9 +27,9 @@ def disk_requests(report, fresh):
 
 
 def grant_input(kernel, directory):
-    from arm_session import launch, pack, sized
+    from arm_session import launch, product, sized
 
-    boot = pack(kernel, b'', 512 << 20, max_memory=576 << 20)
+    boot = product(kernel, 512 << 20, max_memory=576 << 20)
     (directory / 'grant.ram').write_bytes(boot)
     cpus, = struct.unpack_from('<Q', boot, 0x100000 + 16 * 8)
     script = ('set -e; echo grant-ready; '
@@ -44,7 +44,15 @@ def grant_input(kernel, directory):
 def grants(monitor, directory, disk):
     """Use the launcher's paired descriptor, never a standalone TCP terminal."""
     image = directory / 'grant.ram'
-    request = (directory / 'launch.bin').read_bytes()
+    request = bytearray((directory / 'launch.bin').read_bytes())
+    # A larger template is capacity, not permission to grow a running VM.
+    # Exercise all three sizes on the same disk via explicit launch grants.
+    for mib in (512, 544, 576):
+        struct.pack_into('<Q', request, 8, mib << 20)
+        check_grant(monitor, image, disk, request, mib << 20)
+
+
+def check_grant(monitor, image, disk, request, size):
     terminal, peer = socket.socketpair()
     with terminal, peer:
         fd = peer.fileno()
@@ -70,8 +78,8 @@ def grants(monitor, directory, disk):
                 proc.stdin.close()
                 receive(b'grant-ready')
                 peer.close()
-                # A request beyond the aperture cannot change the grant or
-                # consume a byte of the next terminal message.
+                # Neither an out-of-range request nor a size that fits only
+                # the template may change the grant or consume terminal input.
                 terminal.sendall(struct.pack('!BIBI', 4, 0xffffffff, 5, 289))
                 for step, kind, blocks in [(b'small', 4, 4), (b'repeat', 4, 4), (b'release', 4, 0),
                                            (b'grow', 5, 272), (b'further', 5, 288)]:
@@ -89,13 +97,11 @@ def grants(monitor, directory, disk):
     observed = re.findall(rb'RAM_REQUEST previous=(\d+) requested=(\d+)', report)
     disk_requests(report, False)
     loan = str(4 << 21).encode()
-    original, middle, last = [str(mib << 20).encode() for mib in (512, 544, 576)]
-    extent = b'RAM_EXTENT initial=%s capacity=%s mapped=%s published=%s' % (original, last, last, last)
     if (proc.returncode or b'CAPTURE 37 0 0' not in report
-            or observed != [(b'0', loan), (loan, loan), (loan, b'0'), (original, middle), (middle, last)]
-            or extent not in report
+            or observed != [(b'0', loan), (loan, loan), (loan, b'0')]
+            or b'RAM_EXTENT ' in report or b'RAM bytes=%d ' % size not in report
             or b'RAM_GRANT requested=0 accepted=0' not in report):
-        raise RuntimeError(('physical grant', observed, report[-256:]))
+        raise RuntimeError(('physical grant', size, observed, report[-256:]))
 
 
 def prepare(kernel, archive, directory, check_grants=False):

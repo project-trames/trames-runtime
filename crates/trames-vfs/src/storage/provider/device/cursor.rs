@@ -16,7 +16,7 @@ impl Upload {
             cursor: Lease {
                 channel,
                 id: 0,
-                journal_io: false,
+                kind: LeaseKind::Direct,
             },
             sent: 0,
             objects,
@@ -117,7 +117,7 @@ impl Drop for Upload {
         let mut cursor = Lease {
             id: core::mem::take(&mut self.cursor.id),
             channel: self.cursor.channel.clone(),
-            journal_io: false,
+            kind: LeaseKind::Direct,
         };
         let end = self.sent + request.length();
         request.abandon(Box::new(move |_, reply| {
@@ -147,7 +147,7 @@ fn opened(
     let lease = Lease {
         channel,
         id,
-        journal_io: true,
+        kind: LeaseKind::Journal,
     };
     Ok((Box::new(lease), position(tag, n, clear.then_some(0), clear)))
 }

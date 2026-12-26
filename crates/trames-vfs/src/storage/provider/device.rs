@@ -49,6 +49,8 @@ const EXTENSIONS: u64 = 27;
 const DATA_INFO: u64 = 28;
 const READ_ONCE: u64 = 29;
 const WRITE_ONCE: u64 = 30;
+// First positioned write may return the opened object in reply[1].
+const RETAIN_WRITER: u64 = 1;
 const SYNC_ONCE: u64 = 31;
 const BATCH_IO: u64 = 1;
 // Opt in through an unused FEATURES argument. Old monitors ignore it and
@@ -209,6 +211,10 @@ pub enum Payload<'a> {
     Exchange(&'a mut [u8]),
 }
 #[cfg(any(target_os = "none", test))]
+mod lanes;
+#[cfg(any(target_os = "none", test))]
+pub use lanes::{LaneQueue, MAX_WRITE, PAGE_LANE};
+#[cfg(any(target_os = "none", test))]
 mod submission;
 #[cfg(any(target_os = "none", test))]
 pub use submission::Submission;
@@ -225,6 +231,16 @@ pub trait Channel: Send + Sync {
     /// never be sent a new operation and retried on the old window.
     #[cfg(any(target_os = "none", test))]
     fn async_writes(&self) -> bool {
+        false
+    }
+    #[cfg(any(target_os = "none", test))]
+    fn max_write_payload(&self) -> usize {
+        self.max_payload().min(PAYLOAD)
+    }
+    /// The last reference can disappear in a completion or during teardown.
+    /// Only a live queue can take responsibility for the close without a waiter.
+    #[cfg(any(target_os = "none", test))]
+    fn retire_writer(&self, _id: u64) -> bool {
         false
     }
     #[cfg(any(target_os = "none", test))]
@@ -265,10 +281,17 @@ pub struct Remote {
     #[cfg(any(target_os = "none", test))]
     object_io: bool,
 }
+#[derive(PartialEq, Eq)]
+enum LeaseKind {
+    Direct,
+    Journal,
+    #[cfg(any(target_os = "none", test))]
+    Writer,
+}
 struct Lease {
     channel: Arc<dyn Channel>,
     id: u64,
-    journal_io: bool,
+    kind: LeaseKind,
 }
 impl Remote {
     pub fn attach(channel: Arc<dyn Channel>, initialize: bool) -> Result<Self> {
@@ -326,7 +349,7 @@ impl Remote {
         mut consume: impl FnMut(&[u8], u64) -> Result<()>,
     ) -> Result<()> {
         let mut cursor = Lease {
-            journal_io: false,
+            kind: LeaseKind::Direct,
             channel: self.channel.clone(),
             id: 0,
         };
@@ -352,7 +375,7 @@ impl Remote {
             return Err(Errno(5));
         }
         Ok(Lease {
-            journal_io: false,
+            kind: LeaseKind::Direct,
             channel: self.channel.clone(),
             id,
         })
@@ -473,8 +496,8 @@ impl Store for Remote {
         }
     }
     #[cfg(any(target_os = "none", test))]
-    fn page_channel(&self) -> Option<&dyn Channel> {
-        (self.batch && self.channel.async_pages()).then_some(self.channel.as_ref())
+    fn page_channel(&self) -> Option<&Arc<dyn Channel>> {
+        (self.batch && self.channel.async_pages()).then_some(&self.channel)
     }
     #[cfg(any(target_os = "none", test))]
     fn object_channel(&self) -> Option<&dyn Channel> {
@@ -663,6 +686,10 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         if self.id != 0 {
+            #[cfg(any(target_os = "none", test))]
+            if self.kind == LeaseKind::Writer && self.channel.retire_writer(self.id) {
+                return;
+            }
             let _ = self.call(CLOSE, [0; 3]);
         }
     }
@@ -727,10 +754,11 @@ impl Submission {
 impl RecordIo for Lease {
     #[cfg(any(target_os = "none", test))]
     fn journal_queue(&self) -> Option<RecordQueue<'_>> {
-        (self.journal_io && self.channel.async_writes()).then_some(RecordQueue(self))
+        (self.kind == LeaseKind::Journal && self.channel.async_writes())
+            .then_some(RecordQueue(self))
     }
     fn resize_at(&mut self, end: u64, sync: bool) -> Position {
-        if !self.journal_io {
+        if self.kind != LeaseKind::Journal {
             return super::resize_at(self, end, sync);
         }
         let r = Request {
@@ -752,6 +780,10 @@ impl RecordIo for Lease {
     }
 }
 impl ObjectIo for Lease {
+    #[cfg(any(target_os = "none", test))]
+    fn device_handle(&self) -> Option<u64> {
+        Some(self.id)
+    }
     fn read_at(&self, b: &mut [u8], off: u64) -> io::Result<usize> {
         self.transfer(READ_AT, off, Payload::Read(b)).map_err(error)
     }
@@ -817,7 +849,7 @@ mod tests {
                 short,
             });
             let lease = Lease {
-                journal_io: false,
+                kind: LeaseKind::Direct,
                 channel: channel.clone(),
                 id: 1,
             };

@@ -35,7 +35,7 @@ static void disk_enable_reads(void (*kick)(void)) {
     if (!disk_pages) return;
     disk_bell = kick;
     disk_header[44] = UINT64_C(0x54524d5350475232);
-    disk_header[49] = UINT64_C(0x54524d5357525433);
+    disk_header[49] = UINT64_C(0x54524d5357525434);
 }
 static void disk_post(uint64_t *word, uint64_t bit) {
 #ifdef _WIN32
@@ -44,7 +44,7 @@ static void disk_post(uint64_t *word, uint64_t bit) {
     __atomic_fetch_or(word, bit, __ATOMIC_RELEASE);
 #endif
 }
-#include "session_disk_read.h"
+#include "session_disk_lanes.h"
 static int disk_service(void) {
     if (!disk_bell) return 0;
     int completed = 0;
@@ -63,10 +63,12 @@ static int disk_service(void) {
             uint64_t op, len;
             memcpy(&op, window, 8);
             memcpy(&len, window + 11 * 8, 8);
-            // Input bytes are copied into the original lane before release.
-            // Only these bounded operations belong to the event loop.
-            if (!(((op == 29 || op == 30 || op == 14 || op == 32) && len && len <= 4096) ||
-                  ((op == 31 || op == 17 || op == 11 || op == 12 || op == 7 || op == 16 ||
+            size_t size = PAGE_LANE;
+            if (op == 30 || op == 19) {
+                size = disk_write_window(len, disk_slots - index, bit, bits);
+                if (!size) exit(2);
+            } else if (!(((op == 29 || op == 14 || op == 32) && len && len <= DISK_PAGE_BYTES) ||
+                  ((op == 31 || op == 17 || op == 23 || op == 11 || op == 12 || op == 7 || op == 16 ||
                     op == 8 || op == 33 || op == 20) && !len))) exit(2);
             if (op == 29 && len == DISK_PAGE_BYTES) {
                 unsigned n = disk_read_run(window, disk_slots - index, bits >> bit);
@@ -78,13 +80,13 @@ static int disk_service(void) {
                     continue;
                 }
             }
-            session_disk_submit(disk_device, window, PAGE_LANE);
+            session_disk_submit(disk_device, window, size);
 #ifdef SESSION_DISK_STATS
             uint64_t error;
             memcpy(&error, window + 12 * 8, 8);
             if (op == 29) ++page_completions;
-            else if (op == 31) ++barrier_completions;
-            else if (op == 30) ++write_completions;
+            else if (op == 31 || op == 17) ++barrier_completions;
+            else if (op == 30 || op == 19) ++write_completions;
             else {
                 ++metadata_completions;
                 if (op == 32) ++manifest_completions;

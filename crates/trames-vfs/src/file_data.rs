@@ -523,7 +523,13 @@ impl PlainFile {
                     if let Some(channel) = disk.backing.store().ok().and_then(|s| s.page_channel())
                     {
                         return cache.fault(offset, || {
-                            cache.submit_read(&disk.backing, channel, offset, end, data.len())
+                            cache.submit_read(
+                                &disk.backing,
+                                channel.as_ref(),
+                                offset,
+                                end,
+                                data.len(),
+                            )
                         });
                     }
                 }
@@ -659,6 +665,26 @@ impl PlainFile {
         let mut data = self.bytes.write()?;
         self.transfer(&mut data, offset, bytes, append, None, limit, signal)
     }
+    // Both synchronous writes and queued ranges reserve the writable prefix
+    // on the original volume. A sparse gap alone is not a successful write.
+    fn reserve_write(
+        &self,
+        offset: u64,
+        count: usize,
+    ) -> Result<(usize, Option<file_accounting::Growth>)> {
+        let end = offset.checked_add(count as u64).ok_or(Errno(27))?;
+        let Some(charge) = self.charge.get() else {
+            return Ok((count, None));
+        };
+        if count == 0 {
+            return Ok((0, None));
+        }
+        if !self.private_disk() {
+            return Ok((count, charge.grow(end)?));
+        }
+        let (end, growth) = charge.grow_to(end, offset + 1)?;
+        Ok(((end - offset) as usize, growth))
+    }
     #[allow(clippy::too_many_arguments)] // One original byte transaction plus cache and guest limit/signal policy.
     fn transfer(
         &self,
@@ -674,14 +700,8 @@ impl PlainFile {
         let old_length = data.len();
         let position = if append { old_length } else { offset };
         let count = Vfs::write_length(position, bytes.len(), limit, signal)?;
+        let (count, growth) = self.reserve_write(position, count)?;
         let bytes = &bytes[..count];
-        let end = position + count as u64;
-        let growth = self
-            .charge
-            .get()
-            .map(|c| c.grow(end))
-            .transpose()?
-            .flatten();
         #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         let result = if let Some(host) = self.host.as_ref().filter(|_| append) {
             host.append(bytes)

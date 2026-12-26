@@ -85,23 +85,27 @@ impl FileCharge {
     /// proposed EOF before host allocation excludes concurrent oversubscription.
     /// A failed/short transfer reconciles to actual EOF before releasing it.
     pub fn reserve(&self, length: u64) -> Result<()> {
+        self.reserve_to(length, length).map(drop)
+    }
+    fn reserve_to(&self, length: u64, minimum: u64) -> Result<u64> {
         let old = self.size();
         if length <= old {
-            return Ok(());
+            return Ok(length);
         }
-        let growth = length - old;
+        let mut growth = length - old;
         if let Some(quota) = self.quota.get() {
             let limit = quota.ceiling.load(Ordering::Relaxed);
             self.used
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    used.checked_add(growth).filter(|end| *end <= limit)
+                    growth = (length - old).min(limit.saturating_sub(used));
+                    (old + growth >= minimum).then_some(used + growth)
                 })
                 .map_err(|_| Errno(28))?;
         } else {
             self.used.fetch_add(growth, Ordering::Relaxed);
         }
-        self.size.store(length, Ordering::Relaxed);
-        Ok(())
+        self.size.store(old + growth, Ordering::Relaxed);
+        Ok(old + growth)
     }
 }
 impl Drop for FileCharge {
@@ -135,14 +139,46 @@ impl FileCharge {
         Ok(charge)
     }
     pub fn grow(self: &Arc<Self>, length: u64) -> Result<Option<Growth>> {
+        self.grow_to(length, length).map(|(_, growth)| growth)
+    }
+    // A larger transport window must not turn a writable prefix into ENOSPC.
+    // Reserve at least the gap and one byte, or fail before submission.
+    pub fn grow_to(self: &Arc<Self>, length: u64, minimum: u64) -> Result<(u64, Option<Growth>)> {
         let before = self.size();
         if length <= before {
-            return Ok(None);
+            return Ok((length, None));
         }
-        self.reserve(length)?;
-        Ok(Some(Growth {
-            charge: self.clone(),
-            before: Some(before),
-        }))
+        let end = self.reserve_to(length, minimum)?;
+        Ok((
+            end,
+            Some(Growth {
+                charge: self.clone(),
+                before: Some(before),
+            }),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_byte_writes_may_claim_a_partial_growth_and_short_io_refunds_the_rest() {
+        let quota = FileQuota::new(Arc::new(AtomicU64::new(0)), 6001, None, false);
+        let file = FileCharge::admit(&quota, 4).unwrap();
+        assert!(matches!(file.grow(16384), Err(Errno(28))));
+        assert!(matches!(file.grow_to(16384, 6002), Err(Errno(28))));
+        let (end, held) = file.grow_to(16384, 5).unwrap();
+        assert_eq!(end, 6001);
+        assert_eq!(quota.used.load(Ordering::Relaxed), end);
+        assert!(matches!(FileCharge::admit(&quota, 1), Err(Errno(28))));
+        held.unwrap().commit(5099);
+        assert_eq!(quota.used.load(Ordering::Relaxed), 5099);
+        drop(file.grow_to(8192, 5100).unwrap());
+        assert_eq!(file.size(), 5099);
+        assert_eq!(quota.used.load(Ordering::Relaxed), 5099);
+        let _other = FileCharge::admit(&quota, 902).unwrap();
+        let (end, _) = file.grow_to(16384, 4001).unwrap();
+        assert_eq!(end, 5099);
     }
 }

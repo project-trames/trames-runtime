@@ -1,9 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// A ready word transfers ownership of its lanes to the device loop. Adjacent
-// private data READ_ONCE packets can share one object lookup and host read.
-// Keep the original per-page owners, errors and completion bitmap unchanged.
-enum { DISK_HEADER_WORDS = 16, DISK_PAGE_BYTES = 4096, DISK_READ_BYTES = 64 * 1024 };
+// A ready word transfers ownership of its lanes to the device loop.
+enum { DISK_HEADER_WORDS = 16, DISK_PAGE_BYTES = 4096, DISK_RANGE_BYTES = 64 * 1024 };
 
+// Writes own one header and one contiguous byte range. Only the first
+// lane has a ready/completion bit. No range may consume a neighbour's
+// request, extend into another bitmap word or exceed the physical grant.
+static size_t disk_write_window(uint64_t len, size_t available, unsigned bit, uint64_t bits) {
+    if (!len || len > DISK_RANGE_BYTES) return 0;
+    size_t bytes = DISK_HEADER_WORDS * sizeof(uint64_t) + (size_t)len;
+    size_t lanes = (bytes + PAGE_LANE - 1) / PAGE_LANE;
+    if (lanes > available || lanes > 64 - bit) return 0;
+    uint64_t mask = (UINT64_C(1) << lanes) - 1;
+    return ((bits >> bit) & mask) == 1 ? bytes : 0;
+}
+
+// Adjacent private READ_ONCE packets can share one lookup and host read.
+// Keep the original per-page owners, errors and completion bitmap unchanged.
 static unsigned disk_read_run(unsigned char *first, size_t available, uint64_t ready) {
     if (available < 2 || (ready & 3) != 3) return 0;
     // Request = op, handle, args[3], key[3], target[3]. Only the file offset
@@ -14,7 +26,7 @@ static unsigned disk_read_run(unsigned char *first, size_t available, uint64_t r
         head[7] || head[8] || head[9] || head[10] || head[11] != DISK_PAGE_BYTES) return 0;
     size_t bytes = DISK_PAGE_BYTES;
     unsigned n = 1;
-    for (; n < DISK_READ_BYTES / DISK_PAGE_BYTES && n < available && (ready & (UINT64_C(1) << n)); ++n) {
+    for (; n < DISK_RANGE_BYTES / DISK_PAGE_BYTES && n < available && (ready & (UINT64_C(1) << n)); ++n) {
         uint64_t next[12];
         memcpy(next, first + n * PAGE_LANE, sizeof next);
         if (head[2] > UINT64_MAX - bytes || next[2] != head[2] + bytes ||

@@ -640,6 +640,8 @@ impl ManifestSnapshot {
             #[cfg(any(target_os = "none", test))]
             removal: None,
             #[cfg(any(target_os = "none", test))]
+            reclaimed: false,
+            #[cfg(any(target_os = "none", test))]
             opening: None,
             #[cfg(any(target_os = "none", test))]
             publication: None,
@@ -757,7 +759,7 @@ impl Removal {
             issued: None,
         }
     }
-    fn advance(&mut self, disk: &DiskStore, _queued: bool) -> Result<()> {
+    fn advance(&mut self, disk: &DiskStore, mut batch: Option<&mut bool>) -> Result<()> {
         // The data name stays occupied until all old sidecars are gone.
         loop {
             let key = if self.data {
@@ -766,9 +768,10 @@ impl Removal {
                 Key::Grant(self.inode)
             };
             #[cfg(any(target_os = "none", test))]
-            if _queued && self.issued.is_none() && resource_io::can_suspend() {
+            if batch.is_some() && self.issued.is_none() && resource_io::can_suspend() {
                 if let Some(channel) = disk.io.page_channel().filter(|c| c.async_writes()) {
-                    self.issued = Some(provider::device::Submission::remove(channel, key)?);
+                    self.issued =
+                        Some(provider::device::Submission::remove(channel.as_ref(), key)?);
                 }
             }
             #[cfg(any(target_os = "none", test))]
@@ -787,7 +790,11 @@ impl Removal {
             let result = disk.io.remove(key);
             match result {
                 Ok(()) => {
-                    disk.objects_generation.fetch_add(1, Ordering::Relaxed);
+                    if let Some(changed) = batch.as_deref_mut() {
+                        *changed = true;
+                    } else {
+                        disk.objects_generation.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 Err(Errno(2)) => {}
                 Err(error) => return Err(error),
@@ -801,14 +808,14 @@ impl Removal {
 }
 impl DiskStore {
     pub(super) fn remove_object(&self, ino: u64) -> Result<()> {
-        Removal::new(ino).advance(self, false)
+        Removal::new(ino).advance(self, None)
     }
     fn remove_current(&self, _state: &mut ManifestSnapshot, ino: u64) -> Result<()> {
         #[cfg(any(target_os = "none", test))]
         {
             let mut job = _state.removal.take().unwrap_or_else(|| Removal::new(ino));
             assert_eq!(job.inode, ino);
-            let result = job.advance(self, true);
+            let result = job.advance(self, Some(&mut _state.reclaimed));
             if result.is_err() && (job.data || resource_io::waiting()) {
                 _state.removal = Some(job);
             }
@@ -826,12 +833,25 @@ impl DiskStore {
         Ok(())
     }
     pub(super) fn reclaim(&self, state: &mut ManifestSnapshot, ino: u64) -> Result<()> {
-        self.finish_removal(state)?;
-        self.objects.reclaim(ino, |n| self.remove_current(state, n))
+        self.reclaim_batch(state, Some(ino))
     }
     fn sweep(&self, state: &mut ManifestSnapshot) -> Result<()> {
-        self.finish_removal(state)?;
-        self.objects.sweep(|ino| self.remove_current(state, ino))
+        self.reclaim_batch(state, None)
+    }
+    fn reclaim_batch(&self, state: &mut ManifestSnapshot, inode: Option<u64>) -> Result<()> {
+        let result = self.finish_removal(state).and_then(|()| match inode {
+            Some(ino) => self.objects.reclaim(ino, |n| self.remove_current(state, n)),
+            None => self.objects.sweep(|ino| self.remove_current(state, ino)),
+        });
+        // Resuming an async REMOVE re-enters flush_journal. Keep its dirty
+        // directory debt on the checkpoint until the batch ends. Independent
+        // creates/capability changes still advance the pre-WAL generation.
+        // A permanent error must leave a successful prefix dirty for retry.
+        #[cfg(any(target_os = "none", test))]
+        if (result.is_ok() || !resource_io::waiting()) && core::mem::take(&mut state.reclaimed) {
+            self.objects_generation.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
     pub(super) fn sync_dirty_objects(&self) -> Result<()> {
         let files = self.objects.files();
@@ -917,7 +937,7 @@ impl DiskStore {
                 };
                 let generation = generation.load(Ordering::Relaxed);
                 if synced.load(Ordering::Relaxed) < generation {
-                    let request = provider::device::Submission::directory(channel, which)?;
+                    let request = provider::device::Submission::directory(channel.as_ref(), which)?;
                     _state.directory = Some(DirectorySync {
                         which,
                         generation,

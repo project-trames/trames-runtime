@@ -220,6 +220,9 @@ ARM64 和 4,569,102 条 x86-64 指令。未重跑 WHPX 的完整测速。
 空设备。这台主机上的差距集中在根文件系统写入路径，尚未分离具体的文件系统、
 存储及同步成本。WHPX 的这组对照仍待实测。
 
+后续的 [Guest 根盘写入对照](guest-disk-write-20261226.md) 补齐了 WHPX 和
+HVF 的三种目标，分开测量文件打开、请求次数、数据同步和对象目录回收。
+
 ## 系统分配器和 bomalloc
 
 [宿主](../../crates/trames-host/src/lib.rs) 已链接 `BoGlobalAllocator`。

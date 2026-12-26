@@ -3,12 +3,15 @@
 //! shared window before releasing the lane. Settle the original inode and
 //! charge exactly once, before publishing completion to any subscriber.
 use super::*;
-use crate::{cgroup, resource_io, storage::DiskBacking};
+use crate::{
+    cgroup, resource_io,
+    storage::{DiskBacking, DiskLease},
+};
 use trames_shared::{state::Slot, IoSignal, IoSubscription, Readiness, ResourceWait};
 
 pub(crate) const PAYLOAD: usize = 4096;
 type Abandon = Box<dyn FnOnce(usize, Result<[u64; 3]>) + Send>;
-type Commit = Box<dyn FnOnce(Result<&[u8]>) + Send>;
+type Commit = Box<dyn FnOnce(Result<&[u8]>, [u64; 3]) + Send>;
 pub struct Submission {
     speculative: bool,
     _source: Option<Arc<DiskBacking>>,
@@ -51,13 +54,14 @@ impl Submission {
     pub fn length(&self) -> usize {
         self.len
     }
-    fn prepare(
+    pub(super) fn prepare(
         source: Option<Arc<DiskBacking>>,
         request: Request,
         len: usize,
         commit: Option<Commit>,
     ) -> Result<Arc<Self>> {
-        if len > PAYLOAD {
+        let data_write = matches!(request.op, WRITE_AT | WRITE_ONCE);
+        if len > if data_write { MAX_WRITE } else { PAYLOAD } {
             return Err(Errno(22));
         }
         let mut bytes = Vec::new();
@@ -69,8 +73,7 @@ impl Submission {
         let permit = if len == 0 || matches!(request.op, WRITE | REPLACE_MANIFEST) {
             None
         } else {
-            cgroup::admit_io(len as u64, request.op == WRITE_ONCE)
-                .map_err(resource_io::host_errno)?
+            cgroup::admit_io(len as u64, data_write).map_err(resource_io::host_errno)?
         };
         Ok(Arc::new(Self {
             _source: source,
@@ -136,20 +139,55 @@ impl Submission {
         data_only: bool,
     ) -> Result<Arc<Self>> {
         let mut request = Request::key(SYNC_ONCE, Key::Data(source.inode));
+        let mut commit: Option<Commit> = None;
+        if channel.async_writes() {
+            if let Some(file) = source.writer() {
+                if let Some(id) = file.device_handle() {
+                    request = Request::new(SYNC);
+                    request.handle = id;
+                    // Last close can race a submitted fsync.
+                    commit = Some(Box::new(move |_, _| drop(file)));
+                }
+            }
+        }
         request.args[0] = u64::from(data_only);
-        Self::prepare(Some(source.clone()), request, 0, None)?.issue(channel, &[])
+        Self::prepare(Some(source.clone()), request, 0, commit)?.issue(channel, &[])
     }
     pub(crate) fn write(
         source: &Arc<DiskBacking>,
-        channel: &dyn Channel,
+        channel: &Arc<dyn Channel>,
         offset: u64,
         input: &[u8],
-        commit: Commit,
+        retain: bool,
+        publish: impl FnOnce(Result<&[u8]>, Option<DiskLease>) + Send + 'static,
     ) -> Result<Arc<Self>> {
         let mut request = Request::key(WRITE_ONCE, Key::Data(source.inode));
+        // Only the backing can identify the current physical object. The OFD
+        // pins it, but is not an authority for a different copy-up target.
+        let file = source.writer();
+        let mut opening = None;
+        if let Some(id) = file.as_ref().and_then(|f| f.device_handle()) {
+            request = Request::new(WRITE_AT);
+            request.handle = id;
+        } else if retain {
+            request.args[1] = RETAIN_WRITER;
+            opening = Some(channel.clone());
+        }
         request.args[0] = offset;
+        let commit: Commit = Box::new(move |result, reply| {
+            // Keep a used handle alive until completion, even after cancel.
+            let file = match opening {
+                Some(channel) if result.is_ok() => Some(Arc::new(Lease {
+                    channel,
+                    id: reply[1],
+                    kind: LeaseKind::Writer,
+                }) as DiskLease),
+                _ => file,
+            };
+            publish(result, file);
+        });
         Self::prepare(Some(source.clone()), request, input.len(), Some(commit))?
-            .issue(channel, input)
+            .issue(channel.as_ref(), input)
     }
     pub(crate) fn directory(channel: &dyn Channel, dir: Directory) -> Result<Arc<Self>> {
         let mut request = Request::new(SYNC_DIR);
@@ -161,7 +199,7 @@ impl Submission {
         let backing = source.clone();
         // Even if the initiating task vanished, only a successful create_new
         // grants this inode ownership. Never retire a pre-existing object.
-        let commit: Commit = Box::new(move |result| {
+        let commit: Commit = Box::new(move |result, _| {
             if result.is_ok() {
                 backing.created();
             }
@@ -219,7 +257,8 @@ impl Submission {
             return false;
         };
         let n = packet.reply[0];
-        let write = matches!(self.request.op, WRITE_ONCE | WRITE);
+        let write = matches!(self.request.op, WRITE_ONCE | WRITE_AT | WRITE);
+        let opening = self.request.op == WRITE_ONCE && self.request.args[1] == RETAIN_WRITER;
         // The original manifest/record cursor consumes the structured
         // reply, including rename outcome, acknowledged prefix and handle.
         let control = matches!(
@@ -235,7 +274,7 @@ impl Submission {
                 packet.reply[1..] != [0, 0]
             } else if control {
                 false
-            } else if packet.reply[1..] != [0, 0] {
+            } else if (packet.reply[1] != 0) != opening || packet.reply[2] != 0 {
                 true
             } else {
                 n > self.len as u64 || (!write && (n > bytes.len() as u64 || n != self.len as u64))
@@ -264,7 +303,15 @@ impl Submission {
     pub fn deferred(&self) -> bool {
         matches!(
             self.request.op,
-            WRITE_ONCE | WRITE | SYNC | REPLACE_MANIFEST | SET_LEN | RECORD | CREATE_ONCE | BLOCKS
+            WRITE_ONCE
+                | WRITE_AT
+                | WRITE
+                | SYNC
+                | REPLACE_MANIFEST
+                | SET_LEN
+                | RECORD
+                | CREATE_ONCE
+                | BLOCKS
         )
     }
     /// Transfer an abandoned OFD reservation to this physical completion.
@@ -300,14 +347,14 @@ impl Submission {
     }
     /// No gate or borrowed device window crosses publication or notification.
     pub fn settle(&self, release_lane: impl FnOnce()) {
-        let Some((transfer, result)) = self.state.with(|s| {
+        let Some((transfer, result, reply)) = self.state.with(|s| {
             if !matches!(s.phase, State::Received(..)) {
                 return None;
             }
             let State::Received(t, r) = core::mem::replace(&mut s.phase, State::Completing) else {
                 unreachable!()
             };
-            Some((t, r))
+            Some((t, r, s.reply))
         }) else {
             return;
         };
@@ -319,7 +366,7 @@ impl Submission {
             });
         }
         if let Some(commit) = transfer.commit {
-            commit(result.map(|()| transfer.bytes.as_slice()));
+            commit(result.map(|()| transfer.bytes.as_slice()), reply);
         }
         let result = result.map(|()| transfer.bytes);
         let count = result.as_ref().map_or(0, Vec::len);
@@ -397,6 +444,106 @@ impl Submission {
 mod tests {
     use super::*;
     use crate::file_cache::Cache;
+    #[test]
+    fn last_closes_on_a_full_grant_inherit_the_lane_without_waiting_or_reordering() {
+        for slots in [1, 9] {
+            let queue = LaneQueue::new(slots).unwrap();
+            let write = Submission::prepare(
+                None,
+                Request::new(WRITE_AT),
+                queue.max_write_payload(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(queue.reserve(0, &[write]).ok(), Some((0, 1)));
+            for id in 1..=128 {
+                assert!(queue.retire(0, id).is_none());
+            }
+            for id in 1..=128 {
+                let next = queue.release(0).unwrap();
+                assert_eq!((next.op, next.handle), (CLOSE, id));
+                let active = queue.get(0).unwrap();
+                assert!(active.request() == next);
+                assert!(!active.ready());
+                active.finish(Packet::default(), &[]);
+                assert!(active.ready());
+            }
+            assert!(queue.release(0).is_none());
+            assert!(queue.get(0).is_none());
+            let (index, request) = queue.retire(slots - 1, 129).unwrap();
+            assert_eq!((index, request.op, request.handle), (slots - 1, CLOSE, 129));
+            assert!(queue.release(index).is_none());
+        }
+    }
+    #[test]
+    fn ranges_own_all_lanes_until_release_and_share_words_with_read_prefixes() {
+        let queue = LaneQueue::new(73).unwrap();
+        let write = || Submission::prepare(None, Request::new(WRITE_AT), MAX_WRITE, None).unwrap();
+        let first = write();
+        let other = write();
+        let reads: Vec<_> = (0..64)
+            .map(|_| Submission::new(source(), PAYLOAD).unwrap())
+            .collect();
+        assert_eq!(
+            queue.reserve(55, core::slice::from_ref(&first)).ok(),
+            Some((55, 1))
+        );
+        assert_eq!(
+            queue.reserve(64, core::slice::from_ref(&other)).ok(),
+            Some((64, 1))
+        );
+        assert_eq!(queue.reserve(0, &reads).ok(), Some((0, 55)));
+        assert!(Arc::ptr_eq(&queue.get(55).unwrap(), &first));
+        assert!(Arc::ptr_eq(&queue.get(64).unwrap(), &other));
+        for index in (56..64).chain(65..73) {
+            assert!(queue.get(index).is_none());
+        }
+        let blocked = queue.reserve(64, &reads[..1]).unwrap_err();
+        assert!(Arc::ptr_eq(&blocked, &other));
+        queue.release(64);
+        assert_eq!(queue.reserve(64, &reads).ok(), Some((64, 9)));
+        for (index, read) in reads.iter().take(55).enumerate() {
+            assert!(Arc::ptr_eq(&queue.get(index).unwrap(), read));
+            queue.release(index);
+        }
+        queue.release(55);
+        assert_eq!(queue.reserve(0, &reads).ok(), Some((0, 64)));
+        for index in 0..73 {
+            queue.release(index);
+        }
+    }
+    #[test]
+    fn small_grants_fragmentation_and_cpu_hints_cannot_strand_a_range() {
+        for slots in [1, 2, 8, 9, 15, 63, 64, 65, 70, 129] {
+            let queue = LaneQueue::new(slots).unwrap();
+            let limit = queue.max_write_payload();
+            assert_eq!(
+                limit,
+                ((slots * PAGE_LANE - 128) / PAYLOAD * PAYLOAD).min(MAX_WRITE)
+            );
+            let op = Submission::prepare(None, Request::new(WRITE_ONCE), limit, None).unwrap();
+            let read = Submission::new(source(), PAYLOAD).unwrap();
+            for index in (0..slots).step_by(2) {
+                assert_eq!(
+                    queue.reserve(index, core::slice::from_ref(&read)).ok(),
+                    Some((index, 1))
+                );
+            }
+            let request = core::slice::from_ref(&op);
+            assert!(Arc::ptr_eq(
+                &queue.reserve(slots - 1, request).unwrap_err(),
+                &read
+            ));
+            for index in (0..slots).step_by(2) {
+                queue.release(index);
+            }
+            let (index, count) = queue.reserve(slots - 1, request).ok().unwrap();
+            assert_eq!(count, 1);
+            let width = (limit + 128).div_ceil(PAGE_LANE);
+            assert!(index + width <= slots && index % 64 + width <= 64);
+            queue.release(index);
+        }
+    }
     fn source() -> Arc<DiskBacking> {
         Arc::new(DiskBacking {
             length: Default::default(),

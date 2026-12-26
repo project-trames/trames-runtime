@@ -106,11 +106,13 @@ impl Device {
     pub(crate) fn open_handles(&self) -> usize {
         self.handles.read().len()
     }
-    fn insert(&self, h: Handle) -> Result<[u64; 3]> {
-        let id = self
-            .next
+    fn next_id(&self) -> Result<u64> {
+        self.next
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Errno(75))?;
+            .map_err(|_| Errno(75))
+    }
+    fn insert(&self, h: Handle) -> Result<[u64; 3]> {
+        let id = self.next_id()?;
         let h = Arc::new(h);
         self.handles.write().insert(id, h);
         Ok([id, 0, 0])
@@ -211,10 +213,7 @@ impl Device {
         let mut id = r.handle;
         let mut pending = if id == 0 {
             if end != total {
-                id = self
-                    .next
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                    .map_err(|_| Errno(75))?;
+                id = self.next_id()?;
             }
             match manifest::Pending::begin(&self.store, total as usize, objects == 1) {
                 Ok(file) => file,
@@ -318,14 +317,21 @@ impl Device {
                 }
                 return Ok([data.len() as u64, 0, 0]);
             }
-            READ_ONCE | WRITE_ONCE | SYNC_ONCE if r.handle == 0 && b == 0 && c == 0 => {
+            READ_ONCE | WRITE_ONCE | SYNC_ONCE if r.handle == 0 && c == 0 => {
                 let write = match r.op {
-                    READ_ONCE => false,
-                    WRITE_ONCE => true,
-                    SYNC_ONCE if a <= 1 => self.store.sync_needs_write(),
+                    READ_ONCE if b == 0 => false,
+                    WRITE_ONCE if b == 0 || b == RETAIN_WRITER => true,
+                    SYNC_ONCE if a <= 1 && b == 0 => self.store.sync_needs_write(),
                     _ => return Err(Errno(22)),
                 };
                 let file = self.store.open_object(inode()?, write)?;
+                // Allocate the ID before committing any bytes. Do not publish
+                // a handle on failure or keep the table locked over the write.
+                let id = if b == RETAIN_WRITER {
+                    self.next_id()?
+                } else {
+                    0
+                };
                 let n = match r.op {
                     READ_ONCE => file.read_at(data, a).map_err(host_errno)?,
                     WRITE_ONCE => file.write_at(data, a).map_err(host_errno)?,
@@ -334,7 +340,11 @@ impl Device {
                         0
                     }
                 };
-                return Ok([n as u64, 0, 0]);
+                if id != 0 {
+                    let h = Arc::new(Handle::Object(file, true));
+                    self.handles.write().insert(id, h);
+                }
+                return Ok([n as u64, id, 0]);
             }
             VISIT | READER if !data.is_empty() => return self.window(r, data),
             BLOCKS if r.handle == 0 => {

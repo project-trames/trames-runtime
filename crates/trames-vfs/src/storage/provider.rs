@@ -212,7 +212,7 @@ pub trait Store: Send + Sync {
         0
     }
     #[cfg(any(target_os = "none", test))]
-    fn page_channel(&self) -> Option<&dyn device::Channel> {
+    fn page_channel(&self) -> Option<&Arc<dyn device::Channel>> {
         None
     }
     #[cfg(any(target_os = "none", test))]
@@ -274,6 +274,10 @@ fn sync_without_pending_manifest(store: &(impl Store + ?Sized)) -> Result<()> {
 /// An already authorized object handle. The original backing chooses how
 /// to open it. Cache entries keep read and write authority distinct.
 pub trait ObjectIo: Send + Sync {
+    #[cfg(any(target_os = "none", test))]
+    fn device_handle(&self) -> Option<u64> {
+        None
+    }
     fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<usize>;
     fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize>;
     fn blocks(&self) -> Result<u64>;

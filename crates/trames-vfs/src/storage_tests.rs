@@ -740,7 +740,7 @@ fn private_read_and_write_leases_follow_open_lifetime_and_guest_access() {
     let lease = {
         let d = v.descriptor(read).unwrap();
         let open = d.open.borrow();
-        Arc::downgrade(open._disk_file.as_ref().unwrap())
+        Arc::downgrade(open._disk_file.as_ref().unwrap().get().unwrap())
     };
     let write = v.open_at(AT_FDCWD, b"/data", 2, 0).unwrap();
     assert_eq!(v.pwrite(read, b"denied", 0), Err(Errno(9)));

@@ -309,13 +309,17 @@ impl DiskBacking {
             .ok_or(Errno(95))
     }
     #[cfg(any(target_os = "none", test))]
-    pub(super) fn write_channel(&self) -> Option<&dyn provider::device::Channel> {
+    pub(super) fn write_channel(&self) -> Option<&Arc<dyn provider::device::Channel>> {
         self._store
             .as_ref()
             .filter(|s| s.exclusive_data)?
             .io
             .page_channel()
             .filter(|channel| channel.async_writes())
+    }
+    #[cfg(any(target_os = "none", test))]
+    pub(super) fn writer(&self) -> Option<DiskLease> {
+        self.files.with(|files| files.cached(true))
     }
     fn sync_needs_write(&self) -> bool {
         self._store
@@ -464,10 +468,13 @@ impl DiskBacking {
             }
         }
 
+        let file = self.open(write)?;
+        Ok(Access::Open(self.cache_lease(file, write)))
+    }
+    pub(super) fn cache_lease(&self, file: DiskLease, write: bool) -> DiskLease {
         // Another opener may publish while this request is in the device.
         // Prefer its compatible lease. Release both the losing handle and
         // any displaced weak allocation after leaving the metadata gate.
-        let file = self.open(write)?;
         let mut candidate = Some(Arc::downgrade(&file));
         let winner = self.files.with(|files| {
             let winner = files.cached(write);
@@ -476,7 +483,7 @@ impl DiskBacking {
             }
             winner
         });
-        Ok(Access::Open(winner.unwrap_or(file)))
+        winner.unwrap_or(file)
     }
     /// Prepare a zero-cost account before publishing the first size.
     /// The backing keeps it alive even after the final OFD closes if
@@ -951,6 +958,10 @@ struct ManifestSnapshot {
     directory: Option<journal::DirectorySync>,
     #[cfg(any(target_os = "none", test))]
     removal: Option<journal::Removal>,
+    // Orphans are removed *after* their namespace log is durable. These
+    // changes share the final objects barrier, not the next pre-WAL barrier.
+    #[cfg(any(target_os = "none", test))]
+    reclaimed: bool,
     #[cfg(any(target_os = "none", test))]
     opening: Option<provider::device::Opening>,
     #[cfg(any(target_os = "none", test))]

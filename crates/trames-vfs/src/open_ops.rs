@@ -660,9 +660,11 @@ impl Vfs {
         }
         let disk_file = if flags & O_PATH == 0 {
             match &node.borrow().content {
-                Content::File(data) => {
+                Content::File(data) => Some(
                     data.private_lease(fd_can_write(flags) || flags & O_TRUNC != 0)?
-                }
+                        .map(Into::into)
+                        .unwrap_or_default(),
+                ),
                 _ => None,
             }
         } else {

@@ -3,7 +3,7 @@
 //! The device keeps the request and copied input, never a guard or a borrow.
 //! An abandoned cursor cannot release the mutation early or replay a prefix.
 use super::*;
-use crate::disk_provider::device::{Submission, PAYLOAD};
+use crate::disk_provider::device::Submission;
 use trames_shared::{
     sync::{RwLockReadGuard, RwLockWriteGuard},
     ResourceWait,
@@ -143,14 +143,8 @@ impl PlainFile {
         if count == 0 {
             return Ok(None);
         }
-        let offered = count.min(PAYLOAD).min(channel.max_payload());
-        let end = offset.checked_add(offered as u64).ok_or(Errno(27))?;
-        let growth = self
-            .charge
-            .get()
-            .map(|c| c.grow(end))
-            .transpose()?
-            .flatten();
+        let window = count.min(channel.max_write_payload());
+        let (offered, growth) = self.reserve_write(offset, window)?;
         disk.revoke_caps()?;
         backing.mark_dirty(1);
         let owner = self.clone();
@@ -160,14 +154,25 @@ impl PlainFile {
             } => (Some((open.clone(), credentials.clone())), None),
             Write::Mapped(page) => (None, Some(page)),
         };
+        let retain = writer
+            .as_ref()
+            .and_then(|(open, _)| open._disk_file.as_ref())
+            .is_some_and(|slot| slot.get().is_none());
         let request = Submission::write(
             backing,
             channel,
             offset,
             &bytes[..offered],
-            Box::new(move |result| {
-                owner.backing.as_ref().unwrap().allocation_changed();
+            retain,
+            move |result, file| {
+                let backing = owner.backing.as_ref().unwrap();
+                backing.allocation_changed();
                 let Ok(input) = result else { return };
+                if let Some((open, _)) = &writer {
+                    if let Some((slot, file)) = open._disk_file.as_ref().zip(file) {
+                        slot.get_or_publish(|| backing.cache_lease(file, true));
+                    }
+                }
                 if input.is_empty() {
                     return;
                 }
@@ -188,14 +193,14 @@ impl PlainFile {
                         credentials.in_group(visible)
                     });
                 }
-            }),
+            },
         )?;
         disk.issued = Some(Arc::downgrade(&request));
         Ok(Some(Issued {
             request,
             offset,
             offered,
-            more: count > offered,
+            more: count > window && offered == window,
         }))
     }
 }
@@ -264,7 +269,7 @@ impl PlainFile {
             };
             *saved = Barrier::File(
                 backing.allocation_revision(),
-                Submission::barrier(backing, channel, data_only)?,
+                Submission::barrier(backing, channel.as_ref(), data_only)?,
             );
         }
         if let Barrier::File(revision, request) = saved {
@@ -280,7 +285,7 @@ impl PlainFile {
         };
         if pending.is_none() && backing.dirty.load(Ordering::Relaxed) & 2 != 0 {
             if let Some(channel) = backing.store()?.page_channel().filter(|c| c.async_writes()) {
-                *pending = Some(Submission::sync_caps(channel, backing.inode)?);
+                *pending = Some(Submission::sync_caps(channel.as_ref(), backing.inode)?);
             } else {
                 backing.sync_caps()?;
             }

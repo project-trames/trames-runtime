@@ -249,6 +249,13 @@ def pack(kernel, user, memory=None, *, max_memory=None):
     return memoryview(ram)
 
 
+def product(kernel, memory, *, max_memory=None):
+    """Product ABI: active CPU prefix, grant-sized RAM and directory exports."""
+    image = pack(kernel, b'', memory, max_memory=max_memory)
+    struct.pack_into('<Q', image, 0x100000 + 58 * 8, 0x54524d5350524432)
+    return image
+
+
 def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=False,
           register_probe=False, display_probe=False, exit_probe=False, exit_bench=False,
           handoff_probe=False, file_probe=False, boot_probe=None):
@@ -344,9 +351,7 @@ if __name__ == '__main__':
     if args.product:
         if not memory or args.rootfs or args.env or args.stdin:
             parser.error('--product requires --memory-mib and no launch arguments')
-        image = pack(build(out, args.amd64, args.cpus), b'', memory, max_memory=maximum)
-        # Product ABI: active CPU prefix, grant-sized RAM and directory exports.
-        struct.pack_into('<Q', image, 0x100000 + 58 * 8, 0x54524d5350524432)
+        image = product(build(out, args.amd64, args.cpus), memory, max_memory=maximum)
         (out / f'session-{args.cpus}-{args.memory_mib}.ram').write_bytes(image)
         sys.exit(0)
     user = (launch(filesystem(args.rootfs, memory), args.argv, args.env,

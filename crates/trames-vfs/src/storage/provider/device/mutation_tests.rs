@@ -33,6 +33,9 @@ impl Channel for Board {
     fn async_writes(&self) -> bool {
         self.async_pages()
     }
+    fn max_write_payload(&self) -> usize {
+        MAX_WRITE
+    }
     fn max_payload(&self) -> usize {
         PAYLOAD
     }
@@ -110,7 +113,7 @@ impl Board {
             }
             Err(error) => header.error = error.0 as u64,
         }
-        if matches!(op, WRITE | WRITE_ONCE) {
+        if matches!(op, WRITE | WRITE_ONCE | WRITE_AT) {
             bytes.fill(0xcc)
         }
         assert!(owner.complete(header, &bytes));
@@ -234,7 +237,7 @@ fn append_survives_close_reuse_and_abandonment_on_either_side_of_a_short_reply()
         assert!(!target.0.open.file_position.busy());
         assert!(second.ready());
         let second = waiting(second.run());
-        assert_eq!(board.complete(WRITE_ONCE, Ok(4)).args[0], 6);
+        assert_eq!(board.complete(WRITE_AT, Ok(4)).args[0], 6);
         assert_eq!(count(second.run()), 4);
         board.active.store(false, Relaxed);
         assert_eq!(v.pread(other, 32, 0).unwrap(), b"baseabnext");
@@ -244,21 +247,156 @@ fn append_survives_close_reuse_and_abandonment_on_either_side_of_a_short_reply()
 }
 
 #[test]
+fn a_large_write_keeps_one_handle_and_returns_only_the_last_confirmed_byte() {
+    let (_dir, board, mut v, fd, target) = fixture();
+    let start = board.local.0.open_handles();
+    let input: Vec<_> = (0..(MAX_WRITE * 2 + 37)).map(|i| (i % 251) as u8).collect();
+    let work = waiting(FileWork::run_owned(
+        &mut v,
+        target.clone(),
+        write(input.clone()),
+    ));
+    assert_eq!(board.work.lock().unwrap()[0].bytes.len(), MAX_WRITE);
+    assert_eq!(
+        board.complete(WRITE_ONCE, Ok(MAX_WRITE)).args,
+        [4, RETAIN_WRITER, 0]
+    );
+    assert_eq!(board.local.0.open_handles(), start + 1);
+    let work = waiting(work.run());
+    let full = board.complete(WRITE_AT, Ok(MAX_WRITE));
+    assert_ne!(full.handle, 0);
+    assert_eq!(full.args[0], (4 + MAX_WRITE) as u64);
+    let work = waiting(work.run());
+    let tail = board.complete(WRITE_AT, Ok(11));
+    assert_eq!(tail.handle, full.handle);
+    assert_eq!(tail.args[0], (4 + MAX_WRITE * 2) as u64);
+    let written = MAX_WRITE * 2 + 11;
+    assert_eq!(count(work.run()), written as u64);
+    assert!(board.first().is_none());
+    assert_eq!(target.0.open.file_position.snapshot(), (written + 4) as u64);
+    board.active.store(false, Relaxed);
+    assert_eq!(v.pread(fd, input.len(), 4).unwrap(), input[..written]);
+    v.close(fd).unwrap();
+    assert_eq!(board.local.0.open_handles(), start + 1);
+    drop(target);
+    assert_eq!(board.local.0.open_handles(), start);
+}
+
+#[test]
+fn private_volume_quota_returns_the_same_prefix_with_and_without_the_queue() {
+    for queued in [false, true] {
+        let (_dir, board, mut v, fd, target) = fixture();
+        board.active.store(false, Relaxed);
+        v.set_storage_limits(crate::StorageLimits {
+            file_bytes: 6001,
+            nodes: 100,
+        })
+        .unwrap();
+        let bytes = vec![0x5a; 16384];
+        if queued {
+            board.active.store(true, Relaxed);
+            let (n, ops) = drain(
+                &board,
+                FileWork::run_owned(&mut v, target, write(bytes.clone())),
+            );
+            assert_eq!(ops, [WRITE_ONCE]);
+            assert_eq!(n, 5997);
+            board.active.store(false, Relaxed);
+        } else {
+            assert_eq!(v.write(fd, &bytes), Ok(5997));
+        }
+        assert_eq!(v.allocated_bytes(), 6001);
+        assert_eq!(v.write(fd, b"x"), Err(Errno(28)));
+        assert_eq!(v.pread(fd, bytes.len(), 4).unwrap(), bytes[..5997]);
+    }
+}
+
+#[test]
+fn a_short_range_updates_only_confirmed_bytes_of_resident_shared_pages() {
+    let (_dir, board, mut v, fd, _) = fixture();
+    board.active.store(false, Relaxed);
+    let input = vec![0x42; PAYLOAD * 4];
+    let mut expected = vec![0xa9; PAYLOAD * 4];
+    let writer = v.open_at(AT_FDCWD, b"/file", 2, 0).unwrap();
+    v.pwrite(writer, &expected, 0).unwrap();
+    let pages = v
+        .mapping_pages(fd, 0, expected.len() as u64, true, true)
+        .unwrap();
+    for page in &pages {
+        let mut byte = [0];
+        page.read(0, &mut byte).unwrap();
+        assert_eq!(byte, [0xa9]);
+    }
+    let target = v
+        .shared_files()
+        .lookup(writer)
+        .unwrap()
+        .unwrap()
+        .file_target()
+        .unwrap();
+    board.active.store(true, Relaxed);
+    let work = waiting(FileWork::run_owned(
+        &mut v,
+        target,
+        FileCommand::Write {
+            bytes: input.clone(),
+            offset: Some(7),
+        },
+    ));
+    let written = PAYLOAD * 2 + 35;
+    board.complete(WRITE_ONCE, Ok(written));
+    assert_eq!(count(work.run()), written as u64);
+    board.active.store(false, Relaxed);
+    expected[7..7 + written].copy_from_slice(&input[..written]);
+    let mut actual = vec![0; expected.len()];
+    for (page, chunk) in pages.iter().zip(actual.chunks_mut(PAYLOAD)) {
+        page.read(0, chunk).unwrap();
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(v.pread(fd, expected.len(), 0).unwrap(), expected);
+}
+
+#[test]
+fn last_close_during_first_write_releases_the_returned_handle_even_when_abandoned() {
+    for fail in [false, true] {
+        let (_dir, board, mut v, fd, target) = fixture();
+        let start = board.local.0.open_handles();
+        let work = waiting(FileWork::run_owned(
+            &mut v,
+            target,
+            write(vec![0xa1; 10000]),
+        ));
+        v.close(fd).unwrap();
+        drop(work);
+        assert_eq!(v.eventfd(3, 0).unwrap(), fd);
+        board.complete(WRITE_ONCE, if fail { Err(Errno(28)) } else { Ok(5317) });
+        assert_eq!(board.local.0.open_handles(), start);
+        assert!(board.first().is_none());
+        board.active.store(false, Relaxed);
+        let next = v.open_at(AT_FDCWD, b"/file", 0, 0).unwrap();
+        let bytes = v.read(next, 11000).unwrap();
+        assert_eq!(&bytes[..4], b"base");
+        assert_eq!(bytes[4..], vec![0xa1; if fail { 0 } else { 5317 }]);
+        assert_eq!(v.read(fd, 8).unwrap(), 3u64.to_le_bytes());
+    }
+}
+
+#[test]
 fn failure_after_one_packet_exposes_only_the_confirmed_prefix_and_fsync_is_ordered() {
     let (volume, board, mut v, fd, target) = fixture();
     let work = waiting(FileWork::run_owned(
         &mut v,
         target.clone(),
-        write(vec![42; PAYLOAD + 19]),
+        write(vec![42; MAX_WRITE + 19]),
     ));
-    assert_eq!(board.complete(WRITE_ONCE, Ok(PAYLOAD)).args[0], 4);
+    assert_eq!(board.complete(WRITE_ONCE, Ok(MAX_WRITE)).args[0], 4);
     let work = waiting(work.run());
     assert_eq!(
-        board.complete(WRITE_ONCE, Err(Errno(28))).args[0],
-        4 + PAYLOAD as u64
+        board.complete(WRITE_AT, Err(Errno(28))).args[0],
+        4 + MAX_WRITE as u64
     );
-    assert_eq!(count(work.run()), PAYLOAD as u64);
-    assert_eq!(target.0.open.file_position.snapshot(), 4 + PAYLOAD as u64);
+    assert_eq!(count(work.run()), MAX_WRITE as u64);
+    assert_eq!(target.0.open.file_position.snapshot(), 4 + MAX_WRITE as u64);
     let (n, ops) = drain(
         &board,
         FileWork::run_owned(
@@ -268,20 +406,20 @@ fn failure_after_one_packet_exposes_only_the_confirmed_prefix_and_fsync_is_order
         ),
     );
     assert_eq!(n, 0);
-    assert_eq!(ops[0], SYNC_ONCE);
+    assert_eq!(ops[0], SYNC);
     assert!(
         ops.iter().position(|op| *op == WRITE).unwrap()
-            < ops.iter().position(|op| *op == SYNC).unwrap()
+            < ops.iter().rposition(|op| *op == SYNC).unwrap()
     );
-    assert_eq!(ops.iter().filter(|op| **op == SYNC_ONCE).count(), 1);
+    assert_eq!(ops.iter().filter(|op| **op == SYNC).count(), 2);
     board.active.store(false, Relaxed);
     v.close(fd).unwrap();
     drop((target, v, board));
     let mut v = Vfs::open_disk(&volume.0, Default::default()).unwrap();
     let reopened = v.open_at(AT_FDCWD, b"/file", 0, 0).unwrap();
-    let bytes = v.read(reopened, PAYLOAD + 64).unwrap();
+    let bytes = v.read(reopened, MAX_WRITE + 64).unwrap();
     assert_eq!(&bytes[..4], b"base");
-    assert_eq!(bytes[4..], vec![42; PAYLOAD]);
+    assert_eq!(bytes[4..], vec![42; MAX_WRITE]);
 }
 
 #[test]
@@ -386,7 +524,7 @@ fn direct_write_keeps_the_position_free_until_the_original_task_accepts_the_devi
         FileWork::run_inline(&paths, target.clone(), write(vec![9; 16381])),
     );
     assert_eq!(n, 16381);
-    assert_eq!(ops, [WRITE_ONCE; 4]);
+    assert_eq!(ops, [WRITE_ONCE]);
     assert_eq!(target.0.open.file_position.snapshot(), 4 + n);
     board.active.store(false, Relaxed);
     assert_eq!(v.pread(fd, 16381, 4).unwrap(), vec![9; 16381]);
@@ -411,7 +549,7 @@ fn a_failed_synchronous_write_never_reissues_data_or_commits_a_speculative_posit
         } else {
             board.complete(WRITE_ONCE, Ok(4));
             let work = waiting(work.run());
-            board.complete(SYNC_ONCE, Err(Errno(28)));
+            board.complete(SYNC, Err(Errno(28)));
             work
         };
         let FileOutcome::Complete(reply) = work.run() else {
@@ -576,7 +714,7 @@ fn a_second_filesystem_sync_joins_an_abandoned_multichunk_replacement_before_res
     );
     assert_eq!(written, 23);
     let first = waiting(FileWork::sync_all(v.path_queries()).queued().run());
-    board.complete(SYNC_ONCE, Ok(0));
+    board.complete(SYNC, Ok(0));
     let first = waiting(first.run());
     assert_eq!(board.first(), Some(REPLACE_MANIFEST));
     drop(first);
@@ -718,6 +856,78 @@ fn lost_log_reset_does_not_reuse_either_cursor() {
     assert_eq!(log.enqueue(&mut b"later".to_vec(), None), Err(Errno(5)));
     assert!(board.first().is_none());
     board.active.store(false, Relaxed);
+}
+
+#[test]
+fn async_orphan_batch_syncs_the_objects_directory_once_and_retries_only_failed_work() {
+    for failure in [None, Some(REMOVE), Some(SYNC_DIR)] {
+        let (volume, board, v, _, target) = fixture();
+        let disk = v.fs.borrow().disk.as_ref().unwrap().clone();
+        let inodes = 77..93;
+        for inode in inodes.clone() {
+            drop(disk.create(inode).unwrap());
+        }
+        let mut inject = failure;
+        let mut deleted = Vec::new();
+        let mut synced = Vec::new();
+        let mut retries = 0;
+        loop {
+            let scope = resource_io::Scope::enter();
+            let result = disk.flush_namespace();
+            let Some(wait) = scope.finish() else {
+                if result == Err(Errno(5)) {
+                    retries += 1;
+                    assert_eq!(retries, 1);
+                    continue;
+                }
+                result.unwrap();
+                break;
+            };
+            assert_eq!(result, Err(Errno(11)));
+            let op = board.first().unwrap();
+            let fail = inject == Some(op)
+                && match op {
+                    REMOVE => {
+                        deleted.len() == 5
+                            && matches!(
+                                decode(board.work.lock().unwrap()[0].header.request.key),
+                                Ok(Key::Data(_))
+                            )
+                    }
+                    SYNC_DIR => deleted.len() == inodes.clone().count(),
+                    _ => false,
+                };
+            if fail {
+                inject = None;
+                board.complete(op, Err(Errno(5)));
+            } else {
+                let request = board.complete(op, Ok(usize::MAX));
+                match op {
+                    REMOVE => {
+                        if let Key::Data(ino) = decode(request.key).unwrap() {
+                            deleted.push(ino);
+                        }
+                    }
+                    SYNC_DIR if request.args[0] == 1 => synced.push(deleted.len()),
+                    _ => (),
+                }
+            }
+            assert!(wait.wait.ready());
+        }
+        assert!(inject.is_none());
+        assert_eq!(retries, usize::from(failure.is_some()));
+        deleted.sort_unstable();
+        assert_eq!(deleted, inodes.clone().collect::<Vec<_>>());
+        if failure == Some(REMOVE) {
+            assert_eq!(synced, [0, 5, inodes.clone().count()]);
+        } else {
+            assert_eq!(synced, [0, inodes.clone().count()]);
+        }
+        assert!(inodes.clone().all(|ino| !disk.objects.contains(ino)));
+        board.active.store(false, Relaxed);
+        drop((target, disk, v, board));
+        Vfs::open_disk(&volume.0, Default::default()).unwrap();
+    }
 }
 
 #[test]

@@ -355,7 +355,8 @@ struct SharedOpenDescription {
     mount_file: Option<Arc<mounts::watch::MountFile>>,
     runtime_file: Option<Arc<proc_file::ProcFile>>,
     socket: Option<Arc<NetSocket>>,
-    _disk_file: Option<storage::DiskLease>,
+    // An exclusive volume can return the lease with the first write.
+    _disk_file: Option<trames_shared::Published<storage::DiskLease>>,
     #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     host_file: Option<Arc<hostfs::OpenFile>>,
     native_image: Option<Arc<native_images::ImageFile>>,

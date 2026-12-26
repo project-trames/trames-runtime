@@ -1449,10 +1449,21 @@ mod tests {
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
-                    query
-                        .open_at_resolve(AT_FDCWD, b"/host/new", 2 | 0x40, 0o600, 0, &files)
-                        .unwrap()
-                        .unwrap()
+                    if let Some(fd) =
+                        query.open_at_resolve(AT_FDCWD, b"/host/new", 2 | 0x40, 0o600, 0, &files)
+                    {
+                        return fd.unwrap();
+                    }
+                    // The winner can be in native I/O. Drive the original
+                    // reservation to completion, never retry open(2).
+                    let work = query.take_open_work().expect("parked native create");
+                    let result = host_sync::Wait::default()
+                        .file(&mut query.view.borrow_mut(), work.run())
+                        .unwrap();
+                    let FileValue::Count(fd) = result else {
+                        panic!("expected an fd")
+                    };
+                    u32::try_from(fd).unwrap()
                 })
             })
             .collect();
