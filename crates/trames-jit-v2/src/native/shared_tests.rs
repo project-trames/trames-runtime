@@ -672,6 +672,68 @@ fn persistent_source_proof_survives_syscalls_and_assignment_returns() {
 }
 
 #[test]
+fn data_vmas_keep_code_proofs_but_execute_changes_and_ic_do_not() {
+    use trames_engine::Cpu as _;
+    let mut memory = memory(&[0x91000421, 0xd4000001]);
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
+    let cache = memory.execution_state::<shared::Vm>().unwrap().caches[1].clone();
+    let mut engine = super::super::Engine::default();
+    let mut run = |memory: &mut Memory| {
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        Cpu::bind_access(&mut view);
+        let mut cpu = Cpu::new(0x10000, 0x23ff0);
+        Cpu::begin_execution(&mut engine).unwrap();
+        let result = cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
+        Cpu::finish_execution(&mut engine);
+        (result, cpu.x(1))
+    };
+    let call = |(result, value): (_, u64), expected| {
+        assert!(matches!(result, SliceOutcome::Syscall { .. }));
+        assert_eq!(value, expected);
+    };
+    call(run(&mut memory), 1);
+    assert_eq!(cache.validation_calls(), 1);
+    let original = memory.instruction_revision();
+    memory.map(0x40000, 16384, Permissions::RW).unwrap();
+    call(run(&mut memory), 1);
+    memory.protect(0x40000, 16384, Permissions::NONE).unwrap();
+    call(run(&mut memory), 1);
+    memory.unmap(0x40000, 16384).unwrap();
+    call(run(&mut memory), 1);
+    assert_ne!(memory.instruction_revision(), original);
+    assert_eq!(cache.validation_calls(), 1);
+
+    memory.protect(0x10000, 16384, Permissions::RW).unwrap();
+    memory
+        .write_array(0x10000, 0x91000821u32.to_le_bytes())
+        .unwrap();
+    memory.protect(0x10000, 16384, Permissions::RX).unwrap();
+    memory.map(0x40000, 16384, Permissions::RW).unwrap();
+    call(run(&mut memory), 2);
+    assert_eq!(cache.validation_calls(), 2);
+    memory.invalidate_instruction_cache();
+    call(run(&mut memory), 2);
+    assert_eq!(cache.validation_calls(), 3);
+    // Revoke X as part of a larger range starting on a data page.
+    // A successful read must not allow entry to the previously linked code.
+    memory.map(0xc000, 16384, Permissions::RW).unwrap();
+    memory.protect(0xc000, 32768, Permissions::R).unwrap();
+    assert_eq!(
+        memory.read_array::<4>(0x10000).unwrap(),
+        0x91000821u32.to_le_bytes()
+    );
+    assert!(matches!(run(&mut memory).0, SliceOutcome::Fault(_)));
+    assert_eq!(cache.validation_calls(), 4);
+    memory.protect(0x10000, 16384, Permissions::RX).unwrap();
+    call(run(&mut memory), 2);
+    assert_eq!(cache.validation_calls(), 5);
+    memory.unmap(0x10000, 16384).unwrap();
+    assert!(matches!(run(&mut memory).0, SliceOutcome::Fault(_)));
+    assert_eq!(cache.validation_calls(), 6);
+}
+
+#[test]
 fn hardware_checked_atomics_and_ordered_access_preserve_resident_alias() {
     use trames_memory::AtomicOp;
     let mut memory = memory(&[0xf9000001, 0xd4000001]);

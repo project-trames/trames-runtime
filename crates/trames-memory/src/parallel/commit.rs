@@ -615,6 +615,8 @@ impl Memory {
             backing_revision,
             code_identity: self.owner.code_identity,
             code_revision: self.owner.code_revision,
+            #[cfg(feature = "native-code")]
+            executable_revision: self.owner.executable_revision,
             dirty_pages: self.write_set()?,
             frames,
             users: Generation::new(self.owner.task_users.get_or_init(Default::default)),

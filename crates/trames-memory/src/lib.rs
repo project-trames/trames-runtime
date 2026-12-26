@@ -552,6 +552,10 @@ struct Original {
     limit: usize,
     revision: u64,
     code_revision: u64,
+    // A subset of code_revision for persistent fastmem proofs. Only
+    // edits to non-executable VMAs can leave this secondary stamp alone.
+    #[cfg(feature = "native-code")]
+    executable_revision: u64,
     // Proc/layout observers follow virtual ownership and permissions, not JIT
     // writes or physical-page materialization. Keep their publication separate.
     layout_revision: u64,
@@ -764,6 +768,8 @@ impl Memory {
             limit,
             revision: 0,
             code_revision: 0,
+            #[cfg(feature = "native-code")]
+            executable_revision: 0,
             layout_revision: 0,
             code_identity,
             has_backings: false,
@@ -1130,15 +1136,41 @@ impl Memory {
     }
 
     fn advance_code_revision(&mut self) {
+        self.bump_instruction_revision(true);
+    }
+
+    fn advance_vma_code(&mut self, start: u64, end: u64, permissions: Option<Permissions>) {
+        // Inspect the old VMA index before replacement. An executable
+        // mapping can lose X even if no page has been faulted in yet.
+        let affects_code = !cfg!(feature = "native-code")
+            || permissions.is_some_and(|p| p.execute)
+            || self
+                .owner
+                .mm
+                .region_layout
+                .read()
+                .index
+                .overlapping(start, end)
+                .any(|(_, _, p)| p.execute);
+        self.bump_instruction_revision(affects_code);
+    }
+
+    fn bump_instruction_revision(&mut self, _affects_code: bool) {
         self.owner.code_revision = self.owner.code_revision.wrapping_add(1);
         if self.owner.code_revision == 0 {
             // Repeated page tokens after wrap must belong to a new space key.
             self.owner.code_identity = NEXT_SPACE.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(feature = "native-code")]
+        if _affects_code || self.owner.code_revision == 0 {
+            // Start a fresh subsequence on wrap, even for a data edit:
+            // the old value could match the next executable edit.
+            self.owner.executable_revision = self.owner.code_revision;
+        }
     }
 
     fn advance_mapping_revision(&mut self, start: u64, end: u64, permissions: Option<Permissions>) {
-        self.advance_code_revision();
+        self.advance_vma_code(start, end, permissions);
         self.publish_layout(|layout| layout.replace(start, end, permissions));
     }
 
@@ -1397,7 +1429,7 @@ impl Memory {
         install: impl FnOnce(&mut Self),
     ) {
         self.invalidate_proc_reads(address, end);
-        self.advance_code_revision();
+        self.advance_vma_code(address, end, Some(permissions));
         install(self);
         self.publish_layout(|layout| {
             layout.replace(address, end, Some(permissions));
@@ -1981,6 +2013,31 @@ mod tests {
             ))
             .is_err());
         assert!(other.execution_state::<State>().is_none());
+    }
+
+    #[cfg(feature = "native-code")]
+    #[test]
+    fn executable_stamp_tracks_cold_mappings_holes_fork_and_data_wrap() {
+        let mut memory = Memory::default();
+        memory.map(0x3000, PAGE_SIZE, Permissions::RX).unwrap();
+        let stamp = memory.owner.executable_revision;
+        assert_eq!(stamp, 1);
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        assert_eq!(memory.owner.executable_revision, stamp);
+        let mut child = memory.try_fork().unwrap();
+        assert_ne!(child.owner.code_identity, memory.owner.code_identity);
+        assert_eq!(child.owner.executable_revision, stamp);
+        child.unmap(0x1000, 3 * PAGE_SIZE).unwrap();
+        assert_ne!(child.owner.executable_revision, stamp);
+        assert_eq!(memory.owner.executable_revision, stamp);
+
+        let before = memory.owner.code_identity;
+        memory.owner.code_revision = u64::MAX;
+        memory.map(0x5000, PAGE_SIZE, Permissions::RW).unwrap();
+        assert_ne!(memory.owner.code_identity, before);
+        assert_eq!(memory.owner.executable_revision, 0);
+        memory.protect(0x3000, PAGE_SIZE, Permissions::R).unwrap();
+        assert_eq!(memory.owner.executable_revision, 1);
     }
 
     #[test]

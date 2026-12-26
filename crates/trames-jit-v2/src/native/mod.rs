@@ -263,7 +263,10 @@ fn run_inner(
     let guard = stack_guard();
     let mut validate = true;
     let mut identity = None;
-    let persistent = memory.fastmem_view().is_some();
+    let executable = memory
+        .fastmem_view()
+        .map(|v| v.fastmem_executable_revision());
+    let persistent = executable.is_some();
     let mut epochs = None;
     while retired < budget {
         if token.flag.load(Ordering::Acquire) != 0
@@ -306,9 +309,12 @@ fn run_inner(
             });
             let current = memory.instruction_identity();
             let proof = current_epochs
-                .filter(|_| persistent)
-                .map(|epochs| SourceProof {
-                    identity: current,
+                .zip(executable)
+                .map(|(epochs, revision)| SourceProof {
+                    // Only cross-entry reuse on a frozen View excludes
+                    // data-only mapping edits. The running slice retains
+                    // its exact original identity checks.
+                    identity: (current.0, revision, current.2),
                     epochs,
                     cache_epoch: engine.native.cache.epoch(),
                 });

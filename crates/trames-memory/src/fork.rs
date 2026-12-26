@@ -188,6 +188,8 @@ impl Memory {
             limit: self.owner.limit,
             revision: self.owner.revision,
             code_revision: self.owner.code_revision,
+            #[cfg(feature = "native-code")]
+            executable_revision: self.owner.executable_revision,
             layout_revision: self.owner.layout_revision,
             code_identity: identity,
             has_backings: self.owner.has_backings,

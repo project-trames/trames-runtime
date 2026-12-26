@@ -453,6 +453,10 @@ impl Memory {
         snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || original.anonymous.executable();
         snapshot.code_identity = original.code_identity;
         snapshot.code_revision = original.code_revision;
+        #[cfg(feature = "native-code")]
+        {
+            snapshot.executable_revision = original.executable_revision;
+        }
         snapshot.external_code = original.has_external_code;
         if executable_changed {
             snapshot.backing_revision = backing_revision;

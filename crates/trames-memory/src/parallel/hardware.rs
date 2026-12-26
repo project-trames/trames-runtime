@@ -120,6 +120,14 @@ impl View {
         self.refresh_mappings();
     }
 
+    /// Replaces only the VMA component of a persistent instruction
+    /// proof. Keep the mm identity, byte and IC epochs, backing revision,
+    /// code generation and all unobserved source checks.
+    #[cfg(feature = "native-code")]
+    pub fn fastmem_executable_revision(&self) -> u64 {
+        self.snapshot.executable_revision
+    }
+
     pub fn fastmem_write_round(&self) -> u64 {
         self.snapshot.dirty_pages.grant_round()
     }

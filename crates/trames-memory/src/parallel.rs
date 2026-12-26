@@ -628,6 +628,8 @@ pub(super) struct Snapshot {
     backing_revision: u64,
     code_identity: u64,
     code_revision: u64,
+    #[cfg(feature = "native-code")]
+    executable_revision: u64,
     frames: crate::slots::Sparse<Frame>,
     // One bit per virtual frame, independent of the physical dirty fragments.
     // Workers mark reached frames; only the joined coordinator clears bits.
