@@ -11,6 +11,19 @@ pub(super) struct Context {
 }
 type Entry = unsafe extern "C" fn(*const c_void) -> !;
 
+#[cfg(feature = "stack-bounds")]
+std::thread_local! {
+    static TOP: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Usable task stack (excluding both guards) for this execution turn.
+/// A caller running on a signal or foreign stack must also check its SP.
+#[cfg(feature = "stack-bounds")]
+pub fn current_bounds() -> Option<core::ops::Range<usize>> {
+    let top = TOP.get();
+    top.checked_sub(super::RESERVE).map(|base| base..top)
+}
+
 impl Context {
     pub(super) fn allocate() -> Option<Self> {
         Some(Self {
@@ -20,17 +33,17 @@ impl Context {
         })
     }
     pub(super) unsafe fn resume(&self, entry: Entry, arg: *const c_void) {
+        let top = self.memory.top();
+        // Bind on the caller side of each swap, never in a suspendable
+        // frame. A parked task can next run on a different worker. The
+        // trampoline returns here even for cancellation and caught panics.
+        #[cfg(feature = "stack-bounds")]
+        let previous = TOP.replace(top);
         // SAFETY: the exclusive owner hands over a fresh stack or exactly the
         // SP saved by leave(). No scheduler-stack address is reused on reentry.
-        unsafe {
-            swap(
-                self.caller.as_ptr(),
-                self.task.replace(0),
-                self.memory.top(),
-                arg,
-                entry,
-            )
-        };
+        unsafe { swap(self.caller.as_ptr(), self.task.replace(0), top, arg, entry) };
+        #[cfg(feature = "stack-bounds")]
+        TOP.set(previous);
     }
     pub(super) unsafe fn leave(&self) {
         // SAFETY: caller is live for this turn and cannot be scheduled twice.

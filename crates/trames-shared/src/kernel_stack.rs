@@ -12,6 +12,8 @@ mod task;
 pub use task::TaskStack;
 #[cfg(not(windows))]
 mod native;
+#[cfg(all(feature = "stack-bounds", not(windows)))]
+pub use native::current_bounds;
 #[cfg(not(windows))]
 use native::Context;
 #[cfg(windows)]

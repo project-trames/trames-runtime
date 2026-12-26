@@ -726,6 +726,44 @@ fn linked_ras_overflow_discards_frames_without_touching_guest_state() {
     }
 }
 
+#[cfg(all(
+    feature = "native-aarch64",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+#[test]
+fn session_stack_keeps_direct_and_indirect_calls_linked_across_workers() {
+    use trames_shared::kernel_stack::{current_bounds, TaskStack};
+    let task = std::sync::Arc::new(TaskStack::default());
+    task.prepare().unwrap();
+    for call in [0x94000004, 0xd63f0100] {
+        let task = task.clone();
+        std::thread::spawn(move || {
+            assert!(current_bounds().is_none());
+            task.dispatch(&mut (), |_| {
+                assert!(current_bounds().is_some());
+                // 256 calls, a matching RET, then exit by SVC.
+                let words = [
+                    0xd2802000, call, 0xf1000400, 0x54ffffc1, 0xd4000001, 0x91000421, 0xd65f03c0,
+                ];
+                let mut state = initial();
+                state.registers[8] = 0x1014;
+                let engine = compare(&words, &state, 4096);
+                assert!(engine.stats.native_entries < 12, "{:?}", engine.stats);
+                let engine = compare_cooperative_data(&words, &state);
+                assert!(engine.stats.native_entries < 12, "{:?}", engine.stats);
+                linked_ras_overflow_discards_frames_without_touching_guest_state();
+                ((), Some(|_: Option<&mut ()>| ()))
+            });
+            assert!(current_bounds().is_none());
+        })
+        .join()
+        .unwrap();
+    }
+    task.withdraw(&mut ());
+    assert!(current_bounds().is_none());
+}
+
 #[test]
 fn cold_loop_preserves_all_registers_on_exit_and_yield() {
     let words = [0x9100058c, 0x910005ad, 0xf1000400, 0x54ffffa1, 0xd4000001];

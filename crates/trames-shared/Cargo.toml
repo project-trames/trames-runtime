@@ -8,6 +8,8 @@ license.workspace = true
 [features]
 default = ["hosted"]
 std-locks = []
+# Hosted engines that grow a native return stack below the current SP.
+stack-bounds = ["hosted"]
 hosted = ["std-locks", "dep:getrandom", "dep:trames-platform", "dep:parking_lot", "dep:libc", "dep:rustix"]
 
 [dependencies]

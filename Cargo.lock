@@ -1005,6 +1005,7 @@ dependencies = [
  "trames-execution",
  "trames-interpreter",
  "trames-memory",
+ "trames-shared",
 ]
 
 [[package]]

@@ -3,6 +3,44 @@ use super::*;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+#[cfg(all(feature = "stack-bounds", not(windows)))]
+#[test]
+fn bounds_follow_the_running_stack_across_nesting_yield_and_migration() {
+    fn here() -> core::ops::Range<usize> {
+        let marker = core::hint::black_box(1usize);
+        let range = current_bounds().unwrap();
+        assert!(range.contains(&core::ptr::addr_of!(marker).addr()));
+        assert_eq!(range.len(), RESERVE);
+        range
+    }
+    assert_eq!(current_bounds(), None);
+    let run = Stack::allocate().unwrap().start(|cx| {
+        let outer = here();
+        let mut inner = Stack::allocate().unwrap();
+        assert_ne!(inner.call(here), outer);
+        assert_eq!(here(), outer);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inner.call(|| panic!("nested task"));
+        }));
+        assert!(panic.is_err());
+        assert_eq!(here(), outer);
+        // SAFETY: only owned values cross this suspension.
+        assert_eq!(unsafe { cx.suspend(()) }, Resume::Wake);
+        assert_eq!(here(), outer);
+    });
+    assert_eq!(current_bounds(), None);
+    let Run::Waiting(ticket, ()) = run else {
+        panic!()
+    };
+    std::thread::spawn(move || {
+        assert_eq!(current_bounds(), None);
+        assert!(matches!(ticket.resume(), Run::Done(_, ())));
+        assert_eq!(current_bounds(), None);
+    })
+    .join()
+    .unwrap();
+}
+
 #[test]
 fn borrowed_turn_returns_on_the_same_thread_and_reuses_the_stack() {
     let mut stack = Stack::allocate().unwrap();

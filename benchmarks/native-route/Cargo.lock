@@ -604,6 +604,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "trames-audio"
+version = "1.3.0"
+dependencies = [
+ "cc",
+ "libc",
+ "libloading",
+ "trames-memory",
+ "trames-shared",
+]
+
+[[package]]
 name = "trames-bridge"
 version = "1.3.0"
 dependencies = [
@@ -660,6 +671,7 @@ dependencies = [
  "trames-execution",
  "trames-interpreter",
  "trames-memory",
+ "trames-shared",
 ]
 
 [[package]]
@@ -713,7 +725,18 @@ dependencies = [
  "libc",
  "parking_lot",
  "rustix",
+ "smallvec",
  "trames-platform",
+]
+
+[[package]]
+name = "trames-video"
+version = "1.3.0"
+dependencies = [
+ "cc",
+ "trames-graphics",
+ "trames-memory",
+ "trames-shared",
 ]
 
 [[package]]
@@ -721,9 +744,11 @@ name = "trames-vulkan"
 version = "1.3.0"
 dependencies = [
  "ash",
+ "trames-audio",
  "trames-graphics",
  "trames-memory",
  "trames-shared",
+ "trames-video",
  "trames-wayland",
 ]
 

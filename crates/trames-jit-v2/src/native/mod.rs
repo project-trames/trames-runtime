@@ -592,8 +592,13 @@ fn stack_guard() -> usize {
     unsafe {
         std::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
     }
-    // Query the actual pthread mapping, then retain a guard margin for signal
-    // and cold helper frames. Failure disables recursive RAS allocation.
+    // A Session runs on the task's stack. Its position relative to the
+    // pthread stack is unspecified, including after a worker migration.
+    if let Some(bounds) = trames_shared::kernel_stack::current_bounds() {
+        return ras_limit(sp, bounds);
+    }
+    // Standalone calls normally use the pthread stack. Unknown stacks
+    // cannot safely allocate recursive native return frames.
     unsafe {
         let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
         if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) != 0 {
@@ -607,10 +612,32 @@ fn stack_guard() -> usize {
         if result != 0 {
             return sp;
         }
-        (base as usize)
-            .saturating_add(4096)
-            .max(sp.saturating_sub(128 * 1024))
+        let start = base as usize;
+        ras_limit(sp, start..start.saturating_add(len))
     }
+}
+
+fn ras_limit(sp: usize, bounds: std::ops::Range<usize>) -> usize {
+    if !bounds.contains(&sp) {
+        return sp;
+    }
+    // Bound native recursion independently of the guest SP and leave
+    // room for signal delivery and cold helpers below the last frame.
+    bounds
+        .start
+        .saturating_add(64 * 1024)
+        .max(sp.saturating_sub(128 * 1024))
+}
+
+#[test]
+fn return_frames_require_the_current_stack_and_leave_headroom() {
+    let bounds = 0x10_0000..0x90_0000;
+    for sp in [0xf_0000, 0x90_0000, 0xa0_0000] {
+        assert_eq!(ras_limit(sp, bounds.clone()), sp);
+    }
+    assert!(ras_limit(0x10_f000, bounds.clone()) >= 0x10_f000);
+    assert_eq!(ras_limit(0x11_1000, bounds.clone()), 0x11_0000);
+    assert_eq!(ras_limit(0x80_0000, bounds), 0x7e_0000);
 }
 
 #[cfg(test)]

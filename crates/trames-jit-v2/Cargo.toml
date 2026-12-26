@@ -12,7 +12,7 @@ default = []
 profile-fallbacks = []
 # Android production / matching-ISA Linux development only. Apple and x86
 # compile the interpreter adapter even when a workspace enables this feature.
-native-aarch64 = ["trames-memory/native-code"]
+native-aarch64 = ["trames-memory/native-code", "dep:trames-shared"]
 
 [dependencies]
 trames-engine = { path = "../trames-engine" }
@@ -22,6 +22,7 @@ trames-memory = { path = "../trames-memory", features = ["software-execution"] }
 
 [target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))'.dependencies]
 libc = "=0.2.190"
+trames-shared = { path = "../trames-shared", optional = true, features = ["stack-bounds"] }
 
 [lints]
 workspace = true
