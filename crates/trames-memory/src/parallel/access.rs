@@ -1533,20 +1533,31 @@ impl CpuMemory for View {
         // decode prefetch this promises no reusable identity for hardware RAM.
         // Hold the original page read/host guard once per compared span: releasing
         // it per word revokes aliases and wakes peer CPUs hundreds of times.
-        let mut actual = [0u32; PAGE_SIZE as usize / 4];
+        // Most recorded runs fit in one trace. Don't clear 4 KiB for
+        // every short comparison. Coalesced spans still acquire only one
+        // guard per reached page, even when they span multiple traces.
+        let mut small = [0u32; 64];
         while !words.is_empty() {
             let (frame, offset) = self.reached(address, 4, Access::Execute)?;
             let count = words.len().min((PAGE_SIZE as usize - offset) / 4);
-            self.read_fragment(
-                frame,
-                offset,
-                crate::cpu_memory::instruction_bytes(&mut actual[..count]),
-            )?;
-            if actual[..count]
-                .iter()
-                .zip(words)
-                .any(|(&a, &b)| u32::from_le(a) != b)
-            {
+            let mut large;
+            let actual = if count <= small.len() {
+                &mut small[..count]
+            } else {
+                large = [0u32; PAGE_SIZE as usize / 4];
+                &mut large[..count]
+            };
+            self.read_fragment(frame, offset, crate::cpu_memory::instruction_bytes(actual))?;
+            let expected = &words[..count];
+            let equal = if cfg!(target_endian = "little") {
+                actual == expected
+            } else {
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(&a, &b)| u32::from_le(a) == b)
+            };
+            if !equal {
                 return Ok(false);
             }
             address = address.wrapping_add(count as u64 * 4);

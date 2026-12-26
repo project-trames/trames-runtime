@@ -1651,6 +1651,39 @@ mod tests {
             .unwrap());
     }
     #[test]
+    fn instruction_comparison_checks_short_long_and_mixed_runs_to_their_last_word() {
+        let mut memory = Memory::default();
+        memory.map(0x1000, 2 * PAGE_SIZE, Permissions::RW).unwrap();
+        let mut words: [u32; 2048] = core::array::from_fn(|i| 0x1234_5678 + i as u32);
+        for (i, word) in words.iter().enumerate() {
+            memory
+                .write_array(0x1000 + i as u64 * 4, word.to_le_bytes())
+                .unwrap();
+        }
+        memory
+            .protect(0x1000, 2 * PAGE_SIZE, Permissions::RX)
+            .unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        for (start, n) in [
+            (0, 1),
+            (3, 63),
+            (55, 64),
+            (4, 65),
+            (0, 1024),
+            (1023, 1025),
+            (0, 1026),
+            (958, 193),
+        ] {
+            let address = 0x1000 + 4 * start as u64;
+            let span = &mut words[start..start + n];
+            assert!(view.instruction_words_equal(address, span).unwrap());
+            span[n - 1] ^= 0x100;
+            assert!(!view.instruction_words_equal(address, span).unwrap());
+            span[n - 1] ^= 0x100;
+        }
+    }
+    #[test]
     fn instruction_prefixes_keep_page_execute_and_writable_boundaries() {
         let mut memory = Memory::default();
         memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
