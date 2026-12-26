@@ -840,7 +840,13 @@ impl Fabric {
     pub fn publish(&self, host: SocketAddr, guest: SocketAddr, kind: u32) -> Result<()> {
         self.publish_bound(host, guest, kind).map(|_| ())
     }
-    fn publish_bound(&self, host: SocketAddr, guest: SocketAddr, kind: u32) -> Result<SocketAddr> {
+    /// As publish, returning the address selected for an ephemeral port.
+    pub fn publish_bound(
+        &self,
+        host: SocketAddr,
+        guest: SocketAddr,
+        kind: u32,
+    ) -> Result<SocketAddr> {
         let mut i = self.0.borrow_mut();
         let bound = i.gateway.publish(host, guest, kind)?;
         i.uplink_changed();

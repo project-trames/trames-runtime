@@ -6,6 +6,11 @@ use crate::{EthernetFrame, ExternalLink, LinkSignal, LinkWait};
 use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{fence, AtomicU16, Ordering::*};
 
+#[cfg(not(target_os = "none"))]
+mod device;
+#[cfg(not(target_os = "none"))]
+pub use device::Device;
+
 const HEADER: usize = 10;
 const WRITE: u16 = 2;
 const NO_NOTIFY: u16 = 1;

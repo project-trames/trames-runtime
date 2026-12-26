@@ -78,6 +78,7 @@ pub(super) fn decode(run: *const kvm_run, _: usize, _: usize, reason: u32) -> Re
         0xd000_0000 => Ok(Event::Exited(value)),
         0xd000_0008 => Ok(Event::Offline),
         0xd000_0030 => Ok(Event::Device(Device::Entropy)),
+        0xd000_0100 | 0xd000_0104 => Ok(Event::Device(Device::Network)),
         0xd000_0108 => Ok(Event::Device(Device::Disk)),
         0xd000_010c => Ok(Event::Device(Device::Console)),
         0xd000_0114 => Ok(Event::Device(Device::Release)),

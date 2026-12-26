@@ -290,6 +290,20 @@ impl Vfs {
             allocation: Some(allocation),
         }))
     }
+    /// Give an embedding-requested command an inherited virtual terminal.
+    /// The process's cgroup rules still apply to every guest device open.
+    /// Only the existing devpts allocator and its quotas grant these ends.
+    pub fn command_pty(&mut self) -> Result<[u32; 2]> {
+        let files = self.shared_files().reserve_pair()?;
+        let at = self.resolve(AT_FDCWD, b"/dev/ptmx")?;
+        let master = self.allocate_pty(&at)?;
+        master.pair.locked.store(false, Ordering::Relaxed);
+        let owner = (self.credentials.fsuid, self.credentials.fsgid);
+        let slave = peer_descriptor(&master, 2, self.open_id(), owner, 0);
+        let master = terminal_descriptor(master, 2 | O_NONBLOCK, self.open_id(), owner, 0);
+        files.publish([master, slave])
+    }
+
     /// TIOCGPTPEER follows the master's devpts identity even after chroot or
     /// lazy unmount, rather than reopening a path in the caller's namespace.
     pub fn open_pty_peer(&mut self, fd: u32, flags: u32) -> Result<u32> {
@@ -323,7 +337,24 @@ pub(super) fn peer_descriptor(
     owner: (u32, u32),
     landlock_denied: u64,
 ) -> Descriptor {
-    let node = end.pair.slave.clone();
+    terminal_descriptor(
+        PtyEnd::slave(end.pair.clone(), end.allocation.clone()),
+        flags,
+        id,
+        owner,
+        landlock_denied,
+    )
+}
+
+fn terminal_descriptor(
+    end: Arc<PtyEnd>,
+    flags: u32,
+    id: u64,
+    owner: (u32, u32),
+    landlock_denied: u64,
+) -> Descriptor {
+    let node = (!end.master).then(|| end.pair.slave.clone());
+    let mount = end.pair.mount.clone().map(OpenMount::Shared);
     Descriptor {
         open: OpenHandle::new(OpenDescription {
             shared: Arc::new(SharedOpenDescription {
@@ -356,9 +387,9 @@ pub(super) fn peer_descriptor(
                 file_position: Arc::default(),
                 flock: trames_shared::Published::new(),
                 ofd_records: Default::default(),
-                node: Some(node),
+                node,
                 pipe: None,
-                pty: Some(PtyEnd::slave(end.pair.clone(), end.allocation.clone())),
+                pty: Some(end),
                 local: None,
                 bridge: None,
                 kernel_log: None,
@@ -366,7 +397,7 @@ pub(super) fn peer_descriptor(
             }),
             anonymous: None,
             namespace: None,
-            mount: end.pair.mount.clone().map(OpenMount::Shared),
+            mount,
         }),
         cloexec: (flags & O_CLOEXEC != 0).into(),
     }
@@ -549,6 +580,24 @@ mod tests {
         vfs.close(alias).unwrap();
         assert_eq!(pair.slaves.load(Ordering::Relaxed), 0);
     }
+    #[test]
+    fn inherited_command_pty_preserves_device_denials_and_hangup() {
+        let mut v = Vfs::default();
+        v.set_runtime_info(1, RuntimeInfo::default());
+        v.seal_device_grants(Vec::new()).unwrap();
+        assert_eq!(v.open_at(AT_FDCWD, b"/dev/ptmx", 2, 0), Err(Errno(1)));
+        let [master, slave] = v.command_pty().unwrap();
+        let pair = v.pty(master).unwrap().unwrap().pair.clone();
+        assert!(!v.pty(slave).unwrap().unwrap().master);
+        assert!(Arc::ptr_eq(&pair, &v.pty(slave).unwrap().unwrap().pair));
+        assert_eq!(v.open_pty_peer(master, 2), Err(Errno(1)));
+        assert_eq!(v.open_at(AT_FDCWD, b"/dev/ptmx", 2, 0), Err(Errno(1)));
+        v.close(master).unwrap();
+        assert!(!pair.master_alive.load(Ordering::Relaxed));
+        v.close(slave).unwrap();
+        assert_eq!(pair.slaves.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn initial_host_events_do_not_escape_to_a_future_job_and_route_install_drains_pending_events() {
         let mut v = Vfs::default();
