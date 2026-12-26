@@ -1784,8 +1784,8 @@ fn exclusive_backward_side_exit_honors_stop_without_hot_counter() {
 
 #[test]
 fn consecutive_stack_pairs_and_loaded_base_aliases_preserve_full_state() {
-    // Several no-writeback pairs share SP; pre/post-index forms and a load
-    // overwriting its own address register must invalidate the carried proof.
+    // Several pairs share SP. A load overwriting its own address
+    // register must invalidate the carried proof.
     compare_with_data(
         &[
             0xa90007e0, 0xa90137ec, 0xad0207e0, 0xad030fe2, 0xa94007e0, 0xa94137ec, 0xad4207e0,
@@ -1871,6 +1871,71 @@ fn address_cache_tracks_real_writes_and_cold_sources_between_accesses() {
     );
     compare_cooperative_data(
         &[0xf94003e3, 0xf10023ff, 0x910043ff, 0xf94003e3, 0xd4000001],
+        &s,
+    );
+}
+
+#[test]
+fn pre_index_pairs_keep_tagged_bases_and_commit_only_after_a_complete_access() {
+    let mut s = initial();
+    s.sp = 0x2400;
+    let frame = [0xa9bc7bfd, 0xa90153f3, 0xa9415bf5, 0xa8c473fb, 0xd4000001];
+    compare_cooperative_data(&frame, &s);
+    compare_with_data(&frame, &s, 100, true);
+    for start in [0x2200, 0x2fd0, 0x2fe8, 0x2ff0, 0x3008, 0x4000] {
+        let tag = 0xab00_0000_0000_0000;
+        s.registers[1] = tag | start;
+        s.registers[12] = tag | start;
+        s.registers[0] = 7;
+        for words in [
+            // STP x2,x3,[x1,#16]!; LDP x4,x5,[x1]
+            &[0xa9810c22, 0xa9401424, 0xd4000001][..],
+            // LDP q2,q3,[x12,#-16]!; LDR q4,[x12,#16]
+            &[0xadff8d82, 0x3dc00584, 0xd4000001],
+            // LDP x4,x5,[x1,#16]!; LDR x6,[x1,#8]; SUBS; B.NE
+            &[0xa9c11424, 0xf9400426, 0xf1000400, 0x54ffffa1, 0xd4000001],
+        ] {
+            compare_cooperative_data(words, &s);
+            compare_with_data(words, &s, 100, true);
+        }
+    }
+}
+
+#[test]
+fn previously_checked_bases_cannot_survive_writes_or_bypassed_checks() {
+    let mut s = initial();
+    s.sp = 0x2480;
+    s.registers[1] = 0xab00_0000_0000_2100;
+    s.registers[3] = 0x2300;
+    s.registers[6] = 1 << 34;
+    s.registers[12] = 0x2200;
+    for words in [
+        // Accesses with changed bases must check the new high bits, including
+        // structure post-index, cold registers and writes to guest SP.
+        &[0x4cc67020, 0xf9400064, 0xf9000022, 0xd4000001][..],
+        &[0x0dc68422, 0xf9400064, 0xf9000022, 0xd4000001],
+        &[0x4cc673e0, 0xf9400064, 0xf90003e2, 0xd4000001],
+        &[0xf9400022, 0xf9400064, 0xf87f6861, 0xf9000022, 0xd4000001],
+        &[
+            0xf9400022, 0xf9400064, 0xf9400425, 0xf9400464, 0xf9000022, 0xd4000001,
+        ],
+        &[0xf9400022, 0xf9400064, 0x8b060021, 0xf9000022, 0xd4000001],
+        &[0xf94003e2, 0xf9400064, 0x8b2663ff, 0xf90003e2, 0xd4000001],
+        &[0xf9400182, 0xf9400064, 0xaa0603ec, 0xf9000182, 0xd4000001],
+        &[0xf9400022, 0xf9400064, 0xf9400061, 0xf9000022, 0xd4000001],
+        &[0xf9400022, 0xf9400064, 0xa9400464, 0xf9000022, 0xd4000001],
+    ] {
+        compare_cooperative_data(words, &s);
+        compare_with_data(words, &s, 100, true);
+    }
+    // Both incoming edges have x3 in x30. The taken edge skips the x1
+    // check. Its low bits alias writable memory, but bits 34..55 are invalid.
+    s.registers[1] |= 1 << 34;
+    s.registers[4] = 1;
+    compare_cooperative_data(
+        &[
+            0xf9400062, 0x35000064, 0xf9400022, 0xf9400062, 0xf9000022, 0xd4000001,
+        ],
         &s,
     );
 }

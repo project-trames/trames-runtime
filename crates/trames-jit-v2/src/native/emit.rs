@@ -223,6 +223,9 @@ fn compile_loop(
             }
         }
         if producer.is_none() {
+            // Extra register facts are strictly straight-line. Proof::covers
+            // allows an edge to supply only the current x30 base and prefix.
+            base_cache.checked = 0;
             a.join();
         }
         let condition = super::flow::conditional_target(word, here);
@@ -546,14 +549,37 @@ impl Proof {
 struct BaseCache {
     base: Option<usize>,
     arena_prefix: bool,
+    // Guest registers whose bits 34..55 are known zero on this path.
+    // This is not a page or permission grant; every access can fault.
+    checked: u32,
 }
 
 impl BaseCache {
     fn apply(&mut self, effect: Clobber) {
         if effect.x30 {
             *self = Self::default();
-        } else if self.base == effect.written_guest {
-            self.base = None;
+        } else if let Some(rd) = effect.written_guest {
+            self.checked &= !(1 << rd);
+            if self.base == Some(rd) {
+                self.base = None;
+            }
+        }
+    }
+    fn after_memory(&mut self, op: MemoryOp) {
+        if op.writeback {
+            // Pre-index leaves x30 at the checked effective address.
+            // Post-index validates only the old value of Rn.
+            self.checked &= !(1 << op.rn);
+            if op.post {
+                self.base = None;
+            }
+        }
+        if !op.write && !op.vector {
+            // Scalar Rt/Rt2 == 31 names ZR, not SP.
+            self.apply(Clobber::destination(op.word & 31));
+            if op.pair {
+                self.apply(Clobber::destination((op.word >> 10) & 31));
+            }
         }
     }
     // Check bits 34..55, ignoring only the guest top-byte tag. The address
@@ -569,13 +595,16 @@ impl BaseCache {
         );
         let bounds = a.position();
         a.emit(0);
+        self.select(a, rn, base);
+        (bounds, 17)
+    }
+    fn select(&mut self, a: &mut Assembler, rn: u8, base: Option<usize>) {
         if !self.arena_prefix {
             a.mov(reg(30), reg(27));
         }
         a.emit(0xb3400000 | ((super::fastmem::ARENA_BITS - 1) << 10) | ((rn as u32) << 5) | 30); // BFXIL x30,rn,#0,#34
         self.arena_prefix = true;
         self.base = base;
-        (bounds, 17)
     }
 }
 
@@ -823,21 +852,29 @@ impl MemoryOp {
         cache: &mut BaseCache,
         producer: Option<u32>,
     ) -> MemorySite {
-        if self.literal {
-            return self.emit_literal(a, pc, retired, cache);
-        }
-        if self.zero {
-            return self.emit_zero(a, pc, retired, cache);
-        }
-        if self.structure {
-            return self.emit_structure(a, pc, retired, cache);
-        }
-        if self.pair {
-            return self.emit_pair(a, pc, retired, cache);
-        }
-        if self.writeback || self.register && !self.bounded_index(producer) {
-            return self.emit_addressed(a, pc, retired, cache);
-        }
+        let site = if self.literal {
+            self.emit_literal(a, pc, retired, cache)
+        } else if self.zero {
+            self.emit_zero(a, pc, retired, cache)
+        } else if self.structure {
+            self.emit_structure(a, pc, retired, cache)
+        } else if self.pair {
+            self.emit_pair(a, pc, retired, cache)
+        } else if self.writeback || self.register && !self.bounded_index(producer) {
+            self.emit_addressed(a, pc, retired, cache)
+        } else {
+            self.emit_scalar(a, pc, retired, cache)
+        };
+        cache.after_memory(self);
+        site
+    }
+    fn emit_scalar(
+        self,
+        a: &mut Assembler,
+        pc: u64,
+        retired: u64,
+        cache: &mut BaseCache,
+    ) -> MemorySite {
         let rt = (self.word & 31) as u8;
         let host_rt = if self.vector || rt == 31 {
             rt
@@ -855,9 +892,6 @@ impl MemoryOp {
         }
         let instruction = a.position();
         a.emit((word & !1023) | (30 << 5) | host_rt as u32);
-        if !self.vector && !self.write && rt as usize == self.rn && rt != 31 {
-            cache.base = None;
-        }
         if !self.vector && !self.write && (12..=18).contains(&rt) {
             a.store(reg(17), reg(CTX), (rt as usize - 12) * 8);
         }
@@ -873,10 +907,17 @@ impl MemoryOp {
         }
     }
     fn prepare_base(self, a: &mut Assembler, cache: &mut BaseCache) -> Option<(usize, u8)> {
+        let bit = 1 << self.rn;
+        let known = cache.checked & bit != 0;
+        cache.checked |= bit;
         if cache.base == Some(self.rn) {
+            return None;
+        }
+        let rn = read(a, self.rn as u8, true, 16);
+        if known {
+            cache.select(a, rn, Some(self.rn));
             None
         } else {
-            let rn = read(a, self.rn as u8, true, 16);
             Some(cache.translate(a, rn, Some(self.rn)))
         }
     }
@@ -986,9 +1027,6 @@ impl MemoryOp {
         }
         let instruction = a.position();
         let mode = if keep {
-            if !self.vector && !self.write {
-                cache.apply(Clobber::destination(rt as u32));
-            }
             0x38206800 | (16 << 16) | (27 << 5) // [x27,x16]
         } else {
             0x39000000 | (30 << 5) // [x30]
@@ -999,7 +1037,6 @@ impl MemoryOp {
         }
         if self.post {
             self.advance(a);
-            cache.base = None;
         } else if self.writeback {
             self.commit_base(a, 16);
         }
@@ -1124,7 +1161,6 @@ impl MemoryOp {
                 a.add(reg(rn), reg(rn), reg(rm));
                 self.commit_base(a, rn);
             }
-            cache.base = None;
         }
         MemorySite {
             instruction,
@@ -1272,6 +1308,13 @@ impl MemoryOp {
             | first as u32;
         if self.post {
             word &= !0x003f8000;
+        } else if self.writeback {
+            // Commit the pre-indexed address to host x30 on success. The
+            // entire immediate range lies within the reservation and its
+            // guards. A completed access cannot have landed in a guard,
+            // so x30 exactly represents the guest base after advance().
+            // Host x30 is never a data operand of a scalar pair.
+            word |= 1 << 23;
         }
         let instruction = a.position();
         a.emit(word);
@@ -1289,13 +1332,6 @@ impl MemoryOp {
         }
         if self.writeback {
             self.advance(a);
-            cache.base = None;
-        } else if !self.write
-            && !self.vector
-            && self.rn != 31
-            && (self.rn == rt as usize || self.rn == rt2 as usize)
-        {
-            cache.base = None;
         }
         MemorySite {
             instruction,
@@ -2028,6 +2064,50 @@ mod tests {
         assert!(second.bounds.is_none());
         assert!(third.bounds.is_none());
         assert_eq!(cache.base, Some(31));
+    }
+    #[test]
+    fn pre_index_pairs_update_the_cached_address_before_following_stack_accesses() {
+        let mut cache = BaseCache::default();
+        let mut a = Assembler::new();
+        let mut step = |word| {
+            MemoryOp::decode(word)
+                .unwrap()
+                .emit(&mut a, 0x1000, 0, &mut cache, None)
+        };
+        let first = step(0xa9bc7bfd); // STP x29,x30,[sp,#-64]!
+        assert!(first.bounds.is_some());
+        assert!(step(0xa90153f3).bounds.is_none()); // STP x19,x20,[sp,#16]
+        assert!(step(0xa9415bf5).bounds.is_none()); // LDP x21,x22,[sp,#16]
+        let pop = step(0xa8c473fb); // LDP x27,x28,[sp],#64
+        assert!(pop.bounds.is_none());
+        assert!(step(0xa90153f3).bounds.is_some());
+        assert_eq!((a.words[first.instruction] >> 23) & 3, 3);
+        assert_eq!((a.words[pop.instruction] >> 23) & 3, 2);
+    }
+    #[test]
+    fn alternating_bases_reuse_the_check_until_an_operand_changes() {
+        let mut cache = BaseCache::default();
+        let mut a = Assembler::new();
+        let mut step = |word| {
+            let op = MemoryOp::decode(word).unwrap();
+            let site = op.emit(&mut a, 0x1000, 0, &mut cache, None);
+            site.bounds.is_some()
+        };
+        assert!(step(0xf9400022)); // LDR x2,[x1]
+        assert!(step(0xf9400064)); // LDR x4,[x3]
+        assert!(!step(0xf9400425)); // LDR x5,[x1,#8]
+        assert!(!step(0xa9400464)); // LDP x4,x1,[x3]
+        assert!(step(0xf9400022)); // new x1
+        assert!(!step(0xf8408425)); // LDR x5,[x1],#8
+        assert!(!step(0xf9400064));
+        assert!(step(0xf9400022)); // post-indexed x1
+        assert!(!step(0xf9400061)); // LDR x1,[x3]
+        assert!(step(0xf9400022));
+        assert!(step(0xf94003e2)); // LDR x2,[sp]
+        assert!(!step(0xa940087f)); // LDP xzr,x2,[x3]
+        assert!(!step(0xf94003e2)); // ZR did not write SP
+        assert!(!step(0x4cc673e0)); // LD1 {v0.16b},[sp],x6
+        assert!(step(0xf94003e2));
     }
     #[test]
     fn single_structure_selector_space_matches_reference_admission() {
