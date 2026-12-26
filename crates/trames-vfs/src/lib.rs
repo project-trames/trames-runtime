@@ -1389,34 +1389,23 @@ impl Vfs {
     }
 }
 
-impl Default for Vfs {
-    fn default() -> Self {
-        let mut v = Self::empty(FsHandle::new(Filesystem {
-            shared_budget: trames_shared::SharedBudget::default(),
-            paths: BTreeMap::new().into(),
-            live_inodes: Arc::new(()),
-            inodes: Vec::new(),
-            next_inode: 1,
-            limits: StorageLimits::memory(),
-            disk: None,
-            volume: None,
-        }));
-        v.insert(b"/".to_vec(), Content::Directory, 0o40755)
-            .expect("root");
-        let root = v.node(b"/").expect("root inode");
-        v.context.paths.edit(fs_context::Update::Cwd, |paths| {
-            paths.cwd_node = Some(root.clone())
-        });
-        v.insert(b"/dev".to_vec(), Content::Directory, 0o40755)
-            .expect("dev");
-        v.insert(b"/dev/null".to_vec(), Content::Null, 0o20666)
-            .expect("null");
+impl Vfs {
+    /// Start a separate program in this environment, with only new standard
+    /// streams. A normal fork duplicates the table but shares its open file
+    /// descriptions, including the first console bound to each stream.
+    pub fn with_fresh_stdio(&self) -> Self {
+        let mut child = self.host_control_view();
+        child.initialize_stdio();
+        child
+    }
+
+    fn initialize_stdio(&mut self) {
         for (fd, kind, flags) in [
             (0, FdKind::Stdin, 0),
             (1, FdKind::Stdout, 1),
             (2, FdKind::Stderr, 1),
         ] {
-            v.fds.insert(
+            self.fds.insert(
                 fd,
                 Descriptor {
                     open: OpenHandle::new(OpenDescription {
@@ -1443,8 +1432,8 @@ impl Default for Vfs {
                             socket_namespace: None,
                             control: None,
                             read_node: None,
-                            id: v.open_id(),
-                            owner: (v.credentials.fsuid, v.credentials.fsgid),
+                            id: self.open_id(),
+                            owner: (self.credentials.fsuid, self.credentials.fsgid),
                             kind,
                             flags: flags.into(),
                             file_position: Arc::default(),
@@ -1466,6 +1455,32 @@ impl Default for Vfs {
                 },
             );
         }
+    }
+}
+
+impl Default for Vfs {
+    fn default() -> Self {
+        let mut v = Self::empty(FsHandle::new(Filesystem {
+            shared_budget: trames_shared::SharedBudget::default(),
+            paths: BTreeMap::new().into(),
+            live_inodes: Arc::new(()),
+            inodes: Vec::new(),
+            next_inode: 1,
+            limits: StorageLimits::memory(),
+            disk: None,
+            volume: None,
+        }));
+        v.insert(b"/".to_vec(), Content::Directory, 0o40755)
+            .expect("root");
+        let root = v.node(b"/").expect("root inode");
+        v.context.paths.edit(fs_context::Update::Cwd, |paths| {
+            paths.cwd_node = Some(root.clone())
+        });
+        v.insert(b"/dev".to_vec(), Content::Directory, 0o40755)
+            .expect("dev");
+        v.insert(b"/dev/null".to_vec(), Content::Null, 0o20666)
+            .expect("null");
+        v.initialize_stdio();
         v.initialize_mounts().expect("initial mount namespace");
         v
     }
@@ -1481,6 +1496,24 @@ mod stat_ops;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fresh_stdio_shares_filesystem_but_no_console_or_extra_fds() {
+        let mut root = Vfs::default();
+        root.import_file(b"/data", b"shared".to_vec()).unwrap();
+        let other = root.open_at(AT_FDCWD, b"/data", 0, 0).unwrap();
+        let mut child = root.with_fresh_stdio();
+        let provider: Arc<dyn ConsoleIo> = Arc::new(CapturedConsole::default());
+        child.bind_console(provider.clone());
+        for fd in 0..=2 {
+            assert!(Arc::ptr_eq(&provider, &child.bound_console(fd).unwrap()));
+            assert!(root.bound_console(fd).is_none());
+        }
+        assert!(child.descriptor(other).is_err());
+        assert!(root.descriptor(other).is_ok());
+        child.unlink_at(AT_FDCWD, b"/data", false).unwrap();
+        assert!(root.open_at(AT_FDCWD, b"/data", 0, 0).is_err());
+    }
+
     #[test]
     fn reverse_path_hint_validates_rename_unlink_and_replacement_inode() {
         let mut v = Vfs::default();
