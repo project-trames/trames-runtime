@@ -160,8 +160,11 @@ impl<P: ShortLocks> Policy<P> {
         let mut values = self.values.guard();
         let previous = values.get(resource).unwrap_or((ceiling, ceiling));
         if let Some(value) = next {
+            // RLIMIT_NPROC describes the real UID. Its configured hard
+            // limit can exceed threads-max, whose task admission remains
+            // independent even for a privileged caller.
             if value.1 > previous.1 && !privileged
-                || !matches!(resource, 1..=4 | 9 | 12) && value.1 > ceiling
+                || !matches!(resource, 1..=4 | 6 | 9 | 12) && value.1 > ceiling
             {
                 return Err(1);
             }

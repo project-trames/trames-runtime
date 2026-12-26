@@ -10,6 +10,13 @@ pub struct OomTask {
     score: Arc<Adjustment>,
 }
 impl OomTask {
+    /// Set the initial preference and its privileged floor together, before
+    /// the process becomes visible to procfs or a cgroup OOM selection.
+    pub fn with_adjustment(value: i32) -> Result<Self> {
+        let task = Self::default();
+        task.write(value.to_string().as_bytes(), true)?;
+        Ok(task)
+    }
     pub(super) fn protected(&self) -> bool {
         self.score.snapshot().0 == -1000
     }

@@ -260,6 +260,7 @@ pub use trames_vulkan::Display as VulkanDisplay;
 pub struct ProcessPolicy {
     pub limits: Vec<(u64, trames_kernel::limits::Pair)>,
     pub seccomp: seccomp::Version,
+    pub oom_score_adj: Option<i32>,
 }
 pub struct Runtime<C: Cpu> {
     /// Configure before the first run. Existing spaces retain their endpoints.
@@ -936,7 +937,10 @@ impl<C: Cpu> Runtime<C> {
         instruction_limit: u64,
         policy: ProcessPolicy,
     ) -> Result<Exit, RuntimeError> {
-        if self.continuation.is_some() && (!policy.limits.is_empty() || policy.seccomp.mode() != 0)
+        if self.continuation.is_some()
+            && (!policy.limits.is_empty()
+                || policy.seccomp.mode() != 0
+                || policy.oom_score_adj.is_some())
         {
             return Err(RuntimeError::Configuration(
                 "cannot replace a live process policy",
@@ -947,6 +951,11 @@ impl<C: Cpu> Runtime<C> {
                 "exact instruction budgets are unavailable for this execution backend",
             ));
         }
+        let oom = match policy.oom_score_adj {
+            Some(value) => trames_vfs::OomTask::with_adjustment(value)
+                .map_err(|_| RuntimeError::Configuration("invalid initial oom_score_adj"))?,
+            None => trames_vfs::OomTask::default(),
+        };
         let initial = if policy.limits.is_empty() {
             None
         } else {
@@ -983,6 +992,7 @@ impl<C: Cpu> Runtime<C> {
             workers,
             initial,
             policy.seccomp,
+            oom,
         );
         self.terminal = adapter.finish();
         result

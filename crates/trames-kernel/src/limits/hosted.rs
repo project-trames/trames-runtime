@@ -324,8 +324,15 @@ mod tests {
         assert_eq!(limits.get(7), nofile.1);
         assert_eq!(v.descriptor_limit(), 19);
         assert_eq!(v.file_size_limit_handle().get(), 4096);
+        let nproc = (4_194_304, 4_194_304);
+        limits.initialize(&[(6, nproc)], fixed()).unwrap();
         let child = limits.fork(&Vfs::default());
+        assert_eq!(child.get(6), nproc);
         assert_eq!(child.get(7), nofile.1);
+        assert_eq!(
+            child.exchange(6, Some((1, nproc.1 + 1)), fixed(), false),
+            Err(Errno(1))
+        );
     }
     #[test]
     fn nproc_counts_live_real_uids_and_preserves_privileged_birth() {

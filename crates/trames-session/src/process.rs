@@ -4928,6 +4928,7 @@ pub(super) fn run<C: Cpu>(
     workers: crate::workers::Pool<C>,
     initial_limits: Option<Arc<trames_kernel::limits::Limits>>,
     initial_filter: trames_kernel::seccomp::Version,
+    initial_oom: trames_vfs::OomTask,
 ) -> Result<Exit, RuntimeError> {
     runtime.memory_limits.validate()?;
     let host_memory_source = runtime.memory_limits.source(io)?;
@@ -5028,7 +5029,7 @@ pub(super) fn run<C: Cpu>(
         rekey: None,
         membarrier_registered: Arc::new(core::sync::atomic::AtomicU32::new(0)),
         limits,
-        oom: Arc::new(trames_vfs::OomTask::default()),
+        oom: Arc::new(initial_oom),
         seccomp: policy,
     };
     let count = runtime.execution_slots();
