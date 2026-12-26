@@ -36,6 +36,14 @@ pub const MAGIC: &[u8; 8] = b"TRMEXEC1";
 /// type-5 frame containing the admitted PID precedes normal stream frames.
 /// A failed launch sends only the existing error and negative status frames.
 pub const ADMIT_MAGIC: &[u8; 8] = b"TRMEXEC2";
+/// An opt-in one-byte inspection request on the control transport. The
+/// response uses normal output/error/status frames with no job or stdin.
+pub const INSPECT_MAGIC: &[u8; 8] = b"TRMINS01";
+pub type Inspect = fn(&Vfs, u8) -> Result<Vec<u8>, Box<dyn core::error::Error>>;
+struct Inspection {
+    read: Inspect,
+    pending: Option<u8>,
+}
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Admission {
@@ -84,6 +92,7 @@ pub struct Peer<S> {
     outgoing: VecDeque<u8>,
     request: Option<Request>,
     extension: Option<Extension>,
+    inspection: Option<Inspection>,
     job: Option<Job>,
     stdin: VecDeque<u8>,
     eof: bool,
@@ -136,6 +145,7 @@ pub struct Server {
     launches: VecDeque<HostSpawn>,
     environment: Vec<String>,
     configure: Option<Configure>,
+    inspect: Option<Inspect>,
 }
 #[cfg(not(target_os = "none"))]
 impl Server {
@@ -170,11 +180,16 @@ impl Server {
             launches: VecDeque::new(),
             environment,
             configure: None,
+            inspect: None,
         })
     }
     /// Legacy listeners remain strict TRMEXEC1 endpoints by default.
     pub fn with_admission(mut self, configure: Configure) -> Self {
         self.configure = Some(configure);
+        self
+    }
+    pub fn with_inspection(mut self, inspect: Inspect) -> Self {
+        self.inspect = Some(inspect);
         self
     }
     pub fn spawn(&mut self) -> Option<HostSpawn> {
@@ -190,6 +205,9 @@ impl Server {
                 let mut peer = Peer::new(socket);
                 if let Some(configure) = self.configure {
                     peer.enable_admission(configure);
+                }
+                if let Some(inspect) = self.inspect {
+                    peer.enable_inspection(inspect);
                 }
                 self.peers.push(peer);
             }
@@ -211,7 +229,7 @@ impl Server {
     }
     pub fn control(&mut self, root: &Vfs) {
         for p in &mut self.peers {
-            if p.request.is_none() || p.job.is_some() || p.done {
+            if !p.pending_request() {
                 continue;
             }
             if let Some(launch) = p.control(root, &self.environment) {
@@ -232,6 +250,7 @@ impl<S: Stream> Peer<S> {
             outgoing: VecDeque::new(),
             request: None,
             extension: None,
+            inspection: None,
             job: None,
             stdin: VecDeque::new(),
             eof: false,
@@ -244,6 +263,12 @@ impl<S: Stream> Peer<S> {
             configure,
             context: None,
             pending_ack: false,
+        });
+    }
+    pub fn enable_inspection(&mut self, read: Inspect) {
+        self.inspection = Some(Inspection {
+            read,
+            pending: None,
         });
     }
     pub fn subscribe(
@@ -304,10 +329,18 @@ impl<S: Stream> Peer<S> {
                 Err(_) => alive = false,
             }
         }
-        if alive && p.request.is_none() && p.incoming.len() >= 12 {
+        if alive && !p.pending_request() && p.job.is_none() && p.incoming.len() >= 12 {
             let n = u32::from_be_bytes(p.incoming[8..12].try_into().unwrap()) as usize;
             let extended = &p.incoming[..8] == ADMIT_MAGIC && p.extension.is_some();
-            if (!extended && &p.incoming[..8] != MAGIC) || n > LIMIT {
+            if &p.incoming[..8] == INSPECT_MAGIC {
+                let Some(query) = p.inspection.as_mut().filter(|_| n == 1) else {
+                    return (false, false);
+                };
+                if p.incoming.len() >= 13 {
+                    query.pending = Some(p.incoming[12]);
+                    p.incoming.drain(..13);
+                }
+            } else if (!extended && &p.incoming[..8] != MAGIC) || n > LIMIT {
                 alive = false;
             } else if p.incoming.len() >= n + 12 {
                 let bytes = &p.incoming[12..12 + n];
@@ -469,12 +502,38 @@ impl<S: Stream> Peer<S> {
     }
 
     pub fn pending_request(&self) -> bool {
-        self.request.is_some() && self.job.is_none() && !self.done
+        (self.request.is_some()
+            || self
+                .inspection
+                .as_ref()
+                .is_some_and(|i| i.pending.is_some()))
+            && self.job.is_none()
+            && !self.done
     }
 
     pub fn control(&mut self, root: &Vfs, environment: &[String]) -> Option<HostSpawn> {
         let p = self;
         if p.job.is_some() || p.done {
+            return None;
+        }
+        if let Some((inspect, kind)) = p
+            .inspection
+            .as_mut()
+            .and_then(|i| i.pending.take().map(|k| (i.read, k)))
+        {
+            match inspect(root, kind) {
+                Ok(reply) => {
+                    for part in reply.chunks(4096) {
+                        p.frame(1, part);
+                    }
+                    p.frame(3, &0i32.to_be_bytes());
+                }
+                Err(e) => {
+                    p.frame(4, e.to_string().as_bytes());
+                    p.frame(3, &(-22i32).to_be_bytes());
+                }
+            }
+            p.done = true;
             return None;
         }
         let r = p.request.as_ref()?;
@@ -623,6 +682,35 @@ impl Drop for Server {
 mod tests {
     use super::*;
     #[test]
+    fn inspection_requires_opt_in_and_never_admits_a_command() {
+        let wire = || {
+            let mut p = Peer::new(crate::multiplex::Channel::default());
+            p.incoming.extend(INSPECT_MAGIC);
+            p.incoming.extend(1u32.to_be_bytes());
+            p
+        };
+        assert!(!wire().poll().0);
+        let mut p = wire();
+        p.enable_inspection(|_, op| {
+            assert_eq!(op, 2);
+            Ok(vec![7; 4100])
+        });
+        assert!(p.poll().0);
+        assert!(!p.pending_request());
+        p.incoming.push(2);
+        assert!(p.poll().0 && p.pending_request());
+        assert!(p.control(&Vfs::default(), &[]).is_none());
+        assert!(p.job.is_none() && p.done && !p.pending_request());
+        let frames = p.outgoing.make_contiguous();
+        assert_eq!(&frames[..5], &[1, 0, 0, 16, 0]);
+        assert_eq!(&frames[4101..4106], &[1, 0, 0, 0, 4]);
+        assert_eq!(&frames[4110..], &[3, 0, 0, 0, 4, 0, 0, 0, 0]);
+        let mut malformed = wire();
+        malformed.enable_inspection(|_, _| panic!());
+        malformed.incoming[11] = 2;
+        assert!(!malformed.poll().0);
+    }
+    #[test]
     fn admission_extension_is_opt_in_and_acknowledges_only_publication() {
         let body = br#"{"request":{"argv":["echo"],"environment":[],"tty":false},"context":31}"#;
         let new_peer = || {
@@ -711,6 +799,7 @@ mod tests {
             outgoing: VecDeque::new(),
             request: None,
             extension: None,
+            inspection: None,
             job: None,
             stdin: VecDeque::new(),
             eof: false,
@@ -843,6 +932,7 @@ mod tests {
                 incoming: Vec::new(),
                 outgoing: VecDeque::new(),
                 extension: None,
+                inspection: None,
                 request: Some(Request {
                     argv: vec!["cat".into()],
                     cwd: invalid_cwd.then(|| "/missing-directory".into()),

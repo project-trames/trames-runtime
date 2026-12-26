@@ -257,8 +257,9 @@ impl<T: GuestOutput> GuestOutput for Adapter<'_, T> {
         control: alloc::sync::Weak<dyn trames_linux::ResidentControl>,
         root: &Vfs,
         pid1: Arc<trames_kernel::signal::IoTask>,
+        directory: Arc<trames_kernel::signal::IoDirectory>,
     ) -> io::Result<()> {
-        self.inner.bind_resident(control, root, pid1)
+        self.inner.bind_resident(control, root, pid1, directory)
     }
     fn bind_host_wake(&mut self, wake: Arc<trames_linux::HostWake>) {
         self.wake = Some(wake.clone());
@@ -331,6 +332,9 @@ impl<T: GuestOutput> GuestOutput for Adapter<'_, T> {
     }
     fn host_signal(&mut self) -> Option<(u32, u32)> {
         self.inner.host_signal()
+    }
+    fn all_signal(&mut self) -> Option<u32> {
+        self.inner.all_signal()
     }
     fn root_signal(&mut self) -> Option<u32> {
         self.inner.root_signal()

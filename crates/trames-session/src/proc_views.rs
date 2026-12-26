@@ -259,6 +259,7 @@ impl ProcSource for Source {
             namespace,
             reader,
             enumerate,
+            total_resident,
             retained,
             content,
         } = query;
@@ -372,6 +373,9 @@ impl ProcSource for Source {
             }
         }
         let used = resident.values().copied().sum();
+        if let Some(total) = total_resident {
+            *total = used;
+        }
         let host = if demand.host_memory() && self.limits.is_host_managed() {
             self.host.as_ref().map(|host| host())
         } else {

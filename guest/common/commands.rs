@@ -27,7 +27,7 @@ pub(super) struct Launch {
 }
 pub(super) enum Owner {
     #[cfg(session_product)]
-    Foreground(trames_host::exec::Configure),
+    Foreground(trames_host::exec::Configure, trames_host::exec::Inspect),
     Android,
     Shell {
         _launcher: (Vfs, u32),
@@ -49,6 +49,8 @@ struct State {
     launch: Launch,
     root: Vfs,
     pid1: Arc<trames_kernel::signal::IoTask>,
+    #[cfg(session_product)]
+    directory: Arc<trames_kernel::signal::IoDirectory>,
     announced: bool,
     stopping: bool,
     power_deadline: Option<Instant>,
@@ -63,6 +65,7 @@ impl Service {
         root: &Vfs,
         control: Weak<dyn ResidentControl>,
         pid1: Arc<trames_kernel::signal::IoTask>,
+        _directory: Arc<trames_kernel::signal::IoDirectory>,
     ) -> io::Result<Arc<Self>> {
         let mut root = root.host_control_view();
         if let Owner::Systemd { uid, gid, cwd, .. } = &launch.owner {
@@ -77,6 +80,8 @@ impl Service {
                 launch,
                 root,
                 pid1,
+                #[cfg(session_product)]
+                directory: _directory,
                 announced: false,
                 stopping: false,
                 power_deadline: None,
@@ -182,17 +187,24 @@ impl State {
         while let Some(frame) = self.bus.next_frame()? {
             match frame.kind {
                 #[cfg(session_product)]
+                trames_host::multiplex::SIGNAL_ALL
+                    if matches!(self.launch.owner, Owner::Foreground(..)) =>
+                {
+                    self.directory.host_signal_all(frame.id as u32);
+                }
+                #[cfg(session_product)]
                 trames_host::multiplex::SIGNAL
-                    if matches!(self.launch.owner, Owner::Foreground(_)) =>
+                    if matches!(self.launch.owner, Owner::Foreground(..)) =>
                 {
                     self.pid1.host_signal(frame.id as u32);
                 }
                 OPEN => {
                     let peer = Peer::new(Channel::default());
                     #[cfg(session_product)]
-                    let peer = if let Owner::Foreground(configure) = self.launch.owner {
+                    let peer = if let Owner::Foreground(configure, inspect) = self.launch.owner {
                         let mut peer = peer;
                         peer.enable_admission(configure);
+                        peer.enable_inspection(inspect);
                         peer
                     } else {
                         peer
@@ -217,7 +229,7 @@ impl State {
                     self.peers.clear();
                     match self.launch.owner {
                         #[cfg(session_product)]
-                        Owner::Foreground(_) => return Ok(false),
+                        Owner::Foreground(..) => return Ok(false),
                         Owner::Shell { .. } => return Ok(false),
                         Owner::Android => self.power_off(control)?,
                         Owner::Systemd { .. } => {}
@@ -231,7 +243,7 @@ impl State {
         // announcing its signal protocol. Monitor emits at most one request.
         let ready = match &self.launch.owner {
             #[cfg(session_product)]
-            Owner::Foreground(_) => true,
+            Owner::Foreground(..) => true,
             Owner::Android | Owner::Shell { .. } => true,
             Owner::Systemd { driver, .. } => {
                 let (ready, request) = driver.control(signal, self.stopping)?;

@@ -62,6 +62,9 @@ pub struct ProcQuery<'a> {
     pub namespace: &'a PidNamespace,
     pub reader: u32,
     pub enumerate: bool,
+    /// Optional embedding accounting. Count each memory image once,
+    /// independently of host availability and the guest memory ceiling.
+    pub total_resident: Option<&'a mut usize>,
     pub content: bool,
     pub retained: Option<&'a Arc<dyn ProcTask>>,
 }
@@ -78,6 +81,7 @@ impl<'a> ProcQuery<'a> {
             namespace,
             reader,
             enumerate: false,
+            total_resident: None,
             content: true,
             retained: None,
         }
@@ -364,6 +368,25 @@ impl Vfs {
             .find(|task| Some(task.pid) == pid)
             .map_or(0, |task| task.identity)
     }
+    /// Read the original task directory on the embedding's control turn.
+    /// This needs neither a procfs mount nor a helper process. Release
+    /// the provider borrow before reading live task and memory resources.
+    pub fn session_snapshot(&self, resident: Option<&mut usize>) -> Option<RuntimeInfo> {
+        let source = self.pseudo.borrow().source.clone()?;
+        let fields = if resident.is_some() {
+            ProcRefresh::Residency
+        } else {
+            ProcRefresh::Metadata
+        };
+        if !source.available(fields) {
+            return None;
+        }
+        let mut query = ProcQuery::new(b"/proc", fields, self.pid_namespace(), self.pid);
+        query.enumerate = true;
+        query.total_resident = resident;
+        Some(source.observe(query))
+    }
+
     pub fn set_proc_source(&self, source: Arc<dyn ProcSource>) {
         let mut pseudo = self.pseudo.borrow_mut();
         pseudo.source = Some(source);
