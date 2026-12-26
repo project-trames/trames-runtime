@@ -19,7 +19,7 @@ fn bounds_follow_the_running_stack_across_nesting_yield_and_migration() {
         let mut inner = Stack::allocate().unwrap();
         assert_ne!(inner.call(here), outer);
         assert_eq!(here(), outer);
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let panic = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             inner.call(|| panic!("nested task"));
         }));
         assert!(panic.is_err());

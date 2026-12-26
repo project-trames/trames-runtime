@@ -12,7 +12,7 @@ pub(super) struct Context {
 type Entry = unsafe extern "C" fn(*const c_void) -> !;
 
 #[cfg(feature = "stack-bounds")]
-std::thread_local! {
+crate::thread_local! {
     static TOP: Cell<usize> = const { Cell::new(0) };
 }
 
