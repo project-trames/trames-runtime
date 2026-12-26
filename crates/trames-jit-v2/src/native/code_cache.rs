@@ -60,7 +60,8 @@ impl Chunk {
         unsafe { chunk.base.as_ptr().write_volatile(0) };
         Ok(chunk)
     }
-    fn protect(&self, offset: usize, len: usize, prot: i32) -> std::io::Result<()> {
+    fn seal(&self, offset: usize, len: usize) -> std::io::Result<()> {
+        let prot = libc::PROT_READ | libc::PROT_EXEC | bti_protection();
         if unsafe { libc::mprotect(self.base.as_ptr().add(offset).cast(), len, prot) } != 0 {
             Err(std::io::Error::last_os_error())
         } else {
@@ -119,6 +120,9 @@ struct CodePage {
 }
 impl CodePage {
     fn position(&self, offset: u16, word: u32) -> Result<usize, usize> {
+        if self.offsets.last().is_none_or(|&last| last < offset) {
+            return Err(self.offsets.len());
+        }
         let mut at = self.offsets.partition_point(|&o| o < offset);
         while self.offsets.get(at) == Some(&offset) {
             if self.words[at] == word {
@@ -152,7 +156,9 @@ impl CodePage {
             .map(|range| (self.offsets[range.start], &self.words[range.clone()]))
     }
 }
-const SOURCE_CHUNK: usize = 256;
+// Each publication clones the root and only the touched leaf chunks.
+// Keep the Arc traffic for a small append bounded on both levels.
+const SOURCE_CHUNK: usize = 64;
 #[derive(Clone, Default)]
 struct CodePages {
     chunks: Vec<Arc<Vec<Arc<CodePage>>>>,
@@ -236,6 +242,44 @@ struct Pool {
     code_pages: Arc<CodePages>,
     code_page_indices: HashMap<u64, usize>,
 }
+impl Pool {
+    fn record_source(&mut self, mut pc: u64, mut words: &[u32]) {
+        use trames_memory::PAGE_SIZE;
+        while !words.is_empty() {
+            let address = pc & !(PAGE_SIZE - 1);
+            let offset = pc - address;
+            let n = words.len().min((PAGE_SIZE - offset).div_ceil(4) as usize);
+            let index = *self.code_page_indices.entry(address).or_insert_with(|| {
+                let index = self.code_pages.len();
+                Arc::make_mut(&mut self.code_pages).push(Arc::new(CodePage {
+                    address,
+                    ..CodePage::default()
+                }));
+                index
+            });
+            // Overlapping translations are common. Leave the immutable
+            // page (and every worker's proof) intact until a new word.
+            let span = words[..n]
+                .iter()
+                .enumerate()
+                .map(|(i, &word)| (offset as u16 + 4 * i as u16, word));
+            if !span
+                .clone()
+                .all(|(at, word)| self.code_pages[index].position(at, word).is_ok())
+            {
+                let page = Arc::make_mut(&mut self.code_pages).page_mut(index);
+                for (at, word) in span {
+                    if let Err(pos) = page.position(at, word) {
+                        page.insert(pos, at, word);
+                    }
+                }
+            }
+            pc = pc.wrapping_add(n as u64 * 4);
+            words = &words[n..];
+        }
+    }
+}
+
 #[derive(Default)]
 struct Active {
     blocks: HashMap<u64, Arc<Block>>,
@@ -252,6 +296,7 @@ pub struct Cache {
     #[cfg(test)]
     validations: AtomicUsize,
 }
+
 impl Default for Cache {
     fn default() -> Self {
         let pool = Pool::default();
@@ -428,10 +473,15 @@ impl Cache {
         if let Some(block) = pool.blocks.get(&first_key) {
             return Ok(block.clone());
         }
-        let compiled: Vec<_> = compiled
-            .into_iter()
-            .filter(|b| !pool.blocks.contains_key(&(b.pc, b.source.clone())))
-            .collect();
+        // Another worker may have published a speculative successor.
+        // Query its exact source without allocating a fresh Vec per block.
+        let mut compiled = compiled;
+        compiled.retain_mut(|b| {
+            let key = (b.pc, std::mem::take(&mut b.source));
+            let present = pool.blocks.contains_key(&key);
+            b.source = key.1;
+            !present
+        });
         let bytes = compiled
             .iter()
             .map(|b| aligned_bytes(&b.translation.words))
@@ -464,15 +514,17 @@ impl Cache {
             pool.chunks += 1;
         }
         let chunk = pool.tail.as_ref().unwrap().clone();
+        // A new chunk is RW. This monotonic, granule-aligned cursor
+        // consumes a fresh range even on failure. Only seal it, never
+        // change permissions on an already published range.
         let offset = pool.used;
         pool.used += len;
-        chunk.protect(offset, len, libc::PROT_READ | libc::PROT_WRITE)?;
         let target = unsafe { chunk.base.as_ptr().add(offset) };
         let mut cursor = 0;
         let mut entries = Vec::with_capacity(compiled.len());
         let mut faults = Vec::new();
         let mut links = Vec::new();
-        let mut local = HashMap::new();
+        let mut local = HashMap::with_capacity(compiled.len());
         let mut at = 0;
         for block in &compiled {
             let start = target as usize + at;
@@ -603,11 +655,7 @@ impl Cache {
         unsafe {
             clean_data(target as usize, bytes);
         }
-        chunk.protect(
-            offset,
-            len,
-            libc::PROT_READ | libc::PROT_EXEC | bti_protection(),
-        )?;
+        chunk.seal(offset, len)?;
         unsafe {
             invalidate_instruction(target as usize, bytes);
         }
@@ -636,27 +684,7 @@ impl Cache {
                 call_entry,
                 fallback,
             });
-            for (index, &word) in key.1.iter().enumerate() {
-                let at = key.0.wrapping_add(index as u64 * 4);
-                let page = at & !(trames_memory::PAGE_SIZE - 1);
-                let index = if let Some(&index) = pool.code_page_indices.get(&page) {
-                    index
-                } else {
-                    let index = pool.code_pages.len();
-                    pool.code_page_indices.insert(page, index);
-                    Arc::make_mut(&mut pool.code_pages).push(Arc::new(CodePage {
-                        address: page,
-                        ..CodePage::default()
-                    }));
-                    index
-                };
-                let offset = (at - page) as u16;
-                if let Err(position) = pool.code_pages[index].position(offset, word) {
-                    Arc::make_mut(&mut pool.code_pages)
-                        .page_mut(index)
-                        .insert(position, offset, word);
-                }
-            }
+            pool.record_source(key.0, &key.1);
             new_targets.push(key.0);
             pool.active.insert(key.0, block.clone());
             pool.blocks.insert(key, block);
@@ -774,6 +802,25 @@ mod tests {
             assert_rx(retained.first().unwrap().entry);
             assert_rx(retained.last().unwrap().entry);
         }
+    }
+    #[test]
+    fn repeated_successors_leave_the_old_rx_page_and_exact_keys_intact() {
+        let cache = Cache::default();
+        let old = cache.publish_batch(vec![sample(1, true)]).unwrap();
+        let fresh = cache
+            .publish_batch(vec![sample(2, false), sample(1, true), sample(3, false)])
+            .unwrap();
+        assert_eq!(cache.pool.lock().unwrap().used, 2 * cache.granule);
+        assert_eq!(fresh.entry, old.entry + cache.granule);
+        assert_eq!(cache.get(4, &[1]).unwrap().entry, old.entry);
+        assert!(cache.get(4, &[2]).is_none());
+        assert_eq!(cache.get(12, &[3]).unwrap().entry, fresh.entry + 16);
+        assert_eq!(
+            cache.publish_batch(vec![sample(2, false)]).unwrap().entry,
+            fresh.entry
+        );
+        assert_rx(old.entry);
+        assert_rx(fresh.entry);
     }
     #[test]
     fn active_readers_do_not_acquire_the_publication_pool() {
@@ -902,6 +949,27 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn overlapping_sources_keep_unchanged_page_snapshots_and_conflicting_words() {
+        let mut pool = Pool::default();
+        for (pc, words) in [(0x1ff8, &[1, 2, 3, 4][..]), (0x200c, &[6][..])] {
+            pool.record_source(pc, words);
+        }
+        let old = pool.code_pages.clone();
+        pool.record_source(0x1ffc, &[2, 3, 4]);
+        assert!(Arc::ptr_eq(&old, &pool.code_pages));
+        pool.record_source(0x1ff8, &[1, 2, 7, 4, 5, 6, 8]);
+        assert!(Arc::ptr_eq(&old[0], &pool.code_pages[0]));
+        assert_eq!(old[1].words, [3, 4, 6]);
+        assert_eq!(pool.code_pages[1].offsets, [0, 0, 4, 8, 12, 16]);
+        assert_eq!(pool.code_pages[1].words, [3, 7, 4, 5, 6, 8]);
+        let current = pool.code_pages.clone();
+        pool.record_source(0x2000, &[7, 4, 5, 6, 8]);
+        assert!(Arc::ptr_eq(&current, &pool.code_pages));
+        pool.record_source(u64::MAX - 3, &[1, 2, 3]);
+        assert_eq!(pool.code_pages[pool.code_page_indices[&0]].words, [2, 3]);
+    }
+
     #[test]
     fn page_runs_preserve_gaps_conflicts_and_published_snapshots() {
         let mut page = CodePage::default();
