@@ -465,10 +465,33 @@ impl Vfs {
             }
             check_write(None)?;
             self.check_create_parent_write(&p)?;
+            let resume = |phase, reservation| file_work::ResourceOpen {
+                entry: (p.clone(), None),
+                flags,
+                mode,
+                path_truncate: PATH_TRUNCATE,
+                phase,
+                publication: publication.cloned(),
+                reservation,
+            };
             #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             let native_created = if let Some(host) = &p.filesystem_ref(self).host {
                 let filesystem = p.filesystem(self);
-                let _namespace = filesystem.namespace.for_caller()?;
+                // A competing create can be in native I/O. Park the
+                // original open before any side effect, just like a
+                // storage-backed create. On wake recheck existence,
+                // access and O_EXCL with the same reserved descriptor.
+                let _namespace = if let Some(query) = &self.query {
+                    match filesystem.namespace.enter() {
+                        Ok(owner) => owner,
+                        Err(gate) => {
+                            return resume(phase, reservation.take())
+                                .park(query, trames_memory::PageWait::resource(gate))
+                        }
+                    }
+                } else {
+                    filesystem.namespace.for_caller()?
+                };
                 self.landlock_check_parent(&p, None, landlock::MAKE_REG)?;
                 match host.create_open(&filesystem, &p, flags, mode, self.umask()) {
                     Ok((node, lease)) => {
@@ -502,15 +525,7 @@ impl Vfs {
                             true,
                         )
                     },
-                    |creation| file_work::ResourceOpen {
-                        entry: (p.clone(), None),
-                        flags,
-                        mode,
-                        path_truncate: PATH_TRUNCATE,
-                        phase: file_work::OpenPhase::New(creation),
-                        publication: publication.cloned(),
-                        reservation: reservation.take(),
-                    },
+                    |creation| resume(file_work::OpenPhase::New(creation), reservation.take()),
                 );
                 match created {
                     Err(Errno(17)) if flags & 0x80 == 0 => existed = true,

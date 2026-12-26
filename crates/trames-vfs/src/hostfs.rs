@@ -1423,6 +1423,55 @@ mod tests {
         }
     }
     #[test]
+    fn contended_create_rechecks_existence_and_keeps_the_original_fd_reservation() {
+        for exclusive in [false, true] {
+            let source = Fixture::new();
+            let mut v = source.vfs(false);
+            let here = v.mount_location(b"/host", true).unwrap();
+            let namespace = here.filesystem(&v).namespace.clone();
+            let original = v.available(0).unwrap();
+            let mut epoch = FileEpoch::default();
+            let files = epoch.capture(&v, true);
+            let paths = v.path_queries();
+            let flags = 1 | O_CREAT | 0x400 | if exclusive { 0x80 } else { 0 };
+            let blocked = namespace.for_caller().unwrap();
+            let submit = || {
+                assert!(paths
+                    .open_at_resolve(AT_FDCWD, b"/host/result", flags, 0o600, 0, &files)
+                    .is_none());
+                let work = paths.take_open_work().unwrap();
+                assert!(work.waiting());
+                assert!(!work.ready());
+                work
+            };
+            drop(submit());
+            assert_eq!(v.available(0).unwrap(), original);
+            assert!(!source.0.join("result").exists());
+            let work = submit();
+            assert_ne!(v.available(0).unwrap(), original);
+            std::fs::write(source.0.join("result"), b"first").unwrap();
+            drop(blocked);
+            assert!(work.ready());
+            let FileOutcome::Complete(reply) = work.run() else {
+                panic!("open after native create");
+            };
+            if exclusive {
+                assert!(matches!(reply.result, Err(Errno(17))));
+                assert_eq!(std::fs::read(source.0.join("result")).unwrap(), b"first");
+            } else {
+                assert!(matches!(reply.result,Ok(FileValue::Count(fd)) if fd==u64::from(original)));
+                v.write(original, b"second").unwrap();
+                v.close(original).unwrap();
+                assert_eq!(
+                    std::fs::read(source.0.join("result")).unwrap(),
+                    b"firstsecond"
+                );
+            }
+            assert_eq!(v.available(0).unwrap(), original);
+            epoch.finish();
+        }
+    }
+    #[test]
     fn named_file_grant_pins_only_the_original_inode() {
         let source = Fixture::new();
         let path = source.0.join("config");
