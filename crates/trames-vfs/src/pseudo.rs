@@ -3333,7 +3333,7 @@ impl Vfs {
                 if p.ends_with(b"/all") {
                     names.push(b"forwarding".to_vec());
                 }
-                if self.network.is_managed_uplink() {
+                if self.network.has_guest_transport() {
                     names.extend(
                         [
                             "accept_ra",

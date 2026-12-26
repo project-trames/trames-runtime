@@ -118,7 +118,7 @@ impl Sysctl {
         if &tail[cut + 1..] == b"keep_addr_on_down" {
             return Some(Self::Ipv6(scope, 4));
         }
-        if !net.is_managed_uplink() {
+        if !net.has_guest_transport() {
             return None;
         }
         if &tail[cut + 1..] == b"stable_secret" {
@@ -676,6 +676,39 @@ mod tests {
         v.credentials = Credentials::user(1073, 1073);
         v.chown_fd(alias, u32::MAX, 1073).unwrap();
         assert_eq!(v.socket_fd(fd).unwrap().inode_owner(), [1073, 1073]);
+    }
+    #[test]
+    fn fabric_ipv6_controls_allow_ethernet_provisioning_without_changing_ipv4() {
+        let mut v = Vfs::default();
+        v.configure_local_fabric(NetworkMode::Full).unwrap();
+        v.set_runtime_info(1, RuntimeInfo::default());
+        assert!(!v.network.is_managed_uplink());
+        let dir = "/proc/sys/net/ipv6/conf/eth0";
+        let fd = v.open_at(AT_FDCWD, dir.as_bytes(), 0, 0).unwrap();
+        let entries = v.getdents(fd, 4096).unwrap();
+        for (key, value) in [
+            ("disable_ipv6", "1"),
+            ("accept_ra", "2"),
+            ("use_tempaddr", "2"),
+            ("stable_secret", "fdaa::1"),
+            ("addr_gen_mode", "2"),
+            ("disable_ipv6", "0"),
+        ] {
+            assert!(entries.windows(key.len()).any(|w| w == key.as_bytes()));
+            let path = format!("{dir}/{key}");
+            let fd = v.open_at(AT_FDCWD, path.as_bytes(), 2, 0).unwrap();
+            v.write(fd, value.as_bytes()).unwrap();
+            v.seek(fd, 0, 0).unwrap();
+            assert_eq!(v.read(fd, 128).unwrap(), format!("{value}\n").as_bytes());
+            v.close(fd).unwrap();
+        }
+        let devices = v.network_devices();
+        let eth = devices.iter().find(|d| d.name == b"eth0").unwrap();
+        assert!(eth.addresses.iter().any(|a| a.ip.is_ipv4()));
+        assert!(!eth.addresses.iter().any(|a| a.ip.is_ipv6()));
+        assert_eq!(v.network.ipv6_knob(1, 1), Ok(0));
+        let native = trames_net::Network::new(NetworkMode::Loopback);
+        assert!(Sysctl::ipv6_path(b"/proc/sys/net/ipv6/conf/lo/disable_ipv6", &native).is_none());
     }
     #[test]
     fn managed_ipv6_controls_pin_original_namespace_and_recheck_writer() {

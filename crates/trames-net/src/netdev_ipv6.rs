@@ -20,8 +20,8 @@ impl Topology {
     ) -> Result<()> {
         self.ipv6_knob(id, scope, 0)?;
         // Linux refuses conf/all and makes stable privacy the interface mode
-        // when its secret is installed. This IP-only uplink has no autonomous
-        // RA source: storing this state does not advertise SLAAC support.
+        // when its secret is installed. Storing this state does not by
+        // itself provide router advertisements or SLAAC.
         match scope {
             0 => return Err(NetError(5)),
             u32::MAX => {
@@ -43,7 +43,9 @@ impl Topology {
     }
     pub fn ipv6_knob(&self, id: u64, scope: u32, knob: usize) -> Result<i32> {
         let s = &self.spaces[&id];
-        if !s.managed_uplink && knob != 4 {
+        // Both fabric Ethernet and managed IP links own their interfaces,
+        // including loopback. Native host mirrors have no owned loopback.
+        if s.lo.is_none() && knob != 4 {
             return Err(NetError(95));
         }
         let values = match scope {
