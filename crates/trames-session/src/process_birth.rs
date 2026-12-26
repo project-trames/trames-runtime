@@ -1042,6 +1042,19 @@ impl<C: Cpu> Birth<C> {
             .map_err(|_| Errno(12))?;
         child.linux.vfs = request.vfs;
         child.limits.bind(&mut child.linux.vfs);
+        if let Some(attrs) = request.process.attributes() {
+            child.limits.initialize(
+                &attrs.limits,
+                trames_kernel::limits::Fixed {
+                    address_space: self.memory_limits.address_space_limit(),
+                    stack: super::super::STACK_SIZE,
+                    tasks: self.capacity.limit() as u64,
+                },
+            )?;
+            if let Some(adj) = attrs.oom_score_adj {
+                child.oom = Arc::new(trames_vfs::OomTask::with_adjustment(adj)?);
+            }
+        }
         child.linux.vfs.prepare_child_context(id);
         child.linux.fork_tid(0);
         child.family.set_parent(1);

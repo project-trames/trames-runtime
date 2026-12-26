@@ -131,9 +131,18 @@ pub struct HostSpawn {
     pub process: alloc::sync::Arc<HostProcess>,
 }
 pub const HOST_RUNNING: i32 = i32::MIN;
+
+/// Optional attributes for one host-initiated process. Applied to the new
+/// process only, before its image is admitted or a PID can be published.
+#[derive(Default)]
+pub struct HostAttributes {
+    pub limits: Vec<(u64, trames_kernel::limits::Pair)>,
+    pub oom_score_adj: Option<i32>,
+}
 /// One original launch/transport lifetime. PID publication and cancellation
 /// share a single atomic modification order; neither can miss the other.
 pub struct HostProcess {
+    attributes: trames_shared::Published<HostAttributes>,
     state: core::sync::atomic::AtomicU32,
     status: alloc::sync::Arc<core::sync::atomic::AtomicI32>,
     cancellation: trames_shared::Published<alloc::sync::Arc<trames_shared::Readiness>>,
@@ -143,6 +152,7 @@ pub struct HostProcess {
 impl Default for HostProcess {
     fn default() -> Self {
         Self {
+            attributes: Default::default(),
             state: Default::default(),
             status: alloc::sync::Arc::new(core::sync::atomic::AtomicI32::new(HOST_RUNNING)),
             cancellation: Default::default(),
@@ -152,6 +162,14 @@ impl Default for HostProcess {
     }
 }
 impl HostProcess {
+    pub fn set_attributes(&self, attributes: HostAttributes) -> Result<(), trames_vfs::Errno> {
+        self.attributes
+            .set(attributes)
+            .map_err(|_| trames_vfs::Errno(16))
+    }
+    pub fn attributes(&self) -> Option<&HostAttributes> {
+        self.attributes.get()
+    }
     const CANCELLED: u32 = 1 << 31;
     pub fn pid(&self) -> u32 {
         self.state.load(core::sync::atomic::Ordering::Acquire) & !Self::CANCELLED

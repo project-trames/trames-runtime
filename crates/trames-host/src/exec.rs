@@ -33,6 +33,23 @@ impl Stream for UnixStream {
     }
 }
 pub const MAGIC: &[u8; 8] = b"TRMEXEC1";
+/// Opt-in handshake for embedders with per-command process attributes. A
+/// type-5 frame containing the admitted PID precedes normal stream frames.
+/// A failed launch sends only the existing error and negative status frames.
+pub const ADMIT_MAGIC: &[u8; 8] = b"TRMEXEC2";
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admission {
+    pub request: Request,
+    pub context: serde_json::Value,
+}
+pub type Configure =
+    fn(serde_json::Value, &mut HostSpawn) -> Result<(), Box<dyn core::error::Error>>;
+struct Extension {
+    configure: Configure,
+    context: Option<serde_json::Value>,
+    pending_ack: bool,
+}
 pub const LIMIT: usize = 65536;
 /// TRMEXEC1 wire request. The independently versioned host CLI uses this same
 /// public wire schema without depending on a runtime or CPU executor.
@@ -67,6 +84,7 @@ pub struct Peer<S> {
     incoming: Vec<u8>,
     outgoing: VecDeque<u8>,
     request: Option<Request>,
+    extension: Option<Extension>,
     job: Option<Job>,
     stdin: VecDeque<u8>,
     eof: bool,
@@ -118,6 +136,7 @@ pub struct Server {
     peers: Vec<Peer<UnixStream>>,
     launches: VecDeque<HostSpawn>,
     environment: Vec<String>,
+    configure: Option<Configure>,
 }
 #[cfg(not(target_os = "none"))]
 impl Server {
@@ -151,7 +170,13 @@ impl Server {
             peers: vec![],
             launches: VecDeque::new(),
             environment,
+            configure: None,
         })
+    }
+    /// Legacy listeners remain strict TRMEXEC1 endpoints by default.
+    pub fn with_admission(mut self, configure: Configure) -> Self {
+        self.configure = Some(configure);
+        self
     }
     pub fn spawn(&mut self) -> Option<HostSpawn> {
         self.launches.pop_front()
@@ -163,7 +188,11 @@ impl Server {
                 if let Some(wake) = &self.wake {
                     wake.notify();
                 }
-                self.peers.push(Peer::new(socket));
+                let mut peer = Peer::new(socket);
+                if let Some(configure) = self.configure {
+                    peer.enable_admission(configure);
+                }
+                self.peers.push(peer);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
             Err(e) => return Err(e),
@@ -203,12 +232,20 @@ impl<S: Stream> Peer<S> {
             incoming: Vec::new(),
             outgoing: VecDeque::new(),
             request: None,
+            extension: None,
             job: None,
             stdin: VecDeque::new(),
             eof: false,
             done: false,
             write_closed: false,
         }
+    }
+    pub fn enable_admission(&mut self, configure: Configure) {
+        self.extension = Some(Extension {
+            configure,
+            context: None,
+            pending_ack: false,
+        });
     }
     pub fn subscribe(
         &self,
@@ -270,10 +307,22 @@ impl<S: Stream> Peer<S> {
         }
         if alive && p.request.is_none() && p.incoming.len() >= 12 {
             let n = u32::from_be_bytes(p.incoming[8..12].try_into().unwrap()) as usize;
-            if &p.incoming[..8] != MAGIC || n > LIMIT {
+            let extended = &p.incoming[..8] == ADMIT_MAGIC && p.extension.is_some();
+            if (!extended && &p.incoming[..8] != MAGIC) || n > LIMIT {
                 alive = false;
             } else if p.incoming.len() >= n + 12 {
-                match serde_json::from_slice::<Request>(&p.incoming[12..12 + n]) {
+                let bytes = &p.incoming[12..12 + n];
+                let request = if extended {
+                    serde_json::from_slice::<Admission>(bytes).map(|a| {
+                        let ext = p.extension.as_mut().unwrap();
+                        ext.context = Some(a.context);
+                        ext.pending_ack = true;
+                        a.request
+                    })
+                } else {
+                    serde_json::from_slice::<Request>(bytes)
+                };
+                match request {
                     Ok(r)
                         if !r.argv.is_empty()
                             && r.argv
@@ -337,6 +386,21 @@ impl<S: Stream> Peer<S> {
         )
     }
     fn pump(p: &mut Self) {
+        if let (Some(job), Some(extension)) = (&p.job, &mut p.extension) {
+            if extension.pending_ack {
+                // Only a failed launch may send a status without a PID.
+                // Publication and exit can race this turn of the I/O loop.
+                let status = job.process.status();
+                if status == HOST_RUNNING || status >= 0 {
+                    let pid = job.process.pid();
+                    if pid == 0 {
+                        return;
+                    }
+                    extension.pending_ack = false;
+                    p.frame(5, &pid.to_be_bytes());
+                }
+            }
+        }
         let Some(job) = &mut p.job else {
             return;
         };
@@ -415,7 +479,17 @@ impl<S: Stream> Peer<S> {
             return None;
         }
         let r = p.request.as_ref()?;
-        match prepare(root, r, environment) {
+        let admission = p
+            .extension
+            .as_mut()
+            .and_then(|ext| ext.context.take().map(|data| (ext.configure, data)));
+        let prepared = prepare(root, r, environment).and_then(|(job, mut launch)| {
+            if let Some((configure, data)) = admission {
+                configure(data, &mut launch)?;
+            }
+            Ok((job, launch))
+        });
+        match prepared {
             Ok((job, launch)) => {
                 p.job = Some(job);
                 return Some(launch);
@@ -438,6 +512,8 @@ pub fn set_identity(child: &mut Vfs, uid: u32, gid: u32) {
         credentials.landlock = child.credentials.landlock.clone();
         if uid == 0 {
             credentials.caps = child.credentials.caps.clone();
+        } else if child.credentials.caps.no_new_privs.get() {
+            credentials.caps.no_new_privs.set();
         }
         child.credentials = credentials;
     }
@@ -551,6 +627,51 @@ impl Drop for Server {
 mod tests {
     use super::*;
     #[test]
+    fn admission_extension_is_opt_in_and_acknowledges_only_publication() {
+        let body = br#"{"request":{"argv":["echo"],"environment":[],"tty":false},"context":31}"#;
+        let new_peer = || {
+            let mut peer = Peer::new(crate::multiplex::Channel::default());
+            peer.incoming.extend(ADMIT_MAGIC);
+            peer.incoming.extend((body.len() as u32).to_be_bytes());
+            peer.incoming.extend(body);
+            peer
+        };
+        assert!(!new_peer().poll().0);
+        let mut peer = new_peer();
+        peer.enable_admission(|context, spawn| {
+            assert_eq!(context, serde_json::json!(31));
+            spawn.environment.push(b"X=1".to_vec());
+            Ok(())
+        });
+        assert!(peer.poll().0);
+        let launch = peer.control(&Vfs::default(), &[]).unwrap();
+        assert_eq!(launch.environment, [b"X=1".to_vec()]);
+        Peer::pump(&mut peer);
+        assert!(peer.outgoing.is_empty());
+        assert!(launch.process.publish(30));
+        Peer::pump(&mut peer);
+        Peer::pump(&mut peer);
+        assert_eq!(
+            peer.outgoing.make_contiguous(),
+            &[5, 0, 0, 0, 4, 0, 0, 0, 30]
+        );
+        let mut missing = new_peer();
+        missing.enable_admission(|_, _| Ok(()));
+        assert!(missing.poll().0);
+        let launch = missing.control(&Vfs::default(), &[]).unwrap();
+        launch.process.fail(2);
+        Peer::pump(&mut missing);
+        assert!(missing.done);
+        assert_eq!(missing.outgoing.front(), Some(&4));
+
+        let mut bad = new_peer();
+        bad.enable_admission(|_, _| Err("rejected policy".into()));
+        assert!(bad.poll().0);
+        assert!(bad.control(&Vfs::default(), &[]).is_none());
+        assert!(bad.done);
+        assert_eq!(bad.outgoing.front(), Some(&4));
+    }
+    #[test]
     fn signal_arriving_with_request_waits_for_admission_and_routes_once() {
         let mut peer = Peer::new(crate::multiplex::Channel::default());
         let body = br#"{"argv":["/bin/sh"],"environment":[],"tty":false}"#;
@@ -593,6 +714,7 @@ mod tests {
             incoming: Vec::new(),
             outgoing: VecDeque::new(),
             request: None,
+            extension: None,
             job: None,
             stdin: VecDeque::new(),
             eof: false,
@@ -672,7 +794,9 @@ mod tests {
             user: Some(user.into()),
             ..Default::default()
         };
+        root.credentials.caps.no_new_privs.set();
         let (_, mut launch) = prepare(&root, &request("dev"), &[]).unwrap();
+        assert!(launch.vfs.credentials.caps.no_new_privs.get());
         assert_eq!(
             (
                 launch.vfs.credentials.uid,
@@ -722,6 +846,7 @@ mod tests {
                 socket,
                 incoming: Vec::new(),
                 outgoing: VecDeque::new(),
+                extension: None,
                 request: Some(Request {
                     argv: vec!["cat".into()],
                     cwd: invalid_cwd.then(|| "/missing-directory".into()),
