@@ -579,3 +579,56 @@ mod tests {
         assert_eq!(unsafe { rejected.read_volatile() }, 1);
     }
 }
+
+/// A session vCPU has an in-kernel timer. Only synchronous host kicks need a
+/// signal. Keep the pointer thread-local until the last possible kick.
+pub(crate) struct Binding<'a> {
+    interrupt: &'a Interrupt,
+    old: libc::sigset_t,
+    _thread_affine: PhantomData<Rc<()>>,
+}
+impl Interrupt {
+    /// # Safety
+    /// Called on the owning worker. The pointed-to immediate_exit byte must
+    /// stay mapped and accessible only through raw pointers until guard drop.
+    pub(crate) unsafe fn bind(&self, pointer: *mut u8) -> Result<Binding<'_>> {
+        if ACTIVE.with(|a| a.get().is_some()) {
+            return Err(Error("nested KVM worker".into()));
+        }
+        let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut mask);
+            libc::sigaddset(&mut mask, self.signal);
+        }
+        ACTIVE.with(|a| {
+            a.set(Some(Active {
+                pointer,
+                token: 0,
+                timer: unsafe { std::mem::zeroed() },
+            }))
+        });
+        let error = unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, &mut old) };
+        if error != 0 {
+            ACTIVE.with(|a| a.set(None));
+            return Err(Error::context(
+                "enable KVM kicks",
+                std::io::Error::from_raw_os_error(error),
+            ));
+        }
+        Ok(Binding {
+            interrupt: self,
+            old,
+            _thread_affine: PhantomData,
+        })
+    }
+}
+impl Drop for Binding<'_> {
+    fn drop(&mut self) {
+        self.interrupt.retire();
+        ACTIVE.with(|a| a.set(None));
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.old, ptr::null_mut());
+        }
+    }
+}

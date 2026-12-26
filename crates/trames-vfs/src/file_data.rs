@@ -46,7 +46,7 @@ fn reserve_memory(bytes: &mut Vec<u8>, end: usize) -> Result<()> {
 }
 
 pub(super) struct PlainFile {
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     host: Option<Arc<hostfs::HostFile>>,
     bytes: Data<Bytes>,
     pub tmpfs: bool,
@@ -111,7 +111,7 @@ impl PlainFile {
         }
     }
     pub(super) fn bind_quota(&self, quota: &Arc<file_accounting::FileQuota>) -> Result<()> {
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if self.host.is_some() {
             return Ok(());
         }
@@ -157,7 +157,7 @@ impl PlainFile {
             }
         });
     }
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     pub(super) fn append_host(&self, bytes: &[u8]) -> Option<Result<(usize, u64)>> {
         let host = self.host.as_ref()?;
         let _data = match self.bytes.write() {
@@ -170,7 +170,7 @@ impl PlainFile {
         }
         Some(result)
     }
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     pub(super) fn host_stat(&self) -> Option<Result<[u8; 128]>> {
         self.host.as_ref().map(|host| host.any_file()?.stat())
     }
@@ -185,7 +185,7 @@ impl PlainFile {
             _ => None,
         };
         Arc::new(Self {
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host: backing.as_ref().and_then(|b| b.host.clone()),
             tmpfs: matches!(bytes, Bytes::Tmpfs(_, _)),
             bytes: Data::new(bytes),
@@ -301,7 +301,7 @@ impl PlainFile {
     // Metadata/quota scans need only a scalar, not a byte-data lock. Relaxed
     // length does not publish file bytes; their access still uses the RwLock.
     pub fn len(&self) -> u64 {
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = &self.host {
             let size = host.len();
             if self.size_cell().load(Ordering::Relaxed) != size {
@@ -344,7 +344,7 @@ impl PlainFile {
         if let Some(charge) = self.charge.get() {
             charge.publish(length);
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = &self.host {
             host.publish_length(length);
         }
@@ -682,14 +682,14 @@ impl PlainFile {
             .map(|c| c.grow(end))
             .transpose()?
             .flatten();
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         let result = if let Some(host) = self.host.as_ref().filter(|_| append) {
             host.append(bytes)
         } else {
             data.write_at(position, bytes, cache)
                 .map(|n| (n, position + n as u64))
         };
-        #[cfg(not(all(feature = "hostfs", unix)))]
+        #[cfg(not(all(feature = "hostfs", any(unix, target_os = "none"))))]
         let result = data
             .write_at(position, bytes, cache)
             .map(|n| (n, position + n as u64));
@@ -966,7 +966,7 @@ impl PlainFile {
         Ok(())
     }
     pub fn orphan(&self, value: bool) {
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if self.host.is_some() {
             return;
         }
@@ -989,7 +989,7 @@ impl Bytes {
             Self::Memory(b, _) => b.len() as u64,
             Self::Tmpfs(file, _) => file.length,
             Self::Disk(d) => {
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 if let Some(host) = &d.backing.host {
                     return host.len();
                 }

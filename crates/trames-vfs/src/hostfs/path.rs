@@ -64,9 +64,18 @@ impl Position {
                 node: node.clone(),
                 file: node.host.get().ok_or(Errno(2))?.any_file()?,
             }),
-            Base::Child(parent, name) => with_c_path(name, |name| {
-                host.lookup_capability(fs, key, &parent.file.file, name)
-            })?,
+            Base::Child(parent, name) => {
+                #[cfg(unix)]
+                {
+                    with_c_path(name, |name| {
+                        host.lookup_capability(fs, key, &parent.file.file, name)
+                    })?
+                }
+                #[cfg(target_os = "none")]
+                {
+                    host.lookup_child(fs, key, parent, name)?
+                }
+            }
         };
         // Concurrent users reconcile one operation-owned result. Failed
         // lookups are not cached: a subsequent CREATE must see its new inode.
@@ -90,6 +99,14 @@ impl Position {
         Arc::get_mut(&mut parent_position).unwrap().original = self.original.clone();
         Some(parent_position)
     }
+    #[cfg(target_os = "none")]
+    pub(super) fn anchor(&self) -> Option<(&Pinned, &[u8])> {
+        match &self.base {
+            Base::Child(p, n) => Some((p, n)),
+            Base::Inode(_) => None,
+        }
+    }
+    #[cfg(unix)]
     pub(crate) fn native_parent(
         &self,
         host: &HostFs,
@@ -106,6 +123,7 @@ impl Position {
             )),
         }
     }
+    #[cfg(unix)]
     pub(crate) fn climb(
         &self,
         host: &HostFs,
@@ -136,6 +154,7 @@ impl Position {
 }
 
 impl HostFs {
+    #[cfg(unix)]
     pub(crate) fn parent_path<'a>(
         &'a self,
         fs: &FsHandle,
@@ -152,6 +171,7 @@ impl HostFs {
             None => self.lookup(fs, &path.key),
         }
     }
+    #[cfg(unix)]
     #[allow(clippy::unnecessary_cast)]
     fn lookup_capability(
         &self,
@@ -189,6 +209,7 @@ impl HostFs {
         node.host.get().unwrap().state.lock().unwrap().metadata = Arc::downgrade(&file);
         Ok(Arc::new(Pinned { node, file }))
     }
+    #[cfg(unix)]
     fn lookup_captured(
         &self,
         fs: &FsHandle,
@@ -200,6 +221,7 @@ impl HostFs {
         node.host.get().unwrap().state.lock().unwrap().metadata = Arc::downgrade(&file);
         Ok(node)
     }
+    #[cfg(unix)]
     pub(crate) fn lease_path(
         &self,
         fs: &FsHandle,

@@ -19,7 +19,7 @@ fn link_resource_path(key: Vec<u8>, mount: Option<Arc<Mount>>) -> ResolvedPath {
         directory_inode: None,
         fuse_entry: None,
         indexed_position: None,
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         host_position: None,
         retained_directory: None,
         proc_binding: None,
@@ -152,7 +152,7 @@ impl Vfs {
         let node = if let Some(file) = &original {
             path = link_resource_path(file.label.clone(), file.mount.clone());
             path.fuse_entry = file.fuse_entry();
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             {
                 path.host_position = file
                     .host_file
@@ -164,7 +164,7 @@ impl Vfs {
             self.node(&path)?
         };
         path.directory_inode = Some(node.clone());
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = &path.filesystem(self).host {
             if let Some(file) = host.lease_path(&path.filesystem(self), &path, &node, O_PATH)? {
                 path.host_position = Some(hostfs::Position::inode(node.clone(), file));
@@ -420,9 +420,9 @@ impl Vfs {
                 return Err(Errno(if is_dir { 20 } else { 21 }));
             }
             if target_dir {
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 let check_cached_children = filesystem.host.is_none();
-                #[cfg(not(all(feature = "hostfs", unix)))]
+                #[cfg(not(all(feature = "hostfs", any(unix, target_os = "none"))))]
                 let check_cached_children = true;
                 let mut dest_prefix = dest.clone();
                 dest_prefix.push(b'/');
@@ -472,7 +472,7 @@ impl Vfs {
         if let Some(n) = exchanged {
             plan(&dest, &source, n, target_dir)?;
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = &filesystem.host {
             host.rename(&filesystem, &source, &dest, flags)?;
         }
@@ -564,7 +564,7 @@ impl Vfs {
         ids: mounts::idmap::Ids<'_>,
     ) -> Result<()> {
         let _metadata = node.metadata.for_caller()?;
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = node.host.get() {
             host.metadata_file()?.refresh_permissions(&node)?;
         }
@@ -588,9 +588,9 @@ impl Vfs {
             gid,
             (n.mode & !0o7777) | (mode & 0o7777),
         );
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         let mut native = false;
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         {
             drop(n);
             if let Some(host) = self.host_for_node(&node) {
@@ -599,11 +599,11 @@ impl Vfs {
             }
             n = node.borrow_mut();
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if !native {
             n.mode = applied_mode;
         }
-        #[cfg(not(all(feature = "hostfs", unix)))]
+        #[cfg(not(all(feature = "hostfs", any(unix, target_os = "none"))))]
         {
             n.mode = applied_mode;
         }
@@ -860,7 +860,7 @@ impl Vfs {
                 return Err(Errno(1));
             }
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = self.host_for_node(&node) {
             host.times(&node, values)?;
         }

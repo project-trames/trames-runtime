@@ -702,9 +702,9 @@ impl Vfs {
                         cwd_node: Some(root.root.clone()),
                         root_mount: Some(root.clone()),
                         cwd_mount: Some(root.clone()),
-                        #[cfg(all(feature = "hostfs", unix))]
+                        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                         host_cwd: None,
-                        #[cfg(all(feature = "hostfs", unix))]
+                        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                         host_root: None,
                     };
                 });
@@ -806,7 +806,7 @@ impl Vfs {
                 runtime_file: None,
                 socket: None,
                 _disk_file: None,
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 host_file: None,
                 native_image: None,
                 mount_resource: trames_shared::Published::new(),

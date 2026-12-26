@@ -53,7 +53,7 @@ impl Vfs {
                 directory_inode: None,
                 fuse_entry: None,
                 indexed_position: None,
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 host_position: None,
                 retained_directory: None,
                 proc_binding: None,
@@ -95,7 +95,7 @@ impl Vfs {
         entry: ResolvedEntry,
         root: bool,
     ) -> Result<()> {
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         let retained_host = match &entry.1 {
             Some(ResolvedTarget::Descriptor(open)) => open.borrow().host_file.clone(),
             Some(ResolvedTarget::Inode(file)) => file.host_file.clone(),
@@ -113,7 +113,7 @@ impl Vfs {
                     directory_inode: None,
                     fuse_entry: None,
                     indexed_position: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                     retained_directory: None,
                     proc_binding: None,
@@ -127,7 +127,7 @@ impl Vfs {
                     directory_inode: None,
                     fuse_entry: None,
                     indexed_position: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                     retained_directory: None,
                     proc_binding: None,
@@ -153,14 +153,14 @@ impl Vfs {
             );
             return query.defer();
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(file) = &retained_host {
             file.refresh_permissions(&n)?;
         }
         if !self.allowed_on(&n.borrow(), 1, &p) {
             return Err(Errno(13));
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         let host_cwd = if retained_host.is_some() {
             retained_host
         } else {
@@ -178,14 +178,14 @@ impl Vfs {
         };
         self.context.paths.edit(update, |paths| {
             if root {
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 {
                     paths.host_root = host_cwd.clone();
                 }
                 paths.root_mount = p.mount.clone();
                 paths.root_node = Some(n.clone());
             } else {
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 {
                     paths.host_cwd = host_cwd.clone();
                 }
@@ -255,7 +255,7 @@ impl Vfs {
             return Ok(Vec::new());
         }
         let filesystem = p.filesystem(self);
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = &filesystem.host {
             let children = host.children(&filesystem, &p)?;
             let inode = node.borrow().inode;

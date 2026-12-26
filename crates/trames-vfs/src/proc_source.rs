@@ -52,7 +52,7 @@ pub(super) struct ProcNode {
 pub struct ProcDirectory {
     pub(super) node: NodeRef,
     pub(super) mount: Arc<mounts::MountData>,
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     pub(super) host_file: Option<Arc<hostfs::OpenFile>>,
 }
 
@@ -233,7 +233,7 @@ impl Vfs {
             directory_inode: None,
             fuse_entry: None,
             indexed_position: None,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_position: None,
             retained_directory: None,
             proc_binding: binding,
@@ -247,7 +247,7 @@ impl Vfs {
         self.proc_directory_display(&ProcDirectory {
             node: file.node.clone(),
             mount: file.mount.as_ref().ok_or(Errno(2))?.shared.clone(),
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_file: file.host_file.clone(),
         })
         .map(Some)

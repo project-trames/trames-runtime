@@ -26,6 +26,8 @@ pub(super) struct Launch {
     pub owner: Owner,
 }
 pub(super) enum Owner {
+    #[cfg(session_product)]
+    Foreground(trames_host::exec::Configure),
     Android,
     Shell {
         _launcher: (Vfs, u32),
@@ -179,12 +181,23 @@ impl State {
         }
         while let Some(frame) = self.bus.next_frame()? {
             match frame.kind {
+                #[cfg(session_product)]
+                trames_host::multiplex::SIGNAL
+                    if matches!(self.launch.owner, Owner::Foreground(_)) =>
+                {
+                    self.pid1.host_signal(frame.id as u32);
+                }
                 OPEN => {
-                    if self
-                        .peers
-                        .insert(frame.id, Peer::new(Channel::default()))
-                        .is_some()
-                    {
+                    let peer = Peer::new(Channel::default());
+                    #[cfg(session_product)]
+                    let peer = if let Owner::Foreground(configure) = self.launch.owner {
+                        let mut peer = peer;
+                        peer.enable_admission(configure);
+                        peer
+                    } else {
+                        peer
+                    };
+                    if self.peers.insert(frame.id, peer).is_some() {
                         return Ok(false);
                     }
                 }
@@ -203,6 +216,8 @@ impl State {
                     self.stopping = true;
                     self.peers.clear();
                     match self.launch.owner {
+                        #[cfg(session_product)]
+                        Owner::Foreground(_) => return Ok(false),
                         Owner::Shell { .. } => return Ok(false),
                         Owner::Android => self.power_off(control)?,
                         Owner::Systemd { .. } => {}
@@ -215,6 +230,8 @@ impl State {
         // Shutdown is a request to PID 1. It may receive signals only after
         // announcing its signal protocol. Monitor emits at most one request.
         let ready = match &self.launch.owner {
+            #[cfg(session_product)]
+            Owner::Foreground(_) => true,
             Owner::Android | Owner::Shell { .. } => true,
             Owner::Systemd { driver, .. } => {
                 let (ready, request) = driver.control(signal, self.stopping)?;

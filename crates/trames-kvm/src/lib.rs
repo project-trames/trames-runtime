@@ -36,6 +36,11 @@ mod mailbox;
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
+pub mod resident;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 mod storage;
 
 #[derive(Debug)]

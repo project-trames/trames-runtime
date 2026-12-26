@@ -364,7 +364,7 @@ impl ProcFile {
             directory_inode: None,
             fuse_entry: None,
             indexed_position: None,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_position: None,
             retained_directory: None,
             proc_binding: None,

@@ -107,7 +107,7 @@ impl Sync {
     fn step(&mut self, v: DataAccess<'_>, target: &FileTarget) -> Result<()> {
         let _writeback = trames_shared::FileTransactionScope::writeback();
         let open = &target.0.open;
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let (Some(file), mapped::SyncOperation::File(data_only)) =
             (&open.host_file, self.operation)
         {
@@ -125,9 +125,9 @@ impl Sync {
                 let Content::File(data) = &n.content else {
                     return Err(Errno(22));
                 };
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 let backend = open.host_file.is_none();
-                #[cfg(not(all(feature = "hostfs", unix)))]
+                #[cfg(not(all(feature = "hostfs", any(unix, target_os = "none"))))]
                 let backend = true;
                 self.plan = Some(mapped::DataSync::capture_operation(
                     data,
@@ -146,7 +146,7 @@ impl Sync {
             self.plan = None;
         }
         let mapped::SyncOperation::File(data_only) = self.operation else {
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             if let (
                 Some(file),
                 mapped::SyncOperation::Range {
@@ -821,7 +821,7 @@ mod tests {
         drop(disk);
         std::fs::remove_dir_all(directory).unwrap();
     }
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     #[test]
     fn native_append_uses_the_actual_host_end_after_an_external_writer_changes_eof() {
         use trames_shared::io::Write;

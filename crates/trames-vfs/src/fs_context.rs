@@ -75,9 +75,9 @@ impl Umask {
 
 #[derive(Clone, Default)]
 pub(super) struct Paths {
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     pub host_cwd: Option<Arc<hostfs::OpenFile>>,
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     pub host_root: Option<Arc<hostfs::OpenFile>>,
     pub cwd_node: Option<NodeRef>,
     pub root_node: Option<NodeRef>,
@@ -89,9 +89,9 @@ pub(super) struct Paths {
 // belong to the one original shared fs_struct.
 #[derive(Clone, Default)]
 struct SharedPaths {
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     host_cwd: Option<Arc<hostfs::OpenFile>>,
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     host_root: Option<Arc<hostfs::OpenFile>>,
     cwd_node: Option<NodeRef>,
     root_node: Option<NodeRef>,
@@ -238,7 +238,7 @@ impl SharedPaths {
         if cwd {
             self.cwd_mount = Some(pivot.new.clone());
             self.cwd_node = Some(pivot.new.root.clone());
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             {
                 self.host_cwd = None;
             }
@@ -246,7 +246,7 @@ impl SharedPaths {
         if root {
             self.root_mount = Some(pivot.new.clone());
             self.root_node = Some(pivot.new.root.clone());
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             {
                 self.host_root = None;
             }
@@ -265,18 +265,18 @@ impl SharedPaths {
             Some(ProcDirectory {
                 node: node.as_ref().unwrap_or(&mount.root).clone(),
                 mount: mount.clone(),
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 host_file: None,
             })
         };
         let cwd = directory(&self.cwd_mount, &self.cwd_node);
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         let cwd = cwd.map(|mut directory| {
             directory.host_file = self.host_cwd.clone();
             directory
         });
         let root = directory(&self.root_mount, &self.root_node);
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         let root = root.map(|mut directory| {
             directory.host_file = self.host_root.clone();
             directory
@@ -287,9 +287,9 @@ impl SharedPaths {
         let cwd_mount = paths.cwd_mount.as_ref().map(|m| m.shared.clone());
         let root_mount = paths.root_mount.as_ref().map(|m| m.shared.clone());
         Self {
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_cwd: paths.host_cwd.clone(),
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_root: paths.host_root.clone(),
             cwd_node: paths.cwd_node.clone(),
             root_node: paths.root_node.clone(),
@@ -339,9 +339,9 @@ impl PathStore {
                 (lookup(&state.cwd_mount), lookup(&state.root_mount))
             {
                 return Paths {
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_cwd: state.host_cwd,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_root: state.host_root,
                     cwd_node: state.cwd_node,
                     root_node: state.root_node,
@@ -374,9 +374,9 @@ impl PathStore {
         let mut project =
             |mount: &Arc<mounts::MountData>| Mount::query_projection(mount.clone(), &mut cache);
         let paths = Paths {
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_cwd: state.host_cwd,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_root: state.host_root,
             cwd_node: state.cwd_node,
             root_node: state.root_node,
@@ -460,7 +460,7 @@ impl ContextPublication {
         self.shared.value.edit(|paths| {
             paths.root_mount = Some(mount.clone());
             paths.root_node = Some(node.clone());
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             {
                 paths.host_root = None;
             }
@@ -471,7 +471,7 @@ impl ContextPublication {
         self.shared.value.edit(|paths| {
             paths.cwd_mount = Some(mount.clone());
             paths.cwd_node = Some(node.clone());
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             {
                 paths.host_cwd = None;
             }

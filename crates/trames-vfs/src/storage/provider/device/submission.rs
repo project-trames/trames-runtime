@@ -402,7 +402,7 @@ mod tests {
             length: Default::default(),
             remove_on_drop: Default::default(),
             _store: None,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host: None,
             inode: 7,
             files: Default::default(),

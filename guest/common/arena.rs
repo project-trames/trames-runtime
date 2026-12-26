@@ -1665,24 +1665,46 @@ mod objects {
     pub(super) struct Objects;
     #[global_allocator]
     pub(super) static ALLOCATOR: Objects = Objects;
-    // SAFETY: the original alignment selects the same owner on return.
-    // Page frames, page tables and block mappings must retain PFN identity.
+    // A complete file-cache page may come from a Vec<u8> with byte alignment.
+    // Keep it in the physical frame pool so unrelated small objects cannot pin
+    // a segment full of retired file data. Routing uses the original layout.
+    #[inline]
+    fn frame(layout: Layout) -> bool {
+        layout.align() >= PAGE || layout.size() == PAGE
+    }
+    // SAFETY: allocation, resize and release select the same owner. A resize
+    // crossing the frame boundary transfers exactly the live prefix.
     unsafe impl GlobalAlloc for Objects {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            if layout.align() >= PAGE {
+            if frame(layout) {
                 return unsafe { HEAP.alloc(layout) };
             }
             local(|l| l.try_alloc(layout)).map_or(null_mut(), NonNull::as_ptr)
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            if layout.align() >= PAGE {
-                return unsafe { HEAP.realloc(ptr, layout, size) };
+            // SAFETY: the GlobalAlloc caller guarantees a valid new layout.
+            let next = unsafe { Layout::from_size_align_unchecked(size, layout.align()) };
+            match (frame(layout), frame(next)) {
+                (true, true) => unsafe { HEAP.realloc(ptr, layout, size) },
+                (false, false) => {
+                    local(|l| unsafe { l.try_realloc(NonNull::new_unchecked(ptr), layout, size) })
+                        .map_or(null_mut(), NonNull::as_ptr)
+                }
+                _ => {
+                    let p = unsafe { self.alloc(next) };
+                    if !p.is_null() {
+                        // SAFETY: both allocations remain live and disjoint.
+                        unsafe {
+                            ptr.copy_to_nonoverlapping(p, layout.size().min(size));
+                            self.dealloc(ptr, layout);
+                        }
+                    }
+                    p
+                }
             }
-            local(|l| unsafe { l.try_realloc(NonNull::new_unchecked(ptr), layout, size) })
-                .map_or(null_mut(), NonNull::as_ptr)
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            if layout.align() >= PAGE {
+            if frame(layout) {
                 return unsafe { HEAP.dealloc(ptr, layout) };
             }
             local(|l| unsafe { l.deallocate(NonNull::new_unchecked(ptr), layout) });

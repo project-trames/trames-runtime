@@ -522,7 +522,7 @@ impl Vfs {
             if fs.borrow().overlay.as_ref().is_some_and(|o| !o.has_upper()) {
                 return Err(Errno(30));
             }
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             if let Some(host) = &fs.host {
                 host.reconfigure_writable()?;
             }

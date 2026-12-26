@@ -23,7 +23,7 @@ pub(super) struct FsResources {
     pub writers: Arc<mapped::Writers>,
     pub quota: Arc<file_accounting::FileQuota>,
     pub namespace: Arc<operation::Exclusive>,
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     pub host: Option<Arc<hostfs::HostFs>>,
     overlay: Option<Arc<overlay::Overlay>>,
 }
@@ -173,7 +173,7 @@ impl FsHandle {
             owner: UserNamespace::default(),
             super_namespace: None,
             pseudo_super: None,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host: None,
             fuse: None,
             super_readonly: Some(Arc::new(false.into())),
@@ -196,7 +196,7 @@ impl FsHandle {
             owner: UserNamespace::default(),
             super_namespace: None,
             pseudo_super: None,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host: None,
             fuse: None,
             super_readonly: Some(Arc::new(false.into())),

@@ -226,7 +226,7 @@ impl Vfs {
                     directory_inode: None,
                     fuse_entry: None,
                     indexed_position: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                     retained_directory: None,
                     proc_binding: file
@@ -457,7 +457,7 @@ impl Vfs {
             Err(Errno(2)) => false,
             Err(e) => return Err(e),
         };
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         let mut created_host_file = None;
         if !existed {
             if flags & O_CREAT == 0 || flags & O_DIRECTORY != 0 || self.proc_directory_tree(&p) {
@@ -465,7 +465,7 @@ impl Vfs {
             }
             check_write(None)?;
             self.check_create_parent_write(&p)?;
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             let native_created = if let Some(host) = &p.filesystem_ref(self).host {
                 let filesystem = p.filesystem(self);
                 let _namespace = filesystem.namespace.for_caller()?;
@@ -483,7 +483,7 @@ impl Vfs {
             } else {
                 false
             };
-            #[cfg(not(all(feature = "hostfs", unix)))]
+            #[cfg(not(all(feature = "hostfs", any(unix, target_os = "none"))))]
             let native_created = false;
             if !native_created {
                 let file_work::OpenPhase::New(creation) = phase else {
@@ -653,7 +653,7 @@ impl Vfs {
         } else {
             None
         };
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         let host_file = match created_host_file {
             Some(file) => Some(file),
             None => p
@@ -834,7 +834,7 @@ impl Vfs {
                     runtime_file,
                     socket: None,
                     _disk_file: disk_file,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_file,
                     native_image: None,
                     mount_resource: trames_shared::Published::new(),

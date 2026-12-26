@@ -21,7 +21,7 @@ impl Vfs {
             return Err(Errno(13));
         }
         let fs = directory.filesystem(self);
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if fs.host.is_some() {
             return Err(Errno(95));
         }
@@ -135,7 +135,7 @@ impl Vfs {
             label,
             mount: path.mount.clone(),
             file: None,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_file: None,
             _image: None,
             _directory: path

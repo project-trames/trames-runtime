@@ -20,11 +20,19 @@ const EVENT_WAIT: usize = 10;
 const RUNNING: u32 = 1;
 static DEVICE: Published<Arc<Device>> = Published::new();
 
+// A foreground Session may have separate diagnostics and a private
+// command channel. They use identical rings and the same interrupt line.
+const SPLIT: u64 = 0x54524d5354545932;
+static ERROR: Published<Arc<Device>> = Published::new();
+static COMMANDS: Published<Arc<Device>> = Published::new();
 pub(super) fn enabled() -> bool {
     word(27) == VERSION
 }
 pub(super) fn interrupt() {
-    if let Some(dev) = DEVICE.get() {
+    for dev in [DEVICE.get(), ERROR.get(), COMMANDS.get()]
+        .into_iter()
+        .flatten()
+    {
         if dev.field(7).swap(0, AcqRel) != 0 {
             dev.ready.notify_atomic();
         }
@@ -49,30 +57,52 @@ impl Device {
         }
         let (start, size) = (word(28), word(29));
         let end = if word(19) != 0 { word(20) } else { word(5) };
+        let split = word(60) == SPLIT;
+        let stride = 4096 + 3 * size;
         assert!(
             enabled()
                 && size.is_power_of_two()
                 && (4096..=1 << 30).contains(&size)
                 && start.is_multiple_of(4096)
                 && word(3).checked_add(word(4)).is_some_and(|n| n <= start)
-                && start.checked_add(4096 + 3 * size) == Some(end)
+                && start.checked_add(if split { 3 * stride } else { stride }) == Some(end)
                 && end <= word(5)
                 && end <= word(2)
                 && (start >= LOW || end <= LOW)
         );
-        let dev = Arc::new(Self {
-            base: (DIRECT + start) as usize,
-            size: size as usize,
-            ready: Arc::default(),
-            initial,
-            hung_up: AtomicBool::new(false),
-            reading: AtomicBool::new(false),
-            writing: AtomicBool::new(false),
-        });
+        let make = |index: u64, initial, ready| {
+            Arc::new(Self {
+                base: (DIRECT + start + stride * index) as usize,
+                size: size as usize,
+                ready,
+                initial,
+                hung_up: AtomicBool::new(false),
+                reading: AtomicBool::new(false),
+                writing: AtomicBool::new(false),
+            })
+        };
+        let dev = make(0, initial, Arc::default());
+        if split {
+            assert!(ERROR
+                .set(make(1, Default::default(), dev.ready.clone()))
+                .is_ok());
+            assert!(COMMANDS
+                .set(make(2, Default::default(), Arc::default()))
+                .is_ok());
+        }
         assert!(DEVICE.set(dev.clone()).is_ok());
         // An early socket event may predate GIC or APIC setup.
         interrupt();
         Some(dev)
+    }
+    #[cfg(session_product)]
+    pub(super) fn commands() -> Option<Arc<Self>> {
+        COMMANDS.get().cloned()
+    }
+    #[cfg(session_product)]
+    pub(super) fn started(&self) {
+        self.field(11).store(1, Release);
+        self.kick();
     }
     fn field(&self, index: usize) -> &AtomicU32 {
         // SAFETY: permanently mapped, cache-line separated device registers.
@@ -172,7 +202,8 @@ impl Device {
         Ok(n)
     }
     pub(super) fn drained(&self) -> bool {
-        self.count(OUTPUT) == 0 || self.field(6).load(Acquire) == 2
+        let empty = |dev: &Device| dev.count(OUTPUT) == 0 || dev.field(6).load(Acquire) == 2;
+        empty(self) && ERROR.get().is_none_or(|err| empty(err))
     }
     pub(super) fn has_event(&self) -> bool {
         self.count(EVENTS) != 0 || (self.field(6).load(Acquire) == 2 && !self.hung_up.load(Acquire))
@@ -208,6 +239,11 @@ impl ConsoleIo for Device {
         Ok(buf)
     }
     fn write(&self, stream: ConsoleStream, bytes: &[u8]) -> Result<usize, Errno> {
+        if stream == ConsoleStream::Error {
+            if let Some(err) = ERROR.get() {
+                return err.write(ConsoleStream::Output, bytes);
+            }
+        }
         if stream == ConsoleStream::Input {
             return Err(Errno(9));
         }
@@ -219,6 +255,11 @@ impl ConsoleIo for Device {
         r
     }
     fn poll(&self, stream: ConsoleStream, events: u16) -> (u16, [u64; 2]) {
+        if stream == ConsoleStream::Error {
+            if let Some(err) = ERROR.get() {
+                return err.poll(ConsoleStream::Output, events);
+            }
+        }
         let state = self.field(6).load(Acquire);
         let bits = match stream {
             ConsoleStream::Input

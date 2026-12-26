@@ -30,6 +30,12 @@ mod gpu;
 mod idle_probe;
 #[path = "init.rs"]
 mod init;
+// The caller may statically link a launch policy into its Session image.
+// No module or code is supplied by a bundle at runtime.
+#[cfg(session_product)]
+mod product {
+    include!(env!("TRAMES_SESSION_PRODUCT"));
+}
 #[path = "launch.rs"]
 mod launch;
 #[path = "nic.rs"]
@@ -934,6 +940,13 @@ struct Console {
     service: Option<Arc<commands::Service>>,
 }
 impl trames_linux::GuestOutput for Console {
+    #[cfg(session_product)]
+    fn initialize(&mut self, _: &mut trames_vfs::Vfs) -> io::Result<()> {
+        if let Some(commands) = console::Device::commands() {
+            commands.started();
+        }
+        Ok(())
+    }
     fn bind_memory_pressure(&mut self, pressure: Arc<trames_memory::MemoryPressure>) {
         arena::growth::bind(pressure);
     }
@@ -1029,7 +1042,13 @@ impl trames_linux::GuestOutput for Console {
     ) -> trames_shared::io::Result<usize> {
         if let Some(dev) = &self.tty {
             return dev
-                .write(ConsoleStream::Output, bytes)
+                .write(
+                    match fd {
+                        trames_linux::OutputFd::Stdout => ConsoleStream::Output,
+                        trames_linux::OutputFd::Stderr => ConsoleStream::Error,
+                    },
+                    bytes,
+                )
                 .map_err(|e| io::Error::from_raw_os_error(e.0 as i32));
         }
         self.capture.write(fd, bytes)
@@ -1116,6 +1135,8 @@ extern "C" fn start_session() -> ! {
             let mut output = Console::default();
             let launch::Launch {
                 mut session,
+                #[cfg(session_product)]
+                process,
                 commands,
                 init,
                 install,
@@ -1131,12 +1152,22 @@ extern "C" fn start_session() -> ! {
             let device = console::Device::attach(output.capture.stdin.clone());
             let resident = commands.is_some();
             output.detached = resident && init.is_some();
+            #[cfg_attr(not(session_product), allow(unused_mut))]
+            let mut terminal = device.is_some() && commands.is_none() || init.is_some();
             if let Some(launch) = commands {
+                #[cfg(session_product)]
+                let device = if let Some((_, tty)) = &process {
+                    terminal = *tty;
+                    output.tty = device;
+                    console::Device::commands()
+                } else {
+                    device
+                };
                 output.commands = Some((device.expect("command device"), launch));
             } else {
                 output.tty = device;
             }
-            if output.tty.is_some() || init.is_some() {
+            if terminal {
                 let mut terminal = trames_session::Terminal::default();
                 if output.tty.is_some() {
                     terminal.resize((word(30) >> 16) as u16, word(30) as u16);
@@ -1161,7 +1192,11 @@ extern "C" fn start_session() -> ! {
                 disk_start = total(|cpu| &cpu.disk_calls);
             }
             disk::running(true);
-            let result = session.run(&mut output, u64::MAX);
+            #[cfg(session_product)]
+            let policy = process.map_or_else(Default::default, |(p, _)| p);
+            #[cfg(not(session_product))]
+            let policy = Default::default();
+            let result = session.run_with_policy(&mut output, u64::MAX, policy);
             disk::quiesce().unwrap_or_else(|err| {
                 diagnostic(format_args!("disk drain {err}"));
                 finish(0xbad8)

@@ -1431,7 +1431,7 @@ mod tests {
             }
         });
     }
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     #[test]
     fn concurrent_host_creators_open_one_winning_inode() {
         let root =
@@ -1476,7 +1476,7 @@ mod tests {
         drop(owner);
         std::fs::remove_dir_all(root).unwrap();
     }
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     #[test]
     fn host_mutations_remain_visible_without_a_recapture_or_query_cache() {
         use core::sync::atomic::AtomicU64;

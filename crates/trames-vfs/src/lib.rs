@@ -37,8 +37,16 @@ pub mod sysv_semaphore;
 pub mod sysv_shm;
 pub use path_queries::PathQueries;
 mod fs_data;
-#[cfg(all(feature = "hostfs", unix))]
+#[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
+#[cfg_attr(target_os = "none", path = "hostfs_guest.rs")]
 mod hostfs;
+#[cfg(all(feature = "hostfs", target_os = "linux"))]
+pub use hostfs::export as export_host_grant;
+#[cfg(all(feature = "hostfs", target_os = "none"))]
+pub use hostfs::grant_reply_capacity;
+#[cfg(all(feature = "hostfs", any(target_os = "linux", target_os = "none")))]
+#[path = "hostfs/wire.rs"]
+mod grant_wire;
 mod tmpfile;
 mod tmpfs;
 use fs_context::FsContext;
@@ -348,7 +356,7 @@ struct SharedOpenDescription {
     runtime_file: Option<Arc<proc_file::ProcFile>>,
     socket: Option<Arc<NetSocket>>,
     _disk_file: Option<storage::DiskLease>,
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     host_file: Option<Arc<hostfs::OpenFile>>,
     native_image: Option<Arc<native_images::ImageFile>>,
     mount_resource: trames_shared::Published<Arc<mounts::MountData>>,
@@ -550,7 +558,7 @@ struct LiveInode {
     // Immutable device behavior belongs to inode identity, not its pathname.
     simple_device: Option<simple_device::Kind>,
     mount_target: core::sync::atomic::AtomicBool,
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     host: trames_shared::Published<Arc<hostfs::HostFile>>,
     identity: u64,
     state: MetadataCell<Node>,
@@ -585,7 +593,7 @@ impl LiveInode {
             metadata: Default::default(),
             simple_device: simple_device::Kind::content(&node.content),
             mount_target: core::sync::atomic::AtomicBool::new(false),
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host: trames_shared::Published::new(),
             identity: node.identity,
             state: MetadataCell::new(node),
@@ -780,7 +788,7 @@ struct ResolvedInode {
     // Acceptance retains the original resource until its operation finishes.
     // Neither the inode cache nor a long-lived query view owns these leases.
     file: Option<Arc<SharedOpenDescription>>,
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     host_file: Option<Arc<hostfs::OpenFile>>,
     _image: Option<Arc<ExecutableFile>>,
     _directory: Option<Arc<mounts::MountUse>>,
@@ -1421,7 +1429,7 @@ impl Default for Vfs {
                             runtime_file: None,
                             socket: None,
                             _disk_file: None,
-                            #[cfg(all(feature = "hostfs", unix))]
+                            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                             host_file: None,
                             native_image: None,
                             mount_resource: trames_shared::Published::new(),

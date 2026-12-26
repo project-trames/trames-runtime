@@ -142,7 +142,7 @@ impl DiskStore {
             dirty: 1.into(),
             remove_on_drop: false.into(),
             _store: Some(self.clone()),
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host: None,
             inode,
         })

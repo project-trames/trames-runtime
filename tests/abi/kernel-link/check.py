@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 
-def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=False):
+def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=False, serialization=False):
     # Use Cargo's exact artifacts. A second manifest would resolve a different
     # lockfile, and building this as an example would add hosted dev dependencies.
     extra = ['-Zbuild-std=core,alloc', '-Zbuild-std-features=compiler-builtins-mem',
@@ -71,7 +71,8 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
             raise RuntimeError(f'host serialization dependency in {target}: {name}')
         libs.add(name)
         if name in ('trames_kernel', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'trames_tcpip_core', 'trames_tcpip_wire',
-                    'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host'):
+                    'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host') or (
+                serialization and name in ('serde', 'serde_json')):
             # Cargo republishes release/libtrames_kernel.rlib on every
             # feature switch. rustc runs after Cargo releases its build lock.
             # Use the exact sibling of this build's hashed metadata so a
@@ -91,7 +92,8 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
             if rebuild_core and name in ('core', 'alloc', 'compiler_builtins'):
                 args.extend(['--extern', f'noprelude:{name}={path}'])
             if name in ('trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'trames_tcpip_core', 'trames_tcpip_wire',
-                    'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host'):
+                    'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host') or (
+                        serialization and name in ('serde', 'serde_json')):
                 args.extend(['--extern', f'{name}={path}'])
     expected = {'hashbrown', 'smallvec', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_memory', 'trames_shared'}
     if full:

@@ -8,6 +8,8 @@ pub mod provider;
 use provider::{Directory, Key, Store as StoreIo};
 #[cfg(not(target_os = "none"))]
 mod native_store;
+#[cfg(all(feature = "hostfs", target_os = "none"))]
+pub(super) use crate::hostfs::sync_backing_range;
 #[cfg(all(feature = "hostfs", unix))]
 pub(super) use native_io::sync_backing_range;
 #[cfg(not(target_os = "none"))]
@@ -179,7 +181,7 @@ pub(super) struct DiskBacking {
     pub(super) remove_on_drop: core::sync::atomic::AtomicBool,
     // An open-unlinked file must keep the store's exclusive lock alive.
     pub(super) _store: Option<Arc<DiskStore>>,
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     pub(super) host: Option<Arc<hostfs::HostFile>>,
     pub(super) inode: u64,
     // Open descriptions own strong leases; closed cached inodes own no FDs.
@@ -344,10 +346,9 @@ impl DiskBacking {
             .store(self.dirty.load(Ordering::Relaxed) | mask, Ordering::Relaxed);
     }
     pub(super) fn blocks(&self) -> Result<u64> {
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = &self.host {
-            use std::os::unix::fs::MetadataExt;
-            return Ok(host.metadata()?.blocks());
+            return host.blocks();
         }
         let (known, cached, revision) = self.files.with(|files| {
             let handle = if files.blocks.is_none() {
@@ -490,7 +491,7 @@ impl DiskBacking {
     }
 
     fn open(&self, write: bool) -> Result<DiskLease> {
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = &self.host {
             return Ok(Arc::new(
                 host.file(write)?.file.try_clone().map_err(host_errno)?,
@@ -501,7 +502,7 @@ impl DiskBacking {
 }
 impl Drop for DiskBacking {
     fn drop(&mut self) {
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if self.host.is_some() {
             return;
         }
@@ -605,7 +606,7 @@ impl FileData {
             Self::Shared(_) => Ok(None),
         }
     }
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     pub(super) fn append_host(&self, bytes: &[u8]) -> Option<Result<(usize, u64)>> {
         match self {
             Self::Plain(data) => data.append_host(bytes),
@@ -823,7 +824,7 @@ impl FileData {
             return file.write(|data| data.write_transfer(offset, bytes, append, limit, signal));
         }
         let position = if append { self.len() } else { offset };
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if append {
             if let Some(result) = self.append_host(bytes) {
                 return result;
@@ -1041,7 +1042,7 @@ impl DiskStore {
             dirty: Default::default(),
             remove_on_drop: core::sync::atomic::AtomicBool::new(false),
             _store: Some(self.clone()),
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host: None,
             inode,
         }))
@@ -2121,7 +2122,7 @@ impl DataAccess<'_> {
         if flags == 0 {
             return Ok(());
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = &open.host_file {
             if let Some(node) = &open.node {
                 if let Content::File(FileData::Mapped(data)) = &node.borrow().content {
@@ -2180,7 +2181,7 @@ impl Vfs {
 impl DataAccess<'_> {
     pub(super) fn sync_description(&self, file: &OpenHandle, data_only: bool) -> Result<()> {
         let o = file.borrow();
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(file) = &o.host_file {
             return if data_only {
                 file.file.sync_data()

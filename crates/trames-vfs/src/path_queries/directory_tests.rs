@@ -231,7 +231,7 @@ fn worker_directory_open_and_detached_submount_keep_original_membership() {
     assert!(owner.detached_mounts.is_empty());
     epoch.finish();
 }
-#[cfg(all(feature = "hostfs", unix))]
+#[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
 #[test]
 fn worker_host_directory_uses_live_children_and_the_same_cookies() {
     let root = std::env::temp_dir().join(format!("trames-dir-worker-{}", std::process::id()));

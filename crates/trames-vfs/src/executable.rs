@@ -92,7 +92,7 @@ pub struct ExecutableFile {
     pub(super) notification: Arc<FileClose>,
     pub(super) backing_key: Option<Vec<u8>>,
     _mount_use: Option<mounts::MountUse>,
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     _host_file: Option<Arc<hostfs::OpenFile>>,
     pub(super) node: NodeRef,
     pub(super) label: Vec<u8>,
@@ -118,7 +118,7 @@ impl ExecutableRead {
     /// Use the accepted inode, including after unlink. No descriptor lookup
     /// or second open, and no new write or execute permission check.
     pub fn mapping(&self, offset: u64) -> Result<Option<Arc<dyn trames_memory::PageBacking>>> {
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if self.file._host_file.is_some() {
             return Ok(None);
         }
@@ -232,7 +232,7 @@ impl Vfs {
         flags: u32,
     ) -> Result<Option<Arc<ExecutableFile>>> {
         let external = |fs: &FsHandle| {
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             if fs.host.is_some() {
                 return true;
             }
@@ -284,7 +284,7 @@ impl Vfs {
                 label,
                 mount: self.mount_for_path(open.mount.as_ref()),
                 file: Some(open.shared.clone()),
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 host_file: open.host_file.clone(),
                 _image: None,
                 _directory: None,
@@ -305,7 +305,7 @@ impl Vfs {
                             .unwrap_or_else(|_| resolved.key.clone()),
                         mount: resolved.mount,
                         file: None,
-                        #[cfg(all(feature = "hostfs", unix))]
+                        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                         host_file: None,
                         _image: None,
                         _directory: None,
@@ -314,7 +314,7 @@ impl Vfs {
             }
         };
         let (node, label, mount) = (&accepted.node, &accepted.label, &accepted.mount);
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(original) = &accepted.host_file {
             original.refresh_permissions(node)?;
         } else if let Some(host) = node.host.get() {
@@ -342,11 +342,11 @@ impl Vfs {
             landlock_path = self.landlock_retained_path(&accepted);
         }
         self.landlock_execute(landlock_path.as_ref(), node)?;
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if !_open_host && node.host.get().is_some() {
             return Ok(None);
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         let host_file = node.host.get().map(|file| file.file(false)).transpose()?;
         let mount_use = mount
             .as_ref()
@@ -359,7 +359,7 @@ impl Vfs {
             notification,
             backing_key: landlock_path.map(|path| path.key),
             _mount_use: mount_use,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             _host_file: host_file,
             node: node.clone(),
             label: label.clone(),
@@ -533,7 +533,7 @@ mod tests {
         drop(v);
         std::fs::remove_dir_all(path).unwrap();
     }
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     #[test]
     fn native_exec_namespace_defers_lookup_including_missing_names() {
         let mut v = Vfs::default();

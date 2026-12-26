@@ -581,7 +581,7 @@ impl DirectFile {
         }
     }
     fn stat_fields(&self) -> Result<stat_ops::Attributes> {
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(result) = self.data.host_stat() {
             return result.map(Into::into);
         }
