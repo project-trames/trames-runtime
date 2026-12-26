@@ -125,10 +125,25 @@ bounded service buffer instead of allocating and zeroing a buffer for every call
 no per-process cache, new service thread or additional I/O lock is introduced.
 
 Host MAP_PRIVATE pages use retained native descriptors and the existing guest
-COW/page-source model. Page bytes are read only on demand; no native writable
-mapping, background mirror or shared-byte coherence is implied. Ordinary inode
-I/O keeps its live native data path. Guest-known length changes invalidate EOF
-checks through a relaxed metadata generation.
+COW model. Files used only for private mappings keep demand reads. A shared
+mapping installs the same per-inode mapped data used by other disk providers.
+Aliases in that Session and subsequent private faults then see the same
+resident bytes until a private write detaches its page. The native provider
+still owns the append position. After the append commits, only its returned
+byte range is published to resident pages.
+
+msync, fsync and fdatasync drain mapped writes before their backing-store
+barrier. For the latter two, the regular file work cursor keeps its page
+progress across waits and calls the original granted descriptor's barrier.
+Directory sync uses that descriptor directly. Unlinking a name or closing
+the original guest FD does not redirect a mapping to a replacement inode.
+
+This is a Session page cache over explicit grants. Host and independent
+Session writers do not share these resident pages or the guest lock table.
+Use exclusive writer ownership of a grant while mapped, explicitly sync
+data, then unmap before handing it to another Session. Independent writes
+or truncation during that interval can race page writeback. No raw native
+mapping is exposed to a guest.
 
 Initial session launch and guest exec share one shebang parser, including the
 single optional interpreter argument and bounded recursion. Native executable
@@ -191,12 +206,9 @@ mount's writer admission. Darwin metadata and symlink descriptors use f*xattr
 directly. Linux O_PATH regular/directory handles use an internal proc magic link
 to that retained inode, never a pathname imported from guest text.
 
-Current limits are explicit: host MAP_SHARED returns ENODEV; Linux POSIX ACL and
-security.capability translation, Linux O_PATH symlink attributes and special host
-files remain unsupported. Resident private pages do not monitor
-external native changes/truncation. A coherent MAP_SHARED backend additionally
-needs bounded host-fault handling for external truncate and aliases usable by
-both executors; simply exposing a raw file mapping is insufficient.
+Resident private pages do not track external native mutations. Writable
+shared mappings require the single-Session ownership described above.
+Native security.capability translation and special host files remain unsupported.
 
 Host-file flock delegates to the native OFD. Its retained request, dup/fork and
 mapping lifetime is independent of weak byte caches; final OFD release unlocks.

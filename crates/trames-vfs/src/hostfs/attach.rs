@@ -25,6 +25,17 @@ pub(super) fn regular(file: &Arc<HostFile>, identity: (u64, u64), length: u64) -
     }))
 }
 
+impl OpenFile {
+    pub(crate) fn sync(&self, data_only: bool) -> Result<()> {
+        if data_only {
+            self.file.sync_data()
+        } else {
+            self.file.sync_all()
+        }
+        .map_err(storage::host_errno)
+    }
+}
+
 impl HostFs {
     pub(super) fn filesystem(self: &Arc<Self>) -> FsHandle {
         let mut filesystem = FsHandle::new(Filesystem {

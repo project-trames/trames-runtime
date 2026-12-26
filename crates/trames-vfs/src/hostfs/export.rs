@@ -244,7 +244,11 @@ impl NativeFilesystem for Export {
                     if access != 0 {
                         return Err(Errno(21));
                     }
-                    h.file.clone()
+                    // LOOKUP may hold only O_PATH. OPEN needs an independent
+                    // descriptor that admits directory I/O and fsync, even
+                    // after the accepted directory has been renamed.
+                    let dir = open_at(&h.file.file, c".", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+                    host.retain(dir, access)?
                 } else if let Content::Symlink(_) = &h.node.borrow().content {
                     return Err(Errno(40));
                 } else {
@@ -354,6 +358,19 @@ mod tests {
         let id = lookup(&*dev, b"/sub");
         std::fs::rename(&dir, temp.0.join("moved")).unwrap();
         std::fs::create_dir(&dir).unwrap();
+        let open = dev.request(w::OPEN, id, &0u32.to_le_bytes()).unwrap();
+        let directory = word(&mut &open[..]).unwrap();
+        assert_eq!(
+            dev.request(w::STAT, id, &[]),
+            dev.request(w::STAT, directory, &[])
+        );
+        dev.request(w::SYNC, directory, &0u32.to_le_bytes())
+            .unwrap();
+        dev.request(w::CLOSE, directory, &[]).unwrap();
+        assert_eq!(
+            dev.request(w::OPEN, id, &1u32.to_le_bytes()),
+            Err(Errno(21))
+        );
         let mut args = path(id, b"/sub/created");
         for n in [2u32, 0o100644, 0o022] {
             args.extend(n.to_le_bytes());

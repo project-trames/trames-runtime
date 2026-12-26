@@ -607,10 +607,14 @@ impl FileData {
         }
     }
     #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
-    pub(super) fn append_host(&self, bytes: &[u8]) -> Option<Result<(usize, u64)>> {
+    pub(super) fn append_host(&self, previous: u64, bytes: &[u8]) -> Option<Result<(usize, u64)>> {
         match self {
             Self::Plain(data) => data.append_host(bytes),
-            Self::Layer(file) => file.read(|data| Ok(data.append_host(bytes))).ok().flatten(),
+            Self::Mapped(data) => data.append_host(previous, bytes),
+            Self::Layer(file) => file
+                .read(|data| Ok(data.append_host(previous, bytes)))
+                .ok()
+                .flatten(),
             _ => None,
         }
     }
@@ -826,7 +830,7 @@ impl FileData {
         let position = if append { self.len() } else { offset };
         #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if append {
-            if let Some(result) = self.append_host(bytes) {
+            if let Some(result) = self.append_host(position, bytes) {
                 return result;
             }
         }
@@ -2183,12 +2187,12 @@ impl DataAccess<'_> {
         let o = file.borrow();
         #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(file) = &o.host_file {
-            return if data_only {
-                file.file.sync_data()
-            } else {
-                file.file.sync_all()
+            if let Some(node) = &o.node {
+                if let Content::File(FileData::Mapped(data)) = &node.borrow().content {
+                    data.flush_range(0, u64::MAX)?;
+                }
             }
-            .map_err(host_errno);
+            return file.sync(data_only);
         }
         let node = o.node.as_ref().ok_or(Errno(22))?.clone();
         let n = node.borrow();

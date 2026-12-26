@@ -1728,7 +1728,7 @@ mod tests {
         );
     }
     #[test]
-    fn readonly_is_an_immutable_host_capability_and_shared_mmap_is_explicit() {
+    fn readonly_grants_allow_shared_reads_but_cannot_grant_write() {
         let fixture = Fixture::new();
         std::fs::write(fixture.0.join("file"), b"readonly").unwrap();
         let mut v = fixture.vfs(true);
@@ -1737,11 +1737,110 @@ mod tests {
         assert_eq!(v.unlink_at(AT_FDCWD, b"/host/file", false), Err(Errno(30)));
         assert_eq!(v.mount(None, b"/host", None, 32, None), Err(Errno(30)));
         let fd = v.open_at(AT_FDCWD, b"/host/file", 0, 0).unwrap();
+        let pages = v.mapping_pages(fd, 0, 4096, true, false).unwrap();
+        assert!(!pages[0].writable());
+        let mut bytes = [0; 8];
+        pages[0].read(0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"readonly");
+        assert!(pages[0].write(0, b"X").is_err());
         assert_eq!(
-            v.mapping_pages(fd, 0, 4096, true, false).err(),
-            Some(Errno(19))
+            v.mapping_pages(fd, 0, 4096, true, true).err(),
+            Some(Errno(13))
         );
         assert_eq!(v.read(fd, 30).unwrap(), b"readonly");
+    }
+    #[test]
+    fn shared_grant_keeps_one_inode_through_alias_io_sync_and_replacement() {
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        let fixture = Fixture::new();
+        let path = fixture.0.join("file");
+        let alias = fixture.0.join("alias");
+        std::fs::write(&path, b"abcde").unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        let mut v = fixture.vfs(false);
+        let fd = v.open_at(AT_FDCWD, b"/host/file", 2, 0).unwrap();
+        let reader = v.open_at(AT_FDCWD, b"/host/alias", 0, 0).unwrap();
+        let mut mem = Memory::default();
+        for (addr, desc, write) in [(0x10000, fd, true), (0x20000, reader, false)] {
+            mem.map_backed(
+                addr,
+                v.mapping_pages(desc, 0, PAGE_SIZE, true, write).unwrap(),
+                true,
+                if write {
+                    Permissions::RW
+                } else {
+                    Permissions::R
+                },
+                false,
+            )
+            .unwrap();
+        }
+        mem.write(0x10001, b"12").unwrap();
+        assert_eq!(mem.read_array::<5>(0x20000).unwrap(), *b"a12de");
+        assert_eq!(v.pread(reader, 5, 0).unwrap(), b"a12de");
+        mem.map_backed(
+            0x30000,
+            v.mapping_pages(fd, 0, PAGE_SIZE, false, true).unwrap(),
+            false,
+            Permissions::RW,
+            false,
+        )
+        .unwrap();
+        assert_eq!(mem.read_array::<5>(0x30000).unwrap(), *b"a12de");
+        mem.write(0x30001, b"CC").unwrap();
+        assert_eq!(v.pwrite(fd, b"D", 3).unwrap(), 1);
+        assert_eq!(mem.read_array::<5>(0x10000).unwrap(), *b"a12De");
+        assert_eq!(mem.read_array::<5>(0x30000).unwrap(), *b"aCCde");
+        v.sync_fd(reader, true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"a12De");
+        let append = v.open_at(AT_FDCWD, b"/host/file", 1 | 0x400, 0).unwrap();
+        v.write(append, b"fg").unwrap();
+        assert_eq!(mem.read_array::<7>(0x10000).unwrap(), *b"a12Defg");
+        v.close(append).unwrap();
+        mem.write(0x10004, b"E").unwrap();
+        v.sync_fd(fd, false).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"a12DEfg");
+        v.unlink_at(AT_FDCWD, b"/host/file", false).unwrap();
+        std::fs::write(&path, b"new inode").unwrap();
+        v.close(fd).unwrap();
+        v.close(reader).unwrap();
+        mem.write(0x10005, b"F").unwrap();
+        mem.sync_range(0x10000, PAGE_SIZE).unwrap();
+        assert_eq!(std::fs::read(&alias).unwrap(), b"a12DEFg");
+        mem.write(0x10006, b"G").unwrap();
+        drop(mem);
+        assert_eq!(std::fs::read(&alias).unwrap(), b"a12DEFG");
+        assert_eq!(std::fs::read(&path).unwrap(), b"new inode");
+    }
+    #[test]
+    fn shared_grant_truncation_discards_the_tail_in_every_mapping() {
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        let fixture = Fixture::new();
+        let path = fixture.0.join("shrunk");
+        std::fs::write(&path, vec![8; 2 * PAGE_SIZE as usize]).unwrap();
+        let mut v = fixture.vfs(false);
+        let fd = v.open_at(AT_FDCWD, b"/host/shrunk", 2, 0).unwrap();
+        let mut mem = Memory::default();
+        mem.map_backed(
+            0x10000,
+            v.mapping_pages(fd, 0, 2 * PAGE_SIZE, true, true).unwrap(),
+            true,
+            Permissions::RW,
+            false,
+        )
+        .unwrap();
+        mem.write(0x10002, b"ab").unwrap();
+        mem.write(0x11000, b"cd").unwrap();
+        v.truncate_fd(fd, 3).unwrap();
+        assert_eq!(mem.read_array::<4>(0x10000).unwrap(), [8, 8, b'a', 0]);
+        assert!(mem.read_array::<1>(0x11000).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [8, 8, b'a']);
+        v.truncate_fd(fd, PAGE_SIZE + 2).unwrap();
+        assert_eq!(mem.read_array::<2>(0x11000).unwrap(), [0, 0]);
+        mem.write(0x11000, b"new").unwrap();
+        v.sync_fd(fd, true).unwrap();
+        let result = std::fs::read(&path).unwrap();
+        assert_eq!(&result[PAGE_SIZE as usize..], b"ne");
     }
     #[test]
     fn private_page_in_checks_one_mapping_and_only_changed_offsets() {

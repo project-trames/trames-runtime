@@ -837,6 +837,26 @@ impl MappedData {
         }
         result
     }
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
+    pub(super) fn append_host(&self, previous: u64, bytes: &[u8]) -> Option<Result<(usize, u64)>> {
+        // The native append chooses its actual position atomically, even
+        // when another caller advanced EOF after the guest stat.
+        let result = self.data.append_host(previous, bytes)?;
+        if let Ok((count, end)) = result {
+            if count != 0 {
+                Self::publish(
+                    &self.pages,
+                    &self.state,
+                    end - count as u64,
+                    &bytes[..count],
+                    previous,
+                    end,
+                    None,
+                );
+            }
+        }
+        Some(result)
+    }
     pub(super) fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<usize> {
         let old_len = self.len();
         let count = self.data.write_at(offset, bytes)?;
@@ -1036,7 +1056,7 @@ impl MappedData {
         }
         Ok(())
     }
-    fn flush_range(&self, start: u64, end: u64) -> Result<()> {
+    pub(super) fn flush_range(&self, start: u64, end: u64) -> Result<()> {
         self.clean_shared(start, end);
         for (base, page) in self.live_pages(start & !(PAGE_SIZE - 1), end) {
             if self.has_writers() && !page.deferred() {
@@ -2197,10 +2217,12 @@ impl MappingFile {
             return Err(Errno(1));
         }
         #[cfg(all(feature = "hostfs", unix))]
-        if let Some(file) = &o.host_file {
-            if shared {
-                return Err(Errno(19));
-            }
+        // Leave private-only native files on their demand-read path. Once
+        // the inode has shared pages, subsequent private mappings must also
+        // fault from the same bytes until the guest makes a COW copy.
+        if let Some(file) = o.host_file.as_ref().filter(|_| {
+            !shared && !matches!(node.borrow().content, Content::File(FileData::Mapped(_)))
+        }) {
             let executable = o
                 .mount
                 .as_ref()

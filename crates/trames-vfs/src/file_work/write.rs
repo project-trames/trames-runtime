@@ -107,22 +107,18 @@ impl Sync {
     fn step(&mut self, v: DataAccess<'_>, target: &FileTarget) -> Result<()> {
         let _writeback = trames_shared::FileTransactionScope::writeback();
         let open = &target.0.open;
-        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
-        if let (Some(file), mapped::SyncOperation::File(data_only)) =
-            (&open.host_file, self.operation)
-        {
-            return if data_only {
-                file.file.sync_data()
-            } else {
-                file.file.sync_all()
-            }
-            .map_err(storage::host_errno);
-        }
         let node = open.node.as_ref().ok_or(Errno(22))?;
         if !self.data_done {
             if self.plan.is_none() {
                 let n = node.state.read_for_io()?;
                 let Content::File(data) = &n.content else {
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
+                    if let (Some(file), mapped::SyncOperation::File(data_only)) =
+                        (&open.host_file, self.operation)
+                    {
+                        drop(n);
+                        return file.sync(data_only);
+                    }
                     return Err(Errno(22));
                 };
                 #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
@@ -160,6 +156,12 @@ impl Sync {
             }
             return Ok(());
         };
+        // Native durability belongs to the retained descriptor. The same
+        // resumable page plan as msync must have drained its mapped writes.
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
+        if let Some(file) = &open.host_file {
+            return file.sync(data_only);
+        }
         let n = node.state.read_for_io()?;
         let linked = n.links != 0;
         let filesystem = open
