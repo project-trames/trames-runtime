@@ -1272,7 +1272,12 @@ mod tests {
     }
     #[test]
     fn assembly_entry_preserves_platform_x18_with_cold_guest_x18_and_fp() {
-        let source = vec![0x91000652, 0x1e622820, 0xd4000001];
+        // A symmetric mistake on entry and exit can survive an identity
+        // round trip. Give every GPR and SP a distinct addend before FP use.
+        let mut source: Vec<u32> = (0..32)
+            .map(|i| 0x9100_0000 | ((i + 1) << 10) | (i << 5) | i)
+            .collect();
+        source.extend([0x1e622820, 0xd4000001]);
         let cache = code_cache::Cache::default();
         let block = cache
             .publish_batch(vec![code_cache::Compiled {
@@ -1281,8 +1286,14 @@ mod tests {
                 source,
             }])
             .unwrap();
-        let mut state = Aarch64State::default();
+        let initial = std::array::from_fn(|i| (i as u64 + 1) * 0x0101_0101_0101_0101);
+        let mut state = Aarch64State {
+            registers: initial,
+            ..Aarch64State::default()
+        };
         let mut context = Context {
+            sp_guest: 0x2000,
+            nzcv: 0xb000_0000,
             gpr: state.registers.as_mut_ptr(),
             vectors: state.vectors.as_mut_ptr(),
             leave: trames_jit2_leave as *const () as usize,
@@ -1293,7 +1304,11 @@ mod tests {
             unsafe { trames_jit2_test_x18(&mut context, block.entry) },
             0
         );
-        assert_eq!(state.registers[18], 1);
+        for (i, value) in initial.into_iter().enumerate() {
+            assert_eq!(state.registers[i], value + i as u64 + 1, "guest x{i}");
+        }
+        assert_eq!(context.sp_guest, 0x2020);
+        assert_eq!(context.nzcv, 0xb000_0000);
         assert_eq!(context.fp_active, 1);
     }
     #[test]

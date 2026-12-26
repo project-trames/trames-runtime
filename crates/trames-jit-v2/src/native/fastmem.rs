@@ -208,44 +208,38 @@ impl Arena {
             }
             let first_page = address & !mask;
             let last_page = end & !mask;
-            // A split transfer may be the first access to the next page.
-            // Check the entire architectural operand before exposing either
-            // write grant. Never fault in any extra 4 KiB subpage here.
-            if !shard
-                .resident
-                .get(&first_page)
-                .is_some_and(|page| page.write)
-                || !shard
-                    .resident
-                    .get(&last_page)
-                    .is_some_and(|page| page.write)
-            {
-                let Some(base) = self.base() else {
-                    return false;
-                };
-                if mask + 1 != PAGE_SIZE || view.check(address, bytes.len(), Access::Write).is_err()
-                {
-                    return false;
+            // A failed gate check on existing grants must not be retried
+            // as a permission fault. Only missing write grants need admission.
+            let store = |shard: &Shard| {
+                let first = shard.resident.get(&first_page)?;
+                let last = shard.resident.get(&last_page)?;
+                if !first.write || !last.write {
+                    return None;
                 }
-                let before = shard.membership();
-                let granted = shard.project_resident(view, base, address, true)
-                    && shard.project_resident(view, base, last_page, true);
-                self.update(i, before, &shard);
-                if !granted {
-                    return false;
-                }
-            }
-            let first = &shard.resident[&first_page];
-            let last = &shard.resident[&last_page];
-            // SAFETY: the same View and write round own both grants and
-            // the shard pins both mappings until the complete store finishes.
-            first.write
-                && last.write
-                && unsafe {
+                // SAFETY: the same View and write round own both grants and
+                // the shard pins both mappings through the complete store.
+                Some(unsafe {
                     first
                         .mapping
                         .try_write_split(&last.mapping, (address & mask) as usize, bytes)
-                }
+                })
+            };
+            if let Some(done) = store(&shard) {
+                return done;
+            }
+            // Check the entire operand before exposing either write grant.
+            // Never fault in an extra 4 KiB subpage for this transfer.
+            let Some(base) = self.base() else {
+                return false;
+            };
+            if mask + 1 != PAGE_SIZE || view.check(address, bytes.len(), Access::Write).is_err() {
+                return false;
+            }
+            let before = shard.membership();
+            let granted = shard.project_resident(view, base, address, true)
+                && shard.project_resident(view, base, last_page, true);
+            self.update(i, before, &shard);
+            granted && store(&shard).unwrap_or(false)
         })
     }
     pub fn wait_for_access(
