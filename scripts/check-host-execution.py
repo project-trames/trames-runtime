@@ -20,9 +20,21 @@ for text in (host, live):
     text = re.sub(r'//[^\n]*', '', text)
     assert not re.search(r'\b(?:poll_control|control|live_host_processes)\b', text)
 
+# Resource limits also have an initialize method. Only exclude the two
+# limits calls with a limits slice. A VFS handoff through any receiver still
+# counts, including after the receiver has been rebound.
+def host_initializers(source):
+    limits = r'\blimits\s*\.\s*initialize\s*\(\s*&(?:policy|attrs)\.limits\s*,'
+    calls = re.sub(limits, '', source)
+    return re.findall(r'\.\s*initialize\s*\(', calls)
+
+
+assert not host_initializers('child.limits.initialize(\n &attrs.limits, fixed)')
+assert len(host_initializers('limits.initialize(&mut vfs); io . initialize (&mut vfs)')) == 2
 bootstrap = production((session / 'lib.rs').read_text())
-assert len(re.findall(r'\.initialize\(', bootstrap)) == 1
-assert bootstrap.index('.initialize(') < bootstrap.index('let workers = workers::Pool')
+assert len(host_initializers(bootstrap)) == 1
+handoff = re.search(r'\boutput\s*\.\s*initialize\s*\(\s*&mut\s+self\.linux\.vfs\s*\)', bootstrap)
+assert handoff and handoff.start() < bootstrap.index('let workers = workers::Pool')
 process = production((session / 'process.rs').read_text())
 assert 'execution_io::Output as GuestOutput' in process
 assert not re.search(r'\.cpu\s*\.run\w*\(|run_coordinated|serial_quantum|C::PARALLEL', process)
@@ -30,7 +42,8 @@ for path in session.glob('process*.rs'):
     if path.name.startswith('.') or path.name.endswith('_tests.rs'):
         continue
     text = production(path.read_text())
-    assert not re.search(r'\.initialize\(|trames_linux::GuestOutput|\.poll_control\(|io\.control\(', text), path
+    assert not host_initializers(text), path
+    assert not re.search(r'trames_linux::GuestOutput|\.poll_control\(|io\.control\(', text), path
     if not path.name.startswith('process_lifecycle'):
         assert not re.search(r'\.cpu\s*\.run\w*\(|kernel\.engine|self\.engine', text), path
 engine = (root / 'crates/trames-engine/src/lib.rs').read_text()
@@ -68,7 +81,7 @@ def check_boot_roots(sources):
     assert entries == {'aarch64/session/main.rs', 'amd64/session/main.rs'}, entries
     for name in entries:
         assert '../../common/session.rs' in sources[name], name
-    assert 'session.run(' in sources['common/session.rs']
+    assert re.search(r'\bsession\s*\.\s*run_with_policy\s*\(', sources['common/session.rs'])
     assert 'trames_session::' in sources['common/launch.rs']
 
 guest = root / 'guest'
