@@ -2420,6 +2420,18 @@ membership; a fork still copies the process limit. These are structural ownershi
 updates, not repeated file-I/O or guest-instruction policy checks.
 
 
+An embedding that owns the wait status outside the guest PID namespace
+sets `HostAttributes::external_parent` at launch. PID 1 still supplies the
+birth and cgroup context. Both the process parent and the real parent
+thread are outside the namespace, so a guest sees PPID 0. The wait event
+retires the leader at group completion through the usual pidfd, task
+visibility and release callbacks. The caller receives the original
+group status. No child record or SIGCHLD goes to PID 1 for this launch.
+CLONE_PARENT copies the outside relationship. Ordinary children still
+belong to their guest parent and follow normal orphan adoption.
+The default host launch continues to use PID 1 as the parent.
+
+
 Solo/self limit queries borrow the actual process object directly, including
 an explicit self TID in prlimit64. They do not refresh the task directory or
 clone a namespace/credential context. Cross-task owner queries resolve the PID

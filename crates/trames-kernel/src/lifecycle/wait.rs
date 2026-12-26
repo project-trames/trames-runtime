@@ -16,13 +16,24 @@ use alloc::sync::Arc;
 #[derive(Clone, Copy)]
 pub struct ExitSignal {
     signo: u32,
+    external_parent: bool,
     parent_image: u64,
 }
 impl ExitSignal {
     pub fn new(signo: u32, parent_image: u64) -> Self {
         Self {
             signo,
+            external_parent: false,
             parent_image,
+        }
+    }
+    /// A supervisor outside the PID namespace consumes the group status.
+    /// CLONE_PARENT copies this relationship. Ordinary forks and adoption
+    /// by an in-namespace reaper get their own guest wait policy.
+    pub fn external() -> Self {
+        Self {
+            external_parent: true,
+            ..Self::default()
         }
     }
     fn delivered(self, parent_image: u64) -> u32 {
@@ -100,6 +111,7 @@ impl Record {
             self.exit_signal.delivered(image)
         });
         let auto_reap = self.thread_source
+            || self.exit_signal.external_parent
             || !self.traced_by_parent && signo == 17 && parent.is_some_and(|(auto, _)| auto);
 
         if auto_reap {

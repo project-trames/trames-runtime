@@ -136,6 +136,9 @@ pub const HOST_RUNNING: i32 = i32::MIN;
 /// process only, before its image is admitted or a PID can be published.
 #[derive(Default)]
 pub struct HostAttributes {
+    /// The caller owns the wait status outside this PID namespace. PID 1
+    /// supplies the launch resources but is not the child's Linux parent.
+    pub external_parent: bool,
     pub limits: Vec<(u64, trames_kernel::limits::Pair)>,
     pub oom_score_adj: Option<i32>,
 }

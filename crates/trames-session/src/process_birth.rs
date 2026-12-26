@@ -1057,8 +1057,6 @@ impl<C: Cpu> Birth<C> {
         }
         child.linux.vfs.prepare_child_context(id);
         child.linux.fork_tid(0);
-        child.family.set_parent(1);
-        child.parentage.set_parent_thread(1);
         child.tgid = id;
         child.set_session(id);
         child.set_group(id);
@@ -1117,8 +1115,18 @@ impl<C: Cpu> Birth<C> {
         p.family.bind_host_status(child.host.status_cell());
         p.family.bind_host_ready(child.host.completion());
         p.vm_id = self.resource_id();
+        // Keep admission, inherited resources and cgroup membership tied
+        // to init. A launch with an outside waiter has no guest parent and
+        // must not enter init's wait queue or deliver a second SIGCHLD.
+        let signal = if child.host.attributes().is_some_and(|a| a.external_parent) {
+            trames_kernel::children::ExitSignal::external()
+        } else {
+            p.family.set_parent(1);
+            p.parentage.set_parent_thread(1);
+            Default::default()
+        };
         p.wait_event
-            .bind_birth(&p.signals.presence, &p.parentage, Default::default());
+            .bind_birth(&p.signals.presence, &p.parentage, signal);
         self.admit_child(
             1,
             &child.parent,

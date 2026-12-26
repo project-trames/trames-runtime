@@ -479,6 +479,50 @@ mod tests {
         }
     }
     #[test]
+    fn outside_waiter_reaps_just_its_own_group_and_init_adopts_the_orphans() {
+        use crate::children::ExitSignal;
+        use core::sync::atomic::AtomicI32;
+        let families = Arc::new(Families::default());
+        let parents = Parents::default();
+        let ns = Vfs::default().pid_namespace().clone();
+        let init = Process::new(&families, &parents, &ns, 1, 0);
+        let job = Process::new(&families, &parents, &ns, 10, 0);
+        let status = Arc::new(AtomicI32::new(-1));
+        job.family.bind_host_status(status.clone());
+        job.child.bind_birth(
+            &job.signals.presence,
+            &job.parentage,
+            ExitSignal::external(),
+        );
+        job.child.exec();
+        let sibling = Process::new(&families, &parents, &ns, 20, 0);
+        sibling.child.bind_birth(
+            &sibling.signals.presence,
+            &sibling.parentage,
+            job.child.exit_signal(),
+        );
+        families.retire(&sibling.family, &parents);
+        assert!(families.complete(&sibling.family, 4 << 8));
+        assert!(!sibling.signals.presence.present());
+        assert_eq!(status.load(Ordering::Relaxed), -1);
+        assert_eq!(init.wait(&ns), Err(Errno(10)));
+
+        let child = Process::new(&families, &parents, &ns, 30, 10);
+        assert_eq!(job.wait(&ns), Ok(Some(0)));
+        families.retire(&job.family, &parents);
+        assert!(families.complete(&job.family, 37 << 8));
+        assert_eq!(status.load(Ordering::Relaxed), 37 << 8);
+        assert_eq!(job.child.pending(), None);
+        assert!(!job.signals.presence.present());
+        assert_eq!(child.family.parent(), 1);
+        assert_eq!(init.wait(&ns), Ok(Some(0)));
+        families.retire(&child.family, &parents);
+        assert!(!families.complete(&child.family, 15));
+        assert_eq!(init.wait(&ns), Ok(Some(30)));
+        assert_eq!(init.wait(&ns), Err(Errno(10)));
+    }
+
+    #[test]
     fn orphan_transition_notifies_every_process_only_after_the_last_job_link_is_lost() {
         for same_group_as_parent in [false, true] {
             for (retain_link, stop) in [(true, true), (false, false), (false, true)] {
