@@ -2092,13 +2092,25 @@ fn alternating_colliding_indirect_calls_stay_linked_after_warmup() {
         0x52808001, 0xd63f0100, 0xd63f0120, 0x71000421, 0x54ffffa1, 0xd4000001, 0x91000442,
         0xd65f03c0,
     ]);
+    colliding_targets(&mut original, &[0x91000463, 0xd65f03c0]);
+}
+#[test]
+fn alternating_colliding_returns_stay_in_the_ras_sentinel() {
+    // No BL/BLR frame. RET x8 and RET x9 always encounter the sentinel.
+    // B.EQ observes the final iteration, and the syscall observes NZCV.
+    let mut original = memory(&[0x52808001, 0xd65f0100, 0, 0, 0, 0, 0x91000442, 0xd65f0120]);
+    colliding_targets(
+        &mut original,
+        &[0x71000421, 0x54000040, 0xd65f0100, 0xd4000001],
+    );
+}
+fn colliding_targets(original: &mut Memory, second: &[u32]) {
     original.map(0x5000, PAGE_SIZE, Permissions::RW).unwrap();
-    original
-        .write_array(0x501c, 0x91000463u32.to_le_bytes())
-        .unwrap();
-    original
-        .write_array(0x5020, 0xd65f03c0u32.to_le_bytes())
-        .unwrap();
+    for (i, word) in second.iter().enumerate() {
+        original
+            .write_array(0x501c + 4 * i as u64, word.to_le_bytes())
+            .unwrap();
+    }
     original
         .protect(0x5000, PAGE_SIZE, Permissions::RX)
         .unwrap();

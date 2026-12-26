@@ -211,9 +211,17 @@ trames_jit2_ras_miss:
     ubfx x30, x30, #2, #12
     ldr x17, [x28, #{ibtc}]
     add x17, x17, x30, lsl #4
-    ldp x30, x17, [x17]
+    // Use the same 32-byte bucket as a generated BR/BLR lookup.
+    // Neither tag comparison may alter guest NZCV or the target in x16.
+    ldr x30, [x17]
+    eor x30, x30, x16
+    cbz x30, .Lras_hit
+    eor x17, x17, #16
+    ldr x30, [x17]
     eor x30, x30, x16
     cbnz x30, .Lras_next
+.Lras_hit:
+    ldr x17, [x17, #8]
     br x17
 .Lras_yield:
     mov x17, #4
