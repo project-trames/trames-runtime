@@ -17,6 +17,8 @@ pub(super) enum Resource {
     Memory {
         image: Arc<dyn trames_graphics::Image>,
         dedicated: u64,
+        #[cfg(target_vendor = "apple")]
+        texture: Option<Arc<trames_graphics::Texture>>,
         #[cfg(windows)]
         allocation: Option<windows::Allocation>,
     },
@@ -138,6 +140,8 @@ impl Backend {
         *object.external.borrow_mut() = Some(Box::new(Resource::Memory {
             image,
             dedicated: a[6],
+            #[cfg(target_vendor = "apple")]
+            texture: None,
             #[cfg(windows)]
             allocation: None,
         }));
@@ -240,7 +244,15 @@ impl Backend {
             if object.image_flags.get() & vk::ImageCreateFlags::MUTABLE_FORMAT.as_raw() != 0 {
                 create = create.push_next(&mut list);
             }
-            unsafe { device.native.create_image(&create, None) }?
+            let raw = unsafe { device.native.create_image(&create, None) }?;
+            // Keep the CoreVideo lease paired with this binding, including
+            // queued users that outlive vkFreeMemory.
+            let mut payload = memory.external.borrow_mut();
+            let Some(Resource::Memory { texture: lease, .. }) = payload.as_deref_mut() else {
+                unreachable!("validated dedicated allocation")
+            };
+            *lease = Some(texture);
+            raw
         };
         #[cfg(windows)]
         let raw = windows::bind(&device, &object, &memory, native.as_ref(), shape, &layout)?;

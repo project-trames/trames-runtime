@@ -8,7 +8,7 @@ mod apple {
     use core::ffi::c_void;
     use std::sync::Mutex;
     unsafe extern "C" {
-        fn trames_graphics_default_device() -> *mut c_void;
+        pub(super) fn trames_graphics_default_device() -> *mut c_void;
         fn trames_graphics_allocate(format: u32, width: u32, height: u32) -> *mut c_void;
         fn trames_graphics_plane(buffer: *mut c_void, plane: u32) -> *mut c_void;
         fn trames_graphics_image_free(image: *mut c_void);
@@ -61,17 +61,13 @@ mod apple {
         native: Arc<NativeImage>,
         info: ImageInfo,
         context: Context,
-        textures: Mutex<BTreeMap<usize, Arc<Texture>>>,
+        display: std::sync::OnceLock<Arc<Texture>>,
         cpu: std::sync::OnceLock<Arc<crate::cpu::Plane>>,
     }
     impl Context {
         pub fn display_texture(image: &dyn Image) -> io::Result<Arc<Texture>> {
-            let device = unsafe { trames_graphics_default_device() } as usize;
-            if device == 0 {
-                return Err(io::Error::from_raw_os_error(95));
-            }
-            // SAFETY: native code retains its default device for process life.
-            unsafe { image.native_texture(NativeDevice::Metal(device)) }
+            // SAFETY: Display selects the process-owned default device.
+            unsafe { image.native_texture(NativeDevice::Display) }
         }
         fn adopt(&self, raw: *mut c_void) -> io::Result<Arc<dyn Image>> {
             if raw.is_null() {
@@ -95,7 +91,7 @@ mod apple {
                 native,
                 info,
                 context: self.clone(),
-                textures: Mutex::default(),
+                display: std::sync::OnceLock::new(),
                 cpu: std::sync::OnceLock::new(),
             }))
         }
@@ -165,13 +161,23 @@ mod apple {
             self.cpu.get().unwrap().source(offset, length)
         }
         unsafe fn native_texture(&self, device: NativeDevice) -> io::Result<Arc<Texture>> {
-            let NativeDevice::Metal(device) = device else {
-                return Err(io::Error::from_raw_os_error(95));
+            // MoltenVK removes a texture from the device residency set when
+            // its VkImage dies. Independent imports must share the IOSurface
+            // but not the Metal allocation identity. Only presentation reuses
+            // a texture across frames.
+            let device = match device {
+                NativeDevice::Metal(device) if device != 0 => device,
+                NativeDevice::Display => {
+                    if let Some(texture) = self.display.get() {
+                        return Ok(texture.clone());
+                    }
+                    let device = unsafe { trames_graphics_default_device() } as usize;
+                    // SAFETY: the default Metal device is retained for process life.
+                    let texture = unsafe { self.native_texture(NativeDevice::Metal(device)) }?;
+                    return Ok(self.display.get_or_init(|| texture).clone());
+                }
+                _ => return Err(io::Error::from_raw_os_error(95)),
             };
-            let mut textures = self.textures.lock().unwrap();
-            if let Some(texture) = textures.get(&device) {
-                return Ok(texture.clone());
-            }
             let cache = {
                 let mut caches = self.context.0 .0.lock().unwrap();
                 if let Some(cache) = caches.get(&device) {
@@ -201,7 +207,6 @@ mod apple {
             });
             let texture =
                 Arc::new(unsafe { Texture::retained(NativeHandle::MetalTexture(handle), owner) });
-            textures.insert(device, texture.clone());
             Ok(texture)
         }
     }
@@ -250,6 +255,19 @@ mod tests {
             image.cpu_access(false).unwrap();
             let texture = Context::display_texture(image.as_ref()).unwrap();
             assert_ne!(texture.metal_handle().unwrap(), 0);
+            let next = Context::display_texture(image.as_ref()).unwrap();
+            assert!(Arc::ptr_eq(&texture, &next));
+            // SAFETY: both imports use the retained default device.
+            let device =
+                NativeDevice::Metal(unsafe { apple::trames_graphics_default_device() } as usize);
+            let upload = unsafe { image.native_texture(device) }.unwrap();
+            let draw = unsafe { image.native_texture(device) }.unwrap();
+            assert_ne!(upload.metal_handle().unwrap(), draw.metal_handle().unwrap());
+            assert_ne!(
+                draw.metal_handle().unwrap(),
+                texture.metal_handle().unwrap()
+            );
+            drop(upload);
             drop(image);
             let mut bytes = [0; 4];
             first[0].read(0, &mut bytes).unwrap();
