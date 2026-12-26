@@ -11,6 +11,7 @@ impl Reg {
 }
 pub struct Assembler {
     pub counted: bool,
+    last_join: usize,
     pub words: Vec<u32>,
 }
 impl Assembler {
@@ -18,7 +19,22 @@ impl Assembler {
         Self {
             words: Vec::new(),
             counted: true,
+            last_join: 0,
         }
+    }
+    pub fn join(&mut self) {
+        self.last_join = self.position();
+    }
+    /// The preceding host instruction must be STR x16/x17,[CTX,#cold].
+    /// Do not infer a value across a label, including a loop backedge.
+    pub fn cold_store(&self, guest: usize) -> Option<u8> {
+        if self.last_join >= self.position() {
+            return None;
+        }
+        let last = *self.words.last()?;
+        let register = (last & 31) as u8;
+        let store = 0xf9000000 | (((guest - 12) as u32) << 10) | ((super::abi::CTX as u32) << 5);
+        (matches!(register, 16 | 17) && last & !31 == store).then_some(register)
     }
     pub fn emit(&mut self, word: u32) {
         self.words.push(word);

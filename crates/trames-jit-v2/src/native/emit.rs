@@ -71,9 +71,14 @@ pub fn compile_mode(pc: u64, source_words: &[u32], linked: bool) -> Translation 
 // A trace contains one linear path, never a graph or a second register
 // allocation pass. The contiguous source is retained by the cache, including
 // any short gap skipped by a forward B.
-fn path(words: &[u32], pc: u64, stitch: bool) -> impl Iterator<Item = (usize, u32, bool)> + '_ {
+fn path(
+    words: &[u32],
+    pc: u64,
+    stitch: bool,
+) -> impl Iterator<Item = (usize, u32, Option<usize>)> + '_ {
     let mut resume = 0;
     let mut blocks = 1;
+    let mut exclusive = false;
     words
         .iter()
         .copied()
@@ -83,18 +88,31 @@ fn path(words: &[u32], pc: u64, stitch: bool) -> impl Iterator<Item = (usize, u3
                 return None;
             }
             let here = pc.wrapping_add(i as u64 * 4);
-            let step = (stitch && blocks < super::flow::MAX_BLOCKS && ends_block(word))
-                .then(|| super::flow::forward_step(word, here))
-                .flatten()
-                .filter(|&step| {
-                    i + step < words.len().min(64)
-                        && (pc ^ here.wrapping_add(step as u64 * 4)) < trames_memory::PAGE_SIZE
-                });
+            if let Some(op) = AtomicOp::decode(word) {
+                if op.load_exclusive() {
+                    exclusive = true;
+                }
+                if op.store_exclusive() {
+                    exclusive = false;
+                }
+            }
+            let step =
+                (stitch && !exclusive && blocks < super::flow::MAX_BLOCKS && ends_block(word))
+                    .then(|| {
+                        super::flow::forward_step(word, here, pc, blocks, |at| {
+                            words.get((at.wrapping_sub(pc) / 4) as usize).copied()
+                        })
+                    })
+                    .flatten()
+                    .filter(|&step| {
+                        i + step < words.len().min(64)
+                            && (pc ^ here.wrapping_add(step as u64 * 4)) < trames_memory::PAGE_SIZE
+                    });
             if let Some(step) = step {
                 resume = i + step;
                 blocks += 1;
             }
-            Some((i, word, step.is_some()))
+            Some((i, word, step))
         })
 }
 
@@ -108,10 +126,16 @@ pub fn compile_execution(pc: u64, source_words: &[u32], linked: bool, fast: bool
                 .contains(&pc)
         })
     {
-        for (_, word, _) in path(source_words, pc, true) {
+        for (i, word, _) in path(source_words, pc, true) {
             if let Some(op) = MemoryOp::decode(word) {
                 preload_fp |= op.vector;
-                if !op.zero && !op.literal && !op.register && !op.writeback {
+                // This is only a placement hint. The emitter proves the
+                // bound and base independently at the actual memory site.
+                if !op.zero
+                    && !op.literal
+                    && !op.writeback
+                    && (!op.register || op.bounded_index(i.checked_sub(1).map(|i| source_words[i])))
+                {
                     uses[op.rn] += 1;
                 }
             } else if !preload_fp {
@@ -171,7 +195,11 @@ fn compile_loop(
             .filter(|&target| stitch && target > pc && (pc ^ end) < trames_memory::PAGE_SIZE)
     });
     let mut label = None;
+    let mut previous = None;
     for (i, word, follow) in path(source_words, pc, stitch) {
+        // Adjacent producer facts are strictly local. A branch may bypass
+        // that producer even when it supplies the same base/FP proof.
+        let mut producer = previous.take();
         let here = pc.wrapping_add(i as u64 * 4);
         let current = Proof {
             address: base_cache,
@@ -180,6 +208,7 @@ fn compile_loop(
         if exclusive_end.is_none_or(|end| i > end) {
             pending.retain(|&(edge, proof)| {
                 if edge.target == here && proof.covers(current) {
+                    producer = None;
                     edge.resolve(&mut a);
                     false
                 } else {
@@ -187,8 +216,12 @@ fn compile_loop(
                 }
             });
             if inner_target == Some(here) {
+                producer = None;
                 label = Some((a.position(), current));
             }
+        }
+        if producer.is_none() {
+            a.join();
         }
         let condition = super::flow::conditional_target(word, here);
         if let Some(target) = condition.filter(|_| exclusive_end.is_some_and(|end| i < end)) {
@@ -203,9 +236,21 @@ fn compile_loop(
             translated += 1;
             continue;
         }
-        if follow {
+        if let Some(step) = follow {
             if let Some(target) = condition.filter(|&target| target != here.wrapping_add(4)) {
-                pending.push((super::flow::Side::emit(&mut a, word, target), current));
+                let (test, side) = if step == 1 {
+                    (word, target)
+                } else {
+                    // Follow the taken loop arm. B.cond inverts bit zero,
+                    // CBZ/TBZ invert bit 24. AL and NV never stitch.
+                    let invert = if word & 0xff000010 == 0x54000000 {
+                        1
+                    } else {
+                        1 << 24
+                    };
+                    (word ^ invert, here.wrapping_add(4))
+                };
+                pending.push((super::flow::Side::emit(&mut a, test, side), current));
             }
             retired += 1;
             translated += 1;
@@ -261,7 +306,10 @@ fn compile_loop(
                 fp_loaded = true;
                 base_cache = BaseCache::default();
             }
-            sites.push((word, memory.emit(&mut a, here, retired, &mut base_cache)));
+            sites.push((
+                word,
+                memory.emit(&mut a, here, retired, &mut base_cache, producer),
+            ));
         } else {
             let effect =
                 if let Some(op) = vector_ops::decode(word).filter(|op| host_permits(op.required)) {
@@ -301,6 +349,7 @@ fn compile_loop(
                 };
             base_cache.apply(effect);
         }
+        previous = Some(word);
         retired += 1;
         translated += 1;
     }
@@ -722,7 +771,40 @@ impl MemoryOp {
             zero: false,
         })
     }
-    fn emit(self, a: &mut Assembler, pc: u64, retired: u64, cache: &mut BaseCache) -> MemorySite {
+    // UBFM (including UXTB, UXTH, UBFX and UBFIZ) bounds its result
+    // independently of the source. Include both the optional index scale
+    // and the last byte of the transfer. Even at the last arena byte the
+    // host instruction can reach at most the inaccessible trailing guard.
+    fn bounded_index(self, producer: Option<u32>) -> bool {
+        let rm = (self.word >> 16) & 31;
+        if rm == 31 {
+            return true;
+        }
+        let Some(word) = producer else { return false };
+        if word & 0x7f80001f != 0x53000000 | rm {
+            return false;
+        }
+        let width = if word >> 31 == 0 { 32 } else { 64 };
+        let r = (word >> 16) & 63;
+        let s = (word >> 10) & 63;
+        if (word >> 22) & 1 != word >> 31 || r >= width || s >= width {
+            return false;
+        }
+        let bits = (s + width - r) % width + 1;
+        let scale = self.scale();
+        let shift = if self.word & (1 << 12) != 0 { scale } else { 0 };
+        bits <= 16
+            && (((1usize << bits) - 1) << shift) + (1 << scale) - 1
+                <= trames_memory::FastmemReservation::GUARD_BYTES
+    }
+    fn emit(
+        self,
+        a: &mut Assembler,
+        pc: u64,
+        retired: u64,
+        cache: &mut BaseCache,
+        producer: Option<u32>,
+    ) -> MemorySite {
         if self.literal {
             return self.emit_literal(a, pc, retired, cache);
         }
@@ -735,7 +817,7 @@ impl MemoryOp {
         if self.pair {
             return self.emit_pair(a, pc, retired, cache);
         }
-        if self.register || self.writeback {
+        if self.writeback || self.register && !self.bounded_index(producer) {
             return self.emit_addressed(a, pc, retired, cache);
         }
         let rt = (self.word & 31) as u8;
@@ -745,11 +827,16 @@ impl MemoryOp {
             MAP[rt as usize].unwrap_or(17)
         };
         let bounds = self.prepare_base(a, cache);
+        let mut word = self.word;
+        if self.register {
+            let rm = read(a, ((word >> 16) & 31) as u8, false, 16);
+            word = (word & !0x001f0000) | ((rm as u32) << 16);
+        }
         if !self.vector && self.write && (12..=18).contains(&rt) {
             a.load(reg(17), reg(CTX), (rt as usize - 12) * 8);
         }
         let instruction = a.position();
-        a.emit((self.word & !1023) | (30 << 5) | host_rt as u32);
+        a.emit((word & !1023) | (30 << 5) | host_rt as u32);
         if !self.vector && !self.write && rt as usize == self.rn && rt != 31 {
             cache.base = None;
         }
@@ -832,6 +919,7 @@ impl MemoryOp {
         retired: u64,
         cache: &mut BaseCache,
     ) -> MemorySite {
+        let keep = self.register && cache.base.is_some();
         let bounds = if self.post {
             self.prepare_base(a, cache)
         } else {
@@ -854,8 +942,20 @@ impl MemoryOp {
             } else {
                 self.adjust(a, rn, 16);
             }
-            // Pre-index writes the checked effective address back to Rn.
-            Some(cache.translate(a, 16, self.writeback.then_some(self.rn)))
+            if keep {
+                // Keep a live x30 proof across an unrelated indexed access.
+                // x16 is dead after this transfer. Mask its tag and all high
+                // bits, then use the arena as the host base directly.
+                let bits = super::fastmem::ARENA_BITS;
+                a.extract(reg(17), reg(16), bits, 56 - bits);
+                let bounds = a.position();
+                a.emit(0);
+                a.extract(reg(16), reg(16), 0, bits);
+                Some((bounds, 17))
+            } else {
+                // Pre-index writes the checked effective address back to Rn.
+                Some(cache.translate(a, 16, self.writeback.then_some(self.rn)))
+            }
         };
         let rt = (self.word & 31) as u8;
         let host = if self.vector || rt == 31 {
@@ -867,7 +967,15 @@ impl MemoryOp {
             a.load(reg(17), reg(CTX), (rt as usize - 12) * 8);
         }
         let instruction = a.position();
-        a.emit(0x39000000 | (self.word & 0xc4c00000) | (30 << 5) | host as u32);
+        let mode = if keep {
+            if !self.vector && !self.write {
+                cache.apply(Clobber::destination(rt as u32));
+            }
+            0x38206800 | (16 << 16) | (27 << 5) // [x27,x16]
+        } else {
+            0x39000000 | (30 << 5) // [x30]
+        };
+        a.emit(mode | (self.word & 0xc4c00000) | host as u32);
         if !self.vector && !self.write && (12..=18).contains(&rt) {
             a.store(reg(17), reg(CTX), (rt as usize - 12) * 8);
         }
@@ -1242,14 +1350,23 @@ pub(super) fn read(a: &mut Assembler, guest: u8, sp: bool, scratch: u8) -> u8 {
 
 fn rewrite(a: &mut Assembler, word: u32, operands: &[Operand]) -> Clobber {
     let mut physical = [None; 32];
+    let mut scratch = SCRATCH;
     let mut used = 0;
     let mut result = word;
     for operand in operands.iter().filter(|o| o.read) {
         let guest = ((word >> operand.shift) & 31) as usize;
         if guest != 31 && MAP[guest].is_none() && physical[guest].is_none() {
-            let temp = SCRATCH[used];
+            // Keep the canonical cold store for faults and side exits, but
+            // a directly following consumer can still read its host source.
+            let forwarded = (used == 0).then(|| a.cold_store(guest)).flatten();
+            if forwarded == Some(17) {
+                scratch.swap(0, 1);
+            }
+            let temp = scratch[used];
             used += 1;
-            a.load(reg(temp), reg(CTX), (guest - 12) * 8);
+            if forwarded.is_none() {
+                a.load(reg(temp), reg(CTX), (guest - 12) * 8);
+            }
             physical[guest] = Some(temp);
         }
     }
@@ -1664,7 +1781,7 @@ mod tests {
         let mut a = Assembler::new();
         let mut cache = BaseCache::default();
         let load = MemoryOp::decode(0xf9400185).unwrap(); // LDR x5,[x12]
-        assert!(load.emit(&mut a, 0, 0, &mut cache).bounds.is_some());
+        assert!(load.emit(&mut a, 0, 0, &mut cache, None).bounds.is_some());
         for word in [0x8b0e01b0, 0xfa4d118c, 0xf10023ff, 0xd51bd04c] {
             // ADD x16,x13,x14 can recycle x16 after the two cold reads.
             // CCMP and CMP have no GPR destination. MSR only reads x12.
@@ -1673,17 +1790,59 @@ mod tests {
         }
         cache.apply(plain(&mut a, 0x9b0e3db0, 0).unwrap()); // three cold MADD inputs
         assert!(!cache.arena_prefix);
-        assert!(load.emit(&mut a, 0, 0, &mut cache).bounds.is_some());
+        assert!(load.emit(&mut a, 0, 0, &mut cache, None).bounds.is_some());
         cache.apply(system(&mut a, 0xd53bd04c, &mut false).unwrap());
         assert_eq!(cache.base, None); // MRS x12,TPIDR_EL0
         assert!(cache.arena_prefix);
         let sp = MemoryOp::decode(0xf94003e3).unwrap();
-        assert!(sp.emit(&mut a, 0, 0, &mut cache).bounds.is_some());
+        assert!(sp.emit(&mut a, 0, 0, &mut cache, None).bounds.is_some());
         cache.apply(plain(&mut a, 0xf10023ff, 0).unwrap());
         assert_eq!(cache.base, Some(31));
         cache.apply(plain(&mut a, 0x910043ff, 0).unwrap());
         assert_eq!(cache.base, None);
         assert!(cache.arena_prefix);
+    }
+
+    #[test]
+    fn indexed_guard_requires_an_adjacent_bounded_producer_on_every_path() {
+        let half = MemoryOp::decode(0x78616901).unwrap();
+        let scaled = MemoryOp::decode(0x78615902).unwrap();
+        let wide = MemoryOp::decode(0x3ce17901).unwrap();
+        assert!(half.bounded_index(Some(0xd37f3821))); // UBFIZ with 16 result bits
+        assert!(!scaled.bounded_index(Some(0xd37f3821)));
+        assert!(!half.bounded_index(Some(0xd37f3c21))); // 17 result bits
+        assert!(!half.bounded_index(Some(0x53603c21))); // reserved 32-bit UBFM
+        assert!(!half.bounded_index(Some(0xd3003c21))); // mismatched N
+        assert!(!half.bounded_index(Some(0x93407c21))); // SXTW
+        assert!(!half.bounded_index(Some(0xd37f3822))); // different Rd
+        assert!(wide.bounded_index(Some(0x53083c21)));
+        assert!(!wide.bounded_index(Some(0x53003c21)));
+        for (prefix, guarded) in [(0xd503201f, true), (0xb400004c, false)] {
+            let code = compile_execution(
+                0x1000,
+                &[prefix, 0xd37f3821, 0x78616901, 0xd4000001],
+                true,
+                true,
+            );
+            let access = code.words[code.faults[0].instruction as usize / 4];
+            assert_eq!(access & (1 << 21) != 0, guarded);
+        }
+    }
+    #[test]
+    fn indexed_loop_keeps_a_checked_table_base_across_an_unrelated_load() {
+        let words = [
+            0x3861690f, 0x6b0a01ff, 0xd37f3821, 0x78616901, 0xf1000400, 0x54ffff61,
+        ];
+        let code = compile_execution(0x1000, &words, true, true);
+        let start = code.loop_entry.unwrap() / 4;
+        let second = code.faults[1].instruction as usize / 4;
+        assert_eq!(code.words[second], 0x78616bc1); // LDRH w1,[x30,x1]
+        assert_eq!(
+            code.words[code.faults[0].instruction as usize / 4],
+            0x38706b71
+        );
+        assert!(!code.words[start..second].contains(&0xf9400f90)); // no spill reload for CMP
+        assert_eq!(code.words[second - 1], 0xd37f3821);
     }
 
     #[test]
@@ -1699,7 +1858,7 @@ mod tests {
         ] {
             let before = a.position();
             let op = MemoryOp::decode(word).unwrap();
-            let site = op.emit(&mut a, 0, 0, &mut cache);
+            let site = op.emit(&mut a, 0, 0, &mut cache, None);
             assert_eq!(site.bounds.is_some(), checked, "{word:08x}");
             assert_eq!(cache.base, base);
             assert!(cache.arena_prefix);
@@ -1748,15 +1907,15 @@ mod tests {
         let first =
             MemoryOp::decode(0xa90007e0)
                 .unwrap()
-                .emit(&mut assembler, 0x1000, 0, &mut cache);
+                .emit(&mut assembler, 0x1000, 0, &mut cache, None);
         let second =
             MemoryOp::decode(0xa90137ec)
                 .unwrap()
-                .emit(&mut assembler, 0x1004, 1, &mut cache);
+                .emit(&mut assembler, 0x1004, 1, &mut cache, None);
         let third =
             MemoryOp::decode(0xad0207e0)
                 .unwrap()
-                .emit(&mut assembler, 0x1008, 2, &mut cache);
+                .emit(&mut assembler, 0x1008, 2, &mut cache, None);
         assert!(first.bounds.is_some());
         assert!(second.bounds.is_none());
         assert!(third.bounds.is_none());

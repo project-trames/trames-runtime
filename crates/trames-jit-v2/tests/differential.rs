@@ -1994,3 +1994,65 @@ fn stitched_side_target_and_next_page_are_revalidated_after_rewrite_and_protect(
     m.protect(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
     run(&mut m, 24, true);
 }
+
+#[test]
+fn compact_loop_tail_preserves_the_skipped_arm_and_all_branch_operands() {
+    for branch in [0xb400018c, 0x3600018c, 0x54000180] {
+        let mut words = [0xd503201fu32; 15];
+        words[0] = branch;
+        words[1] = 0x91000442;
+        words[2] = 0xd4000001;
+        words[6] = 0xc85f7d84; // Skipped padding must not begin an exclusive window.
+        words[12] = 0xf1000400;
+        words[13] = 0x54fffe61;
+        words[14] = 0xd4000001;
+        for take in [false, true] {
+            let mut state = initial();
+            state.registers[0] = 7;
+            state.registers[12] = u64::from(!take);
+            state.nzcv = if take { 0x40000000 } else { 0 };
+            compare_cooperative_data(&words, &state);
+            compare_with_data(&words, &state, 100, true);
+        }
+    }
+}
+
+#[test]
+fn guarded_indices_and_adjacent_cold_consumers_match_the_reference() {
+    for base in [
+        0x2000,
+        0xab00_0000_0000_2000,
+        0x2ffe,
+        0x3_ffff_ffff,
+        0x4_0000_2000,
+    ] {
+        let mut s = initial();
+        s.registers[8] = base;
+        s.registers[12] = base;
+        s.registers[13] = 7;
+        for index in [0, 1, 0x7fff, 0x1_0000, 0xab00_0000_0000_0001] {
+            s.registers[1] = index;
+            s.registers[18] = index;
+            for words in [
+                &[0xd37f3821, 0x78616901, 0xd4000001][..],
+                &[0x53083c21, 0x3ce17901, 0xd4000001],
+                &[0xd37f2e4f, 0x782f698e, 0xd4000001],
+                &[0xd37f2e4f, 0x786f698f, 0x9b0d49ee, 0xd4000001],
+                &[0x3940010f, 0x3861690f, 0x8b0d01e7, 0x9b0d49ee, 0xd4000001],
+                &[0x3940010f, 0x38616908, 0x3940010f, 0xd4000001],
+            ] {
+                compare_cooperative_data(words, &s);
+            }
+        }
+    }
+    for skip in [0, 1] {
+        let mut s = initial();
+        s.registers[12] = skip;
+        s.registers[1] = 0x1_0000;
+        s.registers[8] = 0x2000;
+        // A taken join must not use either the skipped UBFM's range
+        // or the skipped MOV's transient x16.
+        compare_cooperative_data(&[0xb400004c, 0xd37f3821, 0x78616901, 0xd4000001], &s);
+        compare_cooperative_data(&[0xb400004c, 0x5280054f, 0x8b0f01ec, 0xd4000001], &s);
+    }
+}

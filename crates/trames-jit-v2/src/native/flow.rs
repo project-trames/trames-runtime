@@ -195,9 +195,17 @@ pub fn conditional_target(word: u32, pc: u64) -> Option<u64> {
 }
 pub const MAX_BLOCKS: usize = 4;
 
-/// Keep the not-taken path linear. A short B can also skip a few words
-/// without losing the source page's single contiguous validation record.
-pub fn forward_step(word: u32, pc: u64) -> Option<usize> {
+/// A short B can skip a few words. For a forward conditional, keep the
+/// fallthrough linear unless its taken arm immediately closes a loop back
+/// to this entry. Only inspect the first split and at most eight target
+/// words. Never follow the hint without retaining the entire source span.
+pub fn forward_step(
+    word: u32,
+    pc: u64,
+    head: u64,
+    blocks: usize,
+    mut read: impl FnMut(u64) -> Option<u32>,
+) -> Option<usize> {
     if word & 0xfc00_0000 == 0x1400_0000 {
         let distance = (word & 0x03ff_ffff) as usize;
         return (1..=8).contains(&distance).then_some(distance);
@@ -205,9 +213,29 @@ pub fn forward_step(word: u32, pc: u64) -> Option<usize> {
     if word & 0xff00_001e == 0x5400_000e {
         return None; // AL and NV are always taken.
     }
-    conditional_target(word, pc)
-        .filter(|&target| target > pc)
-        .map(|_| 1)
+    let target = conditional_target(word, pc).filter(|&target| target > pc)?;
+    let distance = ((target - pc) / 4) as usize;
+    if blocks == 1 && distance > 8 && (head ^ target) < trames_memory::PAGE_SIZE {
+        let mut parts = 2;
+        for offset in 0..8 {
+            let at = target.wrapping_add(offset * 4);
+            if at.wrapping_sub(head) >= 64 * 4 || (head ^ at) >= trames_memory::PAGE_SIZE {
+                break;
+            }
+            let Some(op) = read(at) else { break };
+            if !super::emit::ends_block(op) {
+                continue;
+            }
+            if loop_target(op, at) == Some(head) {
+                return Some(distance);
+            }
+            if parts == MAX_BLOCKS || conditional_target(op, at).is_none_or(|t| t <= at) {
+                break;
+            }
+            parts += 1;
+        }
+    }
+    Some(1)
 }
 
 pub fn loop_target(word: u32, pc: u64) -> Option<u64> {

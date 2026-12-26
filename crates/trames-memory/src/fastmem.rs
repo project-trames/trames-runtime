@@ -26,6 +26,9 @@ pub struct FastmemReservation {
 // the retained HardwareStorage protocol, not Rust references to this object.
 unsafe impl Send for FastmemReservation {}
 impl FastmemReservation {
+    /// Inaccessible bytes on either side of every reserved arena.
+    pub const GUARD_BYTES: usize = GUARD;
+
     /// Reserve inaccessible VA only. Standard Android starts at 16GiB; callers
     /// may request 8GiB or 32GiB. The shared budget includes both guard regions.
     pub fn new(bits: u8) -> trames_shared::io::Result<Self> {

@@ -695,7 +695,9 @@ fn fetch_words(
             continue;
         }
         if stitch && blocks < flow::MAX_BLOCKS && exclusive.is_none() {
-            if let Some(step) = flow::forward_step(word, here) {
+            if let Some(step) =
+                flow::forward_step(word, here, pc, blocks, |at| memory.fetch_u32(at).ok())
+            {
                 let next = here.wrapping_add(step as u64 * 4);
                 if i + step < 64 && (pc ^ next) < trames_memory::PAGE_SIZE {
                     blocks += 1;
@@ -777,6 +779,31 @@ fn compile_batch_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forward_exit_to_short_loop_tail_keeps_a_local_backedge() {
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        let mut m = Memory::default();
+        m.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut body = [0xd503201fu32; 16];
+        body[0] = 0xb4000181; // CBZ x1, +48
+        body[1] = 0xd4000001;
+        body[12] = 0xf1000400;
+        body[13] = 0x54fffe61; // B.NE -52
+        body[14] = 0xd4000001;
+        for (i, word) in body.into_iter().enumerate() {
+            m.write_array(0x1000 + 4 * i as u64, word.to_le_bytes())
+                .unwrap();
+        }
+        m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+        let words = fetch_words(&m, 0x1000, true).unwrap();
+        assert_eq!(words, body[..14]);
+        let code = emit::compile_execution(0x1000, &words, true, true);
+        assert_eq!(code.translated, 3);
+        assert_eq!(code.successors, [0x1038, 0x1000, 0x1004]);
+        assert_eq!(code.words[code.body / 4 + 1] & 0xff00001f, 0xb5000001);
+        assert_eq!(fetch_words(&m, 0x1000, false).unwrap(), body[..1]);
+    }
+
     #[test]
     fn traces_bound_forward_edges_source_pages_and_exclusive_windows() {
         use trames_memory::{Memory, Permissions, PAGE_SIZE};
