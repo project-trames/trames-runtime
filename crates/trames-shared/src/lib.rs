@@ -8,6 +8,10 @@ extern crate alloc;
 #[cfg(feature = "hosted")]
 extern crate std;
 
+/// Linux kernel identity shared by uname(2), procfs and sysctl.
+pub const UTS_RELEASE: &str = "6.0.0-trames";
+pub const UTS_VERSION: &str = env!("TRAMES_UTS_VERSION");
+
 /// The allocation-dependent part of the Rust prelude used by kernel
 /// modules. Host handles, locks and thread-local state stay explicit.
 pub mod prelude {

@@ -280,6 +280,17 @@ mod tests {
         assert!(status.contains("FDSize:\t512\n"));
     }
     #[test]
+    fn kernel_version_matches_the_build_stamp() {
+        let mut v = Vfs::default();
+        snapshot(&mut v);
+        let version = read(&mut v, b"/proc/sys/kernel/version");
+        assert_eq!(
+            version,
+            format!("{}\n", trames_shared::UTS_VERSION).as_bytes()
+        );
+        assert!(read(&mut v, b"/proc/version").ends_with(&version));
+    }
+    #[test]
     fn boot_id_is_stable_across_tasks_but_fresh_in_a_new_session() {
         let mut v = Vfs::default();
         snapshot(&mut v);
@@ -2373,7 +2384,7 @@ impl Vfs {
             b"/proc/partitions" => return Ok(regular(format!("major minor  #blocks  name\n\n 253 0 {} vda\n 253 1 {} vda1\n",Self::capacity_for(fs).budget_bytes/1024,Self::capacity_for(fs).budget_bytes/1024).into_bytes())),
             b"/proc/devices" => return Ok(regular(b"Character devices:\n  1 mem\n  5 /dev/tty\n136 pts\n\nBlock devices:\n253 virtblk\n".to_vec())),
             b"/proc/diskstats" => return Ok(regular(b"253 0 vda 0 0 0 0 0 0 0 0 0 0 0\n253 1 vda1 0 0 0 0 0 0 0 0 0 0 0\n".to_vec())),
-            b"/proc/version" => return Ok(regular(b"Linux version 6.0.0-trames (Trames userspace compatibility runtime)\n".to_vec())),
+            b"/proc/version" => return Ok(regular(format!("Linux version {} (Trames userspace compatibility runtime) {}\n", trames_shared::UTS_RELEASE, trames_shared::UTS_VERSION).into_bytes())),
             // This runtime has no SELinux LSM. Absence of selinuxfs plus this
             // boot flag means disabled; never synthesize enforce=0 (permissive).
             b"/proc/cmdline" => return Ok(regular(b"selinux=0\n".to_vec())),
@@ -2396,8 +2407,8 @@ impl Vfs {
             b"/proc/sys/kernel/random/uuid" => return Ok(regular(proc_uuid()?)),
             b"/proc/sys/kernel/random/boot_id" => return Ok(regular(boot_id.get_or_publish(proc_uuid).clone()?)),
             b"/proc/sys/kernel/ostype" => return Ok(regular(b"Linux\n".to_vec())),
-            b"/proc/sys/kernel/osrelease" => return Ok(regular(b"6.0.0-trames\n".to_vec())),
-            b"/proc/sys/kernel/version" => return Ok(regular(b"Trames userspace runtime\n".to_vec())),
+            b"/proc/sys/kernel/osrelease" => return Ok(regular(format!("{}\n", trames_shared::UTS_RELEASE).into_bytes())),
+            b"/proc/sys/kernel/version" => return Ok(regular(format!("{}\n", trames_shared::UTS_VERSION).into_bytes())),
             b"/proc/sys/kernel/hostname" => { let mut n = uts.name(false); n.push(b'\n'); return Ok(Some((file(n), 0o100644))); },
             b"/proc/sys/kernel/domainname" => { let mut n = uts.name(true); n.push(b'\n'); return Ok(Some((file(n), 0o100644))); },
             b"/proc/sys/kernel/overflowuid" | b"/proc/sys/kernel/overflowgid" => return Ok(Some((file(format!("{}\n", credentials.user_namespace.overflow().get(path.ends_with(b"gid"))).into_bytes()), 0o100644))),

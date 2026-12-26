@@ -163,9 +163,9 @@ pub fn uts(machine: &[u8], hostname: &[u8], domainname: &[u8], uname26: bool) ->
         if uname26 {
             b"2.6.60-trames"
         } else {
-            b"6.0.0-trames"
+            trames_shared::UTS_RELEASE.as_bytes()
         },
-        b"#1 Trames compatibility runtime",
+        trames_shared::UTS_VERSION.as_bytes(),
         machine,
         domainname,
     ]

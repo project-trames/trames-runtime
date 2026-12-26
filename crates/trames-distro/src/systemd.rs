@@ -161,7 +161,15 @@ pub fn prepare_for(vfs: &mut Vfs, memory_limit: usize, deployment: Deployment) -
         directory(vfs, b"/run/systemd/system/systemd-logind.service.d", 0o755)?;
         // Like shell mode, the local owner gets a root console without a guest
         // password. Keep the original service's TTY, lifetime and restart policy.
-        file(vfs, b"/run/systemd/system/console-getty.service.d/50-trames.conf", b"[Service]\nExecStart=\nExecStart=/bin/sh -l\nEnvironment=HOME=/root TERM=xterm-256color LANG=C.UTF-8\n")?;
+        // The guest owns the transient /run mount. Inherit only desktop
+        // variables supplied to PID 1, leaving headless boots unchanged.
+        file(
+            vfs,
+            b"/run/systemd/system/console-getty.service.d/50-trames.conf",
+            b"[Service]\nExecStart=\nExecStart=/bin/sh -l\n\
+              Environment=HOME=/root TERM=xterm-256color LANG=C.UTF-8\n\
+              PassEnvironment=XDG_RUNTIME_DIR WAYLAND_DISPLAY GDK_BACKEND QT_QPA_PLATFORM MOZ_ENABLE_WAYLAND MOZ_GTK_TITLEBAR_DECORATION\n",
+        )?;
         // A skipped unit leaves D-Bus waiting for login1 to acquire its name
         // until the activation timeout. Mask only the activation alias in the
         // boot tmpfs so callers get an immediate failure.

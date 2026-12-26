@@ -356,13 +356,15 @@ pub(super) struct Overlay {
     work: Option<Layer>,
     lower: SharedCell<Tree>,
     lower_numbers: SharedCell<BTreeMap<usize, u64>>,
-    baseline: SharedCell<BTreeMap<Vec<u8>, Entry>>,
+    // Independent file flushes can share the merged namespace. They still
+    // publish metadata, so namespace read admission alone is insufficient.
+    baseline: MetadataCell<BTreeMap<Vec<u8>, Entry>>,
     copying: Arc<copies::Copies<resource_io::Data<copy_up::Copy>>>,
     userxattr: bool,
     options: Vec<u8>,
     projected: bool,
     creator: Credentials,
-    upper_nodes: SharedCell<UpperNodes>,
+    upper_nodes: MetadataCell<UpperNodes>,
 }
 pub(super) struct LayerUses {
     _layers: Vec<mounts::MountUse>,
@@ -842,6 +844,8 @@ impl Overlay {
             .filter(|p| !fs.paths.contains_key(*p))
             .cloned()
             .collect();
+        // Never make a publisher wait for another flush's backing I/O.
+        drop(baseline);
         // A whiteout is a real upper dentry too. Removing a lower-only nested
         // child therefore copies its parents, without copying sibling data.
         for path in &removed {
@@ -933,9 +937,15 @@ impl Overlay {
         }
         for p in &changed {
             let n = fs.paths.get(p).ok_or(Errno(5))?;
-            let previous = baseline.get(p);
-            let rebound = previous.is_none_or(|e| !e.matches(n));
-            if rebound && previous.is_some_and(|e| e.metadata.mode & 0o170000 == 0o040000) {
+            let (rebound, old_mode) = {
+                let baseline = self.baseline.borrow();
+                let previous = baseline.get(p);
+                (
+                    previous.is_none_or(|e| !e.matches(n)),
+                    previous.map(|e| e.metadata.mode),
+                )
+            };
+            if rebound && old_mode.is_some_and(|mode| mode & 0o170000 == 0o040000) {
                 let at = key(p);
                 paths.remove_tree(&backing.paths, at);
             }
@@ -971,7 +981,7 @@ impl Overlay {
             // in the upper filesystem. Metadata follows the inode. Only a
             // namespace edit or a fresh copy-up may publish a name.
             validate_attrs |= !published.borrow().xattrs.is_empty();
-            displaced |= rebound && previous.is_some();
+            displaced |= rebound && old_mode.is_some();
             if rebound || dirty.contains(&pointer(n)) {
                 paths.insert(key(p), published);
             } else {
@@ -1060,7 +1070,6 @@ impl Overlay {
             );
         }
         projections.committed = true;
-        drop(baseline);
         let mut baseline = self.baseline.borrow_mut();
         for path in removed {
             baseline.remove(&path);
@@ -1522,13 +1531,13 @@ impl Vfs {
             work,
             lower: SharedCell::new(lower),
             lower_numbers: SharedCell::default(),
-            baseline: SharedCell::default(),
+            baseline: MetadataCell::default(),
             copying: Arc::default(),
             userxattr,
             options: data.to_vec(),
             projected,
             creator: creator.cloned().unwrap_or_else(|| self.credentials.clone()),
-            upper_nodes: SharedCell::default(),
+            upper_nodes: MetadataCell::default(),
         });
         let upper_nodes: BTreeSet<_> = upper_tree
             .as_ref()

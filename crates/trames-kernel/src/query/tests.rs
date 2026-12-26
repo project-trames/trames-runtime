@@ -2,6 +2,33 @@
 use super::*;
 use alloc::vec::Vec;
 
+#[test]
+fn kernel_version_is_a_terminated_linux_build_stamp() {
+    let fields = uts(b"aarch64", b"debian", b"", false);
+    let stamp = trames_shared::UTS_VERSION;
+    assert!(stamp.len() <= 64);
+    assert_eq!(&fields[195..195 + stamp.len()], stamp.as_bytes());
+    assert_eq!(fields[195 + stamp.len()], 0);
+    assert_eq!(
+        &uts(b"aarch64", b"debian", b"", true)[195..260],
+        &fields[195..260]
+    );
+    let parts: Vec<_> = stamp.split_ascii_whitespace().collect();
+    assert!(matches!(
+        parts.as_slice(),
+        [
+            "#1",
+            "Trames",
+            "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun",
+            _,
+            _,
+            _,
+            "UTC",
+            _
+        ]
+    ));
+}
+
 #[derive(Default)]
 struct Buffer {
     attempted: usize,
