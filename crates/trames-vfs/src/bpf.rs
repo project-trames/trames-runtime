@@ -484,6 +484,40 @@ mod tests {
         }
     }
     #[test]
+    fn immutable_device_grants_follow_membership_and_bound_guest_bpf() {
+        let mut v = Vfs::default();
+        v.set_runtime_info(1, Default::default());
+        v.mkdir_at(AT_FDCWD, b"/sys/fs/cgroup/a", 0o755).unwrap();
+        let authority = v.device_access();
+        v.seal_device_grants(vec![DeviceGrant {
+            allow: true,
+            block: false,
+            major: 1,
+            minor: Some(3),
+            access: 2,
+        }])
+        .unwrap();
+        assert_eq!(v.seal_device_grants(vec![]), Err(Errno(16)));
+        v.mkdir_at(AT_FDCWD, b"/sys/fs/cgroup/a/b", 0o755).unwrap();
+        let child = v
+            .open_at(AT_FDCWD, b"/sys/fs/cgroup/a/b", O_PATH, 0)
+            .unwrap();
+        let allow = v.bpf_load_device(&constant(1)).unwrap();
+        v.bpf_attach_device(child, allow, 2, 0).unwrap();
+        for procs in [
+            b"/sys/fs/cgroup/a/cgroup.procs".as_slice(),
+            b"/sys/fs/cgroup/a/b/cgroup.procs",
+        ] {
+            let fd = v.open_at(AT_FDCWD, procs, 1, 0).unwrap();
+            v.write(fd, b"0").unwrap();
+            v.close(fd).unwrap();
+            assert!(authority.check(0o20666, 0x103, 2).is_ok());
+            assert_eq!(authority.check(0o20666, 0x103, 6), Err(Errno(1)));
+            assert_eq!(authority.check(0o20666, 0x105, 2), Err(Errno(1)));
+            assert_eq!(authority.check(0o60666, 0x103, 2), Err(Errno(1)));
+        }
+    }
+    #[test]
     fn crun_style_context_mask_and_branches_enforce_device_access() {
         // Permit only read or mknod of character device 1:3; reject writes,
         // other device types/numbers and combined read/write access.

@@ -38,6 +38,29 @@ impl Limits {
             vm: vfs.memory_resource_limits().clone(),
         })
     }
+    /// Configure an unpublished task. Validate the entire list through the
+    /// same policy as prlimit before changing any of the enforcement handles.
+    pub fn initialize(&self, pairs: &[(u64, Pair)], fixed: Fixed) -> Result<(), Errno> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let checked = Policy::<crate::sync::TaskLocks>::new(self.snapshot());
+        let nr_open = self.nr_open.get() as u64;
+        for (index, &(resource, pair)) in pairs.iter().enumerate() {
+            if pairs[..index].iter().any(|&(other, _)| other == resource) {
+                return Err(Errno(22));
+            }
+            checked
+                .exchange(resource, Some(pair), fixed.into(), nr_open, |_| {}, true)
+                .map_err(Errno)?;
+        }
+        for &(resource, pair) in pairs {
+            if MutableLimits::index(resource).is_some() {
+                self.set(resource, pair);
+            }
+        }
+        Ok(())
+    }
     pub fn fork(&self, vfs: &Vfs) -> Arc<Self> {
         let values = self.policy.snapshot().0;
         let child = Self::new(vfs);
@@ -282,6 +305,27 @@ mod tests {
         b[..8].copy_from_slice(&v.0.to_le_bytes());
         b[8..].copy_from_slice(&v.1.to_le_bytes());
         m.write_array(0x1000, b).unwrap();
+    }
+    #[test]
+    fn initialize_checks_all_limits_before_publication() {
+        let v = Vfs::default();
+        let limits = Limits::new(&v);
+        let before = limits.get(7);
+        let nofile = (7, (19, 31));
+        for invalid in [nofile, (7, (0, u64::MAX)), (4, (2, 1)), (99, (0, 0))] {
+            assert!(limits.initialize(&[nofile, invalid], fixed()).is_err());
+            assert_eq!(limits.get(7), before);
+            assert_eq!(v.descriptor_limit() as u64, before.0);
+        }
+        assert!(limits.initialize(&[(7, (0, u64::MAX))], fixed()).is_err());
+        limits
+            .initialize(&[nofile, (1, (4096, 8192))], fixed())
+            .unwrap();
+        assert_eq!(limits.get(7), nofile.1);
+        assert_eq!(v.descriptor_limit(), 19);
+        assert_eq!(v.file_size_limit_handle().get(), 4096);
+        let child = limits.fork(&Vfs::default());
+        assert_eq!(child.get(7), nofile.1);
     }
     #[test]
     fn nproc_counts_live_real_uids_and_preserves_privileged_birth() {

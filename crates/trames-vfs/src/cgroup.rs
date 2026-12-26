@@ -60,9 +60,23 @@ impl Default for DeviceRules {
         }
     }
 }
+/// Device numbers exposed by an embedding, independent of guest cgroup BPF.
+/// Access uses Linux BPF_DEVCG_ACC_{MKNOD,READ,WRITE} (1, 2, 4).
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceGrant {
+    /// Matching entries update the mask in order, starting with no access.
+    pub allow: bool,
+    pub block: bool,
+    pub major: u32,
+    pub minor: Option<u32>,
+    pub access: u32,
+}
+type DeviceGrants = Arc<trames_shared::Published<Box<[DeviceGrant]>>>;
+
 /// A single snapshot serves device opens, mknod and effective queries.
 /// Hierarchy edits rebuild affected snapshots under the cgroup topology lock.
 pub(super) struct DeviceAccess {
+    grants: DeviceGrants,
     effective: Slot<Arc<[Arc<bpf::Program>]>>,
 }
 impl DeviceAccess {
@@ -74,6 +88,25 @@ impl DeviceAccess {
         };
         let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & 0xfffff000);
         let minor = (rdev & 0xff) | ((rdev >> 12) & 0xffffff00);
+        if let Some(grants) = self.grants.get() {
+            let granted = grants
+                .iter()
+                .filter(|g| {
+                    g.block == (kind == 1)
+                        && g.major == major as u32
+                        && g.minor.is_none_or(|n| n == minor as u32)
+                })
+                .fold(0, |mask, g| {
+                    if g.allow {
+                        mask | g.access
+                    } else {
+                        mask & !g.access
+                    }
+                });
+            if access & !granted != 0 {
+                return Err(Errno(1));
+            }
+        }
         let context = [kind | (access << 16), major as u32, minor as u32];
         if self.effective.load().iter().any(|p| !p.allows(context)) {
             return Err(Errno(1));
@@ -838,6 +871,9 @@ impl Cgroups {
             Group {
                 device_rules: DeviceRules::default(),
                 devices: Arc::new(DeviceAccess {
+                    grants: parent
+                        .map(|id| self.groups[&id].devices.grants.clone())
+                        .unwrap_or_default(),
                     effective: Slot::new(
                         parent
                             .map(|id| self.groups[&id].devices.effective.load())
@@ -1242,6 +1278,19 @@ impl DescriptorFactory {
     }
 }
 impl Vfs {
+    /// Seal the device ceiling once for this session. All existing and future
+    /// cgroups share the grant, including tasks that subsequently migrate.
+    /// Guest BPF may restrict the grant further but cannot replace it.
+    pub fn seal_device_grants(&self, grants: Vec<DeviceGrant>) -> Result<()> {
+        if grants.iter().any(|g| g.access & !7 != 0) {
+            return Err(Errno(22));
+        }
+        self.cgroups.borrow().groups[&ROOT]
+            .devices
+            .grants
+            .set(grants.into_boxed_slice())
+            .map_err(|_| Errno(16))
+    }
     pub fn bpf_attach_device(
         &self,
         target: u32,

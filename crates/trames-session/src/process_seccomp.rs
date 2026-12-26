@@ -47,7 +47,7 @@ impl Seccomp {
             cpu.syscall_arguments(),
         )
     }
-    fn from_version(version: Version) -> Self {
+    pub(super) fn from_version(version: Version) -> Self {
         let original = Arc::new(Policy {
             binding: Default::default(),
             published: Published::new(version),

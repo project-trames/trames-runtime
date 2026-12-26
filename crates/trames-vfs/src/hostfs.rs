@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Explicit directory capabilities. No host pathname is inferred from guest input.
+//! Explicit directory and single-file capabilities. No host pathname is inferred from guest input.
 use super::*;
 use alloc::ffi::CString;
 use core::ffi::CStr;
@@ -122,7 +122,9 @@ fn meta_at_flags(parent: &File, name: &CStr, flags: i32) -> Result<libc::stat> {
     Ok(unsafe { out.assume_init() })
 }
 pub(super) struct Root {
+    // A file grant holds only the granted inode. It never opens its parent.
     directory: File,
+    single_file: bool,
     readonly: bool,
     fast: bool,
     uid: (u32, u32),
@@ -169,6 +171,15 @@ impl Root {
     }
     fn metadata(&self, key: &[u8]) -> Result<libc::stat> {
         let relative = self.relative(key)?;
+        if self.single_file {
+            if relative != b"." {
+                return Err(Errno(20));
+            }
+            let mut out = core::mem::MaybeUninit::uninit();
+            // SAFETY: the grant owns the descriptor, fstat initializes the output on success.
+            status(unsafe { libc::fstat(self.directory.as_raw_fd(), out.as_mut_ptr()) })?;
+            return Ok(unsafe { out.assume_init() });
+        }
         #[cfg(target_vendor = "apple")]
         {
             const NOFOLLOW_ANY: i32 = 0x0800;
@@ -266,6 +277,12 @@ impl Root {
     fn open(&self, key: &[u8], access: u32, directory: bool) -> Result<File> {
         if access != 0 && self.readonly {
             return Err(Errno(30));
+        }
+        if self.single_file {
+            if directory || self.relative(key)? != b"." {
+                return Err(Errno(20));
+            }
+            return self.directory.try_clone().map_err(errno);
         }
         let flags = match access {
             0 => libc::O_RDONLY,
@@ -657,6 +674,9 @@ impl HostFile {
         file.map_or_else(|| self.pin_path(), Ok)
     }
     pub(super) fn pin_path(&self) -> Result<Arc<OpenFile>> {
+        if self.root.single_file {
+            return self.acquire(0);
+        }
         let (parent, name) = self.root.parent(&self.key.read())?;
         let file = if self.directory {
             match open_at(&parent, &name, directory_flags(), 0) {
@@ -778,11 +798,36 @@ impl HostFs {
             .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(path)
             .map_err(errno)?;
+        Self::from_file(directory, readonly, uid, gid)
+    }
+    fn from_file(directory: File, readonly: bool, uid: u32, gid: u32) -> Result<Arc<Self>> {
+        let meta = directory.metadata().map_err(errno)?;
+        let single_file = meta.is_file();
+        if single_file {
+            // Positional reads and writes share a private open description. Do
+            // not accept append-only handles or upgrade a read-only grant.
+            // SAFETY: the descriptor is live, F_GETFL has no pointer argument.
+            let flags = unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_GETFL) };
+            status(flags)?;
+            if flags & libc::O_APPEND != 0
+                || flags & libc::O_ACCMODE == libc::O_WRONLY
+                || (!readonly && flags & libc::O_ACCMODE != libc::O_RDWR)
+            {
+                return Err(Errno(13));
+            }
+            #[cfg(target_os = "linux")]
+            if flags & libc::O_PATH != 0 {
+                return Err(Errno(9));
+            }
+        } else if !meta.is_dir() {
+            return Err(Errno(95));
+        }
         // SAFETY: getuid/getgid have no memory arguments or effects.
         let (native_uid, native_gid) = unsafe { (libc::getuid(), libc::getgid()) };
         Ok(Arc::new(Self {
             root: Arc::new(Root {
                 directory,
+                single_file,
                 readonly,
                 fast: std::env::var_os("TRAMES_VFS_FAST_PATHS")
                     .is_none_or(|value| value != "0" && value != "off" && value != "false"),
@@ -1360,6 +1405,28 @@ impl Vfs {
         host: impl AsRef<Path>,
         readonly: bool,
     ) -> Result<()> {
+        let backend = HostFs::new(
+            host.as_ref(),
+            readonly,
+            self.credentials.fsuid,
+            self.credentials.fsgid,
+        )?;
+        self.mount_host_backend(target, backend)
+    }
+    /// Consume a private directory or regular file grant. The caller must not
+    /// share the native open description with users of its offset/status flags.
+    /// A file mount admits no directory traversal and survives rename/unlink.
+    pub fn mount_host_file(&mut self, target: &[u8], grant: File, readonly: bool) -> Result<()> {
+        let backend = HostFs::from_file(
+            grant,
+            readonly,
+            self.credentials.fsuid,
+            self.credentials.fsgid,
+        )?;
+        self.mount_host_backend(target, backend)
+    }
+    fn mount_host_backend(&mut self, target: &[u8], backend: Arc<HostFs>) -> Result<()> {
+        let readonly = backend.readonly();
         use mounts::{Attachment, Kind, MountInit, MS_NODEV, MS_NOSUID, MS_RDONLY};
         if self.mounts.is_none() {
             self.initialize_mounts()?;
@@ -1368,15 +1435,9 @@ impl Vfs {
         let _lease = admin.for_caller()?;
         let target = self.mount_location(target, true)?;
         let node = self.node(&target)?;
-        if !matches!(node.borrow().content, Content::Directory) {
-            return Err(Errno(20));
+        if matches!(node.borrow().content, Content::Directory) == backend.root.single_file {
+            return Err(Errno(if backend.root.single_file { 21 } else { 20 }));
         }
-        let backend = HostFs::new(
-            host.as_ref(),
-            readonly,
-            self.credentials.fsuid,
-            self.credentials.fsgid,
-        )?;
         let mut filesystem = FsHandle::new(Filesystem {
             shared_budget: trames_shared::SharedBudget::default(),
             paths: BTreeMap::new().into(),
@@ -1444,6 +1505,46 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn named_file_grant_pins_only_the_original_inode() {
+        let source = Fixture::new();
+        let path = source.0.join("config");
+        std::fs::write(&path, b"original").unwrap();
+        let grant = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mut v = Vfs::default();
+        let target = b"/config";
+        let fd = v.open_at(AT_FDCWD, target, 0o101, 0o644).unwrap();
+        v.close(fd).unwrap();
+        let read_grant = || File::open(&path).unwrap();
+        assert_eq!(
+            v.mount_host_file(target, read_grant(), false),
+            Err(Errno(13))
+        );
+        assert_eq!(v.mount_host_file(b"/", read_grant(), true), Err(Errno(21)));
+        v.mount_host_file(target, grant, false).unwrap();
+        std::fs::rename(&path, source.0.join("moved")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        let first = v.open_at(AT_FDCWD, target, 0, 0).unwrap();
+        let second = v.open_at(AT_FDCWD, target, 2, 0).unwrap();
+        assert_eq!(v.read(first, 20).unwrap(), b"original");
+        assert_eq!(v.write(second, b"new").unwrap(), 3);
+        assert_eq!(std::fs::read(source.0.join("moved")).unwrap(), b"newginal");
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(v.open_at(AT_FDCWD, b"/config/child", 0, 0), Err(Errno(20)));
+        v.close(first).unwrap();
+        v.close(second).unwrap();
+        std::fs::remove_file(source.0.join("moved")).unwrap();
+        let fd = v.open_at(AT_FDCWD, target, 0, 0).unwrap();
+        assert_eq!(v.read(fd, 20).unwrap(), b"newginal");
+        v.close(fd).unwrap();
+        v.umount(target, 0).unwrap();
+        v.mount_host_file(target, read_grant(), true).unwrap();
+        assert_eq!(v.open_at(AT_FDCWD, target, 1, 0), Err(Errno(30)));
     }
     #[test]
     fn host_root_mount_renders_one_separator_for_cwd_and_descriptor_names() {

@@ -207,6 +207,9 @@ impl HostFs {
         node: &NodeRef,
         flags: u32,
     ) -> Result<Option<Arc<OpenFile>>> {
+        if self.root.single_file {
+            return self.lease(node, flags);
+        }
         let Some(position) = &path.host_position else {
             return self.lease(node, flags);
         };

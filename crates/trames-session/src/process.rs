@@ -4926,6 +4926,8 @@ pub(super) fn run<C: Cpu>(
     io: &mut impl GuestOutput,
     limit: u64,
     workers: crate::workers::Pool<C>,
+    initial_limits: Option<Arc<trames_kernel::limits::Limits>>,
+    initial_filter: trames_kernel::seccomp::Version,
 ) -> Result<Exit, RuntimeError> {
     runtime.memory_limits.validate()?;
     let host_memory_source = runtime.memory_limits.source(io)?;
@@ -4963,7 +4965,7 @@ pub(super) fn run<C: Cpu>(
         .map_err(|_| trames_memory::MemoryError::Limit)?;
     let mut linux = core::mem::replace(&mut runtime.linux, Linux::new(0));
     linux.vfs.reset_terminal_task();
-    let limits = trames_kernel::limits::Limits::new(&linux.vfs);
+    let limits = initial_limits.unwrap_or_else(|| trames_kernel::limits::Limits::new(&linux.vfs));
     let task_limit = linux.vfs.task_limit_control();
     task_limit.bind_initial(linux.task_limit.max(1));
     let task_capacity = Arc::new(trames_kernel::task::Capacity::with_limit(task_limit));
@@ -4980,7 +4982,10 @@ pub(super) fn run<C: Cpu>(
         continuation.entry.decision = decision;
         (policy, continuation.entry)
     } else {
-        Default::default()
+        (
+            seccomp::Seccomp::from_version(initial_filter),
+            Default::default(),
+        )
     };
     let mut root = Process::<C> {
         entry,

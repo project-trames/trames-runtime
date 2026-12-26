@@ -251,7 +251,16 @@ impl From<MemoryError> for RuntimeError {
     }
 }
 
+pub use trames_kernel::seccomp;
 pub use trames_vulkan::Display as VulkanDisplay;
+
+/// Embedding-supplied policy for a new Linux process tree. These are guest
+/// resources and guest syscall filters. No host thread limits are changed.
+#[derive(Default)]
+pub struct ProcessPolicy {
+    pub limits: Vec<(u64, trames_kernel::limits::Pair)>,
+    pub seccomp: seccomp::Version,
+}
 pub struct Runtime<C: Cpu> {
     /// Configure before the first run. Existing spaces retain their endpoints.
     #[cfg(target_os = "none")]
@@ -918,11 +927,40 @@ impl<C: Cpu> Runtime<C> {
         output: &mut impl GuestOutput,
         instruction_limit: u64,
     ) -> Result<Exit, RuntimeError> {
+        self.run_with_policy(output, instruction_limit, ProcessPolicy::default())
+    }
+
+    pub fn run_with_policy(
+        &mut self,
+        output: &mut impl GuestOutput,
+        instruction_limit: u64,
+        policy: ProcessPolicy,
+    ) -> Result<Exit, RuntimeError> {
+        if self.continuation.is_some() && (!policy.limits.is_empty() || policy.seccomp.mode() != 0)
+        {
+            return Err(RuntimeError::Configuration(
+                "cannot replace a live process policy",
+            ));
+        }
         if !C::EXACT_INSTRUCTIONS && instruction_limit != u64::MAX {
             return Err(RuntimeError::Configuration(
                 "exact instruction budgets are unavailable for this execution backend",
             ));
         }
+        let initial = if policy.limits.is_empty() {
+            None
+        } else {
+            let limits = trames_kernel::limits::Limits::new(&self.linux.vfs);
+            let fixed = trames_kernel::limits::Fixed {
+                address_space: self.memory_limits.address_space_limit(),
+                stack: STACK_SIZE,
+                tasks: self.linux.task_limit.max(1) as u64,
+            };
+            limits.initialize(&policy.limits, fixed).map_err(|error| {
+                RuntimeError::Backend(format!("invalid initial process limits: {error}"))
+            })?;
+            Some(limits)
+        };
         output
             .initialize(&mut self.linux.vfs)
             .map_err(|_| RuntimeError::Arguments("host session initialization failed"))?;
@@ -938,7 +976,14 @@ impl<C: Cpu> Runtime<C> {
         let count = self.execution_slots();
         let workers = workers::Pool::<C>::with_profiling(count, self.profile_syscalls);
         let mut adapter = terminal::Adapter::new(output, pair, workers.terminal_executor());
-        let result = process::run(self, &mut adapter, instruction_limit, workers);
+        let result = process::run(
+            self,
+            &mut adapter,
+            instruction_limit,
+            workers,
+            initial,
+            policy.seccomp,
+        );
         self.terminal = adapter.finish();
         result
     }
