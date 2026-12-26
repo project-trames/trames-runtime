@@ -2083,3 +2083,48 @@ fn loop_address_created_inside_the_trace_does_not_check_an_incoming_scalar() {
         let _ = engine;
     }
 }
+
+#[test]
+fn alternating_colliding_indirect_calls_stay_linked_after_warmup() {
+    // Both targets have the same primary 12-bit IBTC hash. Each updates a
+    // different register, so a tag mismatch cannot hide behind equal results.
+    let mut original = memory(&[
+        0x52808001, 0xd63f0100, 0xd63f0120, 0x71000421, 0x54ffffa1, 0xd4000001, 0x91000442,
+        0xd65f03c0,
+    ]);
+    original.map(0x5000, PAGE_SIZE, Permissions::RW).unwrap();
+    original
+        .write_array(0x501c, 0x91000463u32.to_le_bytes())
+        .unwrap();
+    original
+        .write_array(0x5020, 0xd65f03c0u32.to_le_bytes())
+        .unwrap();
+    original
+        .protect(0x5000, PAGE_SIZE, Permissions::RX)
+        .unwrap();
+    let mut state = initial();
+    state.registers[8] = 0x1018;
+    state.registers[9] = 0x501c;
+    for budget in [20000, u64::MAX] {
+        let mut a = original.clone();
+        let mut b = original.clone();
+        let mut cpu = Cpu::default();
+        let mut reference = trames_interpreter::Cpu::default();
+        let mut engine = Engine::default();
+        engine.set_statistics(true);
+        cpu.restore_architectural_state(&state);
+        reference.restore_architectural_state(&state);
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut a, budget),
+            SliceOutcome::Syscall { .. }
+        ));
+        assert!(matches!(
+            reference.run_slice(&mut b, 20000),
+            SliceOutcome::Syscall { .. }
+        ));
+        assert_eq!(cpu.architectural_state(), reference.architectural_state());
+        if NATIVE_COMPILED {
+            assert!(engine.stats.native_entries < 16, "{:?}", engine.stats);
+        }
+    }
+}

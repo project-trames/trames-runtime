@@ -78,29 +78,78 @@ impl Engine {
     }
 }
 
-struct Ibtc(Box<[[u64; 2]]>, Box<[bool]>);
+// Keep the original 4096-row layout, hash and primary lookup for the
+// return sentinel. Pair adjacent rows as two ways without adding any RAM.
+// The native miss path toggles bit 4 of a row address within this pair.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct Bucket([[u64; 2]; 2]);
+const _: () = assert!(std::mem::size_of::<Bucket>() == 32);
+struct Ibtc(Box<[Bucket]>, Box<[bool]>);
 impl Default for Ibtc {
     fn default() -> Self {
+        let invalid = [u64::MAX, trames_jit2_ras_miss as *const () as u64];
         Self(
-            vec![[u64::MAX, trames_jit2_ras_miss as *const () as u64]; 4096].into_boxed_slice(),
+            vec![Bucket([invalid; 2]); 2048].into_boxed_slice(),
             vec![false; 4096].into_boxed_slice(),
         )
     }
 }
 impl Ibtc {
     fn clear(&mut self) {
-        self.0
-            .fill([u64::MAX, trames_jit2_ras_miss as *const () as u64]);
+        let invalid = [u64::MAX, trames_jit2_ras_miss as *const () as u64];
+        self.0.fill(Bucket([invalid; 2]));
+    }
+    fn index(pc: u64) -> usize {
+        (((pc >> 2) ^ (pc >> 14)) & 4095) as usize
     }
     fn get(&self, pc: u64) -> Option<(usize, bool)> {
-        let index = (((pc >> 2) ^ (pc >> 14)) & 4095) as usize;
-        (pc != u64::MAX && self.0[index][0] == pc)
-            .then_some((self.0[index][1] as usize, self.1[index]))
+        if pc == u64::MAX {
+            return None;
+        }
+        let primary = Self::index(pc);
+        let pair = &self.0[primary >> 1].0;
+        for index in [primary, primary ^ 1] {
+            let [tag, entry] = pair[index & 1];
+            if tag == pc {
+                return Some((entry as usize, self.1[index]));
+            }
+        }
+        None
     }
     fn insert(&mut self, pc: u64, entry: usize, fallback: bool) {
-        let index = (((pc >> 2) ^ (pc >> 14)) & 4095) as usize;
-        self.0[index] = [pc, entry as u64];
+        let index = Self::index(pc);
+        let way = index & 1;
+        let pair = &mut self.0[index >> 1].0;
+        // A displaced row is already the older of two collisions.
+        // Evict it first if this is a new entry with the opposite hash.
+        let victim = pair[way][0];
+        if victim != pc && victim != u64::MAX && Self::index(victim) == index {
+            pair[way ^ 1] = pair[way];
+            self.1[index ^ 1] = self.1[index];
+        }
+        pair[way] = [pc, entry as u64];
         self.1[index] = fallback;
+    }
+}
+#[test]
+fn ibtc_keeps_colliding_fallback_flags_with_their_generation() {
+    let mut cache = Ibtc::default();
+    let a = 0x1018;
+    let b = 0x501c;
+    assert_eq!(Ibtc::index(a), Ibtc::index(b));
+    assert_eq!(cache.0.as_ptr() as usize & 31, 0);
+    cache.insert(a, 100, true);
+    cache.insert(b, 200, false);
+    assert_eq!(cache.get(a), Some((100, true)));
+    assert_eq!(cache.get(b), Some((200, false)));
+    cache.insert(a + 4, 300, true);
+    assert_eq!(cache.get(a), None);
+    assert_eq!(cache.get(a + 4), Some((300, true)));
+    assert_eq!(cache.get(b), Some((200, false)));
+    cache.clear();
+    for pc in [a, b, a + 4, u64::MAX] {
+        assert_eq!(cache.get(pc), None);
     }
 }
 

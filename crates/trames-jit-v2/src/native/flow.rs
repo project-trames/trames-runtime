@@ -120,9 +120,18 @@ fn lookup(a: &mut Assembler, flow: &mut Flow) {
     a.emit(0xca50321e); // EOR x30,x16,x16,LSR #12
     a.extract(reg(30), reg(30), 2, 12);
     a.emit(0x8b1e1231); // ADD x17,x17,x30,LSL #4
-    a.emit(0xa940463e); // LDP x30,x17,[x17]
+    a.load(reg(30), reg(17), 0);
+    a.xor(reg(30), reg(30), reg(16));
+    let hit = a.position();
+    a.emit(0);
+    // Each bucket is 32-byte aligned. The neighbor is the only other
+    // candidate and needs an independent full-width tag comparison.
+    a.emit(0xd27c0231); // EOR x17,x17,#16
+    a.load(reg(30), reg(17), 0);
     a.xor(reg(30), reg(30), reg(16));
     flow.branch(a, 0xb500001e, 19, None, abi::NEXT);
+    a.patch_branch(hit, a.position(), 0xb400001e, 19, 5);
+    a.load(reg(17), reg(17), 8);
     // x17 now names the normal body entry.
 }
 fn indirect(a: &mut Assembler, flow: &mut Flow) {
