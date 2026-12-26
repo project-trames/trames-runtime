@@ -343,7 +343,10 @@ fn shared_publication_and_llsc_stress_1000_cohorts() {
 
 #[test]
 fn four_workers_reacquire_private_pages_in_different_shards_after_fork() {
-    let mut memory = memory(&[0xf9000001, 0xd4000001]); // STR x1,[x0]; SVC
+    // Read first on both sides of the fork. Existing write-ready
+    // private pages may share a read/write alias. A retained fork origin
+    // must still trap a write and preserve the child's bytes.
+    let mut memory = memory(&[0xf9400002, 0xf9000001, 0xd4000001]); // LDR; STR; SVC
     let addresses = [0x20000, 0x200000, 0x400000, 0x600000];
     for &address in &addresses[1..] {
         memory.map(address, 16384, Permissions::RW).unwrap();
@@ -364,6 +367,7 @@ fn four_workers_reacquire_private_pages_in_different_shards_after_fork() {
                     cpu.set_x(1, value + address);
                     barrier.wait();
                     let outcome = cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
+                    assert_eq!(cpu.x(2), if value == 1 { 0 } else { value - 1 + address });
                     assert!(
                         matches!(outcome, SliceOutcome::Syscall { .. }),
                         "{outcome:?}"

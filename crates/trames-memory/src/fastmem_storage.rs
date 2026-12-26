@@ -48,10 +48,14 @@ pub struct FastmemAllocation {
     gate: Arc<Mutex<Gate>>,
     slab: Arc<Slab>,
 }
-const SLAB: usize = 1024 * 1024;
+// One window matches the fastmem region. Each allocator packs four
+// independently placed windows in one backing VMA, without touching pages
+// in unused windows or changing the per-granule borrow/retirement gates.
+const WINDOW: usize = 2 * 1024 * 1024;
+const SLAB: usize = 4 * WINDOW;
 #[derive(Default)]
 struct Slots {
-    occupied: [u64; 4],
+    occupied: [u64; SLAB / crate::PAGE_SIZE as usize / 64],
 }
 struct Slab {
     allocation: Allocation,
@@ -181,32 +185,58 @@ impl FastmemAllocation {
         })
     }
 }
-/// Guest-window placement keeps adjacent aliases at adjacent file offsets even
-/// when first touched in random order. COW can start a new slab for that window.
+/// Adjacent granules in a guest region use adjacent offsets even on
+/// random first touch. COW starts a fresh window if its offset is busy.
 #[derive(Default)]
 pub struct FastmemAllocator {
-    windows: trames_shared::collections::HashMap<u64, Weak<Slab>>,
+    windows: trames_shared::collections::HashMap<u64, Window>,
+    next: Window,
+}
+#[derive(Default)]
+struct Window {
+    slab: Weak<Slab>,
+    start: usize,
 }
 impl FastmemAllocator {
     pub fn clear(&mut self) {
         self.windows.clear();
+        self.next = Window::default();
     }
     pub fn allocate(&mut self, address: u64) -> Result<FastmemAllocation, MemoryError> {
         let len = crate::host_mapping_granule();
         assert!(address.is_multiple_of(len as u64));
-        let window = address / SLAB as u64;
-        let offset = (address % SLAB as u64) as usize;
+        let window = address / WINDOW as u64;
+        let offset = (address % WINDOW as u64) as usize;
         if let Some(slot) = self
             .windows
             .get(&window)
-            .and_then(Weak::upgrade)
-            .and_then(|slab| slab.take_at(offset, len))
+            .and_then(|w| w.slab.upgrade()?.take_at(w.start + offset, len))
         {
             return Ok(FastmemAllocation::from_slot(slot));
         }
-        let slab = Slab::new()?;
-        let slot = slab.take_at(offset, len).unwrap();
-        self.windows.insert(window, Arc::downgrade(&slab));
+        // Only the allocator reserves whole windows. No allocator retains
+        // storage after its last physical owner and alias have gone away.
+        let slab = match self.next.slab.upgrade() {
+            Some(slab) if self.next.start < SLAB => slab,
+            _ => {
+                let slab = Slab::new()?;
+                self.next = Window {
+                    slab: Arc::downgrade(&slab),
+                    start: 0,
+                };
+                slab
+            }
+        };
+        let start = self.next.start;
+        self.next.start += WINDOW;
+        let slot = slab.take_at(start + offset, len).unwrap();
+        self.windows.insert(
+            window,
+            Window {
+                slab: self.next.slab.clone(),
+                start,
+            },
+        );
         Ok(FastmemAllocation::from_slot(slot))
     }
 }
@@ -888,6 +918,57 @@ mod tests {
         drop(allocations);
     }
     #[test]
+    fn region_windows_pack_sparse_granules_without_sharing_their_storage() {
+        let mut allocator = FastmemAllocator::default();
+        let granule = crate::host_mapping_granule();
+        let stride = 64 * WINDOW;
+        // Same region shard, far apart in the guest address space.
+        let owners: Vec<_> = (0..5)
+            .map(|n| {
+                allocator
+                    .allocate((n * stride + WINDOW - granule) as u64)
+                    .unwrap()
+            })
+            .collect();
+        let first = &owners[0].slab;
+        assert!(owners[..4].iter().all(|o| Arc::ptr_eq(&o.slab, first)));
+        assert!(!Arc::ptr_eq(&owners[4].slab, first));
+        assert_eq!(
+            first
+                .slots
+                .lock()
+                .unwrap()
+                .occupied
+                .iter()
+                .map(|word| word.count_ones())
+                .sum::<u32>(),
+            4
+        );
+        for (i, owner) in owners[..4].iter().enumerate() {
+            let page = unsafe { owner.page(0, None) };
+            assert_eq!(
+                page.pointer() as usize,
+                first.allocation.pointer + (i + 1) * WINDOW - granule
+            );
+            unsafe {
+                page.pointer().write_volatile((i + 1) as u8);
+            }
+        }
+        // Same guest offset, still owned by a different VM after a fork.
+        let replacement = allocator.allocate((WINDOW - granule) as u64).unwrap();
+        let fresh = unsafe { replacement.page(0, None) };
+        assert_eq!(unsafe { fresh.pointer().read_volatile() }, 0);
+        for (i, owner) in owners[..4].iter().enumerate() {
+            assert_eq!(
+                unsafe { owner.mapping.pointer().read_volatile() },
+                (i + 1) as u8
+            );
+        }
+        allocator.clear();
+        assert!(allocator.next.slab.upgrade().is_none());
+        assert!(allocator.windows.is_empty());
+    }
+    #[test]
     fn fastmem_slab_reuses_zeroed_granules_without_retaining_dead_storage() {
         let mut allocator = FastmemAllocator::default();
         let allocation = allocator.allocate(0).unwrap();
@@ -908,7 +989,10 @@ mod tests {
         drop(storage);
         drop(reused);
         drop(keep_slab);
-        assert!(allocator.windows.values().all(|s| s.strong_count() == 0));
+        assert!(allocator
+            .windows
+            .values()
+            .all(|w| w.slab.strong_count() == 0));
     }
     #[test]
     fn fastmem_host_borrow_revokes_alias_whose_last_arc_is_in_drop() {

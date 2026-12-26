@@ -473,6 +473,7 @@ impl Shard {
         let mut first: Option<Arc<dyn HardwareStorage>> = None;
         let mut infos = Vec::with_capacity(granule / PAGE_SIZE as usize);
         let mut publications = Vec::new();
+        let mut private_write = true;
         for offset in (0..granule).step_by(PAGE_SIZE as usize) {
             let page = guest + offset as u64;
             let fault = if address & !(PAGE_SIZE - 1) == page {
@@ -515,6 +516,15 @@ impl Shard {
             } else {
                 first = Some(storage);
             }
+            // The original mm can grant an already write-ready private
+            // page on read. Consume that exact grant only if every subpage
+            // agrees. Never request write access to upgrade a read fault.
+            private_write &= info.writable
+                && !info.permissions.execute
+                && admission
+                    .write
+                    .as_ref()
+                    .is_some_and(|w| !w.needs_publication());
             if write {
                 let Some(token) = admission.write else {
                     return false;
@@ -525,6 +535,7 @@ impl Shard {
             }
             infos.push(info);
         }
+        let write = write || private_write;
         let storage = &first.unwrap();
         let native = storage.fastmem_storage().unwrap();
         if write {
@@ -782,7 +793,11 @@ mod tests {
             assert!(arena.project(&mut view, base + 8 * g, false));
             assert_eq!(resident_count(&arena), 10);
             assert!(view.retained_hardware_page(base + 10 * g).is_none());
-            assert!(arena.project(&mut view, base + 9 * g, true));
+            // Both already private grants are write-ready on re-admission.
+            for i in [8, 9] {
+                let at = base + i * g;
+                assert!(arena.shards[index(at)].lock().unwrap().resident[&at].write);
+            }
             unsafe {
                 host.add((9 * g) as usize).write_volatile(42);
             }
@@ -796,6 +811,8 @@ mod tests {
         arena.clear_resident();
         assert!(arena.project(&mut view, base, true));
         assert_eq!(resident_count(&arena), 3);
+        assert!(arena.project(&mut view, base + 3 * g, false));
+        assert!(!arena.shards[index(base)].lock().unwrap().resident[&(base + 3 * g)].write);
         assert!(!arena.project(&mut view, base + 3 * g, true));
     }
     #[test]
