@@ -137,7 +137,8 @@ def download(run, case, local, arch, mib):
     else:
         url, digest = local
     save = case != 'download'
-    setup = """file=$(mktemp /tmp/bench.XXXXXXXX)
+    directory = '/dev/shm' if case == 'shm' else '/tmp'
+    setup = f"""file=$(mktemp {directory}/bench.XXXXXXXX)
 trap 'rm -f "$file"' EXIT
 """ if save else 'file=/dev/null\n'
     script = (setup + 'curl --fail --silent --show-error --max-time 120 -o "$file" '
@@ -152,7 +153,7 @@ trap 'rm -f "$file"' EXIT
         raise RuntimeError(f'short download, received {size} bytes')
     if save and (len(output) != 2 or output[1].split()[:1] != [digest]):
         raise RuntimeError('download checksum mismatch')
-    return int(size), float(seconds), dict(url=url, sink='/tmp' if save else '/dev/null',
+    return int(size), float(seconds), dict(url=url, sink=directory if save else '/dev/null',
                                           sha256=digest if save else None)
 
 
@@ -198,11 +199,11 @@ def benchmark(args, home):
     failed = False
     with contextlib.ExitStack() as stack:
         local = None
-        if {'download', 'file'}.intersection(args.cases):
+        if {'download', 'file', 'shm'}.intersection(args.cases):
             local = stack.enter_context(download_server(home / 'payload.bin', args.mib))
         for sample in range(args.samples):
             for case in args.cases:
-                tcp = case not in ('download', 'file', 'https')
+                tcp = case not in ('download', 'file', 'https', 'shm')
                 for streams in (args.streams if tcp else [1]):
                     key = [arch, args.cpus, args.memory_mib, case, streams, sample]
                     log('running', *key)
@@ -236,7 +237,8 @@ def main():
     p.add_argument('--samples', type=int, default=3)
     p.add_argument('--streams', type=int, nargs='+', default=[1, 4])
     p.add_argument('--mib', type=int, default=128, help='size of the host file')
-    p.add_argument('--cases', choices=CASES, nargs='+')
+    p.add_argument('--cases', choices=(*CASES, 'shm'), nargs='+',
+                   help='shm is opt-in and requires a writable /dev/shm with enough space')
     p.add_argument('--host-iperf', type=Path, help='native iperf3 peer for host and host-reverse')
     p.add_argument('--raw', type=Path, help='directory for individual JSON reports')
     args = p.parse_args()

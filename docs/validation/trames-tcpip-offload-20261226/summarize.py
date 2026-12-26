@@ -10,7 +10,18 @@ import sys
 
 
 def metrics(row):
-    if 'allocations' in row:
+    if 'peak_footprint_bytes' in row:
+        units = float(row['units'])
+        unit = 'echo' if ':rtt:' in row['case'] else 'MiB'
+        yield 'cpu_us/' + unit, 1e6 * float(row['cpu_s']) / units
+        yield 'instructions/' + unit, int(row['instructions']) / units
+        yield 'cycles/' + unit, int(row['cycles']) / units
+        yield 'max_rss_MiB', int(row['max_rss_bytes']) / (1 << 20)
+        yield 'peak_footprint_MiB', int(row['peak_footprint_bytes']) / (1 << 20)
+        if unit == 'echo':
+            yield 'P50_us', float(row['rtt_p50_us'])
+            yield 'P99_us', float(row['rtt_p99_us'])
+    elif 'allocations' in row:
         yield 'allocations', int(row['allocations'])
         yield 'requested_bytes', int(row['requested_bytes'])
     elif 'gbps' in row:
@@ -32,9 +43,9 @@ def paired(path, rows, out):
     """Compare the same case and round, giving both positions equal weight."""
     groups = defaultdict(lambda: defaultdict(dict))
     for r in rows:
-        if r['status'] != 'ok' or r['build'] not in ('system', 'bomalloc'):
+        if r.get('status', 'ok') != 'ok' or r['build'] not in ('system', 'bomalloc'):
             raise ValueError(f'{path}: expected successful system and bomalloc trials')
-        case = '/'.join(r[k] for k in ('path', 'protocol', 'test', 'payload_bytes', 'flows'))
+        case = r.get('case') or '/'.join(r[k] for k in ('path', 'protocol', 'test', 'payload_bytes', 'flows'))
         for metric, value in metrics(r):
             by_build = groups[case, metric][r['round']]
             if r['build'] in by_build:
@@ -44,7 +55,7 @@ def paired(path, rows, out):
         if any(len(pair) != 2 or pair['system'] <= 0 for pair in rounds.values()):
             raise ValueError(f'{path}: incomplete pair or invalid denominator for {case}')
         delta = [(p['bomalloc'] / p['system'] - 1) * 100 for p in rounds.values()]
-        wins = sum(x < 0 if metric.endswith('_us') else x > 0 for x in delta)
+        wins = sum(x > 0 if metric in ('MB/s', 'delivery_pct') else x < 0 for x in delta)
         out.writerow([path.name, case, metric, len(delta), f'{median(delta):+.3f}', wins])
 
 

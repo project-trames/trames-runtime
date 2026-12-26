@@ -199,6 +199,27 @@ Session 申请。新旧监视器与 Guest 交叉配对的六个兼容性样本�
 | WHPX 监视器 | `ec6f84ba625ae63051c37c48f5bbd85e9917b5a63f84b1cbde7cbbd54d2ee23a` |
 | 两平台本机 HTTP 文件 | `72a7984941b0aaaeb8064e237389f032cba0cea9996a77008fc21d6447d65ed4` |
 
+### 合并以太网节点支持后的复查
+
+Runtime [5728c99e](https://github.com/project-trames/trames-runtime/commit/5728c99e85b0d1a4b19f9c277426f60363c1ccc0)
+合入可选的网卡节点编号和租用的以太网端点。私有网关用节点 37 验证双向批量传输
+和中途添加抓包监听，连接到同一条外部线缆的端点仍只能传递普通帧。
+macOS、Linux 网络回归各通过 347、349 项。Windows、iOS 和 Android 重新
+交叉编译通过。两种架构的 Guest 模板都重新生成，检查了 4,233,720 条
+ARM64 和 4,569,102 条 x86-64 指令。未重跑 WHPX 的完整测速。
+
+[新版 HVF 的 13 个用例](trames-tcpip-offload-20261226/hvf-after-merge.csv)
+全部通过。每个 iperf3 用例只跑 2 秒，有并发编译负载，这批结果只核对功能，
+不纳入前述三次测速的中位数。
+
+另取相同的 32 MiB 文件在合并版 HVF 上做了[三轮交替下载](trames-tcpip-offload-20261226/hvf-sinks.csv)，
+每轮将首个目标移到下一轮的末尾。镜像中 `/dev/shm` 挂载为 tmpfs，`/tmp`
+位于根文件系统。按 curl 计时计算的吞吐中位数为 5.64 Gbit/s（`/dev/null`）、
+0.50 Gbit/s（`/tmp`）和 5.71 Gbit/s（`/dev/shm`）。两种文件目标均在计时
+结束后检查 SHA-256，一共六份文件全部一致。写入内存文件系统时的表现接近
+空设备。这台主机上的差距集中在根文件系统写入路径，尚未分离具体的文件系统、
+存储及同步成本。WHPX 的这组对照仍待实测。
+
 ## 系统分配器和 bomalloc
 
 [宿主](../../crates/trames-host/src/lib.rs) 已链接 `BoGlobalAllocator`。
@@ -212,7 +233,7 @@ Session 申请。新旧监视器与 Guest 交叉配对的六个兼容性样本�
 库本身仍由嵌入程序选择分配器。每对程序都使用本轮网络实现、同一编译参数和
 相同的测试数据。跨进程测量时两个进程使用同一个版本。测速时不记录分配。
 Mac 单独开启分配计数时，两种分配器的 15 轮结果都是每条 64 B 内部 UDP
-报文 4 次请求，共 376 字节。没有采集分配器内部的预留空间和常驻内存。
+报文 4 次请求，共 376 字节。分配请求量不含分配器内部预留空间。进程峰值另行取样。
 
 在 [macOS](trames-tcpip-offload-20261226/allocator-macos.csv)、
 [Windows](trames-tcpip-offload-20261226/allocator-windows.csv) 和
@@ -259,6 +280,26 @@ P50 在两组中分别下降 7.4%（7/8）和 8.5%（12/12）。TCP P99 在复�
 3.5%（10/12）。单流、四流和八流 TCP 吞吐分别提高 7.9%、6.6%、5.9%，
 三项均有 11 轮提速。两批测量都保留所有轮次。
 
+### Mac 进程资源开销
+
+在同一对二进制上用 [mac-resources.py](trames-tcpip-offload-20261226/mac-resources.py)
+和 `/usr/bin/time -l` 做了[另外八轮交错测试](trames-tcpip-offload-20261226/allocator-macos-resources.csv)。
+64 B RTT 固定 100,000 次，TCP 大包发送 1 秒。每个进程同时运行两端。
+CPU 取进程用户态加内核态，包括初始化和预热，按实收 MiB 或计时往返次数折算。
+CPU 时间报告精度为 0.01 秒。内存取 macOS 的 `peak memory footprint`，
+原始记录另有最大 RSS 和指令数。两列绝对值均为各自中位数，百分比按同轮配对。
+
+| 内部以太网 | 系统 / bomalloc CPU | CPU 变化 | 峰值内存 MiB，系统 / bomalloc |
+| --- | ---: | ---: | ---: |
+| UDP 往返 | 15.40 / 14.00 µs | −8.1% | 3.00 / 3.45 |
+| TCP 往返 | 4.55 / 4.00 µs | −10.2% | 2.99 / 3.38 |
+| TCP 单流 | 269 / 291 µs/MiB | +1.8% | 3.34 / 4.71 |
+| TCP 八流 | 480 / 466 µs/MiB | −2.8% | 17.34 / 21.78 |
+
+UDP 和 TCP 每次往返的指令数分别下降 5.6%、10.4%。单流 TCP 每 MiB
+的 CPU 时间各胜四轮，未见稳定降低。所有 32 对样本中，bomalloc 的峰值
+内存均较高。这里测量的是短时进程峰值，不能推算长期驻留消耗。
+
 ## 如何复测
 
 从当前 Runtime 仓库运行。先为历史提交准备干净检出，在同一台主机上用
@@ -292,6 +333,11 @@ python3 "$results/compare.py" "$work/candidate" "$work/bomalloc" \
 python3 "$results/summarize.py" --paired "$work/allocator.csv" "$work/internal.csv"
 python3 "$results/summarize.py"
 python3 "$results/summarize.py" --paired
+
+if [ "$(uname -s)" = Darwin ]; then
+    python3 "$results/mac-resources.py" "$work/candidate" "$work/bomalloc" > "$work/cpu.csv"
+    python3 "$results/summarize.py" --paired "$work/cpu.csv"
+fi
 ```
 
 运行 Guest 测量时，使用随产品模板构建的 CLI。模板必须支持对应 CPU 和
@@ -306,6 +352,11 @@ python3 tests/abi/guest/session_net_bench.py "$CLI" --environment "$GUEST" \
     --raw "$work/guest-json" > "$work/guest.csv"
 python3 "$results/summarize.py" "$work/guest.csv"
 ```
+
+若 Guest 的 `/dev/shm` 有足够空间，可用 `--cases download file shm --mib 32`
+比较三个写入目标。默认用例不包含 `shm`。复测三轮交替顺序时指定
+`--samples 1`，依次传入 `download file shm`、`file shm download`、
+`shm download file`，每轮使用独立的结果文件和 JSON 目录。
 
 在隔离的构建验证环境中，也可把 `--environment "$GUEST"` 换成官方
 Alpine 3.22.6 minirootfs 归档路径。这会使用一次性目录安装 iperf3 和
