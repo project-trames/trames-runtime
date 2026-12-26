@@ -228,12 +228,11 @@ impl udp::ErrorReceiver for Errors {
     fn unreachable(
         &self,
         connected: bool,
-        reporter: IpAddress,
-        peer: IpEndpoint,
+        reporter: IpAddr,
+        peer: SocketAddr,
         code: u8,
         quote: &[u8],
     ) -> bool {
-        let peer = address(peer);
         let v6 = peer.is_ipv6();
         let (errno, hard) = match (v6, code) {
             (false, 3) | (true, 4) => (111, true),
@@ -256,7 +255,7 @@ impl udp::ErrorReceiver for Errors {
                 kind: if v6 { 1 } else { 3 },
                 code,
                 info: 0,
-                reporter: Some(addr(reporter)),
+                reporter: Some(reporter),
             },
             quote,
             hard && connected,

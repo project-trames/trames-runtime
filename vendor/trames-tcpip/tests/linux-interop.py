@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Linux TCP/UDP against the Rust IP layer using a disposable TUN interface.
+
+Build with cargo build --example ip_echo --release --locked. Run inside a
+fresh network namespace, e.g. unshare -Urn python3 -I tests/linux-interop.py
+target/release/examples/ip_echo. Only the Python fixture configures TUN.
+"""
+import argparse
+from collections import deque
+import concurrent.futures
+import contextlib
+import fcntl
+import os
+import select
+import socket
+import struct
+import subprocess
+import threading
+import time
+
+PAIRS = [(socket.AF_INET, "192.0.2.1", "192.0.2.2"),
+         (socket.AF_INET6, "2001:db8:1::1", "2001:db8:1::2")]
+
+
+def setup(tun):
+    if os.stat("/proc/self/ns/net").st_ino == os.stat("/proc/1/ns/net").st_ino:
+        raise RuntimeError("run in a disposable network namespace")
+    # TUNSETIFF, IFF_TUN | IFF_NO_PI. The final close removes the device.
+    fcntl.ioctl(tun, 0x400454ca, struct.pack("16sH22x", b"echo0", 0x1001))
+    for cmd in ["link set lo up", "link set echo0 mtu 1500 up",
+                "addr add 192.0.2.1/24 dev echo0",
+                "-6 addr add 2001:db8:1::1/64 dev echo0 nodad"]:
+        subprocess.run(["ip", *cmd.split()], check=True)
+    # When started with sudo in a private network namespace, run both
+    # application endpoints with the original user's credentials.
+    if os.geteuid() == 0 and "SUDO_UID" in os.environ:
+        os.setgroups([])
+        os.setgid(int(os.environ["SUDO_GID"]))
+        os.setuid(int(os.environ["SUDO_UID"]))
+
+
+def stream(s, size, offset=0):
+    s.settimeout(8)
+    pattern = bytes((i + offset) % 251 for i in range(251))
+    payload = (pattern * (size // 251 + 1))[:size]
+    s.sendall(payload)
+    s.shutdown(socket.SHUT_WR)
+    response = bytearray()
+    while part := s.recv(16384):
+        response.extend(part)
+    if response != payload:
+        raise AssertionError((size, len(response)))
+
+
+def concurrent_streams():
+    # Each wave must fit in the example's 32 slots. Across waves it must
+    # release completed sockets while retaining both UDP associations.
+    width = 24
+
+    def exchange(index, ready):
+        family, _, peer = PAIRS[index % len(PAIRS)]
+        with socket.socket(family, socket.SOCK_STREAM) as conn:
+            conn.settimeout(8)
+            conn.connect((peer, 4200))
+            ready.wait()
+            stream(conn, 131072 + index, index)
+
+    with concurrent.futures.ThreadPoolExecutor(width) as pool:
+        for wave in range(8):
+            ready = threading.Barrier(width, timeout=8)
+            futures = [pool.submit(exchange, wave * width + i, ready) for i in range(width)]
+            for future in futures:
+                future.result()
+    print(f"8 waves of {width} concurrent IPv4/IPv6 TCP streams passed", flush=True)
+
+
+def exercise(servers, run_concurrent):
+    for family, _, peer in PAIRS:
+        server = servers[family]
+        conn, address = server.accept()
+        with conn:
+            if address[:2] != (peer, 4000):
+                raise AssertionError(address)
+            stream(conn, 65539)
+        with socket.create_connection((peer, 4200), timeout=5) as conn:
+            stream(conn, 524313)
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(3)
+            sock.connect((peer, 4200))
+            for n in [0, 13, 1400, 60000]:
+                data = bytes(i % 251 for i in range(n))
+                sock.send(data)
+                if sock.recv(65535) != data:
+                    raise AssertionError(("UDP", peer, n))
+        try:
+            with socket.create_connection((peer, 4201), timeout=3):
+                raise AssertionError("unbound TCP destination accepted")
+        except ConnectionRefusedError:
+            pass
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(3)
+            sock.connect((peer, 4201))
+            sock.send(b"closed")
+            try:
+                sock.recv(1)
+                raise AssertionError("unbound UDP destination accepted")
+            except ConnectionRefusedError:
+                pass
+        print(f"{peer} active and passive TCP, half-close, reset, UDP, ICMP passed", flush=True)
+    if run_concurrent:
+        concurrent_streams()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("example")
+    parser.add_argument("--loss", action="store_true",
+                        help="discard two adjacent TCP payloads per family")
+    parser.add_argument("--concurrent", action="store_true",
+                        help="reuse a bounded socket table across 192 dual-stack TCP streams")
+    args = parser.parse_args()
+    with contextlib.ExitStack() as resources:
+        tun = resources.enter_context(open("/dev/net/tun", "r+b", buffering=0))
+        setup(tun)
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        resources.enter_context(parent)
+        resources.enter_context(child)
+        servers = {}
+        for family, local, _ in PAIRS:
+            server = resources.enter_context(socket.socket(family, socket.SOCK_STREAM))
+            server.settimeout(8)
+            server.bind((local, 4100))
+            server.listen(1)
+            servers[family] = server
+        seen = {4: 0, 6: 0}
+        dropped = 0
+        with subprocess.Popen([args.example], stdin=child) as stack:
+            child.close()
+            try:
+                with concurrent.futures.ThreadPoolExecutor(1) as workers:
+                    run = workers.submit(exercise, servers, args.concurrent)
+                    end = time.monotonic() + 40
+                    queue = deque()
+                    parent.setblocking(False)
+                    while not run.done():
+                        if stack.poll() is not None or time.monotonic() > end:
+                            raise RuntimeError(f"link stopped, status {stack.returncode}")
+                        # Keep draining the child's output during a burst.
+                        # Let the TUN queue apply backpressure on ingress.
+                        readers = [parent, tun] if len(queue) < 64 else [parent]
+                        ready, writable, _ = select.select(
+                            readers, [parent] if queue else [], [], 0.05)
+                        if writable:
+                            parent.send(queue.popleft())
+                        if parent in ready:
+                            p = parent.recv(65536)
+                            version = p[0] >> 4
+                            offset = 20 if version == 4 else 40
+                            proto = p[9] if version == 4 else p[6]
+                            if (args.loss and proto == 6 and len(p) > 1000
+                                    and p[offset:offset + 2] == struct.pack("!H", 4200)):
+                                seen[version] += 1
+                                if seen[version] in (4, 5):
+                                    dropped += 1
+                                    continue
+                            if tun.write(p) != len(p):
+                                raise RuntimeError("partial IP packet")
+                        if tun in ready:
+                            queue.append(tun.read(65536))
+                    run.result()
+                parent.settimeout(2)
+                parent.send(b"")
+                if stack.wait(2) != 0 or dropped != (4 if args.loss else 0):
+                    raise AssertionError((stack.returncode, dropped))
+                print(f"TUN interop complete, dropped {dropped} TCP segments")
+            finally:
+                if stack.poll() is None:
+                    stack.kill()
+
+
+if __name__ == "__main__":
+    main()

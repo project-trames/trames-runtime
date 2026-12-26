@@ -165,6 +165,11 @@ impl<T: AfterUnlock> Clone for FabricState<T> {
     }
 }
 pub(crate) struct FabricGuard<'a, T: AfterUnlock>(Option<CustodyWrite<'a, Body<T>>>);
+impl<T: AfterUnlock> FabricGuard<'_, T> {
+    pub fn unlock_fair(mut self) {
+        finish(self.0.take().unwrap(), CustodyWrite::unlock_fair);
+    }
+}
 impl<T: AfterUnlock> core::ops::Deref for FabricGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
@@ -178,19 +183,24 @@ impl<T: AfterUnlock> core::ops::DerefMut for FabricGuard<'_, T> {
 }
 impl<T: AfterUnlock> Drop for FabricGuard<'_, T> {
     fn drop(&mut self) {
-        finish(self.0.take().unwrap());
+        if let Some(body) = self.0.take() {
+            finish(body, drop);
+        }
     }
 }
 
 // Delay all callbacks until the last enclosing operation has released custody.
 // This also covers a synchronous error, unwinding, and nested helper calls.
-fn finish<T: AfterUnlock>(mut body: impl core::ops::DerefMut<Target = Body<T>>) {
+fn finish<T: AfterUnlock, B: core::ops::DerefMut<Target = Body<T>>>(
+    mut body: B,
+    unlock: impl FnOnce(B),
+) {
     if body.scoped {
         return;
     }
     let mut wakes = body.value.take_notifications();
     let callbacks = body.value.take_callbacks();
-    drop(body);
+    unlock(body);
     for callback in callbacks {
         callback();
     }
@@ -217,7 +227,7 @@ impl<T: AfterUnlock> Drop for Scope<T> {
     fn drop(&mut self) {
         let mut body = self.permit.take().unwrap().write();
         body.scoped = self.outer;
-        finish(body);
+        finish(body, drop);
     }
 }
 impl<T: AfterUnlock> FabricState<T> {

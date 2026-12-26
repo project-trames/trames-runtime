@@ -185,7 +185,7 @@ impl Topology {
                 }
                 packet[ttl] -= 1;
                 if packet[0] >> 4 == 4 {
-                    smoltcp::wire::Ipv4Packet::new_unchecked(&mut **packet).fill_checksum();
+                    trames_tcpip_core::wire::ip::fill_v4_checksum(packet).expect("IPv4 header");
                 }
                 if !self.hook(
                     namespace,

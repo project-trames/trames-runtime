@@ -1,0 +1,639 @@
+//! Reliable streams with caller-owned scheduling and lazy receive/send queues.
+mod congestion;
+mod input;
+mod output;
+mod receive;
+mod sack;
+use super::{Binding, ReceiveFilter};
+use crate::{
+    device::PacketMeta,
+    iface::{Context, SocketHandle},
+    time::{Duration, Instant},
+    wire::{
+        Error, Result, ip,
+        transport::{ACK, FIN, Options, PSH, RST, SYN, Tcp, URG},
+    },
+};
+use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
+pub use congestion::CongestionControl;
+use congestion::Path;
+use core::net::{IpAddr, SocketAddr};
+use receive::Receive;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    #[default]
+    Closed,
+    Listen,
+    SynSent,
+    SynReceived,
+    Established,
+    CloseWait,
+    FinWait1,
+    FinWait2,
+    LastAck,
+    Closing,
+    TimeWait,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    HostUnreachable,
+    Refused,
+    Reset,
+    PeerAlreadyClosed,
+    TimedOut,
+}
+
+#[derive(Debug, Default)]
+struct Transmit {
+    data: VecDeque<u8>,
+    budget: usize,
+    capacity: usize,
+    /// First byte in the send queue. SYN is accounted for separately.
+    una: u32,
+    flight: usize,
+    fin: bool,
+    urgent: Option<u32>,
+    window: usize,
+    scale: u8,
+    peer_mss: usize,
+    last_window: Option<(u32, u32)>,
+    dup: u8,
+    recovery: Option<u32>,
+    scoreboard: sack::Scoreboard,
+    resend: bool,
+    rto: Option<Instant>,
+    blocked: Option<Instant>,
+    stall: Option<Instant>,
+    cork_until: Option<Instant>,
+    push: Option<u32>,
+}
+impl Transmit {
+    fn next(&self) -> u32 {
+        self.una
+            .wrapping_add(self.flight as u32)
+            .wrapping_add(u32::from(self.fin))
+    }
+    fn pending(&self) -> usize {
+        self.data.len() - self.flight
+    }
+    fn outstanding(&self) -> bool {
+        self.flight > 0 || self.fin
+    }
+}
+
+#[derive(Debug)]
+pub struct Socket {
+    state: State,
+    failure: Option<Failure>,
+    local: Option<SocketAddr>,
+    peer: Option<SocketAddr>,
+    binding: Binding,
+    pub(crate) rank: u64,
+    pub(crate) device: u32,
+    pub(crate) specific: bool,
+    pub(crate) queued: bool,
+    backlog: usize,
+    complete: bool,
+    defer: u32,
+    accept_at: Option<Instant>,
+    observer: Option<SocketHandle>,
+    low_water: usize,
+    filter: Option<Arc<dyn ReceiveFilter>>,
+    mark: u32,
+    hops: u8,
+    class: [u8; 2],
+    df: bool,
+    ack_delay: Option<Duration>,
+    ack_due: Option<Instant>,
+    immediate: bool,
+    quick: bool,
+    nagle: bool,
+    cork: bool,
+    no_reader: bool,
+    reset: bool,
+    syn_count: u16,
+    syn_retries: u8,
+    syn_timeout: Duration,
+    handshake_until: Option<Instant>,
+    user_timeout: Option<Duration>,
+    keep_alive: Option<Duration>,
+    probe: Option<Instant>,
+    last_rx: Instant,
+    close_at: Option<Instant>,
+    ts_generator: Option<fn() -> u32>,
+    ts_peer: Option<u32>,
+    sack: bool,
+    scale_enabled: bool,
+    max_segment: Option<u16>,
+    mtu: usize,
+    path: Path,
+    tx: Transmit,
+    rx: Receive,
+}
+impl Socket {
+    /// Limits are in bytes. The initial queues own no payload storage.
+    pub fn new(receive: usize, send: usize) -> Self {
+        Self {
+            state: State::Closed,
+            failure: None,
+            local: None,
+            peer: None,
+            binding: Binding::default(),
+            rank: 0,
+            device: 0,
+            specific: false,
+            queued: false,
+            backlog: 0,
+            complete: false,
+            defer: 0,
+            accept_at: None,
+            observer: None,
+            low_water: 0,
+            filter: None,
+            mark: 0,
+            hops: 64,
+            class: [0; 2],
+            df: true,
+            ack_delay: Some(Duration::from_millis(10)),
+            ack_due: None,
+            immediate: false,
+            quick: false,
+            nagle: true,
+            cork: false,
+            no_reader: false,
+            reset: false,
+            syn_count: 0,
+            syn_retries: 6,
+            syn_timeout: Duration::from_secs(60),
+            handshake_until: None,
+            user_timeout: None,
+            keep_alive: None,
+            probe: None,
+            last_rx: Instant::ZERO,
+            close_at: None,
+            ts_generator: None,
+            ts_peer: None,
+            sack: false,
+            scale_enabled: false,
+            max_segment: None,
+            mtu: 1500,
+            path: Path::default(),
+            tx: Transmit {
+                budget: send,
+                capacity: send,
+                ..Default::default()
+            },
+            rx: Receive::new(receive),
+        }
+    }
+    pub fn state(&self) -> State {
+        self.state
+    }
+    pub fn failure(&self) -> Option<Failure> {
+        self.failure
+    }
+    pub fn take_failure(&mut self) -> Option<Failure> {
+        self.failure.take()
+    }
+    pub fn is_listening(&self) -> bool {
+        self.state == State::Listen
+    }
+    pub fn is_active(&self) -> bool {
+        !matches!(self.state, State::Closed | State::Listen)
+    }
+    pub fn local_endpoint(&self) -> Option<SocketAddr> {
+        self.local
+    }
+    pub fn remote_endpoint(&self) -> Option<SocketAddr> {
+        self.peer
+    }
+    pub fn listen_endpoint(&self) -> Binding {
+        self.binding
+    }
+    pub fn listen(&mut self, local: impl Into<Binding>) -> Result<()> {
+        let b = local.into();
+        if b.port == 0
+            || self.local.is_some()
+            || !(self.state == State::Closed || self.is_listening() && self.binding == b)
+        {
+            return Err(Error::Invalid);
+        }
+        self.binding = b;
+        self.state = State::Listen;
+        self.specific = b.addr.is_some_and(|a| !a.is_unspecified());
+        Ok(())
+    }
+    // A forwarded stream represents one tuple. On timeout or reset there
+    // is no listening slot to restore.
+    pub(crate) fn detach_listener(&mut self) {
+        self.binding = Binding::default();
+        self.queued = false;
+    }
+    pub fn listen_queued(&mut self, local: SocketAddr, capacity: usize) -> Result<()> {
+        let specific = self.specific;
+        self.listen(local)?;
+        self.specific = specific;
+        self.queued = true;
+        self.backlog = capacity;
+        Ok(())
+    }
+    /// Scope a stream to a device, assign the listener's stable affinity
+    /// key, and preserve specificity across wildcard expansion.
+    pub fn set_bind_priority(&mut self, device: u32, rank: u64, specific: bool) {
+        self.device = device;
+        self.rank = rank;
+        self.specific = specific;
+    }
+    pub fn accepts_device(&self, index: u32) -> bool {
+        self.device == 0 || self.device == index
+    }
+    pub fn listens_on_address(&self, destination: IpAddr) -> bool {
+        self.binding.addr.is_none_or(|a| {
+            a == destination
+                || a.is_ipv4() == destination.is_ipv4()
+                    && (a.is_unspecified()
+                        || !self.specific && a.is_loopback() && destination.is_loopback())
+        })
+    }
+    pub fn accept_ready(&self) -> bool {
+        self.queued
+            && self.complete
+            && (self.accept_at.is_none()
+                || self.can_recv()
+                || self.rx.finished()
+                || self.failure.is_some())
+    }
+    pub fn accept_endpoints(&self) -> Option<(SocketAddr, SocketAddr)> {
+        if self.accept_ready() {
+            Some((self.local?, self.peer?))
+        } else {
+            None
+        }
+    }
+    pub fn leave_accept_queue(&mut self) {
+        self.queued = false;
+        self.accept_at = None;
+        self.binding = Binding::default();
+    }
+    pub fn set_defer_accept(&mut self, seconds: u32) {
+        self.defer = seconds;
+        if seconds == 0 {
+            self.accept_at = None;
+        }
+    }
+    pub fn connect(
+        &mut self,
+        cx: &mut Context,
+        remote: impl Into<SocketAddr>,
+        local: impl Into<Binding>,
+    ) -> Result<()> {
+        let remote = remote.into();
+        let local = local.into();
+        let addr = local
+            .addr
+            .filter(|a| !a.is_unspecified())
+            .or_else(|| cx.source_for(remote.ip()))
+            .ok_or(Error::Invalid)?;
+        if local.port == 0
+            || remote.ip().is_unspecified()
+            || remote.ip().is_multicast()
+            || remote.is_ipv4() != addr.is_ipv4()
+            || self.state != State::Closed
+            || self.local.is_some()
+        {
+            return Err(Error::Invalid);
+        }
+        let local = SocketAddr::new(addr, local.port);
+        self.local = Some(local);
+        self.peer = Some(remote);
+        self.tx.una = cx.initial_sequence(local, remote).wrapping_add(1);
+        self.state = State::SynSent;
+        self.sack = cx.sack;
+        self.last_rx = cx.now;
+        // The interface clock reflects its last poll. An idle interface
+        // may not have needed a turn for much longer than the SYN timeout.
+        self.handshake_until = None;
+        cx.counters.active_opens += 1;
+        Ok(())
+    }
+    pub(crate) fn awaiting_syn(&self, seq: u32) -> bool {
+        self.state == State::SynSent && self.tx.una == seq.wrapping_add(1)
+    }
+    pub fn fail_unresolved_syn(
+        &mut self,
+        cx: &mut Context,
+        local: SocketAddr,
+        remote: SocketAddr,
+        seq: u32,
+    ) -> bool {
+        if !self.awaiting_syn(seq) || self.local != Some(local) || self.peer != Some(remote) {
+            return false;
+        }
+        self.fail(cx, Failure::HostUnreachable);
+        true
+    }
+    pub fn close(&mut self) {
+        self.state = match self.state {
+            State::Established | State::SynReceived => State::FinWait1,
+            State::CloseWait => State::LastAck,
+            State::Listen | State::SynSent => State::Closed,
+            state => state,
+        };
+    }
+    pub fn close_final(&mut self) {
+        self.no_reader = true;
+        self.close();
+    }
+    pub fn abort(&mut self) {
+        self.reset = self.is_active() && self.state != State::SynSent;
+        self.state = State::Closed;
+    }
+    pub fn abort_with_context(&mut self, cx: &mut Context) {
+        if self.is_active() {
+            cx.counters.estab_resets += 1;
+        }
+        self.abort();
+        self.notify(cx);
+    }
+    pub fn loopback_reuse_sequence(&self, now: Instant) -> Option<u32> {
+        (self.state == State::TimeWait
+            && self.timestamp_enabled()
+            && self.local?.ip().is_loopback()
+            && now - self.last_rx >= Duration::from_secs(1))
+        .then(|| self.tx.next().wrapping_add(65537))
+    }
+    pub fn inherit_time_wait_sequence(&mut self, seq: u32) {
+        self.tx.una = seq.wrapping_add(1);
+    }
+    pub fn timeout(&self) -> Option<Duration> {
+        matches!(self.state, State::SynSent | State::SynReceived).then_some(self.syn_timeout)
+    }
+    pub fn set_syn_retries(&mut self, n: u8) {
+        self.syn_retries = n;
+    }
+    pub fn set_handshake_timeout(&mut self, d: Duration) {
+        self.syn_timeout = d;
+    }
+    pub fn set_user_timeout(&mut self, t: Option<Duration>) {
+        self.user_timeout = t.filter(|d| !d.is_zero());
+    }
+    pub fn set_keep_alive(&mut self, t: Option<Duration>) {
+        let interval = t.filter(|d| !d.is_zero());
+        if interval == self.keep_alive {
+            return;
+        }
+        self.keep_alive = interval;
+        if self.probe.take().is_some() && !self.tx.outstanding() && self.tx.blocked.is_none() {
+            self.tx.stall = None;
+        }
+    }
+    pub fn set_nagle_enabled(&mut self, enabled: bool) {
+        self.nagle = enabled;
+    }
+    pub fn set_cork(&mut self, enabled: bool) {
+        self.cork = enabled;
+        if !enabled {
+            self.tx.cork_until = None;
+        }
+    }
+    pub fn push_corked(&mut self, _now: Instant) {
+        self.tx.push = Some(self.tx.una.wrapping_add(self.send_queue() as u32));
+        self.tx.cork_until = None;
+    }
+    pub fn set_quick_ack(&mut self, enabled: bool) {
+        self.quick = enabled;
+        if enabled && self.ack_due.is_some() {
+            self.immediate = true;
+        }
+    }
+    pub fn quick_ack(&self) -> bool {
+        self.quick
+    }
+    pub fn set_ack_delay(&mut self, d: Option<Duration>) {
+        self.ack_delay = d;
+    }
+    pub fn set_mark(&mut self, m: u32) {
+        self.mark = m;
+    }
+    pub fn set_hop_limit(&mut self, limit: Option<u8>) {
+        self.hops = limit.unwrap_or(64);
+    }
+    pub fn set_traffic_class(&mut self, v6: bool, class: u8) {
+        self.class[usize::from(v6)] = class;
+    }
+    pub fn set_ipv4_dont_fragment(&mut self, df: bool) {
+        self.df = df;
+    }
+    pub fn set_max_segment(&mut self, mss: Option<u16>) {
+        self.max_segment = mss.filter(|n| *n != 0);
+    }
+    pub fn set_tsval_generator(&mut self, f: Option<fn() -> u32>) {
+        self.ts_generator = f;
+    }
+    pub fn timestamp_enabled(&self) -> bool {
+        self.ts_generator.is_some() && self.ts_peer.is_some()
+    }
+    pub fn sack_negotiated(&self) -> bool {
+        self.sack && !matches!(self.state, State::SynSent | State::Listen)
+    }
+    pub fn set_congestion_control(&mut self, mode: CongestionControl) {
+        self.path.set_mode(mode);
+    }
+    pub fn congestion_control(&self) -> CongestionControl {
+        self.path.mode
+    }
+    pub fn set_receive_filter(&mut self, filter: Option<Arc<dyn ReceiveFilter>>) {
+        self.filter = filter;
+    }
+    pub fn receive_filter(&self) -> Option<Arc<dyn ReceiveFilter>> {
+        self.filter.clone()
+    }
+    pub fn observe_io(&mut self, h: Option<SocketHandle>) {
+        self.observer = h;
+        if h.is_none() {
+            self.low_water = 0;
+        }
+    }
+    pub fn wait_for_readable_bytes(&mut self, n: usize) {
+        if n > self.recv_queue() && (self.low_water == 0 || n < self.low_water) {
+            self.low_water = n;
+        }
+    }
+    fn notify(&self, cx: &mut Context) {
+        if let Some(h) = self.observer {
+            cx.ready(h);
+        }
+    }
+    fn readiness(&self) -> (State, bool, bool, bool, bool, bool) {
+        (
+            self.state,
+            self.can_send(),
+            self.can_recv(),
+            self.low_water > 0 && self.recv_queue() >= self.low_water,
+            self.urgent_pending(),
+            self.accept_ready(),
+        )
+    }
+    fn check_ready(&mut self, old: (State, bool, bool, bool, bool, bool), cx: &mut Context) {
+        let new = self.readiness();
+        if old != new {
+            self.notify(cx);
+        }
+        if new.3 {
+            self.low_water = 0;
+        }
+    }
+    pub fn enable_receive_timestamps(&mut self, enabled: bool) {
+        self.rx.timestamping(enabled);
+    }
+    pub fn receive_timestamp(&self, n: usize) -> Option<u64> {
+        self.rx.timestamp(n)
+    }
+    pub fn receive_queue_hint(&self) -> i32 {
+        (self.recv_queue() + usize::from(self.rx.finished())).min(i32::MAX as usize) as i32
+    }
+    pub fn recv_capacity(&self) -> usize {
+        self.rx.capacity()
+    }
+    pub fn send_capacity(&self) -> usize {
+        self.tx.capacity
+    }
+    pub fn recv_queue(&self) -> usize {
+        self.rx.data.len()
+    }
+    pub fn send_queue(&self) -> usize {
+        self.tx.data.len()
+    }
+    pub fn resize_owned_buffer(&mut self, receive: bool, bytes: usize) {
+        if receive {
+            self.rx.resize(bytes);
+        } else {
+            self.tx.capacity = bytes;
+            self.tx.budget = bytes;
+        }
+    }
+    pub fn set_owned_buffer_budget(&mut self, receive: bool, bytes: usize) {
+        if receive {
+            self.rx.budget(bytes);
+        } else {
+            self.tx.budget = bytes;
+            self.tx.capacity = self.tx.capacity.min(bytes);
+        }
+    }
+    pub fn set_receive_window_limit(&mut self, n: usize) {
+        self.rx.set_limit(n);
+    }
+    pub fn window_to_update(&self) -> bool {
+        self.may_recv() && !self.rx.finished() && self.rx.window_update(self.send_mss())
+    }
+    pub fn may_send(&self) -> bool {
+        matches!(self.state, State::Established | State::CloseWait)
+    }
+    pub fn may_recv(&self) -> bool {
+        self.can_recv()
+            || matches!(
+                self.state,
+                State::Established | State::FinWait1 | State::FinWait2
+            )
+    }
+    pub fn can_send(&self) -> bool {
+        self.may_send() && self.send_queue() < self.tx.budget
+    }
+    pub fn can_recv(&self) -> bool {
+        !self.rx.data.is_empty()
+    }
+    pub fn mark_last_sent_urgent(&mut self) {
+        if self.send_queue() != 0 {
+            self.tx.urgent = Some(self.tx.una.wrapping_add(self.send_queue() as u32));
+        }
+    }
+    pub fn urgent_offset(&self) -> Option<usize> {
+        self.rx.urgent_offset()
+    }
+    pub fn urgent_consumed(&self) -> bool {
+        self.rx.urgent_read
+    }
+    pub fn urgent_pending(&self) -> bool {
+        !self.urgent_consumed() && self.urgent_offset().is_some_and(|p| p < self.recv_queue())
+    }
+    pub fn urgent_byte(&mut self, peek: bool) -> Option<u8> {
+        if !self.urgent_pending() {
+            return None;
+        }
+        let b = *self.rx.data.get(self.urgent_offset()?)?;
+        if !peek {
+            self.rx.urgent_read = true;
+        }
+        Some(b)
+    }
+    pub fn peek_after_urgent(&mut self, out: &mut [u8]) -> usize {
+        let n = out.len().min(self.recv_queue().saturating_sub(1));
+        for (to, from) in out[..n].iter_mut().zip(self.rx.data.iter().skip(1)) {
+            *to = *from;
+        }
+        n
+    }
+    pub fn send_slice(&mut self, data: &[u8]) -> Result<usize> {
+        if !self.may_send() {
+            return Err(Error::Invalid);
+        }
+        let n = data
+            .len()
+            .min(self.tx.budget.saturating_sub(self.send_queue()));
+        self.tx.data.extend(&data[..n]);
+        self.tx.capacity = self.tx.capacity.max(self.send_queue());
+        Ok(n)
+    }
+    pub fn peek(&mut self, size: usize) -> Result<&[u8]> {
+        let n = size.min(self.recv_queue());
+        Ok(&self.rx.data.make_contiguous()[..n])
+    }
+    pub fn peek_slice(&self, bytes: &mut [u8]) -> Result<usize> {
+        let n = bytes.len().min(self.recv_queue());
+        let (a, b) = self.rx.data.as_slices();
+        let i = n.min(a.len());
+        bytes[..i].copy_from_slice(&a[..i]);
+        bytes[i..n].copy_from_slice(&b[..n - i]);
+        Ok(n)
+    }
+    pub fn discard_received(&mut self, n: usize) -> Result<usize> {
+        let count = n.min(self.recv_queue());
+        self.rx.consume(count);
+        Ok(count)
+    }
+    pub fn recv_slice(&mut self, out: &mut [u8]) -> Result<usize> {
+        let n = self.peek_slice(out)?;
+        self.discard_received(n)
+    }
+    fn local_mss(&self) -> usize {
+        let headers = if self.local.is_some_and(|l| l.is_ipv6()) {
+            60
+        } else {
+            40
+        };
+        self.mtu
+            .saturating_sub(headers)
+            .min(self.max_segment.unwrap_or(u16::MAX) as usize)
+            .max(1)
+    }
+    pub fn send_mss(&self) -> usize {
+        let n = if self.tx.peer_mss == 0 {
+            self.local_mss()
+        } else {
+            self.local_mss().min(self.tx.peer_mss)
+        };
+        n.saturating_sub(if self.timestamp_enabled() { 12 } else { 0 })
+            .max(1)
+    }
+    pub fn transport_info(&self) -> [u32; 6] {
+        [
+            self.path.rto().as_micros() as u32,
+            (self.path.srtt * 1000) as u32,
+            (self.path.variance * 1000) as u32,
+            self.send_mss() as u32,
+            self.path.cwnd as u32,
+            self.rx.credit as u32,
+        ]
+    }
+}

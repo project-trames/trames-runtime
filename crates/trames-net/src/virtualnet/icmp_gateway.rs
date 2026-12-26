@@ -27,16 +27,11 @@ impl Gateway {
         {
             return false;
         }
-        let checksum = if v4 {
-            smoltcp::wire::Icmpv4Packet::new_unchecked(data).verify_checksum()
-        } else {
-            let (IpAddr::V6(source), IpAddr::V6(destination)) =
-                (h.tuple.source.ip(), h.tuple.destination.ip())
-            else {
-                return false;
-            };
-            smoltcp::wire::Icmpv6Packet::new_unchecked(data).verify_checksum(&source, &destination)
-        };
+        let checksum = trames_tcpip_core::wire::icmp::valid_checksum(
+            h.tuple.source.ip(),
+            h.tuple.destination.ip(),
+            data,
+        );
         if !checksum {
             return false;
         }
@@ -193,36 +188,21 @@ impl Gateway {
                 {
                     continue;
                 }
-                if v4 && !smoltcp::wire::Icmpv4Packet::new_unchecked(&data).verify_checksum() {
+                if v4 && trames_tcpip_core::wire::checksum::internet(&data) != 0 {
                     continue;
                 }
                 data[4..6].copy_from_slice(&flow.identifier.to_be_bytes());
-                let repr = match (flow.tuple.destination.ip(), flow.tuple.source.ip()) {
-                    (IpAddr::V4(source), IpAddr::V4(destination)) => {
-                        smoltcp::wire::Icmpv4Packet::new_unchecked(&mut data).fill_checksum();
-                        IpRepr::Ipv4(Ipv4Repr {
-                            src_addr: source,
-                            dst_addr: destination,
-                            next_header: IpProtocol::Icmp,
-                            payload_len: data.len(),
-                            hop_limit: hop,
-                        })
-                    }
-                    (IpAddr::V6(source), IpAddr::V6(destination)) => {
-                        smoltcp::wire::Icmpv6Packet::new_unchecked(&mut data)
-                            .fill_checksum(&source, &destination);
-                        IpRepr::Ipv6(Ipv6Repr {
-                            src_addr: source,
-                            dst_addr: destination,
-                            next_header: IpProtocol::Icmpv6,
-                            payload_len: data.len(),
-                            hop_limit: hop,
-                        })
-                    }
-                    _ => continue,
-                };
-                let mut packet = vec![0; repr.header_len()];
-                repr.emit(&mut packet, &ChecksumCapabilities::default());
+                let src = flow.tuple.destination.ip();
+                let dst = flow.tuple.source.ip();
+                if trames_tcpip_core::wire::icmp::fill_checksum(src, dst, &mut data).is_err() {
+                    continue;
+                }
+                let mut ip = IpHeader::new(src, dst, if v4 { 1 } else { 58 });
+                ip.hop_limit = hop;
+                let mut packet = vec![0; ip.size()];
+                if ip.emit(&mut packet, data.len()).is_err() {
+                    continue;
+                }
                 packet.extend_from_slice(&data);
                 if replies.len() < 96 {
                     replies.push(packet);

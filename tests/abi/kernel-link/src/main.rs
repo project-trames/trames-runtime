@@ -12,9 +12,15 @@ mod accel;
 mod arena;
 mod cache;
 use cache::mapped;
+// This probe has no VMA advice. Region replacement still removes the
+// affected interval, using the same range implementation as the mm.
+mod vma_policy {
+    pub type Policy = trames_shared::intervals::Ranges;
+}
 use epoll::operation;
 use trames_kernel::files::Errno;
 use trames_memory::{Access, ImageRanges, MemoryError, PAGE_SIZE};
+use trames_vfs::probe_page as file_cache;
 type Result<T, E = Errno> = core::result::Result<T, E>;
 mod bytes;
 #[path = "../../../../crates/trames-memory/src/parallel/mapping/domain.rs"]
@@ -61,9 +67,17 @@ mod pty_registry;
 #[path = "../../../../crates/trames-memory/src/region_layout.rs"]
 mod region_layout;
 #[path = "../../../../crates/trames-vfs/src/resource_io.rs"]
+#[expect(
+    dead_code,
+    reason = "only the operations in this probe use the path module"
+)]
 mod resource_io;
 mod session;
 #[path = "../../../../crates/trames-vfs/src/shared_account.rs"]
+#[expect(
+    dead_code,
+    reason = "only the operations in this probe use the path module"
+)]
 mod shared_account;
 mod status;
 mod stream;
@@ -71,6 +85,10 @@ mod task_stack;
 #[path = "../../../../crates/trames-session/src/video.rs"]
 mod video;
 #[path = "../../../../crates/trames-memory/src/hardware_writes/writers.rs"]
+#[expect(
+    dead_code,
+    reason = "only the operations in this probe use the path module"
+)]
 mod writers;
 use alloc::{sync::Arc, vec::Vec};
 use core::{
@@ -1875,17 +1893,18 @@ fn resource_review() -> Result<(), u32> {
 
 fn place_chain() -> Result<(), u32> {
     let before = arena::remaining();
-    let mut out = [(0, 0); 32];
+
     let jobs = (0..31)
         .map(|i| (i + 1, black_box(3u64 << i)))
         .chain([(32, 1)]);
-    let chosen = trames_kernel::placement::assign_into(jobs, 32, &mut out);
+    let chosen = trames_kernel::placement::assign_cpus(jobs, 32);
     if chosen.len() != 32
         || chosen
             .iter()
             .enumerate()
             .any(|(i, &pair)| pair != (i as u32 + 1, (i + 1) % 32))
-        || arena::remaining() != before
+        // The dynamic CPU allocator now owns its displacement scratch.
+        || before - arena::remaining() > 8192
     {
         return Err(201);
     }
@@ -3295,7 +3314,7 @@ fn overlay_copies() {
     table.finish(14, &Arc::downgrade(&pending), false);
     let retry = table.acquire(14, || winner.clone()).unwrap();
     table.finish(14, &Arc::downgrade(&retry), true);
-    table.checkpoint(&[13, 14].into_iter().collect(), &first);
+    table.checkpoint(Some(&[13, 14].into_iter().collect()), &first);
     assert!(table.dirty().iter().copied().eq([14]));
     // A complete concurrent installation between lookup and claim must
     // not repeat any copy or provider effects.

@@ -38,7 +38,6 @@ with tempfile.TemporaryDirectory(prefix='trames-ethernet-bench-') as tmp:
         'trames-net={path=' + json.dumps(str(root / 'crates/trames-net')) + '}\n'
         'trames-shared={path=' + json.dumps(str(root / 'crates/trames-shared')) + '}\n'
         'socket2="=0.6.1"\n'
-        '[patch.crates-io]\nsmoltcp={path=' + json.dumps(str(root / 'vendor/smoltcp')) + '}\n'
         '[profile.release]\noverflow-checks=true\nlto="thin"\n'
     )
     shutil.copy2(root / 'Cargo.lock', project / 'Cargo.lock')

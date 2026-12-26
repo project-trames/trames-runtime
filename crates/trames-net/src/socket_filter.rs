@@ -10,7 +10,7 @@ impl Program {
         self.0.run(packet)
     }
 }
-impl smoltcp::socket::ReceiveFilter for Program {
+impl trames_tcpip_core::socket::ReceiveFilter for Program {
     fn keep(&self, packet: &[u8]) -> usize {
         self.run(packet)
     }

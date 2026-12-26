@@ -18,6 +18,21 @@ pub fn begin_network() {
     FLOOR.store(0, Relaxed);
 }
 
+// This process has a single linear heap and no independent guest PFN pool.
+// Decline run claims so resident storage allocates each frame from HEAP.
+#[no_mangle]
+pub fn trames_guest_claim_frames(_pages: usize, _zero: bool) -> *mut u8 {
+    null_mut()
+}
+#[no_mangle]
+pub fn trames_guest_return_frame(_frame: *mut u8) {
+    panic!("returned a frame without a direct claim");
+}
+#[no_mangle]
+pub fn trames_guest_frame_address(frame: *mut u8) -> u64 {
+    frame.addr() as u64
+}
+
 /// The task stack is larger than the small-transaction budget. Temporarily
 /// borrow the existing large span, then restore the same admission limit.
 pub fn with_capacity(bytes: usize, run: fn()) {

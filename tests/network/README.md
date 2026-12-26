@@ -43,8 +43,9 @@ protocol pass. There is no `--non_fatal` matching.
 
 ## Execute on matching Linux hardware
 
-The native fixture uses the existing gVisor sandbox: fresh user/network/mount/
-PID/IPC/UTS namespaces and pivot_root. Inner root maps to host uid 1000000.
+The native fixture runs in fresh user, network, mount, PID, IPC and UTS
+namespaces using the gVisor sandbox and pivot_root. The default command
+maps inner root to host uid 1000000 and needs newuidmap and newgidmap.
 Prepare a **disposable** minimal rootfs readable by that mapped uid, with
 `/native-init`, busybox, iproute2, libc and the existing fixture prerequisites.
 The KVM rootfs needs `/usr/bin/unshare`, `/usr/bin/env`, shell, iproute2 and
@@ -64,8 +65,32 @@ python3 runtime/tests/network/run-packetdrill.py kvm \
 
 Use a new output directory for each run. KVM creates a disposable store/rootfs
 per case and runs in a fresh guest network namespace, selecting Runtime's
-virtual packet stack. Host and guest must have matching ISAs. The initial
-hardware acceptance is amd64; ARM64 build support is not ARM64 execution proof.
+virtual packet stack. Host and guest must have matching ISAs.
+
+## Execute on an Apple Silicon Mac
+
+The desktop modes take an Alpine rootfs **archive** and the matching Mac
+CLI. The Guest also needs the product kernel template and signed monitor
+beside the runner. Both modes use the same ARM64 packetdrill build, packet
+matcher and evidence checks as native Linux.
+
+```sh
+for mode in mac-hosted mac-guest; do
+  python3 tests/network/run-packetdrill.py "$mode" --build "$BUILD" \
+    --rootfs "$ALPINE_ARCHIVE" --runner "$MAC_RUN" --cpus 2 --memory-mib 1024 \
+    --out "$OUT/$mode" || exit 1
+done
+```
+
+The driver imports a private environment under a temporary `TRAMES_HOME`.
+Hosted uses an internal bridge. Guest requires the host networking configuration
+and `--outbound` grant because the script addresses are outside loopback.
+Each case runs after `unshare -n` and checks for a loopback interface and
+the absence of eth0 before invoking packetdrill. TUN and routes belong to
+that temporary namespace. The CLI exports the resulting packet log from
+the stopped environment. Use a trusted rootfs archive and test build.
+
+## Results
 
 Each result includes the exact command, exit code, script/tool/runner hashes,
 stdout/stderr, observed/injected raw-IP hex and PCAP (link type 101). Successful

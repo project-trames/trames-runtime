@@ -26,10 +26,19 @@ fn host_backed_ping_uses_linux_options_and_payloads_in_both_families() {
             data.extend_from_slice(b"debian-iputils");
             // The IPv6 pseudo-header uses loopback, just like echo().
             if family == 2 {
-                smoltcp::wire::Icmpv4Packet::new_unchecked(&mut data).fill_checksum();
+                trames_tcpip_core::wire::icmp::fill_checksum(
+                    Ipv4Addr::LOCALHOST.into(),
+                    Ipv4Addr::LOCALHOST.into(),
+                    &mut data,
+                )
+                .unwrap();
             } else {
-                smoltcp::wire::Icmpv6Packet::new_unchecked(&mut data)
-                    .fill_checksum(&Ipv6Addr::LOCALHOST, &Ipv6Addr::LOCALHOST);
+                trames_tcpip_core::wire::icmp::fill_checksum(
+                    Ipv6Addr::LOCALHOST.into(),
+                    Ipv6Addr::LOCALHOST.into(),
+                    &mut data,
+                )
+                .unwrap();
             }
             // iputils alternates MSG_CONFIRM after successful IPv6 replies.
             for flags in [0, 0x800, 0, 0x800] {
@@ -97,10 +106,19 @@ fn echo(family: u32, id: u16) -> Vec<u8> {
     let mut data = vec![if family == 2 { 8 } else { 128 }, 0, 0, 0, 0, 0, 0, 1];
     data[4..6].copy_from_slice(&id.to_be_bytes());
     if family == 2 {
-        smoltcp::wire::Icmpv4Packet::new_unchecked(&mut data).fill_checksum();
+        trames_tcpip_core::wire::icmp::fill_checksum(
+            Ipv4Addr::LOCALHOST.into(),
+            Ipv4Addr::LOCALHOST.into(),
+            &mut data,
+        )
+        .unwrap();
     } else {
-        smoltcp::wire::Icmpv6Packet::new_unchecked(&mut data)
-            .fill_checksum(&Ipv6Addr::LOCALHOST, &Ipv6Addr::LOCALHOST);
+        trames_tcpip_core::wire::icmp::fill_checksum(
+            Ipv6Addr::LOCALHOST.into(),
+            Ipv6Addr::LOCALHOST.into(),
+            &mut data,
+        )
+        .unwrap();
     }
     data
 }
@@ -204,10 +222,15 @@ fn raw_error_queue_matches_the_original_echo_independently_of_its_data_filter() 
         socket.state.borrow_mut().raw_identifiers.insert(0x1234);
         let data = echo(2, 0x1234);
         let mut quoted = packet::raw_ipv4(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, 1, 64, &data);
-        smoltcp::wire::Ipv4Packet::new_unchecked(&mut quoted).fill_checksum();
+        trames_tcpip_core::wire::ip::fill_v4_checksum(&mut quoted).expect("IPv4 header");
         let mut error = vec![3, 1, 0, 0, 0, 0, 0, 0];
         error.extend_from_slice(&quoted);
-        smoltcp::wire::Icmpv4Packet::new_unchecked(&mut error).fill_checksum();
+        trames_tcpip_core::wire::icmp::fill_checksum(
+            Ipv4Addr::LOCALHOST.into(),
+            Ipv4Addr::LOCALHOST.into(),
+            &mut error,
+        )
+        .unwrap();
         let reporter = net.socket(2, 3, 1).unwrap();
         reporter.send(&error, 0, Some(peer)).unwrap();
         assert_eq!(client.poll(1).unwrap() & 8, 8);
@@ -248,7 +271,7 @@ fn raw_error_options_reject_the_other_ip_family() {
 
 #[test]
 fn ping_queue_growth_obeys_byte_and_record_limits() {
-    let peer = smoltcp::wire::IpAddress::v4(127, 0, 0, 1);
+    let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut socket = icmp::Socket::new_owned(3, 64);
     assert_eq!(socket.packet_send_capacity(), 3);
     assert_eq!(socket.payload_recv_capacity(), 64);

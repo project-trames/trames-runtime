@@ -87,7 +87,7 @@ pub(super) struct Contents {
 }
 // Plain pages own a bit. A shmem page references its existing file window
 // so IO, cached projections, direct mmap, sync and truncate cannot diverge.
-pub(super) enum Dirty {
+pub enum Dirty {
     Local(AtomicBool),
     Shared(Arc<trames_memory::shmem::ShmemSet>, u64),
 }
@@ -127,7 +127,7 @@ impl Dirty {
 // The original cache page is the unit of retention. A mapping keeps that
 // page alive, including both its physical account and its dirty bit.
 #[derive(Default)]
-pub(super) struct PageState {
+pub struct PageState {
     pub owners: MappedResidents,
     pub dirty: Dirty,
 }

@@ -2,7 +2,7 @@
 //! Raw descriptors share the existing bounded Linux error queue. Wire errors
 //! are matched to the original endpoint before applying any raw data filter.
 use super::*;
-use smoltcp::wire::IpRepr;
+use trames_tcpip_core::wire::ip::IpHeader;
 pub(super) struct Receiver(pub Weak<SocketMeta>);
 impl core::fmt::Debug for Receiver {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -12,8 +12,8 @@ impl core::fmt::Debug for Receiver {
 impl raw::ErrorReceiver for Receiver {
     fn unreachable(
         &self,
-        outer: &IpRepr,
-        quoted: &IpRepr,
+        outer: &IpHeader,
+        quoted: &IpHeader,
         code: u8,
         data: &[u8],
         interface: u32,
@@ -22,8 +22,8 @@ impl raw::ErrorReceiver for Receiver {
             return false;
         };
         let state = owner.state.borrow();
-        let source = addr(quoted.src_addr());
-        let peer = addr(quoted.dst_addr());
+        let source = quoted.source;
+        let peer = quoted.destination;
         if state
             .bound
             .is_some_and(|a| !a.ip().is_unspecified() && a.ip() != source)
@@ -46,8 +46,8 @@ impl raw::ErrorReceiver for Receiver {
         udp::ErrorReceiver::unreachable(
             state.udp_errors.as_ref().unwrap().as_ref(),
             state.peer.is_some(),
-            outer.src_addr(),
-            IpEndpoint::new(quoted.dst_addr(), 0),
+            outer.source,
+            SocketAddr::new(quoted.destination, 0),
             code,
             data,
         )

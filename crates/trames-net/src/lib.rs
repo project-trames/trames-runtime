@@ -78,6 +78,7 @@ pub use native::{
     TcpLease, TcpPoll, MAX_BUFFER, MAX_TRANSFER, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK,
     MSG_TRUNC,
 };
+pub use trames_tcpip_core::iface::TransportCounters;
 #[cfg(not(target_os = "none"))]
 pub use virtualnet::EthernetGateway;
 pub use virtualnet::{ExternalLink, Fabric, LinkStats, LinkWait, NetworkInfo, NetworkStats};
@@ -482,7 +483,7 @@ impl Network {
     }
     /// Counters describe the guest transport in this namespace. Native host
     /// traffic has no per-guest protocol counters.
-    pub fn transport_counters(&self) -> Option<(smoltcp::iface::TransportCounters, usize)> {
+    pub fn transport_counters(&self) -> Option<(TransportCounters, usize)> {
         match &self.0 {
             Backend::Virtual(stack) => stack.transport_counters(),
             Backend::Native(_) => None,

@@ -36,12 +36,12 @@ use crate::ethernet::PacketType;
 use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc, sync::Weak};
 use core::{net::IpAddr, net::Ipv4Addr, net::Ipv6Addr, net::SocketAddr, time::Duration};
 use packet::{Port, Tuple};
-use smoltcp::{
-    iface::{Config, Interface, SocketHandle, SocketSet},
-    socket::{icmp, raw, tcp, udp},
-    wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint},
-};
 use trames_shared::time::Instant;
+use trames_tcpip_core::{
+    iface::{Config, Interface, IpCidr, SocketHandle, SocketSet},
+    socket::{icmp, raw, tcp, udp},
+    storage::PacketQueue,
+};
 type Result<T> = core::result::Result<T, NetError>;
 fn tcp_errno(failure: tcp::Failure) -> u32 {
     match failure {
@@ -76,6 +76,7 @@ struct InjectedPacket {
 struct Inner {
     drivers: Vec<Weak<trames_shared::Readiness>>,
     driver_dirty: bool,
+    udp_pressure: bool,
     armed_until: Option<Instant>,
     close_batch_until: Option<Instant>,
     notifications: Vec<Arc<trames_shared::Readiness>>,
@@ -84,7 +85,7 @@ struct Inner {
     ethernet_switch: crate::ethernet::Switch,
     started: Instant,
     next_node: u64,
-    // Keep large smoltcp interface buffers out of B-tree insertion/split frames.
+    // Keep per-node protocol state out of B-tree insertion/split frames.
     nodes: BTreeMap<u64, Box<Node>>,
     gateway: gateway::Gateway,
     stats: NetworkStats,
@@ -201,7 +202,7 @@ struct Node {
     links: [LinkStats; 2],
     configuration_revision: u64,
     dirty: bool,
-    next_poll: Option<smoltcp::time::Instant>,
+    next_poll: Option<trames_tcpip_core::time::Instant>,
     #[cfg(test)]
     polls: u64,
     configuration_lo: bool,
@@ -326,7 +327,6 @@ struct State {
     udp_bind_order: u64,
     // Address and port requested by bind(2), before ephemeral allocation.
     requested_bind: Option<SocketAddr>,
-    udp_shared: bool,
     udp_readable: Option<Arc<trames_shared::Readiness>>,
     // A passive open shares readiness across its listener slots. An active
     // open waits on the socket itself until the handshake succeeds or fails.
@@ -354,12 +354,11 @@ struct State {
     keep_interval: u32,
     keep_count: u32,
     backlog: usize,
-    icmp_pending: Option<(Vec<u8>, IpAddr, u64)>,
     hop_limit: u8,
     receive_hops: bool,
     ipv4_pmtu: Ipv4Pmtu,
     udp_options: [UdpOptions; 2],
-    receive_filter: Option<Arc<dyn smoltcp::socket::ReceiveFilter>>,
+    receive_filter: Option<Arc<dyn trames_tcpip_core::socket::ReceiveFilter>>,
     udp_errors: Option<Arc<udp_errors::Errors>>,
     multicast: Option<Box<multicast::Options>>,
     last_hop: Option<u8>,
@@ -368,7 +367,6 @@ struct State {
     icmp6_filter: [u8; 32],
     raw_checksum: i32,
     header_included: bool,
-    raw_ingress: u32,
     hop_message: u32,
     device: Option<u32>,
     raw_identifiers: alloc::collections::BTreeSet<u16>,
@@ -415,25 +413,7 @@ fn v4(id: u8) -> Ipv4Addr {
 fn v6(id: u8) -> Ipv6Addr {
     Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, id as u16)
 }
-fn ip(address: IpAddr) -> IpAddress {
-    match address {
-        IpAddr::V4(a) => IpAddress::Ipv4(a),
-        IpAddr::V6(a) => IpAddress::Ipv6(a),
-    }
-}
-fn addr(address: IpAddress) -> IpAddr {
-    match address {
-        IpAddress::Ipv4(a) => IpAddr::V4(a),
-        IpAddress::Ipv6(a) => IpAddr::V6(a),
-    }
-}
-fn endpoint(a: SocketAddr) -> IpEndpoint {
-    IpEndpoint::new(ip(a.ip()), a.port())
-}
-fn address(a: IpEndpoint) -> SocketAddr {
-    SocketAddr::new(addr(a.addr), a.port)
-}
-fn tcp_socket() -> tcp::Socket<'static> {
+fn tcp_socket() -> tcp::Socket {
     tcp_socket_with_buffers(BUFFER, BUFFER)
 }
 fn initial_buffer(bytes: usize) -> usize {
@@ -443,19 +423,16 @@ fn initial_buffer(bytes: usize) -> usize {
         bytes
     }
 }
-fn tcp_socket_with_buffers(receive: usize, send: usize) -> tcp::Socket<'static> {
-    let mut s = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; initial_buffer(receive)]),
-        tcp::SocketBuffer::new(vec![0; initial_buffer(send)]),
-    );
+fn tcp_socket_with_buffers(receive: usize, send: usize) -> tcp::Socket {
+    let mut s = tcp::Socket::new(initial_buffer(receive), initial_buffer(send));
     if receive > MAX_BUFFER {
         configure_tcp_buffer(&mut s, true, receive);
     }
     if send > MAX_BUFFER {
         configure_tcp_buffer(&mut s, false, send);
     }
-    s.set_ack_delay(Some(smoltcp::time::Duration::from_millis(10)));
-    s.set_handshake_timeout(smoltcp::time::Duration::from_secs(60));
+    s.set_ack_delay(Some(trames_tcpip_core::time::Duration::from_millis(10)));
+    s.set_handshake_timeout(trames_tcpip_core::time::Duration::from_secs(60));
     s
 }
 fn packet_slots(bytes: usize) -> usize {
@@ -489,14 +466,8 @@ fn choose_ephemeral<T>(
     Ok(None)
 }
 
-fn udp_socket() -> udp::Socket<'static> {
-    // The gateway has one socket per active destination or published
-    // peer. Grow payload and metadata on actual datagrams in each direction.
-    let mut socket = udp_socket_with_buffers(1, 1);
-    for receive in [true, false] {
-        socket.set_owned_buffer_budget(receive, packet_slots(BUFFER), BUFFER);
-    }
-    socket
+fn udp_socket() -> udp::Socket {
+    udp_socket_with_buffers(BUFFER, BUFFER)
 }
 impl State {
     /// A pending nonblocking result is consumed once by a repeated connect.
@@ -540,7 +511,7 @@ impl State {
 
     fn add_listener_slot(
         &mut self,
-        socket: tcp::Socket<'static>,
+        socket: tcp::Socket,
         sockets: &mut SocketSet<'static>,
         waiters: &mut BTreeMap<SocketHandle, Arc<trames_shared::Readiness>>,
     ) {
@@ -554,7 +525,7 @@ impl State {
         self.handles.push(handle);
     }
 
-    fn new_tcp_socket(&self, local: IpAddr, mark: u32) -> tcp::Socket<'static> {
+    fn new_tcp_socket(&self, local: IpAddr, mark: u32) -> tcp::Socket {
         let mut socket = tcp_socket_with_buffers(self.receive_buffer, self.send_buffer);
         socket.set_mark(mark);
         if local.is_loopback() {
@@ -565,7 +536,7 @@ impl State {
         }
         socket.set_receive_filter(self.receive_filter.clone());
         socket.set_ipv4_dont_fragment(self.ipv4_pmtu.tcp_df());
-        socket.set_linux_binding(
+        socket.set_bind_priority(
             self.device.unwrap_or(0),
             self.listener_rank,
             self.bound.is_some_and(|a| !a.ip().is_unspecified()),
@@ -579,7 +550,7 @@ impl State {
             socket.set_syn_retries(retries);
         }
         if self.user_timeout_ms != 0 {
-            socket.set_user_timeout(Some(smoltcp::time::Duration::from_millis(
+            socket.set_user_timeout(Some(trames_tcpip_core::time::Duration::from_millis(
                 self.user_timeout_ms.into(),
             )));
         }
@@ -595,13 +566,13 @@ impl State {
             socket.set_traffic_class(index == 1, options.fields.traffic_class.unwrap_or(0));
         }
         if self.keepalive {
-            socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(
+            socket.set_keep_alive(Some(trames_tcpip_core::time::Duration::from_secs(
                 self.keep_idle as u64,
             )));
         }
         socket
     }
-    fn bound_udp_handle(&self, local: SocketAddr, specific: bool) -> Result<udp::Socket<'static>> {
+    fn bound_udp_handle(&self, local: SocketAddr, specific: bool) -> Result<udp::Socket> {
         let mut socket = udp_socket_with_buffers(self.receive_buffer, self.send_buffer);
         self.bind_udp_handle(&mut socket, local, specific)?;
         Ok(socket)
@@ -613,20 +584,17 @@ impl State {
         specific: bool,
     ) -> Result<()> {
         socket.set_receive_filter(self.receive_filter.clone());
-        socket.enable_linux_receive();
         socket.set_ingress_device(self.device.unwrap_or(0));
+        socket.set_allow_oversized_receive(true);
         socket.observe_errors(self.udp_errors.as_ref().unwrap().clone());
         socket.set_bind_priority(self.udp_bind_order, specific);
         if self.udp_readable.is_some() {
             socket.observe_readable(self.udp_bind_order);
         }
-        if self.udp_shared {
-            socket.allow_shared_delivery();
-        }
         socket.set_reuse_port_group(self.udp_group);
-        socket.set_receive_peer(self.peer.filter(|p| p.port() != 0).map(endpoint));
+        socket.set_receive_peer(self.peer.filter(|p| p.port() != 0));
         socket.set_hop_limit(Some(self.hop_limit));
-        socket.bind(endpoint(local)).map_err(|_| NetError(22))
+        socket.bind(local).map_err(|_| NetError(22))
     }
 }
 impl SocketMeta {
@@ -642,51 +610,39 @@ fn configure_tcp_buffer(socket: &mut tcp::Socket, receive: bool, bytes: usize) {
     }
 }
 fn configure_udp_buffer(socket: &mut udp::Socket, receive: bool, bytes: usize) {
-    if bytes > MAX_BUFFER {
-        socket.set_owned_buffer_budget(receive, packet_slots(bytes), bytes);
-    } else if receive {
+    if receive {
         socket.resize_receive_buffer(packet_slots(bytes), bytes);
     } else {
         socket.resize_send_buffer(packet_slots(bytes), bytes);
     }
 }
-fn udp_socket_with_buffers(receive: usize, send: usize) -> udp::Socket<'static> {
-    let buffer = |bytes: usize| {
-        let initial = initial_buffer(bytes);
-        udp::PacketBuffer::new(
-            vec![udp::PacketMetadata::EMPTY; packet_slots(initial)],
-            vec![0; initial],
-        )
-    };
-    let mut socket = udp::Socket::new(buffer(receive), buffer(send));
-    if receive > MAX_BUFFER {
-        configure_udp_buffer(&mut socket, true, receive);
-    }
-    if send > MAX_BUFFER {
-        configure_udp_buffer(&mut socket, false, send);
-    }
-    socket
+fn udp_socket_with_buffers(receive: usize, send: usize) -> udp::Socket {
+    udp::Socket::new(
+        PacketQueue::new(packet_slots(receive), receive),
+        PacketQueue::new(packet_slots(send), send),
+    )
 }
-fn make_node(id: u8, now: smoltcp::time::Instant) -> Result<Box<Node>> {
-    let mut port = Port::default();
-    let mut config = Config::new(HardwareAddress::Ip);
-    config.receive_clock = trames_shared::time::unix_nanos;
+fn make_node(id: u8, now: trames_tcpip_core::time::Instant) -> Result<Box<Node>> {
+    let port = Port::default();
     let mut seed = [0; 8];
     trames_shared::entropy::fill(&mut seed).map_err(|_| NetError(5))?;
-    config.random_seed = u64::from_ne_bytes(seed);
-    let mut iface = Interface::new(config, &mut port, now);
+    let config = Config {
+        receive_clock: trames_shared::time::unix_nanos,
+        random_seed: u64::from_ne_bytes(seed),
+        // Both transport endpoints are local to a fabric or its virtual link.
+        // Leave two delayed-ACK periods before the first loss probe.
+        tcp_min_rto: Duration::from_millis(20),
+        ..Config::default()
+    };
+    let mut iface = Interface::new(config, now);
     iface.update_ip_addrs(|a| {
-        a.push(IpCidr::new(ip(v4(id).into()), 24)).unwrap();
-        a.push(IpCidr::new(ip(v6(id).into()), 64)).unwrap();
+        a.push(IpCidr::new(v4(id).into(), 24));
+        a.push(IpCidr::new(v6(id).into(), 64));
         if id != 1 {
-            a.push(IpCidr::new(ip(Ipv4Addr::LOCALHOST.into()), 8))
-                .unwrap();
-            a.push(IpCidr::new(ip(Ipv6Addr::LOCALHOST.into()), 128))
-                .unwrap();
+            a.push(IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8));
+            a.push(IpCidr::new(Ipv6Addr::LOCALHOST.into(), 128));
         }
     });
-    iface.routes_mut().add_default_ipv4_route(v4(1)).unwrap();
-    iface.routes_mut().add_default_ipv6_route(v6(1)).unwrap();
     if id == 1 {
         iface.set_any_ip(true);
     }
@@ -726,6 +682,7 @@ impl Fabric {
         let inner = Inner {
             drivers: Vec::new(),
             driver_dirty: false,
+            udp_pressure: false,
             armed_until: None,
             close_batch_until: None,
             notifications: Vec::new(),
@@ -826,11 +783,9 @@ impl Fabric {
             .nodes
             .values()
             .filter_map(|n| n.next_poll)
-            .chain(gateway.iface.poll_at(now, &gateway.sockets))
+            .chain(gateway.iface.poll_at(now, &mut gateway.sockets))
             .min()
-            .map(
-                |at| Duration::from_millis((at.total_millis() - now.total_millis()).max(0) as u64),
-            );
+            .map(|at| at - now);
         if let Some(deadline) = inner
             .nodes
             .values()
@@ -1086,8 +1041,8 @@ impl Fabric {
         nodes
             .values_mut()
             .chain(core::iter::once(&mut gateway.node))
-            .filter_map(|n| n.iface.poll_delay(now, &n.sockets))
-            .map(|d| Duration::from_millis(d.total_millis()))
+            .filter_map(|n| n.iface.poll_at(now, &mut n.sockets))
+            .map(|at| at - now)
             .min()
             .unwrap_or(Duration::from_millis(20))
             .min(Duration::from_millis(20))
@@ -1144,19 +1099,16 @@ impl Inner {
         self.revision.set(self.revision.get().wrapping_add(1));
         self.driver_dirty = true;
     }
-    fn now(&self) -> smoltcp::time::Instant {
-        smoltcp::time::Instant::from_millis(
-            self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+    fn now(&self) -> trames_tcpip_core::time::Instant {
+        trames_tcpip_core::time::Instant::from_millis(
+            self.started.elapsed().as_millis().min(u64::MAX as u128) as u64,
         )
     }
     // Statistics only: live descriptors and protocol closing states have
     // independent lifetimes. Counting both must never gate a new connection.
     fn handles(&self) -> usize {
-        self.nodes
-            .values()
-            .map(|n| n.sockets.iter().count())
-            .sum::<usize>()
-            + self.gateway.node.sockets.iter().count()
+        self.nodes.values().map(|n| n.sockets.len()).sum::<usize>()
+            + self.gateway.node.sockets.len()
             + self.gateway.pending_handles()
     }
     fn deadline(&mut self) -> Option<Instant> {
@@ -1205,6 +1157,7 @@ impl Inner {
         }
     }
     fn pump(&mut self) {
+        self.udp_pressure = false;
         let dns_waiting = self.gateway.dns_active();
         let time = Instant::now();
         self.ethernet_timers(time);
@@ -1252,8 +1205,9 @@ impl Inner {
                     if node.packet_endpoint() {
                         continue;
                     }
-                    node.iface.poll(now, &mut node.port, &mut node.sockets);
-                    node.next_poll = node.iface.poll_at(now, &node.sockets);
+                    let progress = node.iface.poll(now, &mut node.port, &mut node.sockets);
+                    self.udp_pressure |= progress.udp_pressure;
+                    node.next_poll = node.iface.poll_at(now, &mut node.sockets);
                     #[cfg(test)]
                     {
                         node.polls += 1;
@@ -1278,7 +1232,7 @@ impl Inner {
                 // A verified SYN can arrive over loopback, Ethernet, or a guest link.
                 // Grow the listener only after its transport has consumed a slot.
                 while let Some(endpoint) = node.iface.pop_filled_listener() {
-                    node.grow_accept_queue(address(endpoint));
+                    node.grow_accept_queue(endpoint);
                 }
                 for h in node.iface.drain_tcp_ready() {
                     if let Some(source) = node.tcp_waiters.get(&h) {
@@ -1308,8 +1262,15 @@ impl Inner {
             for (source, ingress, peer, route, mut mark, mut p) in packets {
                 let injected = ingress.map(|(index, _)| index);
                 let packet_type = ingress.map_or(PacketType::Host, |(_, kind)| kind);
+                // The packet stays immutable until fault injection, reassembly
+                // or the first routing hook. Reuse its verified header until then.
+                let mut parsed = packet::header(&p);
                 let lo = route.map_or_else(
-                    || packet::header(&p).is_some_and(|h| h.tuple.destination.ip().is_loopback()),
+                    || {
+                        parsed
+                            .as_ref()
+                            .is_some_and(|h| h.tuple.destination.ip().is_loopback())
+                    },
                     |ip| ip.is_loopback(),
                 );
                 if let Some(n) = self.nodes.get_mut(&source) {
@@ -1333,17 +1294,29 @@ impl Inner {
                         *b ^= 1;
                     }
                     self.stats.corrupted += 1;
+                    parsed = packet::header(&p);
                 }
-                let Some(_h) = packet::header(&p) else {
+                let Some(mut h) = parsed else {
                     self.stats.dropped += 1;
                     if let Some(n) = self.nodes.get_mut(&source) {
                         n.links[usize::from(!lo)].tx_dropped += 1;
                     }
                     continue;
                 };
-                if source == 0 {
-                    let rx = &mut self.gateway.node.filter_rx;
-                    if !rx.receive_marked(p, injected.unwrap_or(0), mark) {
+                let mut dynamic = self
+                    .nodes
+                    .get(&source)
+                    .and_then(|n| n.owner.upgrade())
+                    .and_then(|ns| ns.routing.get().cloned());
+                // Reassemble before route lookup, L4 matching and NAT. The
+                // last fragment need not carry the transport header.
+                if h.fragmented && (source == 0 || dynamic.is_some()) {
+                    let rx = if source == 0 {
+                        &mut self.gateway.node.filter_rx
+                    } else {
+                        &mut self.nodes.get_mut(&source).unwrap().filter_rx
+                    };
+                    if !rx.receive_marked(p, injected.unwrap_or(0), mark, Some(time)) {
                         self.stats.dropped += 1;
                         continue;
                     }
@@ -1352,50 +1325,30 @@ impl Inner {
                     };
                     mark = reassembled_mark;
                     p = complete;
+                    let Some(complete_header) = packet::header(&p) else {
+                        continue;
+                    };
+                    h = complete_header;
                 }
-                let Some(h) = packet::header(&p) else {
-                    continue;
-                };
                 let routed_reply = if source == 0 {
-                    self.gateway.reply_route(&p)
-                } else {
-                    None
-                };
-                let dynamic = routed_reply.as_ref().map(|r| r.0.clone()).or_else(|| {
-                    if source == 0 {
-                        return self
-                            .nodes
+                    let reply = self.gateway.reply_route(&p);
+                    dynamic = reply.as_ref().map(|r| r.0.clone()).or_else(|| {
+                        self.nodes
                             .values()
                             .find(|n| {
                                 h.tuple.destination.ip() == IpAddr::V4(v4(n.id))
                                     || h.tuple.destination.ip() == IpAddr::V6(v6(n.id))
                             })
                             .and_then(|n| n.owner.upgrade())
-                            .and_then(|n| n.routing.get().cloned());
-                    }
-
-                    self.nodes
-                        .get(&source)
-                        .and_then(|n| n.owner.upgrade())
-                        .and_then(|ns| ns.routing.get().cloned())
-                });
+                            .and_then(|n| n.routing.get().cloned())
+                    });
+                    reply
+                } else {
+                    None
+                };
                 let mut delivery = None;
                 let target = if let Some(view) = &dynamic {
-                    // Reassemble before L4 matching/NAT. A bounded IP queue is
-                    // also used for unfragmented packets without copying them.
-                    if source != 0 {
-                        let rx = &mut self.nodes.get_mut(&source).unwrap().filter_rx;
-                        if !rx.receive_marked(p, injected.unwrap_or(0), mark) {
-                            self.stats.dropped += 1;
-                            continue;
-                        }
-                        let Some((complete, _, reassembled_mark)) = rx.rx.pop_front() else {
-                            continue;
-                        };
-                        mark = reassembled_mark;
-                        p = complete;
-                    }
-                    if !packet::valid_transport(&p) {
+                    if !packet::valid_transport_after_header(&p, &h) {
                         // Raw sockets observe local IP traffic before the protocol validates its
                         // header. Keep invalid transport data off forwarding paths and
                         // out of transport queues. Apply the normal local output/input hooks.
@@ -1782,14 +1735,14 @@ impl Node {
             {
                 continue;
             }
-            let endpoint = endpoint(target);
+            let endpoint = target;
             let mut slots = 0;
             let mut listen_endpoint = endpoint;
             for &handle in &state.handles {
                 let socket = self.sockets.get::<tcp::Socket>(handle);
-                if socket.listens_on_address(endpoint.addr) {
-                    listen_endpoint.addr =
-                        socket.listen_endpoint().addr.expect("per-address listener");
+                if socket.listens_on_address(endpoint.ip()) {
+                    listen_endpoint
+                        .set_ip(socket.listen_endpoint().addr.expect("per-address listener"));
                     if socket.is_listening() {
                         continue 'listeners;
                     }
@@ -1797,8 +1750,7 @@ impl Node {
                 }
             }
             if slots > 0 && slots < state.backlog {
-                let mut socket =
-                    state.new_tcp_socket(addr(listen_endpoint.addr), listener.mark.get());
+                let mut socket = state.new_tcp_socket(listen_endpoint.ip(), listener.mark.get());
                 if socket.listen_queued(listen_endpoint, state.backlog).is_ok() {
                     state.add_listener_slot(socket, &mut self.sockets, &mut self.tcp_waiters);
                 }
@@ -1832,7 +1784,7 @@ impl Node {
             && old
                 .iter()
                 .zip(&addresses)
-                .all(|(old, new)| old.address() == ip(new.ip) && old.prefix_len() == new.prefix)
+                .all(|(old, new)| old.address() == new.ip && old.prefix_len() == new.prefix)
         {
             self.configuration_revision = revision;
             self.configuration_lo = loopback;
@@ -1843,7 +1795,7 @@ impl Node {
             let additional = addresses.len().saturating_sub(out.len());
             if out.try_reserve(additional).is_ok() {
                 out.clear();
-                out.extend(addresses.iter().map(|a| IpCidr::new(ip(a.ip), a.prefix)));
+                out.extend(addresses.iter().map(|a| IpCidr::new(a.ip, a.prefix)));
                 reserved = true;
             }
         });
@@ -1852,29 +1804,7 @@ impl Node {
         }
         self.configuration_revision = revision;
         self.configuration_lo = loopback;
-        self.iface.routes_mut().remove_default_ipv4_route();
-        self.iface.routes_mut().remove_default_ipv6_route();
-        // Actual egress selection is performed by the topology. Give smoltcp
-        // an on-link next hop for off-link datagrams; this never grants access
-        // through an absent guest route or between disconnected bridges.
-        if let Some(a) = addresses.iter().find_map(|a| {
-            if let IpAddr::V4(a) = a.ip {
-                Some(a)
-            } else {
-                None
-            }
-        }) {
-            self.iface.routes_mut().add_default_ipv4_route(a).unwrap();
-        }
-        if let Some(a) = addresses.iter().find_map(|a| {
-            if let IpAddr::V6(a) = a.ip {
-                Some(a)
-            } else {
-                None
-            }
-        }) {
-            self.iface.routes_mut().add_default_ipv6_route(a).unwrap();
-        }
+        // The fabric topology owns all egress route decisions.
         // Wildcard listeners/bindings must acquire addresses configured after
         // bind(). Keep established TCP handles intact during address changes.
         for weak in &self.registry {
@@ -1903,7 +1833,7 @@ impl Node {
                 } else {
                     self.sockets.get::<tcp::Socket>(h).listen_endpoint().addr
                 };
-                if endpoint.is_some_and(|a| !desired.contains(&addr(a))) {
+                if endpoint.is_some_and(|a| !desired.contains(&a)) {
                     if socket.kind == 1
                         && (self.sockets.get::<tcp::Socket>(h).is_active()
                             || self.sockets.get::<tcp::Socket>(h).accept_ready())
@@ -1916,7 +1846,7 @@ impl Node {
                     }
                 } else {
                     if let Some(address) = endpoint {
-                        present.insert(addr(address));
+                        present.insert(address);
                     }
                     true
                 }
@@ -1932,7 +1862,7 @@ impl Node {
                         state.handles.push(self.sockets.add(u));
                     } else {
                         let mut t = state.new_tcp_socket(*a, socket.mark.get());
-                        if t.listen_queued(endpoint(ep), state.backlog).is_err() {
+                        if t.listen_queued(ep, state.backlog).is_err() {
                             continue;
                         }
                         state.add_listener_slot(t, &mut self.sockets, &mut self.tcp_waiters);
@@ -1952,7 +1882,7 @@ impl NamespaceData {
         let now = i.now();
         if let Some(n) = i.nodes.get_mut(&self.key) {
             for (_, item) in n.sockets.iter_mut() {
-                if let smoltcp::socket::Socket::Tcp(t) = item {
+                if let trames_tcpip_core::socket::Socket::Tcp(t) = item {
                     t.abort();
                 }
             }
@@ -2093,14 +2023,16 @@ impl Network {
         inner.tick();
         Ok(())
     }
-    pub(super) fn transport_counters(&self) -> Option<(smoltcp::iface::TransportCounters, usize)> {
+    pub(super) fn transport_counters(
+        &self,
+    ) -> Option<(trames_tcpip_core::iface::TransportCounters, usize)> {
         let fabric = self.0.fabric.0.borrow();
         let node = fabric.nodes.get(&self.0.key)?;
         let established = node
             .sockets
             .iter()
             .filter(|(_, socket)| {
-                matches!(socket, smoltcp::socket::Socket::Tcp(t)
+                matches!(socket, trames_tcpip_core::socket::Socket::Tcp(t)
                 if matches!(t.state(), tcp::State::Established | tcp::State::CloseWait))
             })
             .count();
@@ -2191,7 +2123,6 @@ impl Network {
                 tcp_bind_port: 0,
                 udp_bind_order: 0,
                 requested_bind: None,
-                udp_shared: false,
                 udp_readable: None,
                 open_ready: None,
                 receive_filter: None,
@@ -2219,7 +2150,6 @@ impl Network {
                 keep_interval: 75,
                 keep_count: 9,
                 backlog: 1,
-                icmp_pending: None,
                 hop_limit: 64,
                 receive_hops: false,
                 ipv4_pmtu: Ipv4Pmtu::default(),
@@ -2229,7 +2159,6 @@ impl Network {
                 multicast: None,
                 icmp_filter: [0; 4],
                 icmp6_filter: [0; 32],
-                raw_ingress: 0,
                 header_included: protocol == 255,
                 raw_checksum: if protocol == 58 { 2 } else { -1 },
                 hop_message: 52,
@@ -2492,6 +2421,57 @@ mod shared_lifetime_tests {
         }
         assert!(client.poll(0x19).unwrap() & (8 | 16) != 0);
     }
+    #[test]
+    fn reused_listener_can_receive_a_new_syn_for_a_detached_time_wait_tuple() {
+        for (family, host) in [(2, "127.0.0.1"), (10, "[::1]")] {
+            let fabric = Fabric::new().unwrap();
+            let net = fabric.environment(2, NetworkMode::Full).unwrap();
+            let dest = format!("{host}:34121").parse().unwrap();
+            let source = format!("{host}:34122").parse().unwrap();
+            for _ in 0..3 {
+                let listener = net.socket(family, 1, 0).unwrap();
+                listener.set_option(1, 2, 1).unwrap();
+                listener.bind(dest).unwrap();
+                listener.listen(2).unwrap();
+                let client = net.socket(family, 1, 0).unwrap();
+                client.set_option(1, 2, 1).unwrap();
+                client.bind(source).unwrap();
+                assert_eq!(client.connect(dest), Err(NetError(115)));
+                assert!(client.connect_complete().unwrap());
+                let (peer, addr) = listener.accept().unwrap();
+                assert_eq!(addr, source);
+                drop((peer, listener));
+                fabric.advance(Some(net.0.key));
+                assert!(client.recv(1, 0).unwrap().data.is_empty());
+                drop(client);
+                fabric.advance(Some(net.0.key));
+                let inner = fabric.0.borrow();
+                let node = &inner.nodes[&net.0.key];
+                assert_eq!(
+                    node.detached
+                        .iter()
+                        .filter(|entry| {
+                            node.sockets.get::<tcp::Socket>(entry.handle).state()
+                                == tcp::State::TimeWait
+                        })
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+    #[test]
+    fn unspecified_tcp_port_zero_reports_refusal_without_waiting_for_a_timer() {
+        let fabric = Fabric::new().unwrap();
+        let net = fabric.environment(2, NetworkMode::Full).unwrap();
+        for (family, remote) in [(2, "0.0.0.0:0"), (10, "[::]:0"), (10, "[::ffff:0.0.0.0]:0")] {
+            let client = net.socket(family, 1, 0).unwrap();
+            assert_eq!(client.connect(remote.parse().unwrap()), Err(NetError(115)));
+            assert_eq!(client.resume_connect(), Err(NetError(111)), "{remote}");
+            assert!(fabric.0.borrow().nodes[&net.0.key].opening.is_empty());
+        }
+    }
+
     #[test]
     fn unspecified_connect_tcp_info_and_half_close_share_original_transport() {
         let fabric = Fabric::new().unwrap();
@@ -2874,14 +2854,8 @@ mod shared_lifetime_tests {
             let mut inner = fabric.0.borrow_mut();
             let now = inner.now();
             let node = inner.nodes.get_mut(&network.0.key).unwrap();
-            let (local, remote) = (
-                endpoint(local.parse().unwrap()),
-                endpoint(remote.parse().unwrap()),
-            );
-            let mut socket = tcp::Socket::new(
-                tcp::SocketBuffer::new(vec![0; 1024]),
-                tcp::SocketBuffer::new(vec![0; 1024]),
-            );
+            let (local, remote) = (local.parse().unwrap(), remote.parse().unwrap());
+            let mut socket = tcp::Socket::new(1024, 1024);
             socket.connect(node.iface.context(), remote, local).unwrap();
             let handle = node.sockets.add(socket);
             node.iface.poll(now, &mut node.port, &mut node.sockets);
@@ -2894,13 +2868,15 @@ mod shared_lifetime_tests {
                     if h.protocol != 6 {
                         return None;
                     }
-                    let tcp = smoltcp::wire::TcpPacket::new_checked(&p[h.offset..]).ok()?;
-                    tcp.syn().then_some(tcp.seq_number())
+                    let tcp =
+                        trames_tcpip_core::wire::transport::Tcp::parse(&p[h.offset..]).ok()?;
+                    tcp.has(trames_tcpip_core::wire::transport::SYN)
+                        .then_some(tcp.seq)
                 })
                 .unwrap();
             let tcp = node.sockets.get_mut::<tcp::Socket>(handle);
             let cx = node.iface.context();
-            assert!(!tcp.fail_unresolved_syn(cx, local, remote, syn + 1));
+            assert!(!tcp.fail_unresolved_syn(cx, local, remote, syn.wrapping_add(1)));
             assert!(!tcp.fail_unresolved_syn(cx, remote, local, syn));
             assert_eq!(tcp.state(), tcp::State::SynSent);
             assert!(tcp.fail_unresolved_syn(cx, local, remote, syn));
@@ -3321,6 +3297,56 @@ mod shared_lifetime_tests {
         peer.set_option(1, 33, -1).unwrap();
         assert_eq!(peer.get_option(1, 8), Ok(2304));
         assert_eq!(peer.recv(data.len(), 0).unwrap().data, data);
+    }
+
+    #[test]
+    fn local_shutdown_wakes_a_parked_tcp_writer_with_a_full_peer_window() {
+        for (family, address) in [(2, "127.0.0.1:34060"), (10, "[::1]:34060")] {
+            let fabric = Fabric::new().unwrap();
+            let net = fabric.environment(2, NetworkMode::Full).unwrap();
+            let socket = net.socket(family, 1, 0).unwrap();
+            let local = address.parse().unwrap();
+            socket.bind(local).unwrap();
+            assert_eq!(socket.connect(local), Err(NetError(115)));
+            assert!(socket.connect_complete().unwrap());
+            let data = vec![23; BUFFER];
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match socket.send(&data, 0, None) {
+                    Ok(n) => assert!(n > 0 && Instant::now() < deadline),
+                    Err(NetError(11)) => break,
+                    other => panic!("unexpected send result {other:?}"),
+                }
+            }
+            let (_target, signal) = tcp_io_waiter();
+            let _sub = socket.subscribe_tcp_ready(&signal).unwrap();
+            assert!(!signal.ready());
+            socket.shutdown(1).unwrap();
+            assert!(signal.ready());
+            assert_eq!(socket.send(b"x", 0, None), Err(NetError(32)));
+        }
+    }
+
+    #[test]
+    fn local_shutdown_wakes_a_parked_tcp_reader_without_peer_traffic() {
+        let fabric = Fabric::new().unwrap();
+        let net = fabric.environment(2, NetworkMode::Full).unwrap();
+        let listener = net.socket(2, 1, 0).unwrap();
+        let address = "127.0.0.1:34061".parse().unwrap();
+        listener.bind(address).unwrap();
+        listener.listen(1).unwrap();
+        let client = net.socket(2, 1, 0).unwrap();
+        assert_eq!(client.connect(address), Err(NetError(115)));
+        assert!(client.connect_complete().unwrap());
+        let (peer, _) = listener.accept().unwrap();
+        assert!(matches!(peer.recv(1, 0), Err(NetError(11))));
+        let (_target, signal) = tcp_io_waiter();
+        let _sub = peer.subscribe_tcp_ready(&signal).unwrap();
+        assert!(!signal.ready());
+        peer.shutdown(0).unwrap();
+        assert!(signal.ready());
+        assert_eq!(peer.recv(1, 0).unwrap().length, 0);
+        assert_eq!(peer.send(b"x", 0, None), Ok(1));
     }
 
     #[test]

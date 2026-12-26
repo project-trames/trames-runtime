@@ -30,7 +30,7 @@ pub(crate) fn udp4(
     p[22..24].copy_from_slice(&dport.to_be_bytes());
     p[24..26].copy_from_slice(&(8 + data.len() as u16).to_be_bytes());
     p[28..].copy_from_slice(data);
-    smoltcp::wire::Ipv4Packet::new_unchecked(&mut p).fill_checksum();
+    trames_tcpip_core::wire::ip::fill_v4_checksum(&mut p).expect("IPv4 header");
     p
 }
 fn filter(code: &[(u16, u8, u8, u32)]) -> Vec<u8> {
@@ -337,11 +337,10 @@ fn tun_ipv6_and_notification_reentry_hold_no_fabric_or_topology_lock() {
     }
     reply.swap(40, 42);
     reply.swap(41, 43);
-    let source =
-        smoltcp::wire::IpAddress::from("fd00:55::2".parse::<core::net::Ipv6Addr>().unwrap());
-    let destination =
-        smoltcp::wire::IpAddress::from("fd00:55::1".parse::<core::net::Ipv6Addr>().unwrap());
-    smoltcp::wire::UdpPacket::new_unchecked(&mut reply[40..]).fill_checksum(&source, &destination);
+    let source = core::net::IpAddr::from("fd00:55::2".parse::<core::net::Ipv6Addr>().unwrap());
+    let destination = core::net::IpAddr::from("fd00:55::1".parse::<core::net::Ipv6Addr>().unwrap());
+    trames_tcpip_core::wire::transport::fill_checksum(source, destination, 17, &mut reply[40..])
+        .unwrap();
     tun.write(&reply).unwrap();
     assert_eq!(client.recv(100, 0).unwrap().data, b"IPv6");
 }
@@ -464,10 +463,10 @@ fn persistent_tun_reopens_without_stale_packets_and_uses_live_mtu() {
     let mut datagram = Vec::new();
     while let Ok(packet) = other.read(256) {
         assert!(packet.len() <= 100);
-        let ip = smoltcp::wire::Ipv4Packet::new_checked(packet.as_slice()).unwrap();
-        assert!(ip.verify_checksum());
-        assert_eq!(usize::from(ip.frag_offset()), datagram.len());
-        datagram.extend_from_slice(ip.payload());
+        let ip = trames_tcpip_core::wire::ip::IpPacket::parse(packet.as_slice()).unwrap();
+        assert!(ip.valid_checksum());
+        assert_eq!(usize::from(ip.fragment.unwrap().offset), datagram.len());
+        datagram.extend_from_slice(ip.payload);
     }
     assert_eq!(datagram.get(8..), Some(payload.as_slice()));
     other.set_persist(false).unwrap();

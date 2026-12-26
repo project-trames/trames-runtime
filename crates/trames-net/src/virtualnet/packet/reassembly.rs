@@ -8,17 +8,17 @@ use trames_shared::collections::CatalogMap;
 const HIGH_THRESH: usize = 4 * 1024 * 1024;
 type Key = (IpAddr, IpAddr, u32, u8, u32);
 
-pub(crate) struct Fragment {
+pub(crate) struct Fragment<'a> {
     key: Key,
     mark: u32,
     offset: usize,
     more: bool,
-    header: Arc<[u8]>,
-    data: Arc<[u8]>,
+    header: &'a [u8],
+    data: &'a [u8],
 }
-impl Fragment {
+impl<'a> Fragment<'a> {
     pub(crate) fn parse(
-        p: &[u8],
+        p: &'a [u8],
         ingress: u32,
         mark: u32,
     ) -> core::result::Result<Option<Self>, ()> {
@@ -87,8 +87,8 @@ impl Fragment {
             mark,
             offset,
             more,
-            header: Arc::from(&p[..header_len]),
-            data: Arc::from(&p[data_offset..]),
+            header: &p[..header_len],
+            data: &p[data_offset..],
         }))
     }
 }
@@ -111,7 +111,7 @@ impl Fragments {
             + self.received
             + self.spans.len() * core::mem::size_of::<(usize, Arc<[u8]>)>()
     }
-    fn accept(&mut self, f: &Fragment, now: Instant) -> bool {
+    fn accept(&mut self, f: &Fragment<'_>, now: Instant) -> bool {
         if self.poisoned {
             return false;
         }
@@ -141,11 +141,11 @@ impl Fragments {
         if !f.more {
             self.end = Some(extent);
         }
-        if f.offset == 0 {
+        if f.offset == 0 && self.received != 0 {
             self.mark = f.mark;
-            self.header = f.header.clone();
+            self.header = f.header.into();
         }
-        self.spans.insert(f.offset, f.data.clone());
+        self.spans.insert(f.offset, f.data.into());
         self.received += f.data.len();
         self.updated = now;
         true
@@ -157,7 +157,7 @@ impl Fragments {
             let len = (p.len() + self.received) as u16;
             p[2..4].copy_from_slice(&len.to_be_bytes());
             p[6..8].fill(0);
-            smoltcp::wire::Ipv4Packet::new_unchecked(&mut p).fill_checksum();
+            trames_tcpip_core::wire::ip::fill_v4_checksum(&mut p).expect("IPv4 header");
         } else {
             p[6] = self.protocol;
             p[4..6].copy_from_slice(&(self.received as u16).to_be_bytes());
@@ -194,43 +194,67 @@ impl Family {
     }
     fn push(
         &mut self,
-        f: &Fragment,
+        f: &Fragment<'_>,
         now: Instant,
         timeout: Duration,
     ) -> core::result::Result<Option<Fragments>, ()> {
         let key = f.key;
         self.expire(now);
-        let mut flow = self.remove(key).unwrap_or_else(|| Fragments {
-            header: f.header.clone(),
-            mark: f.mark,
-            protocol: key.3,
-            spans: Default::default(),
-            end: None,
-            received: 0,
-            poisoned: false,
-            expires: now + timeout,
-            updated: now,
-        });
-        let accepted = flow.accept(f, now);
-        if accepted && flow.end == Some(flow.received) {
-            return Ok(Some(flow));
+        // IPv6 atomic fragments are complete in their own right. They
+        // neither displace nor poison an incomplete set with the same ID.
+        let atomic = f.offset == 0 && !f.more;
+        let existing = if atomic {
+            None
+        } else {
+            self.flows.get_mut(&key)
+        };
+        if let Some(flow) = existing {
+            let previous = flow.bytes();
+            let updated = flow.updated;
+            if !flow.accept(f, now) {
+                return Err(());
+            }
+            // Keep the original expiry. Fragments in one ingress batch
+            // also share the same last-use timestamp.
+            self.bytes += flow.bytes() - previous;
+            if updated != now {
+                self.oldest.remove(&(updated, key));
+                self.oldest.insert((now, key), ());
+            }
+            if flow.end == Some(flow.received) {
+                return Ok(self.remove(key));
+            }
+        } else {
+            let mut flow = Fragments {
+                header: f.header.into(),
+                mark: f.mark,
+                protocol: key.3,
+                spans: Default::default(),
+                end: None,
+                received: 0,
+                poisoned: false,
+                expires: now + timeout,
+                updated: now,
+            };
+            let accepted = flow.accept(f, now);
+            debug_assert!(accepted);
+            if atomic {
+                return Ok(Some(flow));
+            }
+            self.bytes += flow.bytes();
+            self.expires.insert((flow.expires, key), ());
+            self.oldest.insert((now, key), ());
+            self.flows.insert(key, flow);
         }
-        let charge = flow.bytes();
-        while self.bytes + charge > HIGH_THRESH {
-            let Some((&(_, victim), _)) = self.oldest.first_key_value() else {
+        while self.bytes > HIGH_THRESH {
+            // Ties within a batch must not evict the span just admitted.
+            let Some(&(_, victim)) = self.oldest.keys().find(|(_, k)| *k != key) else {
+                self.remove(key);
                 return Err(());
             };
             self.remove(victim);
         }
-        self.bytes += charge;
-        self.oldest.insert((flow.updated, key), ());
-        self.expires.insert((flow.expires, key), ());
-        self.flows.insert(key, flow);
-        if accepted {
-            Ok(None)
-        } else {
-            Err(())
-        }
+        Ok(None)
     }
 }
 
@@ -239,7 +263,7 @@ pub(crate) struct Reassembly([Family; 2]);
 impl Reassembly {
     pub(crate) fn push(
         &mut self,
-        f: &Fragment,
+        f: &Fragment<'_>,
         now: Instant,
         v6_timeout: u64,
     ) -> core::result::Result<Option<Fragments>, ()> {
@@ -271,6 +295,22 @@ impl Reassembly {
         self.0
             .iter()
             .any(|t| t.flows.iter().any(|(_, f)| f.poisoned))
+    }
+    #[cfg(test)]
+    pub(super) fn assert_accounting(&self) {
+        for f in &self.0 {
+            assert_eq!(f.flows.len(), f.expires.len());
+            assert_eq!(f.flows.len(), f.oldest.len());
+            assert_eq!(
+                f.bytes,
+                f.flows.values().map(Fragments::bytes).sum::<usize>()
+            );
+            assert!(f.bytes <= HIGH_THRESH);
+            for (key, entry) in &f.flows {
+                assert!(f.expires.contains_key(&(entry.expires, *key)));
+                assert!(f.oldest.contains_key(&(entry.updated, *key)));
+            }
+        }
     }
     #[cfg(test)]
     pub(super) fn within_budget(&self) -> bool {

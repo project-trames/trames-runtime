@@ -79,19 +79,9 @@ pub(crate) fn rewrite(p: &mut [u8], k: Key) -> bool {
         }
         b[..2].copy_from_slice(&k.tuple.source.port().to_be_bytes());
         b[2..4].copy_from_slice(&k.tuple.destination.port().to_be_bytes());
-        let (s, d) = (
-            smoltcp::wire::IpAddress::from(src),
-            smoltcp::wire::IpAddress::from(dst),
-        );
-        if h.protocol == 6 {
-            smoltcp::wire::TcpPacket::new_unchecked(b).fill_checksum(&s, &d);
-        } else {
-            // Raw listeners can receive an IP datagram before UDP validates its
-            // length. Translation needs a complete UDP segment to checksum.
-            let Ok(mut udp) = smoltcp::wire::UdpPacket::new_checked(b) else {
-                return false;
-            };
-            udp.fill_checksum(&s, &d);
+        // NAT needs the complete UDP payload even for raw IP traffic.
+        if trames_tcpip_core::wire::transport::fill_checksum(src, dst, h.protocol, b).is_err() {
+            return false;
         }
     } else if matches!(h.protocol, 1 | 58) {
         let b = &mut p[h.offset..];
@@ -106,14 +96,12 @@ pub(crate) fn rewrite(p: &mut [u8], k: Key) -> bool {
         if matches!(b[0], 0 | 8 | 128 | 129) {
             b[4..6].copy_from_slice(&id.to_be_bytes());
         }
-        if h.protocol == 1 {
-            smoltcp::wire::Icmpv4Packet::new_unchecked(b).fill_checksum();
-        } else if let (IpAddr::V6(s), IpAddr::V6(d)) = (src, dst) {
-            smoltcp::wire::Icmpv6Packet::new_unchecked(b).fill_checksum(&s, &d);
+        if trames_tcpip_core::wire::icmp::fill_checksum(src, dst, b).is_err() {
+            return false;
         }
     }
     if p[0] >> 4 == 4 {
-        smoltcp::wire::Ipv4Packet::new_unchecked(p).fill_checksum();
+        trames_tcpip_core::wire::ip::fill_v4_checksum(p).expect("IPv4 header");
     }
     true
 }
@@ -509,7 +497,7 @@ pub(crate) fn message(
     }
     p[offset + n..].copy_from_slice(&body[..size - offset - n]);
     if source.is_ipv4() {
-        smoltcp::wire::Ipv4Packet::new_unchecked(&mut p).fill_checksum();
+        trames_tcpip_core::wire::ip::fill_v4_checksum(&mut p).expect("IPv4 header");
     }
     let mut k = Key {
         protocol,

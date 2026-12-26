@@ -386,11 +386,18 @@ impl Endpoint {
             )
         };
         #[cfg(any(target_vendor = "apple", windows))]
-        let ready = {
+        let fds = {
             let mut fds = [PollFd::new(self.as_fd(), wanted)];
             poll(&mut fds, PollTimeout::ZERO).map_err(from_errno)?;
-            fds[0].revents().unwrap_or(PollFlags::empty())
+            fds
         };
+        #[cfg(windows)]
+        let ready = fds[0].revents().unwrap_or(PollFlags::empty());
+        #[cfg(target_vendor = "apple")]
+        let (ready, read_hangup) = apple_ready(
+            &fds[0],
+            events & 0x2000 != 0 && _connected && matches!(self.socket, NativeSocket::Tcp(_)),
+        );
         let mut result = 0;
         #[cfg(target_vendor = "apple")]
         if events & 2 != 0
@@ -415,34 +422,9 @@ impl Endpoint {
                 result |= guest;
             }
         }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(unix)]
         if read_hangup {
             result |= 0x2000;
-        }
-        #[cfg(target_vendor = "apple")]
-        if events & 0x2000 != 0
-            && ready.contains(PollFlags::POLLIN)
-            && matches!(self.socket, NativeSocket::Tcp(_))
-            && _connected
-        {
-            // Darwin has no POLLRDHUP. Query the original TCP state only for
-            // requested, readable half-close observations, including queued data.
-            // A peek alone misses FIN while unread payload remains buffered.
-            let mut info: nix::libc::tcp_connection_info = unsafe { core::mem::zeroed() };
-            let mut length = core::mem::size_of_val(&info) as nix::libc::socklen_t;
-            // SAFETY: initialized local host struct and its exact writable size.
-            let ok = unsafe {
-                nix::libc::getsockopt(
-                    self.as_fd().as_raw_fd(),
-                    nix::libc::IPPROTO_TCP,
-                    nix::libc::TCP_CONNECTION_INFO,
-                    (&mut info as *mut nix::libc::tcp_connection_info).cast(),
-                    &mut length,
-                )
-            } == 0;
-            if ok && matches!(info.tcpi_state, 0 | 5 | 7 | 8 | 10) {
-                result |= 0x2000;
-            }
         }
         #[cfg(windows)]
         if events & 0x2000 != 0
@@ -456,6 +438,38 @@ impl Endpoint {
         Ok(result & (events | 8 | 16 | 32))
     }
 }
+
+#[cfg(target_vendor = "apple")]
+fn apple_ready(fd: &PollFd<'_>, watch_fin: bool) -> (PollFlags, bool) {
+    const CLOSE_WAIT: u8 = 5;
+    let mut ready = fd.revents().unwrap_or(PollFlags::empty());
+    let hangup = ready.contains(PollFlags::POLLHUP)
+        && !ready.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL);
+    // Darwin lacks POLLRDHUP. A peek misses FIN behind unread bytes.
+    if !(hangup || watch_fin && ready.contains(PollFlags::POLLIN)) {
+        return (ready, false);
+    }
+    let Ok(info) = host_options::tcp_connection_info(fd.as_fd()) else {
+        return (ready, false);
+    };
+    if hangup && info.tcpi_state == CLOSE_WAIT {
+        ready.remove(PollFlags::POLLHUP);
+        ready |= fd.events() & PollFlags::POLLIN;
+        // Combined read/write polls can hide write readiness after peer FIN.
+        // Sample write alone so a full send buffer still applies backpressure.
+        if fd.events().contains(PollFlags::POLLOUT) && !ready.contains(PollFlags::POLLOUT) {
+            let mut write = [PollFd::new(fd.as_fd(), PollFlags::POLLOUT)];
+            if poll(&mut write, PollTimeout::ZERO).is_ok() {
+                ready |= write[0].revents().unwrap_or(PollFlags::empty());
+            }
+        }
+    }
+    (
+        ready,
+        watch_fin && matches!(info.tcpi_state, 0 | CLOSE_WAIT | 7 | 8 | 10),
+    )
+}
+
 /// One level sample per fabric transaction, rather than one poll/recv per idle
 /// gateway flow per packet round. Scheduler sleep/wakeup remains in HostEvents.
 pub(crate) fn ready_many(sockets: &[(&Arc<Socket>, u16)]) -> Vec<u16> {
@@ -486,6 +500,9 @@ pub(super) fn sample_many<'a>(sockets: impl Iterator<Item = (&'a Endpoint, u16)>
     }
     fds.iter()
         .map(|fd| {
+            #[cfg(target_vendor = "apple")]
+            let flags = apple_ready(fd, false).0;
+            #[cfg(not(target_vendor = "apple"))]
             let flags = fd.revents().unwrap_or(PollFlags::empty());
             [
                 (PollFlags::POLLIN, 1),

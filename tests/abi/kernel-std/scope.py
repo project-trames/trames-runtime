@@ -28,7 +28,8 @@ def inputs(messages):
             for line in dep.read_text().splitlines():
                 if line.endswith(".rs:"):
                     path = Path(line[:-1].replace("\\ ", " ")).resolve()
-                    if path.is_relative_to(Path.cwd() / "crates"):
+                    if (path.is_relative_to(Path.cwd() / "crates")
+                            or path.is_relative_to(Path.cwd() / "vendor/trames-tcpip/crates")):
                         dest.add(path.relative_to(Path.cwd()).as_posix())
     if not complete or not libraries or not tests:
         sys.exit("Need a successful cargo check --lib --tests with local dep-info")

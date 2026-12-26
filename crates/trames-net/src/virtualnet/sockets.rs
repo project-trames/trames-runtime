@@ -4,14 +4,14 @@ use trames_kernel_net::inet;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PortUse {
     Ephemeral,
-    Connect(SocketAddr, smoltcp::time::Instant),
+    Connect(SocketAddr, trames_tcpip_core::time::Instant),
     Bind,
     Listen,
 }
 
 enum PortSlot {
     Free,
-    Recycle(usize, smoltcp::wire::TcpSeqNumber),
+    Recycle(usize, u32),
 }
 
 pub(super) fn addresses_overlap(a: SocketAddr, a_dual: bool, b: SocketAddr, b_dual: bool) -> bool {
@@ -159,7 +159,6 @@ impl Socket {
                 rx += b;
             }
         }
-        rx += state.icmp_pending.as_ref().map_or(0, |p| p.0.len());
         crate::SocketInfo {
             namespace_id: 0, // Filled by the public socket wrapper.
             family: self.family,
@@ -439,12 +438,12 @@ impl Socket {
             if socket.state() == tcp::State::Closed
                 || socket
                     .local_endpoint()
-                    .is_none_or(|ep| !addresses_overlap(address, dual, super::address(ep), false))
+                    .is_none_or(|ep| !addresses_overlap(address, dual, ep, false))
             {
                 continue;
             }
             if let PortUse::Connect(peer, now) = usage {
-                if socket.remote_endpoint() != Some(endpoint(peer)) {
+                if socket.remote_endpoint() != Some(peer) {
                     continue;
                 }
                 if address.ip().is_loopback() && peer.ip().is_loopback() {
@@ -545,19 +544,10 @@ impl Socket {
     pub(super) fn open_raw(&self) -> Result<()> {
         let mut i = self.network.0.fabric.0.borrow_mut();
         let n = i.nodes.get_mut(&self.network.0.key).ok_or(NetError(100))?;
-        let mut socket = raw::Socket::new(
-            if self.family == 2 {
-                smoltcp::wire::IpVersion::Ipv4
-            } else {
-                smoltcp::wire::IpVersion::Ipv6
-            },
-            smoltcp::wire::IpProtocol::from(self.protocol),
-            raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; 16], vec![0; BUFFER]),
-            raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; 16], vec![0; BUFFER]),
-        );
+        let mut socket = raw::Socket::new(self.family == 10, self.protocol, 16, BUFFER);
         socket.set_mark(self.mark.get());
+        socket.set_allow_oversized_receive(true);
         socket.observe_errors(Arc::new(raw_errors::Receiver(Arc::downgrade(&self.meta))));
-        socket.set_linux_receive(self.raw_transport());
         self.state.borrow_mut().handles = vec![n.sockets.add(socket)];
         Ok(())
     }
@@ -611,8 +601,7 @@ impl Socket {
             let mut s = icmp::Socket::new_owned(16, BUFFER);
             s.observe_errors(Arc::new(raw_errors::Receiver(Arc::downgrade(&self.meta))));
             s.set_hop_limit(Some(self.state.borrow().hop_limit));
-            s.bind(icmp::Endpoint::Ident(a.port()))
-                .map_err(|_| NetError(22))?;
+            s.bind(a.port()).map_err(|_| NetError(22))?;
             self.state.borrow_mut().handles = vec![n.sockets.add(s)];
         }
         if self.kind == 4 && self.state.borrow().handles.is_empty() {
@@ -628,7 +617,6 @@ impl Socket {
             if let Some(source) = &state.udp_readable {
                 n.udp_readers.insert(state.udp_bind_order, source.clone());
             }
-            state.udp_shared = state.reuse || state.reuse_port;
             state.udp_group = state.reuse_port.then(|| self.reuse_port_group());
             let specific = !a.ip().is_unspecified();
             for (index, address) in addresses.into_iter().enumerate() {
@@ -724,7 +712,7 @@ impl Socket {
         let mut addresses = BTreeMap::new();
         for &handle in &state.handles {
             let slot = n.sockets.get::<tcp::Socket>(handle);
-            let local = addr(slot.listen_endpoint().addr.expect("per-address listener"));
+            let local = slot.listen_endpoint().addr.expect("per-address listener");
             let entry = addresses.entry(local).or_insert((0usize, None));
             if slot.is_listening() {
                 entry.1 = Some(handle);
@@ -734,7 +722,7 @@ impl Socket {
         }
         let port = state.bound.expect("bound listener").port();
         for (ip, (pending, idle)) in addresses {
-            let ep = endpoint(SocketAddr::new(ip, port));
+            let ep = SocketAddr::new(ip, port);
             if let Some(handle) = idle {
                 if pending >= backlog {
                     state.handles.retain(|&h| h != handle);
@@ -807,9 +795,7 @@ impl Socket {
         }
         for a in addresses {
             let mut socket = state.new_tcp_socket(a.ip(), self.mark.get());
-            socket
-                .listen_queued(endpoint(a), backlog)
-                .map_err(|_| NetError(22))?;
+            socket.listen_queued(a, backlog).map_err(|_| NetError(22))?;
             state.add_listener_slot(socket, &mut n.sockets, &mut n.tcp_waiters);
         }
         // listen takes the port again with the socket's current reuse options.
@@ -847,7 +833,6 @@ impl Socket {
         let handle = state.handles.swap_remove(index);
         let s = n.sockets.get_mut::<tcp::Socket>(handle);
         let (local, peer) = s.accept_endpoints().expect("ready passive child");
-        let (local, peer) = (address(local), address(peer));
         let connected = s.state() != tcp::State::Closed;
         let listen_address = s.listen_endpoint().addr.expect("per-address listener");
         let receive_filter = s.receive_filter();
@@ -866,9 +851,9 @@ impl Socket {
             slot.is_listening()
         });
         if !has_idle && occupied < state.backlog {
-            let mut replacement = state.new_tcp_socket(addr(listen_address), self.mark.get());
+            let mut replacement = state.new_tcp_socket(listen_address, self.mark.get());
             replacement
-                .listen_queued(IpEndpoint::new(listen_address, local.port()), state.backlog)
+                .listen_queued(SocketAddr::new(listen_address, local.port()), state.backlog)
                 .map_err(|_| NetError(22))?;
             state.add_listener_slot(replacement, &mut n.sockets, &mut n.tcp_waiters);
         }
@@ -889,7 +874,6 @@ impl Socket {
             tcp_bind_port: 0,
             udp_bind_order: 0,
             requested_bind: None,
-            udp_shared: false,
             udp_readable: None,
             open_ready: None,
             receive_filter,
@@ -917,7 +901,6 @@ impl Socket {
             keep_interval: state.keep_interval,
             keep_count: state.keep_count,
             backlog: 1,
-            icmp_pending: None,
             hop_limit: state.hop_limit,
             receive_hops: state.receive_hops,
             ipv4_pmtu: state.ipv4_pmtu,
@@ -927,7 +910,6 @@ impl Socket {
             multicast: None,
             icmp_filter: state.icmp_filter,
             icmp6_filter: state.icmp6_filter,
-            raw_ingress: 0,
             raw_checksum: state.raw_checksum,
             header_included: state.header_included,
             hop_message: state.hop_message,
@@ -1045,7 +1027,7 @@ impl Socket {
                 for handle in &s.handles {
                     node.sockets
                         .get_mut::<udp::Socket>(*handle)
-                        .set_receive_peer((a.port() != 0).then(|| endpoint(a)));
+                        .set_receive_peer((a.port() != 0).then_some(a));
                 }
             }
             s.peer = Some(a);
@@ -1096,18 +1078,17 @@ impl Socket {
             PortSlot::Free
         };
         let mut state = self.state.borrow_mut();
-        if state.shared_tcp_binding && state.requested_bind.is_some() {
-            let local = Some(endpoint(bound));
-            let remote = Some(endpoint(a));
-            if n.sockets.iter().any(|(_, socket)| matches!(socket, smoltcp::socket::Socket::Tcp(tcp)
-                if tcp.state() != tcp::State::Closed && tcp.local_endpoint() == local && tcp.remote_endpoint() == remote
-                    && tcp.accepts_device(state.device.unwrap_or(0)))) {
-                return Err(NetError(99));
-            }
+        if state.shared_tcp_binding
+            && state.requested_bind.is_some()
+            && n.sockets
+                .tcp_flow(now, bound, a, state.device.unwrap_or(0))
+                .is_some()
+        {
+            return Err(NetError(99));
         }
         n.opening.try_reserve(1).map_err(|_| NetError(12))?;
         let mut s = state.new_tcp_socket(bound.ip(), self.mark.get());
-        s.connect(n.iface.context(), endpoint(a), endpoint(bound))
+        s.connect(n.iface.context(), a, bound)
             .map_err(|_| NetError(22))?;
         if let PortSlot::Recycle(index, sequence) = slot {
             s.inherit_time_wait_sequence(sequence);
@@ -1230,6 +1211,7 @@ impl Socket {
         if !connected && self.kind != 2 {
             return Err(NetError(107));
         }
+        let changed = (how != 1 && !state.read_closed) || (how != 0 && !state.write_closed);
         if how != 1 {
             state.read_closed = true;
         }
@@ -1238,6 +1220,14 @@ impl Socket {
             if self.kind == 1 {
                 n.sockets.get_mut::<tcp::Socket>(state.handles[0]).close();
                 n.dirty = true;
+            }
+        }
+        // A local half-close makes a parked syscall runnable even if a
+        // zero window prevents FIN transmission or the peer stays idle.
+        // Publish through the same post-unlock path as protocol changes.
+        if self.kind == 1 && changed {
+            if let Some(source) = n.tcp_waiters.get(&state.handles[0]).cloned() {
+                i.notifications.push(source);
             }
         }
         if how != 1 {
@@ -1372,10 +1362,9 @@ impl Socket {
                     let ep = n.sockets.get::<udp::Socket>(**h).endpoint();
                     ep.addr.is_some_and(|p| {
                         if let Some(source) = selected {
-                            addr(p) == source || group_bound
+                            p == source || group_bound
                         } else {
-                            addr(p).is_ipv4() == a.is_ipv4()
-                                && addr(p).is_loopback() == a.ip().is_loopback()
+                            p.is_ipv4() == a.is_ipv4() && p.is_loopback() == a.ip().is_loopback()
                         }
                     })
                 })
@@ -1397,30 +1386,29 @@ impl Socket {
                 .get_mut::<udp::Socket>(h)
                 .send_slice(
                     bytes,
-                    smoltcp::socket::udp::UdpMetadata {
-                        endpoint: endpoint(a),
+                    trames_tcpip_core::socket::udp::UdpMetadata {
+                        endpoint: a,
                         received_ns: 0,
                         local_port: 0,
                         local_address: info
                             .filter(|i| !i.address.is_unspecified())
-                            .map(|i| ip(i.address))
-                            .or_else(|| selected.filter(|_| group_bound).map(ip)),
+                            .map(|i| i.address)
+                            .or_else(|| selected.filter(|_| group_bound)),
                         meta: {
                             let family = usize::from(a.is_ipv6());
                             let defaults = state.udp_options[family].fields;
                             let fields = control.fields[family];
-                            let mut meta = smoltcp::phy::PacketMeta::default();
-                            meta.mark = self.mark.get();
-                            meta.traffic_class =
-                                fields.traffic_class.or(defaults.traffic_class).unwrap_or(0);
-                            meta.ipv4_clear_df = !policy.udp_df() || ip_size > mtu as usize;
-                            // A software IP port may carry a full loopback or jumbo
-                            // datagram when the selected guest route admits it.
-                            meta.ipv4_route_admits_jumbo =
-                                a.is_ipv4() && ip_size > packet::MTU && ip_size <= mtu as usize;
-                            meta.omit_udp_checksum = state.no_check && a.is_ipv4();
-                            meta.hop_limit = fields.hop_limit.or(defaults.hop_limit);
-                            meta
+                            trames_tcpip_core::device::PacketMeta {
+                                mark: self.mark.get(),
+                                traffic_class: fields
+                                    .traffic_class
+                                    .or(defaults.traffic_class)
+                                    .unwrap_or(0),
+                                dont_fragment: policy.udp_df() && ip_size <= mtu as usize,
+                                omit_udp_checksum: state.no_check && a.is_ipv4(),
+                                hop_limit: fields.hop_limit.or(defaults.hop_limit),
+                                ..Default::default()
+                            }
                         },
                     },
                 )
@@ -1432,6 +1420,11 @@ impl Socket {
             // A full queue can still own pending IP fragments. Advance that
             // original resource before returning EAGAIN, as on successful IO.
             i.tick();
+            if i.udp_pressure {
+                // Let an already waiting local reader take the fabric
+                // before the producer can fill and drop the next datagram.
+                i.unlock_fair();
+            }
             sent?;
             return Ok(bytes.len());
         }
@@ -1722,14 +1715,20 @@ impl Socket {
                 if let Ok((data, meta)) = s.peek() {
                     // Peer filtering occurs on ingress. Datagrams queued before
                     // connect retain their original source and delivery order.
-                    let mut source = address(meta.endpoint);
+                    let mut source = meta.endpoint;
                     if let SocketAddr::V6(peer) = &mut source {
                         if peer.ip().is_unicast_link_local() {
                             peer.set_scope_id(meta.meta.ingress_index);
                         }
                     }
                     let size = data.len();
-                    let bytes = data[..count.min(size)].to_vec();
+                    let bytes = if flags & MSG_PEEK != 0 {
+                        data[..count.min(size)].to_vec()
+                    } else {
+                        let (mut bytes, _) = s.recv().map_err(|_| NetError(11))?;
+                        bytes.truncate(count);
+                        bytes
+                    };
                     let ipv6 = source.is_ipv6();
                     let options = state.udp_options[usize::from(ipv6)];
                     let mapped = !ipv6 && self.family == 10 && state.udp_options[1].receive_info;
@@ -1748,14 +1747,14 @@ impl Socket {
                         mapped_info: mapped && options.receive_info,
                         original_destination: if options.original_destination {
                             meta.local_address
-                                .map(|ip| SocketAddr::new(addr(ip), meta.local_port))
+                                .map(|ip| SocketAddr::new(ip, meta.local_port))
                         } else {
                             None
                         },
                     };
                     let packet_info = if options.receive_info || mapped {
                         meta.local_address.map(|a| {
-                            let address = addr(a);
+                            let address = a;
                             let interface = if meta.meta.ingress_index != 0 {
                                 let idx = meta.meta.ingress_index;
                                 headers.spec_destination = self
@@ -1801,11 +1800,8 @@ impl Socket {
                     if state.timestamp_option == 0 {
                         state.last_packet_ns = Some(stamp);
                     }
-                    if flags & MSG_PEEK == 0 {
-                        let _ = s.recv();
-                        if source.is_ipv4() {
-                            n.iface.record_udp_read_v4();
-                        }
+                    if flags & MSG_PEEK == 0 && source.is_ipv4() {
+                        n.iface.record_udp_read_v4();
                     }
                     return Ok(Received {
                         stream_minimum: 0,
@@ -1926,7 +1922,7 @@ impl Socket {
                 }
             } else if self.kind == 4 {
                 let s = n.sockets.get::<raw::Socket>(*h);
-                if s.can_recv() || state.icmp_pending.is_some() {
+                if s.can_recv() {
                     ready |= 1;
                 }
                 if s.can_send() {
@@ -1934,7 +1930,7 @@ impl Socket {
                 }
             } else if self.kind == 3 {
                 let s = n.sockets.get::<icmp::Socket>(*h);
-                if s.can_recv() || state.icmp_pending.is_some() {
+                if s.can_recv() {
                     ready |= 1;
                 }
                 if s.can_send() {
@@ -2086,13 +2082,11 @@ impl Socket {
             (1, 2) => {
                 state.reuse = value != 0;
                 state.shared_tcp_binding |= self.kind == 1 && state.reuse;
-                state.udp_shared |= value != 0 && state.udp_bind_order != 0;
             }
             (1, 15) if matches!(self.kind, 1 | 2) => {
                 state.reuse_port = value != 0;
                 state.shared_tcp_binding |= self.kind == 1 && state.reuse_port;
                 if state.udp_bind_order != 0 {
-                    state.udp_shared |= state.reuse_port;
                     state.udp_group = state.reuse_port.then(|| self.reuse_port_group());
                 }
             }
@@ -2256,7 +2250,7 @@ impl Socket {
                 }
                 match name {
                     4 => state.keep_idle = value as u32,
-                    // smoltcp uses a single idle/probe interval. These two
+                    // The transport uses a single idle/probe interval. These two
                     // Linux tuning values are retained for ABI compatibility;
                     // they do not replace its retransmission/expiry policy.
                     5 => state.keep_interval = value as u32,
@@ -2308,7 +2302,7 @@ impl Socket {
                         state.receive_buffer.min(state.window_clamp as usize)
                     }),
                     (6, 18) => s.set_user_timeout((state.user_timeout_ms != 0).then(|| {
-                        smoltcp::time::Duration::from_millis(state.user_timeout_ms.into())
+                        trames_tcpip_core::time::Duration::from_millis(state.user_timeout_ms.into())
                     })),
                     // TCP_MAXSEG configures the next handshake. An established
                     // socket keeps the negotiated MSS, including its option allowance.
@@ -2317,11 +2311,9 @@ impl Socket {
                     }
                     (6, 3) => s.set_cork(state.cork),
                     (6, 12) => s.set_quick_ack(state.quick_ack),
-                    (1, 9) | (6, 4) => s.set_keep_alive(
-                        state
-                            .keepalive
-                            .then_some(smoltcp::time::Duration::from_secs(state.keep_idle as u64)),
-                    ),
+                    (1, 9) | (6, 4) => s.set_keep_alive(state.keepalive.then_some(
+                        trames_tcpip_core::time::Duration::from_secs(state.keep_idle as u64),
+                    )),
                     _ => {}
                 }
             }
@@ -2331,9 +2323,7 @@ impl Socket {
             for h in &state.handles {
                 if self.kind == 2 {
                     let socket = n.sockets.get_mut::<udp::Socket>(*h);
-                    if (level, name) == (1, 2) && value != 0 {
-                        socket.allow_shared_delivery();
-                    } else if (level, name) == (1, 15) {
+                    if (level, name) == (1, 15) {
                         socket.set_reuse_port_group(state.udp_group);
                     }
                     socket.set_hop_limit(Some(state.hop_limit));
@@ -2355,7 +2345,7 @@ impl Socket {
         let mut fabric = self.network.0.fabric.0.borrow_mut();
         fabric.observe();
         let node = fabric.nodes.get(&self.network.0.key).ok_or(NetError(100))?;
-        let peer = peer.map(|p| endpoint(SocketAddr::new(p.ip().to_canonical(), p.port())));
+        let peer = peer.map(|p| SocketAddr::new(p.ip().to_canonical(), p.port()));
         Ok(self
             .state
             .borrow()
@@ -2708,7 +2698,7 @@ impl Socket {
                 1 => node
                     .sockets
                     .get_mut::<tcp::Socket>(*handle)
-                    .set_linux_binding(
+                    .set_bind_priority(
                         index,
                         state.listener_rank,
                         state.bound.is_some_and(|a| !a.ip().is_unspecified()),
@@ -2766,7 +2756,7 @@ impl Socket {
         let filter = instructions
             .map(crate::socket_filter::Program::new)
             .transpose()?
-            .map(|program| Arc::new(program) as Arc<dyn smoltcp::socket::ReceiveFilter>);
+            .map(|program| Arc::new(program) as Arc<dyn trames_tcpip_core::socket::ReceiveFilter>);
         let mut fabric = self.network.0.fabric.0.borrow_mut();
         let mut state = self.state.borrow_mut();
         if filter.is_none() && state.receive_filter.is_none() {
@@ -3002,7 +2992,7 @@ impl Socket {
                 bytes,
             );
             header[1] = class;
-            smoltcp::wire::Ipv4Packet::new_unchecked(&mut header).fill_checksum();
+            trames_tcpip_core::wire::ip::fill_v4_checksum(&mut header).expect("IPv4 header");
             header
         } else {
             let (IpAddr::V6(source), IpAddr::V6(destination)) = (source, a.ip()) else {
@@ -3050,6 +3040,42 @@ impl Socket {
             Ok(bytes.len())
         }
     }
+    fn raw_receive_header(
+        &self,
+        state: &State,
+        data: &[u8],
+        interface: u32,
+    ) -> Option<(packet::Header, u32)> {
+        let header = packet::header(data)?;
+        let peer = header.tuple.source.ip();
+        let destination = header.tuple.destination.ip();
+        let ingress = if interface != 0 {
+            interface
+        } else if destination.is_loopback() {
+            1
+        } else {
+            2
+        };
+        if state.peer.is_some_and(|a| a.ip() != peer)
+            || state
+                .bound
+                .is_some_and(|a| !a.ip().is_unspecified() && a.ip() != destination)
+            || state.device.is_some_and(|index| index != ingress)
+        {
+            return None;
+        }
+        if self.raw_transport() && state.raw_checksum >= 0 {
+            if let (IpAddr::V6(src), IpAddr::V6(dst)) = (peer, destination) {
+                let payload = &data[header.offset..];
+                if payload.len() < state.raw_checksum as usize + 2
+                    || packet::raw_v6_checksum(src, dst, self.protocol, payload) != 0
+                {
+                    return None;
+                }
+            }
+        }
+        Some((header, ingress))
+    }
     fn recv_raw(&self, count: usize, flags: u32) -> Result<Received> {
         if !self.raw_transport() && self.state.borrow().bound.is_none() {
             self.ensure_bound()?;
@@ -3074,74 +3100,42 @@ impl Socket {
                 truncated: false,
             });
         }
-        if state.icmp_pending.is_none() {
-            let n = fabric
-                .nodes
-                .get_mut(&self.network.0.key)
-                .ok_or(NetError(100))?;
-            for _ in 0..16 {
-                let (metadata, data) = n
-                    .sockets
-                    .get_mut::<raw::Socket>(state.handles[0])
-                    .recv_with_metadata()
-                    .map_err(|_| NetError(11))?;
-                let Some(header) = packet::header(data) else {
-                    continue;
-                };
-                let peer = header.tuple.source.ip();
-                if state.peer.is_some_and(|a| a.ip() != peer)
-                    || state.bound.is_some_and(|a| {
-                        !a.ip().is_unspecified() && a.ip() != header.tuple.destination.ip()
-                    })
-                {
-                    continue;
-                }
-                let ingress = if metadata.interface == 0 {
-                    if header.tuple.destination.ip().is_loopback() {
-                        1
-                    } else {
-                        2
-                    }
-                } else {
-                    metadata.interface
-                };
-                if state.device.is_some_and(|index| index != ingress) {
-                    continue;
-                }
-                if self.raw_transport() && state.raw_checksum >= 0 {
-                    if let (IpAddr::V6(src), IpAddr::V6(dst)) =
-                        (peer, header.tuple.destination.ip())
-                    {
-                        if data.len() - header.offset < state.raw_checksum as usize + 2
-                            || packet::raw_v6_checksum(
-                                src,
-                                dst,
-                                self.protocol,
-                                &data[header.offset..],
-                            ) != 0
-                        {
-                            continue;
-                        }
-                    }
-                }
-                state.last_hop = Some(if self.family == 2 { data[8] } else { data[7] });
-                state.raw_ingress = ingress;
-                state.icmp_pending = Some((data.to_vec(), peer, metadata.received_ns));
-                break;
+        let n = fabric
+            .nodes
+            .get_mut(&self.network.0.key)
+            .ok_or(NetError(100))?;
+        let socket = n.sockets.get_mut::<raw::Socket>(state.handles[0]);
+        // Leave a peeked packet in the protocol queue. It still consumes
+        // receive credit, including the one-datagram empty queue allowance.
+        let mut remaining = 16;
+        let (packet, stamp, header, ingress) = loop {
+            if remaining == 0 {
+                return Err(NetError(11));
             }
-        }
-        let (packet, peer, stamp) = state.icmp_pending.as_ref().ok_or(NetError(11))?;
-        let header = packet::header(packet).ok_or(NetError(22))?;
+            remaining -= 1;
+            let (metadata, data) = socket.peek_with_metadata().map_err(|_| NetError(11))?;
+            if let Some((header, ingress)) =
+                self.raw_receive_header(&state, data, metadata.interface)
+            {
+                break (data, metadata.received_ns, header, ingress);
+            }
+            socket.recv_with_metadata().map_err(|_| NetError(11))?;
+        };
+        let peer = header.tuple.source.ip();
+        state.last_hop = Some(if self.family == 2 {
+            packet[8]
+        } else {
+            packet[7]
+        });
         let ipv6 = self.family == 10;
         let data = if ipv6 {
             &packet[header.offset..]
         } else {
-            packet.as_slice()
+            packet
         };
         let length = data.len();
         let options = state.udp_options[usize::from(ipv6)];
         let destination = header.tuple.destination.ip();
-        let stamp = *stamp;
         let timestamp = (state.timestamp_option != 0).then_some((state.timestamp_option, stamp));
         let received = Received {
             stream_minimum: 0,
@@ -3164,11 +3158,11 @@ impl Socket {
                 ..Default::default()
             },
             packet_info: options.receive_info.then_some(crate::PacketInfo {
-                interface: state.raw_ingress,
+                interface: ingress,
                 address: destination,
             }),
             data: data[..count.min(length)].to_vec(),
-            address: Some(SocketAddr::new(*peer, 0)),
+            address: Some(SocketAddr::new(peer, 0)),
             length,
             truncated: count < length,
         };
@@ -3176,7 +3170,7 @@ impl Socket {
             state.last_packet_ns = Some(stamp);
         }
         if flags & MSG_PEEK == 0 {
-            state.icmp_pending = None;
+            socket.recv_with_metadata().map_err(|_| NetError(11))?;
         }
         Ok(received)
     }
@@ -3203,14 +3197,12 @@ impl Socket {
         }
         let bound = state.bound.unwrap();
         let source = self.icmp_or_raw_source(bound.ip(), a)?;
-        let v6 = match (source, a.ip()) {
-            (IpAddr::V4(_), IpAddr::V4(_)) => None,
-            (IpAddr::V6(src), IpAddr::V6(dst)) => Some((src, dst)),
-            _ => return Err(NetError(97)),
-        };
+        if source.is_ipv4() != a.is_ipv4() {
+            return Err(NetError(97));
+        }
         let fields = state.udp_options[usize::from(a.is_ipv6())].fields;
-        let mut metadata = icmp::MessageMetadata::from(ip(a.ip()));
-        metadata.local = Some(ip(source));
+        let mut metadata = icmp::MessageMetadata::from(a.ip());
+        metadata.local = Some(source);
         metadata.ip.mark = self.mark.get();
         metadata.ip.traffic_class = fields.traffic_class.unwrap_or(0);
         metadata.ip.hop_limit = fields.hop_limit;
@@ -3222,11 +3214,6 @@ impl Socket {
             .map_err(|_| NetError(11))?;
         data.copy_from_slice(bytes);
         data[4..6].copy_from_slice(&bound.port().to_be_bytes());
-        if let Some((src, dst)) = v6 {
-            smoltcp::wire::Icmpv6Packet::new_unchecked(data).fill_checksum(&src, &dst);
-        } else {
-            smoltcp::wire::Icmpv4Packet::new_unchecked(data).fill_checksum();
-        }
         drop(i);
         drop(state);
         self.fabric().advance(Some(self.network.0.key));
@@ -3264,8 +3251,8 @@ impl Socket {
         let options = state.udp_options[usize::from(ipv6)];
         loop {
             let (data, meta) = socket.peek_with_metadata().map_err(|_| NetError(11))?;
-            let peer = addr(meta.peer);
-            let destination = addr(meta.local.expect("received ICMP destination"));
+            let peer = meta.peer;
+            let destination = meta.local.expect("received ICMP destination");
             if data.first() != Some(&if ipv6 { 129 } else { 0 })
                 || state.peer.is_some_and(|a| a.ip() != peer)
                 || state

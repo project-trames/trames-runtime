@@ -12,11 +12,18 @@ pub(crate) mod mapped {
         ops::Range,
         sync::atomic::{AtomicUsize, Ordering::Relaxed},
     };
+    pub struct Offset;
+    impl Offset {
+        pub fn retire_shared(&self) {
+            panic!("unpublished offset retired");
+        }
+    }
     #[derive(Default)]
     pub struct MappingState(pub AtomicUsize);
     impl MappingState {
         pub fn replaced(&self, bytes: Range<u64>) {
-            assert_eq!(bytes, super::PAGE_SIZE..2 * super::PAGE_SIZE);
+            // Account observers cover the remaining shmem window.
+            assert_eq!(bytes, super::PAGE_SIZE..trames_memory::shmem::WINDOW);
             assert!(!crate::PREEMPT.disabled());
             self.0.fetch_add(1, Relaxed);
         }
@@ -33,8 +40,9 @@ pub fn shmem() {
     file.set_len(4 * SIZE).unwrap();
     let cell = shared_account::cell(&file, PAGE_SIZE).unwrap();
     let observer = Arc::new(mapped::MappingState::default());
-    cell.observe(&observer);
-    cell.observe(&observer);
+    let account = file.accounting::<shared_account::Account>().unwrap();
+    account.observe(&observer);
+    account.observe(&observer);
     assert_eq!(group.current(), 0);
     file.reserve_range(SIZE, 2 * SIZE).unwrap();
     assert_eq!(group.current(), 2 * SIZE);
@@ -68,7 +76,7 @@ pub fn shmem() {
     let pending = scope.finish().unwrap();
     assert_eq!(pending.progress, 0);
     assert!(pending.wait.ready());
-    let held = resource_io::holding(pending.wait.clone(), cell);
+    let held = resource_io::holding(pending.wait.clone(), Arc::new(cell));
     assert!(held.ready());
     assert!(matches!(
         resource_io::memory_result(Some(pending), Ok(())),

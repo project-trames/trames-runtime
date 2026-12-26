@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Run the product IP stack with a memory-only link and the kernel clock.
-use alloc::{sync::Arc, vec, vec::Vec};
-use smoltcp::{
-    iface::{Config, Interface, SocketSet},
-    phy::{Loopback, Medium},
+use alloc::{sync::Arc, vec::Vec};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use trames_tcpip_core::{
+    device::Loopback,
+    iface::{Config, Interface, IpCidr, SocketSet},
     socket::{tcp, udp, ReceiveFilter},
+    storage::PacketQueue,
     time::Instant,
-    wire::{HardwareAddress, IpAddress, IpCidr},
 };
 
-fn network(address: IpAddress, prefix: u8) -> (Loopback, Interface, SocketSet<'static>) {
-    let mut port = Loopback::new(Medium::Ip);
-    let mut config = Config::new(HardwareAddress::Ip);
+fn network(address: IpAddr, prefix: u8) -> (Loopback, Interface, SocketSet<'static>) {
+    let port = Loopback::new(1500);
+    let mut config = Config::default();
     config.receive_clock = trames_kernel::time::unix_nanos;
     config.random_seed = core::hint::black_box(731);
-    let mut interface = Interface::new(config, &mut port, Instant::from_millis(0));
-    interface.update_ip_addrs(|ips| ips.push(IpCidr::new(address, prefix)).unwrap());
+    let mut interface = Interface::new(config, Instant::from_millis(0));
+    interface.update_ip_addrs(|ips| ips.push(IpCidr::new(address, prefix)));
     (port, interface, SocketSet::new(Vec::new()))
 }
 
@@ -32,11 +33,10 @@ impl ReceiveFilter for Filter {
     }
 }
 pub fn udp() {
-    let address = IpAddress::v4(127, 0, 0, 1);
+    let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let (mut port, mut iface, mut sockets) = network(address, 8);
-    let buffer = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 64]);
+    let buffer = || PacketQueue::new(2, 64);
     let mut socket = udp::Socket::new(buffer(), buffer());
-    socket.enable_linux_receive();
     socket.set_receive_filter(Some(Arc::new(Filter)));
     socket.bind((address, 4000)).unwrap();
     socket.send_slice(b"drop", (address, 4000)).unwrap();
@@ -56,14 +56,13 @@ pub fn udp() {
 }
 
 pub fn tcp() {
-    let address = IpAddress::v6(0, 0, 0, 0, 0, 0, 0, 1);
+    let address = IpAddr::V6(Ipv6Addr::LOCALHOST);
     let (mut port, mut iface, mut sockets) = network(address, 128);
-    let buffer = || tcp::SocketBuffer::new(vec![0; 1024]);
-    let mut listener = tcp::Socket::new(buffer(), buffer());
+    let mut listener = tcp::Socket::new(1024, 1024);
     listener.listen((address, 4100)).unwrap();
     listener.enable_receive_timestamps(true);
     let server = sockets.add(listener);
-    let mut client = tcp::Socket::new(buffer(), buffer());
+    let mut client = tcp::Socket::new(1024, 1024);
     client
         .connect(iface.context(), (address, 4100), (address, 4101))
         .unwrap();
@@ -87,7 +86,6 @@ pub fn tcp() {
 }
 
 pub fn dns() {
-    use core::net::{IpAddr, Ipv4Addr};
     use trames_kernel::net::dns;
     use trames_kernel::Published;
     let q = b"\x12\x34\x01\x00\x00\x01\0\0\0\0\0\0\x09LOCALHOST\0\0\x01\0\x01";

@@ -42,7 +42,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
             continue
         if name == 'trames_memory' and 'software-execution' in message['features']:
             raise RuntimeError(f"software memory projection linked into {target}: {message['features']}")
-        if name in ('trames_kernel', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp',
+        if name in ('trames_kernel', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'trames_tcpip_core', 'trames_tcpip_wire',
                     'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host') and set(message['features']) & {
             'default', 'hosted', 'std-locks', 'std',
         }:
@@ -51,9 +51,6 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
             raise RuntimeError(f"wrong {name} ABI for {target}: {message['features']}")
         if full and name == 'trames_kernel' and 'tasks' not in message['features']:
             raise RuntimeError(f"incomplete task resources for {target}: {message['features']}")
-        if name == 'smoltcp' and not {'alloc', 'socket-tcp', 'socket-udp', 'socket-raw',
-                                      'socket-icmp', 'proto-ipv4', 'proto-ipv6'} <= set(message['features']):
-            raise RuntimeError(f"incomplete packet stack for {target}: {message['features']}")
         if name == 'hashbrown' and message['features']:
             raise RuntimeError(f"unexpected table features for {target}: {message['features']}")
         paths = list(map(Path, message['filenames']))
@@ -73,7 +70,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
         if full and name in ('serde', 'serde_json', 'serde_core') and 'std' in message['features']:
             raise RuntimeError(f'host serialization dependency in {target}: {name}')
         libs.add(name)
-        if name in ('trames_kernel', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp',
+        if name in ('trames_kernel', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'trames_tcpip_core', 'trames_tcpip_wire',
                     'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host'):
             # Cargo republishes release/libtrames_kernel.rlib on every
             # feature switch. rustc runs after Cargo releases its build lock.
@@ -93,13 +90,12 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
             args.extend(['-L', f'dependency={path.parent}'])
             if rebuild_core and name in ('core', 'alloc', 'compiler_builtins'):
                 args.extend(['--extern', f'noprelude:{name}={path}'])
-            if name in ('trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp',
+            if name in ('trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'trames_tcpip_core', 'trames_tcpip_wire',
                     'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host'):
                 args.extend(['--extern', f'{name}={path}'])
     expected = {'hashbrown', 'smallvec', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_memory', 'trames_shared'}
     if full:
-        expected.update(('bomalloc_core', 'trames_elf', 'trames_net', 'smoltcp', 'bitflags', 'byteorder',
-                         'cfg_if', 'heapless', 'hash32', 'stable_deref_trait', 'managed',
+        expected.update(('bomalloc_core', 'trames_elf', 'trames_net', 'trames_tcpip_core', 'trames_tcpip_wire', 'cfg_if',
                          'trames_linux', 'trames_vfs', 'trames_platform', 'trames_bridge',
                          'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host'))
         expected.update(('serde', 'serde_core', 'serde_json', 'itoa', 'memchr', 'zmij'))

@@ -4,6 +4,7 @@ import importlib.util
 from pathlib import Path
 import struct
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,41 @@ spec=importlib.util.spec_from_file_location('packetdrill_runner',HERE/'run-packe
 runner=importlib.util.module_from_spec(spec);spec.loader.exec_module(runner)
 
 class PacketEvidence(unittest.TestCase):
+    def test_mac_backends_use_disposable_registries_and_require_new_network_namespace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for mode in ('mac-hosted', 'mac-guest'):
+                with self.subTest(mode=mode), patch.object(runner.MacEnvironment, 'control') as control:
+                    args = SimpleNamespace(platform=mode, runner=root/'cli', rootfs=root/'root.tgz',
+                                           cpus=2, memory_mib=1024)
+                    fixture = runner.MacEnvironment(args, root, root/'bin')
+                    self.assertEqual(fixture.env['TRAMES_HOME'], str(root/'registry'))
+                    command = fixture.command(['packetdrill'])
+                    self.assertIn('unshare -n', ' '.join(command))
+                    self.assertIn('ip link show dev eth0', ' '.join(command))
+                    self.assertEqual(command[-1], 'packetdrill')
+                    if mode == 'mac-hosted':
+                        control.assert_any_call('network', 'create', 'loop', '--internal')
+                        self.assertNotIn('--outbound', command)
+                    else:
+                        self.assertEqual(command[1:6], ['env', 'run', 'wire', '--kernel', 'guest'])
+                        self.assertIn('--outbound', command)
+
+    def test_mac_backends_reject_an_amd64_artifact_before_launch(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root/'build.json').write_text('{"target":"amd64"}')
+            args = ['run-packetdrill.py', 'mac-guest', '--build', d, '--rootfs', d,
+                    '--runner', str(root/'unused'), '--out', str(root/'out')]
+            with patch('sys.argv', args), patch.object(runner.platform, 'system', return_value='Darwin'), \
+                    patch.object(runner.platform, 'machine', return_value='arm64'), \
+                    patch.object(runner.subprocess, 'run') as execute, patch('sys.stderr'):
+                with self.assertRaises(SystemExit) as error:
+                    runner.main()
+                self.assertEqual(error.exception.code, 2)
+                execute.assert_not_called()
+
+
     def test_cross_isa_execution_is_rejected_before_starting_a_guest(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d);(p/'build.json').write_text('{"target":"amd64"}')

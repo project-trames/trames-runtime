@@ -19,8 +19,7 @@ pub(super) fn error(p: &[u8]) -> Option<(usize, Key)> {
             if n < 20 || q.len() < n + 8 || u16::from_be_bytes([q[6], q[7]]) & 0x1fff != 0 {
                 return None;
             }
-            let ip = smoltcp::wire::Ipv4Packet::new_unchecked(q);
-            if !ip.verify_checksum() {
+            if !trames_tcpip_core::wire::ip::valid_v4_checksum(q) {
                 return None;
             }
             (
@@ -188,7 +187,7 @@ pub(super) fn translate(p: &mut [u8], t: &Track, source: bool) -> bool {
         }
     }
     if v4 {
-        smoltcp::wire::Ipv4Packet::new_unchecked(q).fill_checksum();
+        trames_tcpip_core::wire::ip::fill_v4_checksum(q).expect("IPv4 header");
     }
     rewrite(p, outer)
 }

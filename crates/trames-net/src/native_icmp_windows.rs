@@ -340,8 +340,11 @@ mod tests {
                 assert_eq!(checksum(&received.data[20..]), 0);
                 assert!(received.data[8] > 0);
             } else {
-                assert!(smoltcp::wire::Icmpv6Packet::new_unchecked(&received.data)
-                    .verify_checksum(&Ipv6Addr::LOCALHOST, &Ipv6Addr::LOCALHOST));
+                assert!(trames_tcpip_core::wire::icmp::valid_checksum(
+                    Ipv6Addr::LOCALHOST.into(),
+                    Ipv6Addr::LOCALHOST.into(),
+                    &received.data
+                ));
             }
             let short = socket.recv(3, MSG_TRUNC).unwrap();
             assert_eq!(short.length, received.data.len());

@@ -62,7 +62,7 @@ impl Published {
             !ports.bound(local) && !outbound.contains_key(&local)
         })?;
         let mut socket = udp_socket();
-        socket.bind(endpoint(local)).map_err(|_| NetError(99))?;
+        socket.bind(local).map_err(|_| NetError(99))?;
         let handle = sockets.add(socket);
         ports.datagrams.insert(local);
         self.peers.insert(
@@ -216,7 +216,7 @@ mod tests {
         let live = peer(&mut g, 0, 7, 1).unwrap();
         let waiting = g.published[0].peers[&"127.0.0.1:2".parse::<SocketAddr>().unwrap()].handle;
         let socket = g.node.sockets.get_mut::<udp::Socket>(waiting);
-        let dst = endpoint(g.published[0].guest);
+        let dst = g.published[0].guest;
         socket.send_slice(&[], dst).unwrap();
         socket.send_slice(&vec![1; 65507], dst).unwrap();
         g.reap_peers(None);

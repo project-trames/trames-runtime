@@ -38,12 +38,12 @@ package = "trames-interpreter"
 path = "{root}/crates/trames-interpreter"
 [dev-dependencies.trames-bridge]
 path = "{root}/crates/trames-bridge"
-[dev-dependencies.serde_json]
-version = "1.0"
 {dependencies}
 [patch.crates-io]
-smoltcp = {{ path = "{root}/vendor/smoltcp" }}
 wayland-backend = {{ path = "{root}/vendor/wayland-backend" }}
+wayland-sys = {{ path = "{root}/vendor/wayland-sys" }}
+wayland-server = {{ path = "{root}/vendor/wayland-server" }}
+wayland-scanner = {{ path = "{root}/vendor/wayland-scanner" }}
 '''
 cargo = out / 'Cargo.toml'
 changed = not cargo.exists() or cargo.read_text() != generated

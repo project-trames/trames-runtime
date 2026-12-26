@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run identical, hashed packetdrill scripts on isolated native Linux and KVM."""
+"""Run identical, hashed packetdrill scripts on isolated Linux, KVM and Mac HVF."""
 import argparse
 import collections
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import re
@@ -56,9 +57,57 @@ def outcome(case, code, timed, counts, error, trace=()):
     if code==0:return 'passed' if wire else 'missing_packet_evidence'
     return 'failed'
 
+class MacEnvironment:
+    """Private product registry. Every case unshares its own Linux network namespace."""
+    def __init__(self, args, work, bins):
+        self.args = args
+        self.runner = str(args.runner.resolve())
+        self.env = dict(os.environ, TRAMES_HOME=str(work / 'registry'))
+        self.control('env', 'create', 'wire', '--archive', str(args.rootfs),
+                     '--cpus', str(args.cpus), '--memory', f'{args.memory_mib}MiB',
+                     '--vulkan', 'false', '--network', 'host' if args.platform == 'mac-guest' else 'none')
+        if args.platform == 'mac-hosted':
+            self.control('network', 'create', 'loop', '--internal')
+            self.control('-e', 'wire', 'config', 'set', 'network.mode', 'bridge', 'network.bridge', 'loop')
+        self.control('-e', 'wire', 'config', 'set', 'display.windows', 'false',
+                     'components.audio', 'false', 'components.audio_input', 'false',
+                     'components.vaapi', 'false', 'components.thunking', 'false')
+        self.control('-e', 'wire', 'files', 'cp', '-r', str(bins), 'guest:/opt/gvisor')
+        self.control('-e', 'wire', 'permissions', 'deny', '--all')
+
+    def control(self, *options):
+        result = subprocess.run([self.runner, *options], env=self.env,
+                                capture_output=True, timeout=90)
+        if result.returncode:
+            raise RuntimeError((options, result.returncode, result.stderr[-1024:]))
+
+    def command(self, tool):
+        if self.args.platform == 'mac-guest':
+            # The Guest requires a grant even for documentation addresses
+            # routed to TUN. Only execute the tool in a new network namespace.
+            launch = ['env', 'run', 'wire', '--kernel', 'guest', '--outbound',
+                      '--cpus', str(self.args.cpus), '--memory-mib', str(self.args.memory_mib)]
+        else:
+            launch = ['debug', 'env-run', 'wire', '--no-windows', '--no-pty']
+        return [self.runner, *launch, '--', '/bin/sh', '-ec',
+                'mkdir -p /results; /usr/bin/unshare -n "$@" & child=$!; wait "$child"',
+                'packetdrill-case', '/bin/sh', '-ec',
+                'ip link show dev lo >/dev/null; '
+                'if ip link show dev eth0 >/dev/null 2>&1; then exit 125; fi; exec "$@"',
+                'isolated-packetdrill', *tool]
+
+    def export(self, logs, stem):
+        trace = '/results/' + stem + '.hex'
+        result = subprocess.run([self.runner, 'debug', 'env-run', 'wire', '--fs', 'get',
+                                 trace, str(logs / (stem + '.hex'))],
+                                capture_output=True, timeout=30, env=self.env)
+        if result.returncode:
+            (logs / (stem + '.export-error')).write_bytes(result.stderr)
+            (logs / (stem + '.hex')).unlink(missing_ok=True)
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('platform',choices=['native','kvm'])
+    p.add_argument('platform',choices=['native','kvm','mac-hosted','mac-guest'])
     p.add_argument('--build',type=Path,required=True)
     p.add_argument('--rootfs',type=Path,required=True)
     p.add_argument('--runner',type=Path)
@@ -71,33 +120,40 @@ def main():
     p.add_argument('--timeout',type=int,default=30)
     p.add_argument('--tolerance-usecs',type=int,default=50000)
     a=p.parse_args()
-    if a.platform=='kvm' and not a.runner:p.error('KVM requires --runner')
+    mac = a.platform in ('mac-hosted', 'mac-guest')
+    if a.platform!='native' and not a.runner:p.error('Runtime requires --runner')
     if a.platform=='native' and resource.getrlimit(resource.RLIMIT_MEMLOCK)[0] < 64*1024*1024:
         p.error('Native packetdrill needs a 64 MiB process memlock budget for mlockall and its worker stacks; set the test service LimitMEMLOCK=64M')
     a.build=a.build.resolve();a.rootfs=a.rootfs.resolve();a.out=a.out.resolve()
     record=json.loads((a.build/'build.json').read_text())
     host={'x86_64':'amd64','amd64':'amd64','aarch64':'arm64','arm64':'arm64'}.get(platform.machine().lower())
-    if platform.system()!='Linux' or host!=record['target']:
-        p.error('Execution requires a Linux host with the same ISA as the packetdrill binary and guest')
+    if platform.system()!=('Darwin' if mac else 'Linux') or host!=record['target'] or (mac and host!='arm64'):
+        p.error('Execution requires a matching host OS and the same ISA as the packetdrill binary and guest')
+    if mac and not a.rootfs.is_file():p.error('Mac requires a rootfs tar archive')
     if record['binary_sha256']!=sha(a.build/'packetdrill'):p.error('Packetdrill binary differs from build record')
     cases=json.loads((HERE/'cases.json').read_text())['cases']
     if a.case:
         wanted=set(a.case);cases=[c for c in cases if c['name'] in wanted]
         if {c['name'] for c in cases}!=wanted:p.error('Unknown case selection')
-    a.out.mkdir(parents=True,exist_ok=False);logs=a.out/'logs';logs.mkdir();logs.chmod(0o777)
+    a.out.mkdir(parents=True,exist_ok=False);logs=a.out/'logs';logs.mkdir()
+    if a.platform=='native':logs.chmod(0o777)
     plan=dict(platform=a.platform,machine='amd64' if record['target']=='amd64' else 'arm64',build=record,
               runner_sha256=sha(a.runner.resolve()) if a.runner else None,mode=a.mode,
-              backend='Runtime virtual packet stack in fresh guest netns' if a.platform=='kvm' else 'Linux kernel in fresh mapped-user/net/mount/pid namespaces',
+              backend='Runtime virtual packet stack in fresh guest netns' if a.platform!='native' else 'Linux kernel in fresh mapped-user/net/mount/pid namespaces',
               cpus=a.cpus,memory_mib=a.memory_mib,timeout=a.timeout,tolerance_usecs=a.tolerance_usecs,
               native_memlock=resource.getrlimit(resource.RLIMIT_MEMLOCK) if a.platform=='native' else None,
               strict_packet_matching=True,offload_requested=a.mode!='software',offload_coverage=False,
               cases=[dict(c,sha256=sha(HERE/'cases'/c['script'])) for c in cases],
               driver_sha256=sha(Path(__file__)),native_isolation_sha256=sha(RUNTIME/'tests/gvisor/native-sandbox.sh'))
+    if mac:plan['rootfs_sha256']=sha(a.rootfs)
     save(a.out/'plan.json',plan);results=[]
     def checkpoint():
         save(a.out/'results.json',results);save(a.out/'summary.json',dict(selected=len(cases),completed=len(results),complete=len(cases)==len(results),counts=dict(collections.Counter(r['status'] for r in results))))
     with tempfile.TemporaryDirectory(prefix='packetdrill-',dir=a.out) as temp:
-        temp=Path(temp);temp.chmod(0o755);bins=temp/'bin';bins.mkdir();shutil.copy2(a.build/'packetdrill',bins/'packetdrill');shutil.copytree(HERE/'cases',bins/'cases')
+        temp=Path(temp)
+        if a.platform=='native':temp.chmod(0o755)
+        bins=temp/'bin';bins.mkdir();shutil.copy2(a.build/'packetdrill',bins/'packetdrill');shutil.copytree(HERE/'cases',bins/'cases')
+        desktop = MacEnvironment(a, temp, bins) if mac else None
         for i,c in enumerate(cases):
             stem=f'case-{i:03d}';work=temp/stem;work.mkdir();work.chmod(0o755)
             env=['/usr/bin/env','PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',*(['PD_SOFTWARE_TUN=1'] if a.mode=='software' else []),'PD_PACKET_LOG=/results/'+stem+'.hex']
@@ -108,13 +164,17 @@ def main():
             if a.platform=='native':
                 (work/'root').mkdir();(work/'root').chmod(0o777)
                 command=['unshare','--user','--map-users=0:1000000:65536','--map-groups=0:1000000:65536','--setgroups','allow','--setuid','0','--setgid','0','--mount','--uts','--ipc','--net','--pid','--fork','--kill-child=KILL','--','/bin/sh',str(RUNTIME/'tests/gvisor/native-sandbox.sh'),str(a.rootfs),str(bins),str(work),str(logs),'packetdrill',*tool]
+            elif desktop:
+                command=desktop.command(tool)
             else:
                 fixture=work/'rootfs';shutil.copytree(a.rootfs,fixture,symlinks=True);(fixture/'opt/gvisor').mkdir(parents=True,exist_ok=True);shutil.copytree(bins,fixture/'opt/gvisor',dirs_exist_ok=True)
                 command=[str(a.runner.resolve()),'run','--cpus',str(a.cpus),'--memory-mib',str(a.memory_mib),'--timeout-ms',str(a.timeout*1000),'--network','full','--store',str(store),'--rootfs',str(fixture),'--','/bin/sh','-ec','mkdir -p /results; /usr/bin/unshare -n "$@" & child=$!; wait "$child"','packetdrill-case',*tool]
             started=time.monotonic();timed=False
             with (logs/(stem+'.stdout')).open('wb') as stdout,(logs/(stem+'.stderr')).open('wb') as stderr:
-                try:code=subprocess.run(command,stdout=stdout,stderr=stderr,timeout=a.timeout+15).returncode
+                try:code=subprocess.run(command,stdout=stdout,stderr=stderr,timeout=a.timeout+15,env=desktop.env if desktop else None).returncode
                 except subprocess.TimeoutExpired:code=-1;timed=True
+            if desktop and not timed:
+                desktop.export(logs,stem)
             if a.platform=='kvm' and not timed:
                 with (logs/(stem+'.hex')).open('wb') as output:
                     exported=subprocess.run([str(a.runner.resolve()),'read-file','--store',str(store),'--','/results/'+stem+'.hex'],stdout=output,stderr=subprocess.PIPE,timeout=20)

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![recursion_limit = "256"]
 //! Host-side library benchmark. No guest CPU, filesystem or physical NIC involved.
 use std::{
     io::{self, Read, Write},

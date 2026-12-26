@@ -62,7 +62,19 @@ impl<'a> PollFd<'a> {
         }
     }
     pub fn revents(&self) -> Option<PollFlags> {
-        Some(self.returned)
+        let mut ready = self.returned;
+        // Winsock can report just POLLHUP for a peer FIN. In CLOSE_WAIT
+        // the read side has EOF and the local write half remains open.
+        // Keep real hangups and connection errors intact. Both single and
+        // batched samples use this adapter, without probing ordinary IO.
+        if ready.contains(PollFlags::POLLHUP)
+            && !ready.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL)
+            && native_tcp_info(self.fd).is_ok_and(|info| info.State == wsa::TCPSTATE_CLOSE_WAIT)
+        {
+            ready.remove(PollFlags::POLLHUP);
+            ready |= self.events & PollFlags::POLLIN;
+        }
+        Some(ready)
     }
 }
 #[derive(Clone, Copy)]

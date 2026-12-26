@@ -1,0 +1,212 @@
+//! Per-interface IP fragmentation. The transmit side retains a single
+//! unsent suffix; reassembly stores only bytes that have actually arrived.
+use crate::{
+    device::PacketMeta,
+    time::{Duration, Instant},
+    wire::ip::{IpPacket, fill_v4_checksum},
+};
+use alloc::{collections::BTreeMap, vec::Vec};
+use core::net::IpAddr;
+
+pub(super) struct Transmit {
+    packet: Vec<u8>,
+    pos: usize,
+    id: u32,
+    prefix: usize,
+    chunk: usize,
+    meta: PacketMeta,
+}
+impl Transmit {
+    pub fn new(packet: Vec<u8>, meta: PacketMeta, mtu: usize, id: u32) -> Option<Self> {
+        let h = IpPacket::parse(&packet).ok()?;
+        let v6 = h.header.source.is_ipv6();
+        if h.fragment.is_some() || h.header.dont_fragment || (v6 && h.prefix.len() != 40) {
+            return None;
+        }
+        let prefix = h.prefix.len();
+        let chunk = mtu.checked_sub(prefix + if v6 { 8 } else { 0 })? & !7;
+        if chunk == 0 {
+            return None;
+        }
+        Some(Self {
+            packet,
+            meta,
+            pos: 0,
+            id,
+            prefix,
+            chunk,
+        })
+    }
+    pub fn next(&mut self) -> (Vec<u8>, PacketMeta, bool) {
+        let start = self.prefix + self.pos;
+        let end = (start + self.chunk).min(self.packet.len());
+        let more = end < self.packet.len();
+        let mut part = Vec::with_capacity(self.prefix + 8 + end - start);
+        part.extend_from_slice(&self.packet[..self.prefix]);
+        if part[0] >> 4 == 6 {
+            let protocol = part[6];
+            part[6] = 44;
+            part[4..6].copy_from_slice(&((8 + end - start) as u16).to_be_bytes());
+            part.extend_from_slice(&[protocol, 0]);
+            part.extend_from_slice(&(self.pos as u16 | u16::from(more)).to_be_bytes());
+            part.extend_from_slice(&self.id.to_be_bytes());
+        } else {
+            part[2..4].copy_from_slice(&((self.prefix + end - start) as u16).to_be_bytes());
+            part[4..6].copy_from_slice(&(self.id as u16).to_be_bytes());
+            let offset = (self.pos / 8) as u16 | if more { 0x2000 } else { 0 };
+            part[6..8].copy_from_slice(&offset.to_be_bytes());
+            fill_v4_checksum(&mut part).unwrap();
+        }
+        part.extend_from_slice(&self.packet[start..end]);
+        self.pos += end - start;
+        (part, self.meta, more)
+    }
+}
+
+type Key = (u32, IpAddr, IpAddr, u8, u32);
+struct Assembly {
+    expires: Instant,
+    first: Option<(Vec<u8>, PacketMeta)>,
+    parts: BTreeMap<usize, Vec<u8>>,
+    end: Option<usize>,
+    filled: usize,
+    charged: usize,
+    invalid: bool,
+}
+#[derive(Default)]
+pub(super) struct Reassembly {
+    active: BTreeMap<Key, Assembly>,
+    times: BTreeMap<(Instant, Key), ()>,
+    used: usize,
+}
+impl Reassembly {
+    fn remove(&mut self, key: Key) -> Option<Assembly> {
+        let a = self.active.remove(&key)?;
+        self.used -= a.charged;
+        self.times.remove(&(a.expires, key));
+        Some(a)
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.times.first_key_value().map(|((d, _), _)| *d)
+    }
+    pub fn expire(&mut self, now: Instant) {
+        while let Some((&(d, k), _)) = self.times.first_key_value() {
+            if d > now {
+                break;
+            }
+            self.remove(k);
+        }
+    }
+    pub fn receive(
+        &mut self,
+        p: IpPacket<'_>,
+        meta: PacketMeta,
+        now: Instant,
+        budget: usize,
+    ) -> Option<(Vec<u8>, PacketMeta)> {
+        let f = p.fragment?;
+        let h = p.header;
+        let v6 = h.source.is_ipv6();
+        // Fragment extension is last in the parsed prefix. The core currently
+        // emits and reassembles IPv6 fragments directly after the base header.
+        if v6 && p.prefix.len() != 48 {
+            return None;
+        }
+        let header = if v6 { 40 } else { p.prefix.len() };
+        let key = (
+            meta.ingress_index,
+            h.source,
+            h.destination,
+            h.protocol,
+            f.id,
+        );
+        let start = usize::from(f.offset);
+        let end = start + p.payload.len();
+        if p.payload.is_empty()
+            || f.more && !p.payload.len().is_multiple_of(8)
+            || end > if v6 { 65535 } else { 65535 - header }
+        {
+            return None;
+        }
+        if v6 && !f.more && start == 0 {
+            // Atomic fragments never interact with an incomplete datagram.
+            let mut bytes = p.prefix[..40].to_vec();
+            bytes[6] = h.protocol;
+            bytes[4..6].copy_from_slice(&(end as u16).to_be_bytes());
+            bytes.extend_from_slice(p.payload);
+            return Some((bytes, meta));
+        }
+        let charge = p.payload.len() + 64 + if start == 0 { header } else { 0 };
+        let saved = self.active.get(&key);
+        if saved.is_some_and(|a| a.invalid)
+            || saved.map_or(256, |a| a.charged).saturating_add(charge) > budget
+        {
+            return None;
+        }
+        let extra = charge + if saved.is_some() { 0 } else { 256 };
+        // Evict by deadline under pressure. Do not strand every new flow
+        // for an entire IP timeout, or charge the base again on each part.
+        while self.used.saturating_add(extra) > budget {
+            let &(_, victim) = self.times.keys().find(|(_, k)| *k != key)?;
+            self.remove(victim)?;
+        }
+        let a = self.active.entry(key).or_insert_with(|| {
+            let expires = now + Duration::from_secs(if v6 { 60 } else { 30 });
+            self.times.insert((expires, key), ());
+            self.used += 256;
+            Assembly {
+                expires,
+                first: None,
+                parts: BTreeMap::new(),
+                end: None,
+                filled: 0,
+                charged: 256,
+                invalid: false,
+            }
+        });
+        if a.parts
+            .range(..end)
+            .next_back()
+            .is_some_and(|(k, v)| *k + v.len() > start)
+            || a.end.is_some_and(|n| !f.more || end >= n)
+            || !f.more && a.parts.last_key_value().is_some_and(|(s, _)| *s >= end)
+        {
+            // Retain only a tombstone until the original deadline.
+            self.used -= a.charged - 256;
+            a.charged = 256;
+            a.invalid = true;
+            a.parts.clear();
+            a.first = None;
+            return None;
+        }
+        if !f.more {
+            a.end = Some(end);
+        }
+        if start == 0 {
+            a.first = Some((p.prefix[..header].to_vec(), meta));
+        }
+        self.used += charge;
+        a.charged += charge;
+        a.filled += p.payload.len();
+        a.parts.insert(start, p.payload.to_vec());
+        if a.end != Some(a.filled) {
+            return None;
+        }
+        let a = self.remove(key)?;
+        let (mut packet, first) = a.first?;
+        if v6 {
+            packet[6] = h.protocol;
+            packet[4..6].copy_from_slice(&(a.filled as u16).to_be_bytes());
+        } else {
+            let total = u16::try_from(packet.len() + a.filled).ok()?;
+            packet[2..4].copy_from_slice(&total.to_be_bytes());
+            packet[6..8].fill(0);
+            fill_v4_checksum(&mut packet).ok()?;
+        }
+        packet.reserve(a.filled);
+        for part in a.parts.into_values() {
+            packet.extend_from_slice(&part);
+        }
+        Some((packet, first))
+    }
+}

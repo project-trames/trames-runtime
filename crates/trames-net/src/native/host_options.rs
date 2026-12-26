@@ -1,6 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Options on the original host descriptor and native TCP statistics.
 use super::*;
+
+#[cfg(target_vendor = "apple")]
+pub(super) fn tcp_connection_info(fd: BorrowedFd<'_>) -> Result<libc::tcp_connection_info> {
+    // SAFETY: the Darwin statistics structure contains only integer fields.
+    let mut info: libc::tcp_connection_info = unsafe { core::mem::zeroed() };
+    let mut length = core::mem::size_of_val(&info) as libc::socklen_t;
+    // SAFETY: the descriptor is borrowed and the host writes at most length bytes.
+    if unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_CONNECTION_INFO,
+            (&mut info as *mut libc::tcp_connection_info).cast(),
+            &mut length,
+        )
+    } != 0
+    {
+        return Err(from_io(io::Error::last_os_error()));
+    }
+    Ok(info)
+}
+
 impl Endpoint {
     pub(super) fn set_option(
         &self,
@@ -267,7 +289,9 @@ impl Endpoint {
     pub(super) fn tcp_info(&self) -> Result<[u8; 104]> {
         #[cfg(windows)]
         return host_windows::tcp_info(self.as_fd()).map_err(from_io);
-        #[cfg(unix)]
+        #[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
+        return Ok([0; 104]);
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         {
             let mut out = [0; 104];
             #[cfg(target_os = "linux")]
@@ -289,21 +313,7 @@ impl Endpoint {
             }
             #[cfg(target_vendor = "apple")]
             {
-                let mut info: libc::tcp_connection_info = unsafe { core::mem::zeroed() };
-                let mut length = core::mem::size_of_val(&info) as libc::socklen_t;
-                // SAFETY: the host writes only into this initialized local struct.
-                if unsafe {
-                    libc::getsockopt(
-                        self.as_fd().as_raw_fd(),
-                        libc::IPPROTO_TCP,
-                        libc::TCP_CONNECTION_INFO,
-                        (&mut info as *mut libc::tcp_connection_info).cast(),
-                        &mut length,
-                    )
-                } != 0
-                {
-                    return Err(from_io(io::Error::last_os_error()));
-                }
+                let info = tcp_connection_info(self.as_fd())?;
                 out[0] = match info.tcpi_state {
                     0 => 7,
                     1 => 10,

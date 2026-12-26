@@ -120,7 +120,7 @@ fn udp_large_fragmentation_zero_truncation_and_connected_filter() {
     }
 }
 #[test]
-fn queued_large_udp_preserves_an_in_progress_ipv4_fragmenter() {
+fn queued_large_udp_preserves_datagrams_across_link_fragmentation() {
     let f = Fabric::new().unwrap();
     let a = net(&f, 2);
     let b = net(&f, 3);
@@ -136,8 +136,8 @@ fn queued_large_udp_preserves_an_in_progress_ipv4_fragmenter() {
         let sender = socket(&b, v6, false);
         sender.set_option(1, 7, 256 * 1024).unwrap();
         sender.connect(address).unwrap();
-        // Each IPv4 datagram needs more than one bounded fabric slice. Enqueue
-        // the next datagram before its predecessor has finished transmitting.
+        // The receiver must preserve order while multiple full datagrams
+        // traverse the MTU-sized link before the first application read.
         for id in 0..4u8 {
             let payload = vec![id; 60000];
             assert_eq!(

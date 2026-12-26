@@ -1,0 +1,6 @@
+[package]
+name = "trames-tcpip-wire"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true

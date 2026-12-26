@@ -2,7 +2,7 @@
 //! UDP group delivery on the guest's selected link.
 use super::*;
 use crate::{Device, DeviceKind};
-use smoltcp::wire::{IpProtocol, IpRepr, UdpPacket, UdpRepr};
+use trames_tcpip_core::wire::transport;
 
 pub(super) fn group(ip: IpAddr) -> bool {
     ip.is_multicast() || matches!(ip, IpAddr::V4(v) if v.is_broadcast())
@@ -408,17 +408,21 @@ impl Socket {
             ttl
         };
         if v6 && !hdrincl {
-            let mut header = smoltcp::wire::Ipv6Packet::new_unchecked(&mut packet);
-            header.set_traffic_class(class);
-            header.set_hop_limit(ttl);
+            packet[0] = 0x60 | (class >> 4);
+            packet[1] = (packet[1] & 0xf) | (class << 4);
+            packet[7] = ttl;
         } else if !hdrincl {
             packet[1] = class;
             packet[8] = ttl;
-            let mut header = smoltcp::wire::Ipv4Packet::new_unchecked(&mut packet);
             if self.kind == 2 {
-                header.set_dont_frag(policy.udp_df() && bytes.len() + 28 <= dev.mtu as usize);
+                packet[6] = (packet[6] & !0x40)
+                    | if policy.udp_df() && bytes.len() + 28 <= dev.mtu as usize {
+                        0x40
+                    } else {
+                        0
+                    };
             }
-            header.fill_checksum();
+            trames_tcpip_core::wire::ip::fill_v4_checksum(&mut packet).expect("local IPv4 header");
         }
         let mut mark = self.mark.get();
         if !view.graph.read().unwrap().udp_group_hooks(
@@ -507,10 +511,8 @@ impl Inner {
         let dst = header.tuple.destination;
         let group_ip = dst.ip();
         let v6 = group_ip.is_ipv6();
-        let Ok(udp) = UdpPacket::new_checked(&packet[header.offset..]) else {
-            return;
-        };
-        if v6 && (udp.checksum() == 0 || !udp.verify_checksum(&ip(src.ip()), &ip(dst.ip()))) {
+        let udp = &packet[header.offset..];
+        if !transport::valid_checksum(src.ip(), dst.ip(), 17, udp) {
             return;
         }
         let membership = (group_ip, index);
@@ -528,7 +530,7 @@ impl Inner {
         {
             return;
         }
-        let mut meta = smoltcp::phy::PacketMeta::default();
+        let mut meta = trames_tcpip_core::device::PacketMeta::default();
         let hops = packet[if v6 { 7 } else { 8 }];
         meta.hop_limit = Some(hops);
         meta.traffic_class = if v6 {
@@ -537,17 +539,6 @@ impl Inner {
             packet[1]
         };
         meta.ingress_index = index;
-        let ip_repr = IpRepr::new(
-            ip(src.ip()),
-            ip(dst.ip()),
-            IpProtocol::Udp,
-            udp.len() as usize,
-            hops,
-        );
-        let udp_repr = UdpRepr {
-            src_port: src.port(),
-            dst_port: dst.port(),
-        };
         for s in node
             .registry
             .iter()
@@ -597,14 +588,14 @@ impl Inner {
                     .get::<udp::Socket>(h)
                     .endpoint()
                     .addr
-                    .is_some_and(|a| addr(a).is_ipv6() == v6)
+                    .is_some_and(|a| a.is_ipv6() == v6)
             }) {
-                node.sockets.get_mut::<udp::Socket>(h).process_wire(
-                    node.iface.context(),
+                let _ = node.sockets.get_mut::<udp::Socket>(h).deliver(
+                    src,
+                    dst,
                     meta,
-                    &ip_repr,
-                    &udp_repr,
-                    &udp,
+                    udp,
+                    trames_shared::time::unix_nanos(),
                 );
             }
         }

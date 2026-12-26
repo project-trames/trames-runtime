@@ -1,0 +1,64 @@
+//! ICMPv4 and ICMPv6. Error messages can carry a truncated quoted datagram.
+use crate::{
+    Error, Result, checksum,
+    ip::{ICMPV6, IpPacket},
+    put, split, word,
+};
+use core::net::IpAddr;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Message<'a> {
+    pub kind: u8,
+    pub code: u8,
+    pub parameter: [u8; 4],
+    pub data: &'a [u8],
+}
+impl<'a> Message<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        let (prefix, data) = split(bytes, 8)?;
+        Ok(Self {
+            kind: prefix[0],
+            code: prefix[1],
+            parameter: crate::array(prefix, 4),
+            data,
+        })
+    }
+    pub fn identifier(&self) -> u16 {
+        word(&self.parameter, 0)
+    }
+    pub fn sequence(&self) -> u16 {
+        word(&self.parameter, 2)
+    }
+    pub fn quote(&self) -> Result<IpPacket<'a>> {
+        IpPacket::quoted(self.data)
+    }
+    pub fn emit(&self, src: IpAddr, dst: IpAddr, buf: &mut [u8]) -> Result<usize> {
+        let n = self.data.len() + 8;
+        let bytes = buf.get_mut(..n).ok_or(Error::Short)?;
+        bytes[0] = self.kind;
+        bytes[1] = self.code;
+        bytes[4..8].copy_from_slice(&self.parameter);
+        bytes[8..].copy_from_slice(self.data);
+        fill_checksum(src, dst, bytes)?;
+        Ok(n)
+    }
+}
+fn sum(src: IpAddr, dst: IpAddr, buf: &[u8]) -> Result<u16> {
+    match (src, dst) {
+        (IpAddr::V4(_), IpAddr::V4(_)) => Ok(checksum::internet(buf)),
+        (IpAddr::V6(_), IpAddr::V6(_)) => checksum::transport(src, dst, ICMPV6, buf),
+        _ => Err(Error::Invalid),
+    }
+}
+pub fn valid_checksum(src: IpAddr, dst: IpAddr, buf: &[u8]) -> bool {
+    buf.len() >= 4 && sum(src, dst, buf) == Ok(0)
+}
+pub fn fill_checksum(src: IpAddr, dst: IpAddr, buf: &mut [u8]) -> Result<()> {
+    if buf.len() < 4 {
+        return Err(Error::Short);
+    }
+    put(buf, 2, 0);
+    let c = sum(src, dst, buf)?;
+    put(buf, 2, c);
+    Ok(())
+}

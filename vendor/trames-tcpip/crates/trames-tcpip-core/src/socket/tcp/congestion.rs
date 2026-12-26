@@ -1,0 +1,156 @@
+//! Byte-counting slow start, Reno additive increase and fixed-point CUBIC.
+//! Protocol time is in milliseconds. Window units are bytes except when
+//! evaluating the cubic curve in whole segments.
+use crate::time::{Duration, Instant};
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CongestionControl {
+    None,
+    Reno,
+    #[default]
+    Cubic,
+}
+#[derive(Debug)]
+pub(super) struct Path {
+    pub mode: CongestionControl,
+    pub cwnd: usize,
+    pub mss: usize,
+    threshold: usize,
+    growth: usize,
+    peak: usize,
+    epoch: Option<Instant>,
+    origin: usize,
+    k: i64,
+    pub floor_ms: u64,
+    pub srtt: u64,
+    pub variance: u64,
+    backoff: u8,
+    sample: Option<(u32, Instant)>,
+}
+impl Default for Path {
+    fn default() -> Self {
+        Self {
+            mode: CongestionControl::Cubic,
+            cwnd: 14600,
+            mss: 1460,
+            threshold: usize::MAX,
+            growth: 0,
+            peak: 0,
+            epoch: None,
+            origin: 0,
+            k: 0,
+            floor_ms: 200,
+            srtt: 0,
+            variance: 0,
+            backoff: 0,
+            sample: None,
+        }
+    }
+}
+fn root(n: u64) -> i64 {
+    let (mut l, mut r) = (0u64, 1u64 << 22);
+    while r - l > 1 {
+        let m = (l + r) / 2;
+        if m.saturating_pow(3) <= n {
+            l = m;
+        } else {
+            r = m;
+        }
+    }
+    l as i64
+}
+impl Path {
+    pub fn set_mode(&mut self, mode: CongestionControl) {
+        if self.mode != mode {
+            self.epoch = None;
+            self.peak = 0;
+            self.growth = 0;
+            self.mode = mode;
+        }
+    }
+    pub fn start(&mut self, mss: usize) {
+        self.mss = mss.max(1);
+        self.cwnd = (10 * self.mss).min((2 * self.mss).max(14600));
+    }
+    pub fn window(&self) -> usize {
+        if self.mode == CongestionControl::None {
+            usize::MAX
+        } else {
+            self.cwnd
+        }
+    }
+    pub fn rto(&self) -> Duration {
+        let base = if self.srtt == 0 {
+            1000
+        } else {
+            self.srtt + (4 * self.variance).max(1)
+        };
+        Duration::from_millis(
+            (base.clamp(self.floor_ms, 60_000) << self.backoff.min(9)).min(120_000),
+        )
+    }
+    pub fn sent(&mut self, end: u32, now: Instant) {
+        if self.sample.is_none() {
+            self.sample = Some((end, now));
+        }
+    }
+    pub fn ack(&mut self, ack: u32, bytes: usize, now: Instant) {
+        self.backoff = 0;
+        if let Some((end, start)) = self.sample
+            && (ack.wrapping_sub(end) as i32) >= 0
+        {
+            let ms = (now - start).as_millis().clamp(1, 120_000) as u64;
+            if self.srtt == 0 {
+                self.srtt = ms;
+                self.variance = ms.div_ceil(2);
+            } else {
+                self.variance = (3 * self.variance + self.srtt.abs_diff(ms) + 2) / 4;
+                self.srtt = (7 * self.srtt + ms + 4) / 8;
+            }
+            self.sample = None;
+        }
+        if bytes == 0 || self.mode == CongestionControl::None {
+            return;
+        }
+        if self.cwnd < self.threshold {
+            self.cwnd += bytes.min(2 * self.mss);
+            return;
+        }
+        let mut increase = self.mss;
+        if self.mode == CongestionControl::Cubic {
+            let epoch = *self.epoch.get_or_insert_with(|| {
+                self.origin = self.peak.max(self.cwnd);
+                // K = cbrt((Wmax - Wstart) / 0.4), in milliseconds.
+                self.k = root(((self.origin - self.cwnd) as u64 * 2_500_000_000) / self.mss as u64);
+                now
+            });
+            let t = (now - epoch).as_millis().min(1_000_000) as i64 + self.srtt as i64 - self.k;
+            let target =
+                self.origin as i128 + i128::from(t).pow(3) * self.mss as i128 / 2_500_000_000;
+            let delta = (target - self.cwnd as i128).clamp(0, self.cwnd as i128 / 2) as usize;
+            increase = increase.max(delta);
+        }
+        self.growth = self.growth.saturating_add(bytes.saturating_mul(increase));
+        let extra = self.growth / self.cwnd;
+        self.growth %= self.cwnd;
+        self.cwnd = (self.cwnd + extra).min(1 << 30);
+    }
+    pub fn loss(&mut self, flight: usize, timeout: bool) {
+        self.sample = None;
+        if timeout {
+            self.backoff = self.backoff.saturating_add(1);
+        }
+        if self.mode == CongestionControl::None {
+            return;
+        }
+        self.peak = self.cwnd;
+        let reduced = if self.mode == CongestionControl::Reno {
+            flight / 2
+        } else {
+            flight * 7 / 10
+        };
+        self.threshold = reduced.max(2 * self.mss);
+        self.cwnd = if timeout { self.mss } else { self.threshold };
+        self.epoch = None;
+        self.growth = 0;
+    }
+}

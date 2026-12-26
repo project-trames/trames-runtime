@@ -317,7 +317,7 @@ fn packet() -> Vec<u8> {
     p[16..20].copy_from_slice(&[192, 0, 2, 4]);
     p[20..22].copy_from_slice(&18000u16.to_be_bytes());
     p[22..24].copy_from_slice(&19000u16.to_be_bytes());
-    smoltcp::wire::Ipv4Packet::new_unchecked(&mut p).fill_checksum();
+    trames_tcpip_core::wire::ip::fill_v4_checksum(&mut p).expect("IPv4 header");
     p
 }
 fn allows(ns: &Namespace, hook: u32) -> bool {

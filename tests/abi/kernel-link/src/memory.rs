@@ -54,10 +54,17 @@ pub fn shared_file() {
     assert_eq!(tail, [0; 2]);
     alias.copy_write(0, b"old");
     assert_eq!(file.read_at(base as u64, 3).unwrap(), [0; 3]);
+    // Truncation detached the old frame, but alias still owns its charge.
+    // The other page and that pin exhaust the two-frame budget.
+    assert_eq!(budget.available(), 0);
+    assert!(file.map(base, 4096).is_err());
+    file.punch_hole(base - 4096, 4096).unwrap();
+    assert_eq!(budget.available(), 4096);
     assert!(!Arc::ptr_eq(&alias, &map()));
+    assert_eq!(budget.available(), 0);
     drop(file);
     drop(page);
-    assert_eq!(budget.available(), 0);
+    assert_eq!(budget.available(), 4096);
     drop(alias);
     assert_eq!(budget.available(), 8192);
 }

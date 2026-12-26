@@ -654,12 +654,18 @@ mod tests {
         if code == 0 && !result.is_null() {
             unsafe { libc::freeaddrinfo(result) }
         }
-        if code == 0 {
-            0
-        } else if code == libc::EAI_NONAME {
-            3
-        } else {
-            2
+        match code {
+            0 => 0,
+            // A configured name with no address for this family is a
+            // successful DNS response with an empty answer (musl included).
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+            libc::EAI_NODATA => 0,
+            #[cfg(target_os = "linux")]
+            -9 => 0, // EAI_ADDRFAMILY
+            #[cfg(any(target_vendor = "apple", target_os = "android"))]
+            1 => 0, // EAI_ADDRFAMILY
+            libc::EAI_NONAME => 3,
+            _ => 2,
         }
     }
     #[cfg(windows)]

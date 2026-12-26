@@ -5,6 +5,29 @@ links carry real Ethernet frames; ordinary native root-namespace TCP/UDP keeps
 its BSD socket path. No host NIC, host bridge, host TAP, or host firewall is
 configured. There is no protocol broker or coordinator thread.
 
+## Protocol stack
+
+[trames-tcpip](../../vendor/trames-tcpip/README.md) provides the IP device,
+TCP, UDP, ICMP and raw endpoints. The vendored Rust workspace builds with
+`no_std` and `alloc`. [REVISION](../../vendor/trames-tcpip/REVISION) pins
+the [upstream source](https://github.com/project-trames/trames-tcpip).
+`trames-net` owns the Linux socket API, policy, routing, neighbors, Ethernet
+and native egress. Hosted and Guest callers use the same protocol implementation.
+
+Each node supplies its own address list, entropy seed, monotonic clock and
+queue-backed IP port. The interface indexes listeners, connected tuples,
+pending work and deadlines. Handles distinguish generations of a reused
+slot. The fabric drives the interface on input, socket changes and timer
+expiry. Its existing gateway approves external TCP connections before
+opening a transparent endpoint. The separate upstream flow admission API
+allows application-owned IP links to accept new flows. Runtime requires
+no host TUN device.
+
+A new SYN can replace a TIME_WAIT entry only after the sequence or
+timestamp check and successful admission by a listening endpoint or
+forwarder. A stale SYN, a full backlog or a socket filter dropping the
+handshake leaves the old entry and its deadline intact.
+
 ## Data path
 
 An IP socket resolves its actual next hop with ARP or IPv6 NDP. The resulting
@@ -92,18 +115,28 @@ work slice/queues contain floods, but do not make a cyclic topology useful.
 
 Virtual UDP applies SO_RCVBUF/SO_SNDBUF before bind and to live sockets.
 Packet descriptors derive from the byte budget (including zero-length
-messages), rather than an unrelated 16-message limit. Shrinking below occupied
-data preserves that data and blocks further enqueue until it drains. The small
-vendored [smoltcp patch](../../vendor/smoltcp/TRAMES-PATCHES.md) exposes owned-buffer
-resizing and preserves a pending IPv4 fragmenter across subsequent sends.
+messages). An empty receive queue may accept one complete UDP datagram
+or raw IP packet larger than SO_RCVBUF. The full size stays charged while
+a reader peeks, until the datagram is consumed. Shrinking
+below occupied data preserves the queue and blocks enqueue until it drains.
+The IP port carries whole datagrams through routing and NAT. Egress fragments
+IPv4 and IPv6 at the selected link MTU. A busy port retains unsent packets
+for retry.
+When a local UDP reader cannot fit another datagram of the same size,
+a Hosted sender gives a waiting executor priority on the existing fabric
+lock. Guest uses the usual scheduler notifications. TCP half-close also
+notifies local waiters after unlock, including when the peer window is zero.
 A full nonblocking writer advances its own pending protocol work before
 returning EAGAIN, without reacquiring the fabric or borrowing a guest task.
 
-Endpoint fragment caches allocate to received extent and evict the least
-recently updated incomplete datagram under a 512 KiB retained-data budget.
-Losing or poisoning a few datagrams therefore cannot close all admission for
-60 seconds. Overlapping datagrams remain invalid; pressure can discard old
-incomplete work. Pure bridge forwarding still never reassembles packets.
+Endpoint fragment caches retain received spans and charge up to 4 MiB
+per IP family. Pressure evicts the least recently updated incomplete
+datagram. Each receive batch shares a monotonic timestamp. Adding a span
+updates the existing entry and preserves the first fragment's expiry.
+IPv4 entries expire after 30 seconds and IPv6 uses the network namespace
+timeout. Overlaps invalidate a datagram. An IPv6 atomic fragment bypasses
+incomplete entries even when its ID matches. Pure bridge forwarding does
+not reassemble packets.
 
 The mutable fabric transaction remains the owner of the shared protocol stack.
 Within it, only dirty nodes, queued ingress and due protocol deadlines poll
@@ -140,6 +173,12 @@ cargo build -p trames-cli --locked
 target/debug/trames-run --network full --cpus 1 --max-instructions 100000000 target/packet-tun/packet-tun
 target/debug/trames-run --network full --cpus 2 --max-instructions 100000000 target/packet-tun/packet-tun
 ```
+
+## Protocol stack replacement — 2026-12-26
+
+The [migration report](../validation/trames-tcpip-20261226.md) records the
+pinned upstream version, platform checks, Linux interoperability, original
+gVisor socket results and paired measurements against the previous stack.
 
 ## Validation checkpoint — 2026-11-17
 

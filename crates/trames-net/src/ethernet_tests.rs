@@ -656,6 +656,28 @@ fn bridged_large_datagrams_survive_ip_firewall_defragmentation() {
 }
 
 #[test]
+fn udp_first_oversized_datagram_does_not_raise_the_receive_budget() {
+    let fabric = Fabric::new().unwrap();
+    let net = Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();
+    for (family, endpoint) in [(2, "127.0.0.1:34569"), (10, "[::1]:34569")] {
+        let address = endpoint.parse().unwrap();
+        let tx = net.socket(family, 2, 0).unwrap();
+        let rx = net.socket(family, 2, 0).unwrap();
+        rx.set_option(1, 8, 0).unwrap();
+        rx.bind(address).unwrap();
+        let budget = rx.get_option(1, 8).unwrap();
+        let payload = vec![0xab; budget as usize + 1];
+        tx.send(&payload, 0, Some(address)).unwrap();
+        tx.send(b"full", 0, Some(address)).unwrap();
+        assert_eq!(rx.recv(payload.len(), 0).unwrap().data, payload);
+        assert_eq!(rx.poll(1), Ok(0));
+        assert_eq!(rx.get_option(1, 8), Ok(budget));
+        tx.send(b"ready", 0, Some(address)).unwrap();
+        assert_eq!(rx.recv(8, 0).unwrap().data, b"ready");
+    }
+}
+
+#[test]
 fn udp_buffer_budget_controls_burst_capacity_and_preserves_queued_data_on_resize() {
     let fabric = Fabric::new().unwrap();
     let a = Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();
@@ -698,13 +720,13 @@ fn udp_buffer_budget_controls_burst_capacity_and_preserves_queued_data_on_resize
 
 #[test]
 fn resized_packet_rings_keep_wrapped_data_and_pending_transmit_metadata() {
-    use smoltcp::storage::{PacketBuffer, PacketMetadata};
-    let mut ring = PacketBuffer::new(vec![PacketMetadata::EMPTY; 4], vec![0u8; 16]);
+    use trames_tcpip_core::storage::PacketQueue;
+    let mut ring = PacketQueue::new(4, 16);
     ring.enqueue(8, 1u8).unwrap().copy_from_slice(b"12345678");
     ring.enqueue(4, 2).unwrap().copy_from_slice(b"abcd");
     ring.dequeue().unwrap();
     ring.enqueue(8, 3).unwrap().copy_from_slice(b"abcdefgh");
-    ring.resize_owned(1, 2);
+    ring.resize(1, 2);
     assert_eq!(ring.packet_capacity(), 1);
     assert_eq!(ring.payload_capacity(), 2);
     assert!(ring.enqueue(1, 4).is_err());
@@ -715,15 +737,12 @@ fn resized_packet_rings_keep_wrapped_data_and_pending_transmit_metadata() {
     assert_eq!(h, 3);
     assert_eq!(data, b"abcdefgh");
     assert_eq!(ring.enqueue(2, 4).unwrap().len(), 2);
-    let mut socket = smoltcp::socket::udp::Socket::new(
-        PacketBuffer::new(vec![PacketMetadata::EMPTY; 1], vec![0u8; 8]),
-        PacketBuffer::new(vec![PacketMetadata::EMPTY; 2], vec![0u8; 16]),
+    let mut socket = trames_tcpip_core::socket::udp::Socket::new(
+        PacketQueue::new(1, 8),
+        PacketQueue::new(2, 16),
     );
     socket.bind(12345).unwrap();
-    let endpoint = smoltcp::wire::IpEndpoint::new(
-        smoltcp::wire::IpAddress::Ipv4([192, 0, 2, 1].into()),
-        12346,
-    );
+    let endpoint = core::net::SocketAddr::from(([192, 0, 2, 1], 12346));
     socket.send_slice(b"pending", endpoint).unwrap();
     socket.resize_send_buffer(1, 2);
     assert_eq!(socket.send_queue(), 7);
@@ -813,9 +832,9 @@ fn ipv4_pmtu_policy_controls_wire_flags_fragmentation_and_size_errors() {
         while let Ok(r) = capture.recv(2048, 0) {
             let frame = Frame::new(&r.data).unwrap();
             if frame.protocol() == 0x800 && frame.payload()[9] == 17 {
-                let ip = smoltcp::wire::Ipv4Packet::new_checked(frame.payload()).unwrap();
-                assert_eq!(ip.dont_frag(), df);
-                assert!(ip.verify_checksum());
+                let ip = trames_tcpip_core::wire::ip::IpPacket::parse(frame.payload()).unwrap();
+                assert_eq!(ip.header.dont_fragment, df);
+                assert!(ip.valid_checksum());
                 data_frames += 1;
             }
         }
@@ -877,8 +896,8 @@ fn ipv4_pmtu_policy_controls_wire_flags_fragmentation_and_size_errors() {
                 && frame.payload()[9] == 6
                 && frame.payload().ends_with(b"tcp")
             {
-                let ip = smoltcp::wire::Ipv4Packet::new_checked(frame.payload()).unwrap();
-                assert_eq!(ip.dont_frag(), df);
+                let ip = trames_tcpip_core::wire::ip::IpPacket::parse(frame.payload()).unwrap();
+                assert_eq!(ip.header.dont_fragment, df);
                 saw = true;
             }
         }

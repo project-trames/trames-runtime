@@ -587,6 +587,33 @@ fn raw_udp_shares_unicast_and_multicast_packets_with_datagram_receivers() {
 }
 
 #[test]
+fn raw_transport_accepts_one_oversized_packet_on_an_empty_receive_queue() {
+    let network = Network::managed_uplink(NetworkMode::Full).unwrap();
+    for (family, protocol) in [(2, 6), (2, 17), (10, 6), (10, 17)] {
+        let socket = network.socket(family, 3, protocol).unwrap();
+        let dst = if family == 2 {
+            "127.0.0.1:0"
+        } else {
+            "[::1]:0"
+        };
+        let dst = dst.parse().unwrap();
+        socket.set_option(1, 8, 0).unwrap();
+        let budget = socket.get_option(1, 8).unwrap() as usize;
+        for len in [budget, budget + 1] {
+            let payload = vec![0; len];
+            assert_eq!(socket.send(&payload, 0, Some(dst)), Ok(len));
+            let peek = socket.recv(16, MSG_DONTWAIT | MSG_PEEK).unwrap();
+            assert_eq!(peek.length, len + if family == 2 { 20 } else { 0 });
+            assert!(peek.truncated);
+            socket.send(b"tail", 0, Some(dst)).unwrap();
+            let first = socket.recv(len + 20, MSG_DONTWAIT).unwrap();
+            assert_eq!(&first.data[if family == 2 { 20 } else { 0 }..], payload);
+            assert_eq!(socket.recv(32, MSG_DONTWAIT).err(), Some(NetError(11)));
+        }
+    }
+}
+
+#[test]
 fn raw_transport_fanout_is_scoped_to_family_and_protocol() {
     let network = Network::managed_uplink(NetworkMode::Full).unwrap();
     let sockets = [(2, 6), (2, 17), (10, 6), (10, 17)]
@@ -698,9 +725,9 @@ fn ipv4_hdrincl_preserves_wire_header_and_uses_the_send_route() {
     assert_eq!(&received[4..10], &packet[4..10]);
     assert_eq!(&received[12..16], &[10, 0, 0, 2]);
     assert_eq!(&received[16..], &packet[16..]);
-    assert!(smoltcp::wire::Ipv4Packet::new_checked(&received)
+    assert!(trames_tcpip_core::wire::ip::IpPacket::parse(&received)
         .unwrap()
-        .verify_checksum());
+        .valid_checksum());
     assert_eq!(udp.recv(4, 0).unwrap().data, b"test");
     assert!(matches!(sender.recv(64, 0), Err(NetError(11))));
     assert_eq!(

@@ -229,8 +229,16 @@ impl<T: 'static> Custody<T> {
 }
 
 fn release<T>(guard: ReentrantMutexGuard<'_, RefCell<T>>, ready: &Readiness) {
+    release_with(guard, ready, drop);
+}
+
+fn release_with<'a, T>(
+    guard: ReentrantMutexGuard<'a, RefCell<T>>,
+    ready: &Readiness,
+    unlock: impl FnOnce(ReentrantMutexGuard<'a, RefCell<T>>),
+) {
     let lock = ReentrantMutexGuard::remutex(&guard);
-    drop(guard);
+    unlock(guard);
     // A recursive unlock leaves the outer admission live. Waking here
     // would run scheduler callbacks inside the very operation they wait on.
     // Another executor acquiring immediately must still receive *its* wake
@@ -245,7 +253,9 @@ struct BorrowedUnlock<'a, T> {
 }
 impl<T> Drop for BorrowedUnlock<'_, T> {
     fn drop(&mut self) {
-        release(self.guard.take().unwrap(), self.ready);
+        if let Some(guard) = self.guard.take() {
+            release(guard, self.ready);
+        }
     }
 }
 struct OwnedUnlock<T: 'static> {
@@ -314,6 +324,20 @@ impl<T, P> Deref for CustodyRead<'_, T, P> {
 pub struct CustodyWrite<'a, T, P = T> {
     value: RefMut<'a, T>,
     _unlock: BorrowedUnlock<'a, P>,
+}
+impl<T, P> CustodyWrite<'_, T, P> {
+    /// When a hosted producer fills a shared queue, allow an already
+    /// blocked consumer to run at the outer unlock. Guest admission still
+    /// uses the original scheduler readiness notification.
+    pub fn unlock_fair(self) {
+        #[cfg(feature = "hosted")]
+        {
+            let Self { value, mut _unlock } = self;
+            drop(value);
+            let guard = _unlock.guard.take().unwrap();
+            release_with(guard, _unlock.ready, ReentrantMutexGuard::unlock_fair);
+        }
+    }
 }
 impl<T, P> Deref for CustodyWrite<'_, T, P> {
     type Target = T;
@@ -540,6 +564,24 @@ mod tests {
         signal.reset();
         drop(object.admit_on(&signal).ok().unwrap());
         assert!(!signal.ready() && event.try_recv().is_err());
+    }
+
+    #[test]
+    fn fair_release_publishes_after_the_mutable_borrow_ends() {
+        let object = Custody::new(3);
+        let (_wake, signal, event) = signal();
+        let remote = object.clone();
+        let mut held = object.borrow_mut();
+        let retry = signal.clone();
+        let _subscription = std::thread::spawn(move || remote.borrow_mut_on(&retry).err().unwrap())
+            .join()
+            .unwrap();
+        *held = 8;
+        assert!(event.try_recv().is_err());
+        held.unlock_fair();
+        event.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(*object.borrow(), 8);
+        assert!(event.try_recv().is_err());
     }
 
     #[test]

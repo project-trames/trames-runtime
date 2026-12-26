@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use trames_tcpip_core::{
+    device::{Device, PacketMeta},
+    wire::{ip, transport},
+};
 /// Build the IPv4 envelope for a transport payload supplied by a raw socket.
 pub(super) fn raw_ipv4(
     source: core::net::Ipv4Addr,
@@ -22,11 +25,8 @@ pub(super) fn raw_ipv4(
     packet
 }
 pub(super) fn raw_v6_checksum(src: Ipv6Addr, dst: Ipv6Addr, protocol: u8, payload: &[u8]) -> u16 {
-    use smoltcp::wire::checksum;
-    !checksum::combine(&[
-        checksum::pseudo_header_v6(&src, &dst, protocol.into(), payload.len() as u32),
-        checksum::data(payload),
-    ])
+    trames_tcpip_core::wire::checksum::transport(src.into(), dst.into(), protocol, payload)
+        .expect("IPv6 transport length")
 }
 pub(super) const MTU: usize = 1500;
 const QUEUE: usize = 96;
@@ -41,9 +41,8 @@ pub(crate) struct Port {
     #[cfg(test)]
     pub(super) propagation: Duration,
     #[cfg(test)]
-    delayed: VecDeque<(Instant, Vec<u8>, u32)>,
+    delayed: VecDeque<(Instant, Vec<u8>, u32, u32)>,
     next_raw_id: u16,
-    serial: u32,
     pub(super) fragments: Reassembly,
     pub(super) ip_settings: Option<Arc<crate::IpSettings>>,
 }
@@ -80,7 +79,7 @@ impl Port {
             self.next_raw_id = self.next_raw_id.wrapping_add(1).max(1);
             packet[4..6].copy_from_slice(&self.next_raw_id.to_be_bytes());
         }
-        smoltcp::wire::Ipv4Packet::new_unchecked(&mut packet).fill_checksum();
+        trames_tcpip_core::wire::ip::fill_v4_checksum(&mut packet).expect("IPv4 header");
         let destination = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
         Ok((packet, destination.into()))
     }
@@ -101,9 +100,15 @@ impl Port {
         self.receive_on(p, 0)
     }
     pub(super) fn receive_on(&mut self, p: Vec<u8>, ingress: u32) -> bool {
-        self.receive_marked(p, ingress, 0)
+        self.receive_marked(p, ingress, 0, None)
     }
-    pub(crate) fn receive_marked(&mut self, p: Vec<u8>, ingress: u32, mark: u32) -> bool {
+    pub(crate) fn receive_marked(
+        &mut self,
+        p: Vec<u8>,
+        ingress: u32,
+        mark: u32,
+        batch_time: Option<Instant>,
+    ) -> bool {
         if p.len() > 65575 || self.rx.len() == QUEUE {
             return false;
         }
@@ -115,7 +120,11 @@ impl Port {
                     .ip_settings
                     .as_ref()
                     .map_or(60, |s| s.get(crate::IpSysctl::Ipv6FragmentTime) as u64);
-                match self.fragments.push(&fragment, Instant::now(), timeout) {
+                match self.fragments.push(
+                    &fragment,
+                    batch_time.unwrap_or_else(Instant::now),
+                    timeout,
+                ) {
                     Err(()) => return false,
                     Ok(None) => return true,
                     Ok(Some(complete)) => complete.finish(),
@@ -126,100 +135,67 @@ impl Port {
         true
     }
 }
-pub(crate) struct Rx(Vec<u8>, u32);
-pub(crate) struct Tx<'a>(&'a mut Port, u32);
-impl RxToken for Rx {
-    fn meta(&self) -> smoltcp::phy::PacketMeta {
-        let mut meta = smoltcp::phy::PacketMeta::default();
-        meta.ingress_index = self.1;
-        meta
-    }
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&self.0)
-    }
-}
-impl TxToken for Tx<'_> {
-    fn set_meta(&mut self, meta: smoltcp::phy::PacketMeta) {
-        self.1 = meta.mark;
-    }
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let mut p = vec![0; len];
-        let r = f(&mut p);
-        if p.len() >= 44
-            && p[0] >> 4 == 6
-            && matches!(p[6], 6 | 17)
-            && self.0.ip_settings.as_ref().is_some_and(|settings| {
-                matches!(settings.get(crate::IpSysctl::AutoFlowLabels), 1 | 3)
-            })
-            && p[1] & 0x0f == 0
-            && p[2..4] == [0, 0]
-        {
-            let label = trames_shared::flows::ipv6_label(p[6], &p[8..44]);
-            smoltcp::wire::Ipv6Packet::new_unchecked(&mut p).set_flow_label(label);
-        }
-        // smoltcp implements IPv4 fragmentation; supply the missing IPv6 adapter.
-        if len > MTU && p.first().is_some_and(|b| b >> 4 == 6) && len <= 65575 {
-            let chunks = (len - 40).div_ceil(1448);
-            if self.0.tx.len() + chunks <= QUEUE {
-                self.0.serial = self.0.serial.wrapping_add(1);
-                let id = self.0.serial;
-                for (i, chunk) in p[40..].chunks(1448).enumerate() {
-                    let mut fragment = p[..40].to_vec();
-                    fragment[6] = 44;
-                    fragment[4..6].copy_from_slice(&((chunk.len() + 8) as u16).to_be_bytes());
-                    fragment.extend_from_slice(&[p[6], 0]);
-                    let bits = (i * 1448) as u16 | u16::from(i + 1 < chunks);
-                    fragment.extend_from_slice(&bits.to_be_bytes());
-                    fragment.extend_from_slice(&id.to_be_bytes());
-                    fragment.extend_from_slice(chunk);
-                    self.0.tx.push_back((fragment, None, self.1));
-                }
-            }
-        } else if (len <= MTU || len <= 65535 && p.first().is_some_and(|b| b >> 4 == 4))
-            && self.0.tx.len() < QUEUE
-        {
-            self.0.tx.push_back((p, None, self.1));
-        }
-        r
-    }
-}
 impl Device for Port {
-    type RxToken<'a> = Rx;
-    type TxToken<'a> = Tx<'a>;
-    fn receive(&mut self, _: smoltcp::time::Instant) -> Option<(Rx, Tx<'_>)> {
-        if self.tx.len() == QUEUE {
+    fn mtu(&self) -> usize {
+        MTU
+    }
+    fn fragments_at_egress(&self) -> bool {
+        // L3 policy and NAT consume whole datagrams. The selected Ethernet,
+        // packet or guest link owns actual MTU fragmentation.
+        true
+    }
+    fn receive(&mut self) -> Option<(Vec<u8>, PacketMeta)> {
+        if self.tx.len() >= QUEUE {
             return None;
         }
         #[cfg(test)]
         if !self.propagation.is_zero() {
             let now = Instant::now();
-            while let Some((packet, index, _)) = self.rx.pop_front() {
+            while let Some((packet, index, mark)) = self.rx.pop_front() {
                 self.delayed
-                    .push_back((now + self.propagation, packet, index));
+                    .push_back((now + self.propagation, packet, index, mark));
             }
-            if !self.delayed.front().is_some_and(|(due, _, _)| *due <= now) {
+            if self.delayed.front().is_none_or(|(due, ..)| *due > now) {
                 return None;
             }
-            let (_, packet, index) = self.delayed.pop_front().unwrap();
-            return Some((Rx(packet, index), Tx(self, 0)));
+            let (_, packet, ingress_index, mark) = self.delayed.pop_front()?;
+            return Some((
+                packet,
+                PacketMeta {
+                    ingress_index,
+                    mark,
+                    ..Default::default()
+                },
+            ));
         }
-        let (p, index, _) = self.rx.pop_front()?;
-        Some((Rx(p, index), Tx(self, 0)))
+        let (p, ingress_index, mark) = self.rx.pop_front()?;
+        Some((
+            p,
+            PacketMeta {
+                ingress_index,
+                mark,
+                ..Default::default()
+            },
+        ))
     }
-    fn transmit(&mut self, _: smoltcp::time::Instant) -> Option<Tx<'_>> {
-        (self.tx.len() < QUEUE).then_some(Tx(self, 0))
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut c = DeviceCapabilities::default();
-        c.medium = Medium::Ip;
-        c.max_transmission_unit = MTU;
-        c
+    fn transmit(&mut self, mut p: Vec<u8>, meta: PacketMeta) -> core::result::Result<(), Vec<u8>> {
+        if self.tx.len() >= QUEUE {
+            return Err(p);
+        }
+        if p.len() >= 44
+            && p[0] >> 4 == 6
+            && matches!(p[6], 6 | 17)
+            && self.ip_settings.as_ref().is_some_and(|settings| {
+                matches!(settings.get(crate::IpSysctl::AutoFlowLabels), 1 | 3)
+            })
+            && p[1] & 0xf == 0
+            && p[2..4] == [0, 0]
+        {
+            let label = trames_shared::flows::ipv6_label(p[6], &p[8..44]);
+            ip::set_flow_label(&mut p, label).expect("IPv6 header");
+        }
+        self.tx.push_back((p, None, meta.mark));
+        Ok(())
     }
 }
 pub(crate) use trames_shared::flows::Tuple;
@@ -228,6 +204,7 @@ pub(crate) struct Header {
     pub protocol: u8,
     pub offset: usize,
     pub first: bool,
+    pub fragmented: bool,
 }
 pub(crate) fn header(p: &[u8]) -> Option<Header> {
     parse_header(p, true)
@@ -237,7 +214,7 @@ pub(crate) fn header_after_write(p: &[u8]) -> Option<Header> {
     parse_header(p, false)
 }
 fn parse_header(p: &[u8], verify_checksum: bool) -> Option<Header> {
-    let (src, dst, proto, offset, first) = match p.first()? >> 4 {
+    let (src, dst, proto, offset, first, fragmented) = match p.first()? >> 4 {
         4 => {
             if p.len() < 20 {
                 return None;
@@ -246,8 +223,7 @@ fn parse_header(p: &[u8], verify_checksum: bool) -> Option<Header> {
             if n < 20 || p.len() < n || p.len() != u16::from_be_bytes([p[2], p[3]]) as usize {
                 return None;
             }
-            let packet = smoltcp::wire::Ipv4Packet::new_checked(p).ok()?;
-            if verify_checksum && !packet.verify_checksum() {
+            if verify_checksum && !ip::valid_v4_checksum(p) {
                 return None;
             }
             (
@@ -256,6 +232,7 @@ fn parse_header(p: &[u8], verify_checksum: bool) -> Option<Header> {
                 p[9],
                 n,
                 u16::from_be_bytes([p[6], p[7]]) & 0x1fff == 0,
+                u16::from_be_bytes([p[6], p[7]]) & 0x3fff != 0,
             )
         }
         6 => {
@@ -276,6 +253,7 @@ fn parse_header(p: &[u8], verify_checksum: bool) -> Option<Header> {
                 proto,
                 n,
                 first,
+                p[6] == 44,
             )
         }
         _ => return None,
@@ -296,34 +274,25 @@ fn parse_header(p: &[u8], verify_checksum: bool) -> Option<Header> {
         protocol: proto,
         offset,
         first,
+        fragmented,
     })
 }
 pub(crate) fn valid_transport(p: &[u8]) -> bool {
-    let Some(h) = header(p) else {
-        return false;
-    };
+    header(p).is_some_and(|h| valid_transport_after_header(p, &h))
+}
+pub(super) fn valid_transport_after_header(p: &[u8], h: &Header) -> bool {
     if !h.first {
         return false;
     }
-    let (source, dest) = (
-        smoltcp::wire::IpAddress::from(h.tuple.source.ip()),
-        smoltcp::wire::IpAddress::from(h.tuple.destination.ip()),
-    );
+    let src = h.tuple.source.ip();
+    let dst = h.tuple.destination.ip();
     let b = &p[h.offset..];
     match h.protocol {
-        6 => smoltcp::wire::TcpPacket::new_checked(b)
-            .is_ok_and(|p| p.verify_checksum(&source, &dest)),
-        17 => smoltcp::wire::UdpPacket::new_checked(b)
-            .is_ok_and(|p| p.verify_checksum(&source, &dest)),
-        1 => smoltcp::wire::Icmpv4Packet::new_checked(b).is_ok_and(|p| p.verify_checksum()),
-        58 => {
-            if let (IpAddr::V6(s), IpAddr::V6(d)) = (h.tuple.source.ip(), h.tuple.destination.ip())
-            {
-                b.len() >= 4 && raw_v6_checksum(s, d, 58, b) == 0
-            } else {
-                false
-            }
+        6 | 17 => transport::valid_checksum(src, dst, h.protocol, b),
+        1 if src.is_ipv4() && b.len() >= 8 => {
+            trames_tcpip_core::wire::icmp::valid_checksum(src, dst, b)
         }
+        58 if src.is_ipv6() => trames_tcpip_core::wire::icmp::valid_checksum(src, dst, b),
         _ => false,
     }
 }
@@ -351,7 +320,7 @@ pub(crate) fn fragment_link(packet: Vec<u8>, mtu: usize, serial: u32) -> Option<
             p[6..8].copy_from_slice(
                 &(((n * chunk / 8) as u16) | if n + 1 < total { 0x2000 } else { 0 }).to_be_bytes(),
             );
-            smoltcp::wire::Ipv4Packet::new_unchecked(&mut p).fill_checksum();
+            trames_tcpip_core::wire::ip::fill_v4_checksum(&mut p).expect("IPv4 header");
             p.extend_from_slice(data);
             out.push(p);
         }
@@ -391,12 +360,8 @@ mod tests {
             for (i, b) in original[40..].iter_mut().enumerate() {
                 *b = (i % 251) as u8;
             }
-            let mut port = Port::default();
-            Tx(&mut port, 0).consume(original.len(), |b| b.copy_from_slice(&original));
-            (
-                original,
-                port.tx.into_iter().map(|(packet, _, _)| packet).collect(),
-            )
+            let parts = fragment_link(original.clone(), MTU, 1).unwrap();
+            (original, parts)
         } else {
             let mut original = vec![0; 3020];
             original[0] = 0x45;
@@ -409,7 +374,7 @@ mod tests {
             for (i, b) in original[20..].iter_mut().enumerate() {
                 *b = (i % 251) as u8;
             }
-            smoltcp::wire::Ipv4Packet::new_unchecked(&mut original).fill_checksum();
+            trames_tcpip_core::wire::ip::fill_v4_checksum(&mut original).expect("IPv4 header");
             let mut frames = Vec::new();
             for (i, chunk) in original[20..].chunks(1480).enumerate() {
                 let mut p = original[..20].to_vec();
@@ -417,7 +382,7 @@ mod tests {
                 let bits = (i * 1480 / 8) as u16 | if (i + 1) * 1480 < 3000 { 0x2000 } else { 0 };
                 p[6..8].copy_from_slice(&bits.to_be_bytes());
                 p.extend_from_slice(chunk);
-                smoltcp::wire::Ipv4Packet::new_unchecked(&mut p).fill_checksum();
+                trames_tcpip_core::wire::ip::fill_v4_checksum(&mut p).expect("IPv4 header");
                 frames.push(p);
             }
             (original, frames)
@@ -518,6 +483,59 @@ mod tests {
         }
     }
     #[test]
+    fn ipv6_atomic_fragment_does_not_replace_an_incomplete_datagram() {
+        let (original, frames) = fragments(true);
+        let mut port = Port::default();
+        let start = Instant::now();
+        assert!(port.receive_marked(frames[0].clone(), 5, 17, Some(start)));
+        let deadline = port.fragments.deadline();
+        let mut atomic = frames[0].clone();
+        atomic[42..44].fill(0);
+        atomic[48..].fill(0x5a);
+        assert!(port.receive_marked(atomic, 5, 33, Some(start)));
+        let (packet, ingress, mark) = port.rx.pop_front().unwrap();
+        assert_eq!((ingress, mark), (5, 33));
+        assert_eq!(packet[6], 17);
+        assert_eq!(packet.len(), frames[0].len() - 8);
+        assert!(packet[40..].iter().all(|b| *b == 0x5a));
+        assert_eq!(port.fragments.deadline(), deadline);
+        for part in &frames[1..] {
+            assert!(port.receive_marked(part.clone(), 5, 42, Some(start)));
+        }
+        assert_eq!(port.rx.pop_front().unwrap(), (original, 5, 17));
+        assert_eq!(port.fragments.deadline(), None);
+    }
+
+    #[test]
+    fn updating_spans_preserves_the_first_deadline_and_charges_just_once() {
+        for v6 in [false, true] {
+            let (_, frames) = fragments(v6);
+            let mut port = Port::default();
+            let start = Instant::now();
+            let later = start + Duration::from_secs(2);
+            assert!(port.receive_marked(frames[1].clone(), 3, 13, Some(start)));
+            let first = port.fragments.deadline().unwrap();
+            assert!(port.receive_marked(frames[0].clone(), 3, 11, Some(later)));
+            assert!(port.receive_marked(frames[0].clone(), 4, 12, Some(later)));
+            assert_eq!(port.fragments.deadline(), Some(first));
+            port.fragments.assert_accounting();
+            port.fragments.expire(first);
+            assert_eq!(port.fragments.len(), 1);
+            assert_eq!(
+                port.fragments.deadline(),
+                Some(first + Duration::from_secs(2))
+            );
+            port.fragments.assert_accounting();
+            for part in &frames[1..] {
+                assert!(port.receive_marked(part.clone(), 4, 33, Some(first)));
+            }
+            assert_eq!(port.rx.pop_front().unwrap().2, 12);
+            port.fragments.assert_accounting();
+            assert!(port.fragments.deadline().is_none());
+        }
+    }
+
+    #[test]
     fn fragment_pressure_evicts_incomplete_datagrams_and_recovers() {
         for v6 in [false, true] {
             let (original, frames) = fragments(v6);
@@ -527,7 +545,7 @@ mod tests {
                     p[44..48].copy_from_slice(&id.to_be_bytes());
                 } else {
                     p[4..6].copy_from_slice(&(id as u16).to_be_bytes());
-                    smoltcp::wire::Ipv4Packet::new_unchecked(&mut p).fill_checksum();
+                    trames_tcpip_core::wire::ip::fill_v4_checksum(&mut p).expect("IPv4 header");
                 }
                 p
             };
@@ -539,13 +557,14 @@ mod tests {
                 assert!(port.fragments.within_budget());
             }
             assert!(port.fragments.len() < 4096);
+            port.fragments.assert_accounting();
             for frame in &frames {
                 assert!(port.receive_packet(set_id(frame.clone(), 5000)));
             }
             let mut expected = original;
             if !v6 {
                 expected[4..6].copy_from_slice(&5000u16.to_be_bytes());
-                smoltcp::wire::Ipv4Packet::new_unchecked(&mut expected).fill_checksum();
+                trames_tcpip_core::wire::ip::fill_v4_checksum(&mut expected).expect("IPv4 header");
             }
             assert_eq!(port.rx.pop_front().unwrap().0, expected);
         }
@@ -568,7 +587,7 @@ mod tests {
             let small = original[..20].to_vec();
             let mut small = small;
             small[2..4].copy_from_slice(&20u16.to_be_bytes());
-            smoltcp::wire::Ipv4Packet::new_unchecked(&mut small).fill_checksum();
+            trames_tcpip_core::wire::ip::fill_v4_checksum(&mut small).expect("IPv4 header");
             for _ in 0..QUEUE {
                 assert!(port.receive_packet(small.clone()));
             }

@@ -102,6 +102,13 @@ mod file_accounting;
 mod file_cache;
 #[cfg(all(target_os = "none", feature = "kernel-link"))]
 pub use cache_probe::check_file_cache;
+// The link probe exercises shared_account with an instrumented mapping
+// observer. Share the real shmem dirty word and residency accounting.
+#[cfg(all(target_os = "none", feature = "kernel-link"))]
+#[doc(hidden)]
+pub mod probe_page {
+    pub use crate::file_cache::{Dirty, PageState};
+}
 #[cfg(all(target_os = "none", feature = "kernel-link"))]
 pub use storage::link_probe::check_private_store;
 mod file_data;

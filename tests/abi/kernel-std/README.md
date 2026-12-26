@@ -24,6 +24,9 @@ alongside actual build and link results. The explicit adapter list in
 [graph.rs](src/graph.rs) isolates hardware and platform implementations from
 automatic rewriting. Their explicit references are reported by --adapters.
 New local trames-* dependencies enter the kernel check by default.
+The two trames-tcpip crates under vendor/ are required in the network and
+Session graphs. The scanner audits their sources and leaves edits to the
+upstream project so the pinned snapshot stays reproducible.
 
 The check independently resolves ELF, engine, network, VFS, Linux, graphics,
 audio, video, Vulkan, the native call registry and Session on both bare targets. It requires

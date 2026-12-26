@@ -606,30 +606,32 @@ fn published_tcp_and_udp_reuse_existing_gateway_and_waiters() {
 
 #[test]
 fn socket_storage_reuses_lowest_holes_with_owned_and_borrowed_storage() {
-    use smoltcp::{
+    use trames_tcpip_core::{
         iface::{SocketSet, SocketStorage},
         socket::udp,
+        storage::PacketQueue,
     };
-    fn socket() -> udp::Socket<'static> {
-        udp::Socket::new(
-            udp::PacketBuffer::new(vec![], vec![]),
-            udp::PacketBuffer::new(vec![], vec![]),
-        )
+    fn socket() -> udp::Socket {
+        udp::Socket::new(PacketQueue::new(0, 0), PacketQueue::new(0, 0))
     }
     let mut set = SocketSet::new(Vec::new());
     let handles: Vec<_> = (0..256).map(|_| set.add(socket())).collect();
     set.remove(handles[101]);
     set.remove(handles[7]);
-    assert_eq!(set.add(socket()), handles[7]);
-    assert_eq!(set.add(socket()), handles[101]);
-    assert_ne!(set.add(socket()), handles[255]);
+    assert_eq!(set.add(socket()).slot(), handles[7].slot());
+    assert!(!set.contains(handles[7]));
+    assert_eq!(set.add(socket()).slot(), handles[101].slot());
+    assert!(!set.contains(handles[101]));
+    assert_eq!(set.add(socket()).slot(), 256);
     let mut slots: Vec<_> = (0..4).map(|_| SocketStorage::EMPTY).collect();
     let mut borrowed = SocketSet::new(&mut slots[..]);
     let handles: Vec<_> = (0..4).map(|_| borrowed.add(socket())).collect();
     borrowed.remove(handles[2]);
     borrowed.remove(handles[0]);
-    assert_eq!(borrowed.add(socket()), handles[0]);
-    assert_eq!(borrowed.add(socket()), handles[2]);
+    assert_eq!(borrowed.add(socket()).slot(), handles[0].slot());
+    assert!(!borrowed.contains(handles[0]));
+    assert_eq!(borrowed.add(socket()).slot(), handles[2].slot());
+    assert!(!borrowed.contains(handles[2]));
     assert_eq!(borrowed.iter().count(), 4);
 }
 

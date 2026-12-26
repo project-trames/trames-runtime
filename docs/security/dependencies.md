@@ -37,7 +37,6 @@ that every entry is linked into each product. Project-owned packages are exclude
 | bomalloc | 0.1.0 | MIT OR Apache-2.0 | MIT | Main |
 | bomalloc-core | 0.1.0 | MIT OR Apache-2.0 | MIT | Main |
 | bumpalo | 3.20.3 | MIT OR Apache-2.0 | MIT | Main |
-| byteorder | 1.5.0 | Unlicense OR MIT | MIT | Main |
 | cc | 1.4.3 | MIT OR Apache-2.0 | MIT | Auxiliary only |
 | cc | 1.8.0 | MIT OR Apache-2.0 | MIT | Main |
 | cfg-if | 1.0.4 | MIT OR Apache-2.0 | MIT | Auxiliary only |
@@ -57,10 +56,9 @@ that every entry is linked into each product. Project-owned packages are exclude
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 | MIT | Main |
 | crunchy | 0.2.4 | MIT | MIT | Main |
 | crypto-common | 0.1.7 | MIT OR Apache-2.0 | MIT | Main |
-| defmt | 0.3.100 | MIT OR Apache-2.0 | MIT | Main |
-| defmt | 1.1.1 | MIT OR Apache-2.0 | MIT | Main |
-| defmt-macros | 1.1.1 | MIT OR Apache-2.0 | MIT | Main |
-| defmt-parser | 1.0.0 | MIT OR Apache-2.0 | MIT | Main |
+| defmt | 1.1.1 | MIT OR Apache-2.0 | MIT | Auxiliary only |
+| defmt-macros | 1.1.1 | MIT OR Apache-2.0 | MIT | Auxiliary only |
+| defmt-parser | 1.0.0 | MIT OR Apache-2.0 | MIT | Auxiliary only |
 | digest | 0.10.7 | MIT OR Apache-2.0 | MIT | Main |
 | dlib | 0.5.3 | MIT | MIT | Auxiliary only |
 | downcast-rs | 1.2.1 | MIT/Apache-2.0 | MIT | Main |
@@ -79,10 +77,8 @@ that every entry is linked into each product. Project-owned packages are exclude
 | getrandom | 0.2.17 | MIT OR Apache-2.0 | MIT | Main |
 | getrandom | 0.3.4 | MIT OR Apache-2.0 | MIT | Main |
 | getrandom | 0.4.3 | MIT OR Apache-2.0 | MIT | Main |
-| hash32 | 0.3.1 | MIT OR Apache-2.0 | MIT | Main |
 | hashbrown | 0.16.1 | MIT OR Apache-2.0 | MIT | Main |
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 | MIT | Main |
-| heapless | 0.8.0 | MIT OR Apache-2.0 | MIT | Main |
 | hermit-abi | 0.5.3 | MIT OR Apache-2.0 | MIT | Main |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT | MIT | Main |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 | MIT | Auxiliary only |
@@ -103,7 +99,6 @@ that every entry is linked into each product. Project-owned packages are exclude
 | lock_api | 0.4.14 | MIT OR Apache-2.0 | MIT | Main |
 | log | 0.4.33 | MIT OR Apache-2.0 | MIT | Auxiliary only |
 | log | 0.4.34 | MIT OR Apache-2.0 | MIT | Main |
-| managed | 0.8.0 | 0BSD | 0BSD | Main |
 | memchr | 2.8.3 | Unlicense OR MIT | MIT | Main |
 | memoffset | 0.9.1 | MIT | MIT | Auxiliary only |
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | MIT | Main |
@@ -150,22 +145,20 @@ that every entry is linked into each product. Project-owned packages are exclude
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 | MIT | Main |
 | smallvec | 1.15.2 | MIT OR Apache-2.0 | MIT | Auxiliary only |
 | smallvec | 1.16.3 | MIT OR Apache-2.0 | MIT | Main |
-| smoltcp | 0.12.0 | 0BSD | 0BSD | Main |
 | socket2 | 0.6.1 | MIT OR Apache-2.0 | MIT | Main |
-| stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 | MIT | Main |
 | syn | 2.0.119 | MIT OR Apache-2.0 | MIT | Main |
 | syn | 3.0.3 | MIT OR Apache-2.0 | MIT | Auxiliary only |
 | syn | 3.0.7 | MIT OR Apache-2.0 | MIT | Main |
 | tar | 0.4.46 | MIT OR Apache-2.0 | MIT | Main |
 | thiserror | 2.0.20 | MIT OR Apache-2.0 | MIT | Auxiliary only |
-| thiserror | 2.0.21 | MIT OR Apache-2.0 | MIT | Main |
 | thiserror-impl | 2.0.20 | MIT OR Apache-2.0 | MIT | Auxiliary only |
-| thiserror-impl | 2.0.21 | MIT OR Apache-2.0 | MIT | Main |
 | tiny-keccak | 2.0.2 | CC0-1.0 | CC0-1.0 | Main |
 | toml | 1.2.1+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Main |
 | toml_datetime | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Main |
 | toml_parser | 1.1.5+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Main |
 | toml_writer | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Main |
+| trames-tcpip-core | 0.1.0 | Apache-2.0 OR MIT | MIT | Main |
+| trames-tcpip-wire | 0.1.0 | Apache-2.0 OR MIT | MIT | Main |
 | typed-path | 0.13.0 | MIT OR Apache-2.0 | MIT | Main |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | MIT | Main |
 | unicode-ident | 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 | MIT AND Unicode-3.0 | Auxiliary only |
@@ -223,7 +216,7 @@ Runtime is maintained in this repository.
 
 | Component | Version / source | Terms and distribution |
 | --- | --- | --- |
-| smoltcp | 0.12.0, `vendor/smoltcp` | 0BSD; retain original notice. |
+| trames-tcpip | 0.1.0, `vendor/trames-tcpip` ([revision](https://github.com/project-trames/trames-tcpip/commit/84b33ea32800beb5a616c30f0100e35f068a4f26)) | Apache-2.0 OR MIT. MIT selected. |
 | wayland-backend | 0.3.17, `vendor/wayland-backend` | MIT; includes documented Trames platform adaptations. |
 | ext4-view | 1.0.0, `vendor/ext4-view` | MIT OR Apache-2.0; MIT selected. |
 | musl | 1.2.5, `crates/trames-native/upstream/musl-1.2.5` | MIT and file-level Arm notices; retain `COPYRIGHT`. Trames wrappers have their own GPL terms. |

@@ -281,7 +281,8 @@ impl Topology {
     }
 }
 fn ndp_packet(source: Ipv6Addr, destination: Ipv6Addr, mut icmp: Vec<u8>) -> Vec<u8> {
-    smoltcp::wire::Icmpv6Packet::new_unchecked(&mut icmp).fill_checksum(&source, &destination);
+    trames_tcpip_core::wire::icmp::fill_checksum(source.into(), destination.into(), &mut icmp)
+        .expect("NDP header");
     let mut p = vec![0; 40];
     p[0] = 0x60;
     p[4..6].copy_from_slice(&(icmp.len() as u16).to_be_bytes());

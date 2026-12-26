@@ -12,6 +12,7 @@ fn open(host: &Arc<Host>, quota: &Arc<Quota>, family: u32, kind: u32) -> Arc<Pro
     .unwrap()
 }
 
+#[track_caller]
 fn wait(socket: &Projected, events: u16) {
     let until = Instant::now() + Duration::from_secs(3);
     while socket.sample(events, true).unwrap() & events == 0 {
@@ -70,7 +71,14 @@ fn tcp_accept_half_close_and_final_lease() {
         assert_eq!(&buf[..3], b"abc");
         client.shutdown(1).unwrap();
         wait(&child, 1);
+        assert_eq!(child.sample(0x2001, true), Ok(0x2001));
+        assert_eq!(child.sample(0x2005, true), Ok(0x2005));
+        assert_eq!(
+            host.ready_many(&[(child.opened.id, 1), (child.opened.id, 4)]),
+            [1, 4]
+        );
         assert_eq!(child.read_tcp(&mut buf, 0), Ok(0));
+        assert_eq!(child.sample(1, true), Ok(1));
         assert_eq!(child.send(b"x", false, None), Ok(1));
         wait(&client, 1);
         assert_eq!(client.read_tcp(&mut buf, 0), Ok(1));

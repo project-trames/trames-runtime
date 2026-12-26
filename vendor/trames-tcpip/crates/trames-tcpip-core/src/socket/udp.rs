@@ -1,0 +1,293 @@
+//! Message-preserving UDP with peer filtering, shared binds and ancillary data.
+use super::{Binding, ReceiveFilter};
+use crate::{
+    device::PacketMeta,
+    storage::PacketQueue,
+    wire::{self, Error, Result, ip, transport::Udp},
+};
+use alloc::{sync::Arc, vec, vec::Vec};
+use core::net::{IpAddr, SocketAddr};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendError {
+    BufferFull,
+    NoAddress,
+    TooLarge,
+}
+pub trait ErrorReceiver: core::fmt::Debug + Send + Sync {
+    fn unreachable(
+        &self,
+        connected: bool,
+        reporter: IpAddr,
+        peer: SocketAddr,
+        code: u8,
+        quote: &[u8],
+    ) -> bool;
+}
+#[derive(Debug, Clone, Copy)]
+pub struct UdpMetadata {
+    pub endpoint: SocketAddr,
+    pub local_address: Option<IpAddr>,
+    pub local_port: u16,
+    pub meta: PacketMeta,
+    pub received_ns: u64,
+}
+impl From<SocketAddr> for UdpMetadata {
+    fn from(endpoint: SocketAddr) -> Self {
+        Self {
+            endpoint,
+            local_address: None,
+            local_port: 0,
+            meta: PacketMeta::default(),
+            received_ns: 0,
+        }
+    }
+}
+impl From<(IpAddr, u16)> for UdpMetadata {
+    fn from((ip, port): (IpAddr, u16)) -> Self {
+        SocketAddr::new(ip, port).into()
+    }
+}
+#[derive(Debug)]
+pub struct Socket {
+    local: Binding,
+    peer: Option<SocketAddr>,
+    rx: PacketQueue<UdpMetadata>,
+    tx: PacketQueue<UdpMetadata>,
+    filter: Option<Arc<dyn ReceiveFilter>>,
+    errors: Option<Arc<dyn ErrorReceiver>>,
+    hops: u8,
+    order: u64,
+    specific: bool,
+    allow_oversized_receive: bool,
+    device: u32,
+    group: Option<u64>,
+    pub(crate) reader: Option<u64>,
+}
+impl Socket {
+    pub fn new(rx: PacketQueue<UdpMetadata>, tx: PacketQueue<UdpMetadata>) -> Self {
+        Self {
+            local: Binding::default(),
+            peer: None,
+            rx,
+            tx,
+            filter: None,
+            errors: None,
+            hops: 64,
+            order: 0,
+            specific: true,
+            allow_oversized_receive: false,
+            device: 0,
+            group: None,
+            reader: None,
+        }
+    }
+    pub fn bind(&mut self, local: impl Into<Binding>) -> Result<()> {
+        let binding = local.into();
+        if self.local.port != 0 || binding.port == 0 {
+            return Err(Error::Invalid);
+        }
+        self.local = binding;
+        Ok(())
+    }
+    pub fn release_binding(&mut self) {
+        self.local = Binding::default();
+        self.peer = None;
+        self.reader = None;
+        self.device = 0;
+    }
+    pub fn endpoint(&self) -> Binding {
+        self.local
+    }
+    pub fn set_receive_peer(&mut self, peer: Option<SocketAddr>) {
+        self.peer = peer
+    }
+    pub fn set_ingress_device(&mut self, device: u32) {
+        self.device = device
+    }
+    pub fn set_bind_priority(&mut self, order: u64, specific: bool) {
+        self.order = order;
+        self.specific = specific;
+    }
+    pub fn set_reuse_port_group(&mut self, g: Option<u64>) {
+        self.group = g;
+    }
+    pub fn observe_errors(&mut self, sink: Arc<dyn ErrorReceiver>) {
+        self.errors = Some(sink)
+    }
+    pub fn observe_readable(&mut self, id: u64) {
+        self.reader = Some(id);
+    }
+    pub fn set_receive_filter(&mut self, f: Option<Arc<dyn ReceiveFilter>>) {
+        self.filter = f;
+    }
+    pub fn set_hop_limit(&mut self, hops: Option<u8>) {
+        self.hops = hops.unwrap_or(64);
+    }
+    pub fn can_recv(&self) -> bool {
+        !self.rx.is_empty()
+    }
+    pub fn can_send(&self) -> bool {
+        self.tx.admits(1)
+    }
+    pub fn recv_queue(&self) -> usize {
+        self.rx.bytes()
+    }
+    pub fn send_queue(&self) -> usize {
+        self.tx.bytes()
+    }
+    pub fn packet_send_capacity(&self) -> usize {
+        self.tx.packet_capacity()
+    }
+    pub fn payload_recv_capacity(&self) -> usize {
+        self.rx.payload_capacity()
+    }
+    pub fn payload_send_capacity(&self) -> usize {
+        self.tx.payload_capacity()
+    }
+    /// Allow one complete UDP datagram to exceed the byte budget of an
+    /// empty, nonzero receive queue. The full length stays charged until
+    /// dequeue. The default enforces the strict byte limit.
+    pub fn set_allow_oversized_receive(&mut self, allow: bool) {
+        self.allow_oversized_receive = allow;
+    }
+    pub fn resize_receive_buffer(&mut self, records: usize, bytes: usize) {
+        self.rx.resize(records, bytes);
+    }
+    pub fn resize_send_buffer(&mut self, records: usize, bytes: usize) {
+        self.tx.resize(records, bytes);
+    }
+    pub fn peek(&self) -> Result<(&[u8], UdpMetadata)> {
+        let (meta, data) = self.rx.peek()?;
+        Ok((data, *meta))
+    }
+    pub fn recv(&mut self) -> Result<(Vec<u8>, UdpMetadata)> {
+        let (meta, data) = self.rx.dequeue()?;
+        Ok((data, meta))
+    }
+    pub fn next_datagram_len(&self, peer: Option<SocketAddr>) -> Option<usize> {
+        let (data, meta) = self.peek().ok()?;
+        peer.is_none_or(|p| p == meta.endpoint)
+            .then_some(data.len())
+    }
+    pub fn send_slice(
+        &mut self,
+        bytes: &[u8],
+        meta: impl Into<UdpMetadata>,
+    ) -> core::result::Result<(), SendError> {
+        let mut meta = meta.into();
+        let target = meta.endpoint;
+        if self.local.port == 0
+            || target.port() == 0
+            || target.ip().is_unspecified()
+            || meta
+                .local_address
+                .or(self.local.addr)
+                .is_some_and(|a| a.is_ipv4() != target.is_ipv4())
+        {
+            return Err(SendError::NoAddress);
+        }
+        if bytes.len() > if target.is_ipv4() { 65507 } else { 65527 } {
+            return Err(SendError::TooLarge);
+        }
+        meta.local_port = self.local.port;
+        meta.local_address = meta.local_address.or(self.local.addr);
+        meta.meta.hop_limit.get_or_insert(self.hops);
+        self.tx.push(meta, bytes).map_err(|_| SendError::BufferFull)
+    }
+    pub(crate) fn rank(
+        &self,
+        local: SocketAddr,
+        peer: SocketAddr,
+        device: u32,
+    ) -> Option<(u8, u64, Option<u64>)> {
+        if (!self.local.matches(local)
+            && !(self.local.port == local.port()
+                && !self.specific
+                && local.ip().is_loopback()
+                && self
+                    .local
+                    .addr
+                    .is_some_and(|a| a.is_loopback() && a.is_ipv4() == local.is_ipv4())))
+            || self.device != 0 && self.device != device
+            || self.peer.is_some_and(|p| p != peer)
+        {
+            return None;
+        }
+        let rank = 4 * u8::from(self.peer.is_some())
+            + 2 * u8::from(self.specific)
+            + u8::from(self.device != 0);
+        Some((rank, self.order, self.group))
+    }
+    pub(crate) fn report(&self, reporter: IpAddr, peer: SocketAddr, code: u8, quote: &[u8]) {
+        if let Some(sink) = &self.errors {
+            sink.unreachable(self.peer.is_some(), reporter, peer, code, quote);
+        }
+    }
+    /// Queue a validated datagram, including any link or group policy selected
+    /// by the caller. The filter sees the original UDP header and payload.
+    pub fn deliver(
+        &mut self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        meta: PacketMeta,
+        bytes: &[u8],
+        stamp: u64,
+    ) -> Result<bool> {
+        let data = Udp::parse(bytes)?.payload;
+        let mut count = data.len();
+        if let Some(filter) = &self.filter {
+            let keep = filter.keep(&bytes[..8 + count]);
+            if keep == 0 {
+                return Ok(false);
+            }
+            count = count.min(keep.saturating_sub(8));
+        }
+        self.rx.push_datagram(
+            UdpMetadata {
+                endpoint: src,
+                local_address: Some(dst.ip()),
+                local_port: dst.port(),
+                received_ns: stamp,
+                meta,
+            },
+            &data[..count],
+            self.allow_oversized_receive,
+        )?;
+        Ok(true)
+    }
+    pub(crate) fn receive_room(&self, n: usize) -> bool {
+        self.rx.admits(n)
+    }
+    pub(crate) fn pending(&self) -> bool {
+        !self.tx.is_empty()
+    }
+    pub(crate) fn output(
+        &mut self,
+        source: impl FnOnce(IpAddr) -> Option<IpAddr>,
+    ) -> Option<(Vec<u8>, PacketMeta)> {
+        let (m, data) = self.tx.dequeue().ok()?;
+        let dst = m.endpoint.ip();
+        let src = m
+            .local_address
+            .filter(|a| !a.is_unspecified())
+            .or_else(|| source(dst))?;
+        let mut h = ip::IpHeader::new(src, dst, ip::UDP);
+        h.hop_limit = m.meta.hop_limit.unwrap_or(self.hops);
+        h.traffic_class = m.meta.traffic_class;
+        h.dont_fragment = src.is_ipv4() && m.meta.dont_fragment;
+        let n = h.size();
+        let mut packet = vec![0; n + 8 + data.len()];
+        h.emit(&mut packet, 8 + data.len()).ok()?;
+        let udp = wire::transport::Udp {
+            src_port: m.local_port,
+            dst_port: m.endpoint.port(),
+            payload: &data,
+        };
+        udp.emit(src, dst, &mut packet[n..]).ok()?;
+        if m.meta.omit_udp_checksum && src.is_ipv4() {
+            packet[n + 6..n + 8].fill(0);
+        }
+        Some((packet, m.meta))
+    }
+}

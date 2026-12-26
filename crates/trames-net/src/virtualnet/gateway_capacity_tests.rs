@@ -160,15 +160,15 @@ fn tcp_256_and_udp_128_flows_share_one_gateway_without_native_quota_failures() {
 
 #[test]
 fn gateway_syn_negotiates_scaling_and_advertises_more_than_64k_after_handshake() {
-    let now = smoltcp::time::Instant::ZERO;
+    let now = trames_tcpip_core::time::Instant::ZERO;
     let mut a = make_node(1, now).unwrap();
     let mut b = make_node(2, now).unwrap();
     let mut client = gateway_tcp_socket(GATEWAY_BUFFER);
     client
         .connect(
             a.iface.context(),
-            endpoint(SocketAddr::new(v4(2).into(), 8080)),
-            endpoint(SocketAddr::new(v4(1).into(), 40000)),
+            SocketAddr::new(v4(2).into(), 8080),
+            SocketAddr::new(v4(1).into(), 40000),
         )
         .unwrap();
     let client = a.sockets.add(client);
@@ -190,20 +190,19 @@ fn gateway_syn_negotiates_scaling_and_advertises_more_than_64k_after_handshake()
                 .poll(now, &mut source.port, &mut source.sockets);
             while let Some((bytes, _, _)) = source.port.tx.pop_front() {
                 let h = packet::header(&bytes).unwrap();
-                let packet = TcpPacket::new_checked(&bytes[h.offset..]).unwrap();
-                let repr = TcpRepr::parse(
-                    &packet,
-                    &ip(h.tuple.source.ip()),
-                    &ip(h.tuple.destination.ip()),
-                    &ChecksumCapabilities::default(),
-                )
-                .unwrap();
-                if repr.control == TcpControl::Syn {
-                    assert!(repr.window_scale.is_some_and(|shift| shift > 0));
-                    syn_scale = repr.window_scale;
-                    mss = usize::from(repr.max_seg_size.unwrap());
+                let repr = Tcp::parse(&bytes[h.offset..]).unwrap();
+                assert!(transport::valid_checksum(
+                    h.tuple.source.ip(),
+                    h.tuple.destination.ip(),
+                    6,
+                    &bytes[h.offset..]
+                ));
+                if repr.has(SYN) {
+                    assert!(repr.options.scale.is_some_and(|shift| shift > 0));
+                    syn_scale = repr.options.scale;
+                    mss = usize::from(repr.options.mss.unwrap());
                 } else if let Some(shift) = syn_scale {
-                    large_window |= (usize::from(repr.window_len) << shift) > 65535;
+                    large_window |= (usize::from(repr.window) << shift) > 65535;
                 }
                 assert!(target.port.receive_packet(bytes));
             }
@@ -212,7 +211,7 @@ fn gateway_syn_negotiates_scaling_and_advertises_more_than_64k_after_handshake()
     assert!(large_window, "negotiated window never exceeded 64 KiB");
     // Observe the existing ACK policy on real emitted segments, using a
     // deterministic protocol clock rather than high-resolution wall sampling.
-    let at = smoltcp::time::Instant::from_millis(1);
+    let at = trames_tcpip_core::time::Instant::from_millis(1);
     a.sockets
         .get_mut::<tcp::Socket>(client)
         .send_slice(&vec![7; 2 * mss])
@@ -240,7 +239,7 @@ fn gateway_syn_negotiates_scaling_and_advertises_more_than_64k_after_handshake()
         .get_mut::<tcp::Socket>(client)
         .send_slice(&[9])
         .unwrap();
-    let at = smoltcp::time::Instant::from_millis(2);
+    let at = trames_tcpip_core::time::Instant::from_millis(2);
     a.iface.poll(at, &mut a.port, &mut a.sockets);
     while let Some((bytes, _, _)) = a.port.tx.pop_front() {
         b.port.receive_packet(bytes);
@@ -248,13 +247,13 @@ fn gateway_syn_negotiates_scaling_and_advertises_more_than_64k_after_handshake()
     b.iface.poll(at, &mut b.port, &mut b.sockets);
     assert!(b.port.tx.is_empty(), "odd tail should use delayed ACK");
     b.iface.poll(
-        smoltcp::time::Instant::from_millis(11),
+        trames_tcpip_core::time::Instant::from_millis(11),
         &mut b.port,
         &mut b.sockets,
     );
     assert!(b.port.tx.is_empty());
     b.iface.poll(
-        smoltcp::time::Instant::from_millis(12),
+        trames_tcpip_core::time::Instant::from_millis(12),
         &mut b.port,
         &mut b.sockets,
     );

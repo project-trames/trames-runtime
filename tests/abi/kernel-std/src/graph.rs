@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Select production inputs from Cargo's resolved target graph. Keep device
 //! implementations visible, without rewriting their host APIs as kernel calls.
-use std::{collections::BTreeSet, path::Path, process::Command};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 const TARGETS: &[&str] = &[
     "aarch64-unknown-none-softfloat",
@@ -13,6 +17,15 @@ const TARGETS: &[&str] = &[
     "x86_64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc",
 ];
+
+// These two kernel crates are pinned as one standalone workspace.
+pub fn source_root(name: &str) -> PathBuf {
+    let root = match name {
+        "trames-tcpip-core" | "trames-tcpip-wire" => "vendor/trames-tcpip/crates",
+        _ => "crates",
+    };
+    Path::new(root).join(name).join("src")
+}
 
 // These implement device or platform services. Moving a crate here requires
 // review. A new dependency enters the kernel check by default.
@@ -98,7 +111,15 @@ pub fn check_freestanding() {
         ("trames-graphics", &["trames-memory"]),
         ("trames-elf", &["trames-memory", "trames-execution"]),
         ("trames-engine", &["trames-memory", "trames-execution"]),
-        ("trames-net", &["trames-kernel-net", "trames-memory"]),
+        (
+            "trames-net",
+            &[
+                "trames-kernel-net",
+                "trames-memory",
+                "trames-tcpip-core",
+                "trames-tcpip-wire",
+            ],
+        ),
         (
             "trames-vfs",
             &["trames-kernel-files", "trames-net", "trames-memory"],
@@ -161,6 +182,8 @@ fn check_session(target: &str, rows: &BTreeSet<(&str, &str, &str)>) {
         "trames-linux",
         "trames-vfs",
         "trames-net",
+        "trames-tcpip-core",
+        "trames-tcpip-wire",
         "trames-elf",
         "trames-memory",
     ] {
@@ -203,7 +226,7 @@ pub fn resolve(report: bool) -> BTreeSet<String> {
         for (name, version, features) in rows {
             let role = if name.starts_with("trames-") {
                 assert!(
-                    Path::new("crates").join(name).join("src/lib.rs").is_file(),
+                    source_root(name).join("lib.rs").is_file(),
                     "missing source for {name}"
                 );
                 crates.insert(name.to_owned());

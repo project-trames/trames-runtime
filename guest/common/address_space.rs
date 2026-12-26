@@ -594,7 +594,7 @@ impl Tables {
         let mut changed = self.writes.harvest_shmem(|base, count| {
             let leaves = Table::root(&self.root).walk(base);
             debug_assert_eq!(leaves.shift, 12);
-            let mut bits = 0;
+            let mut bits = 0u64;
             for i in 0..count {
                 let slot = leaves.slot(base + (i as u64) * 4096);
                 if arch::take_dirty(slot) == Some(true) {

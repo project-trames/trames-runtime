@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use smoltcp::wire::{Ipv4Packet, UdpPacket};
 use std::net::{Shutdown, TcpListener, UdpSocket};
+use trames_tcpip_core::wire::transport::{Tcp, Udp, SYN};
 
 const PEER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 51);
 fn datagram(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16, payload: &[u8]) -> Vec<u8> {
     let mut data = vec![0; 8 + payload.len()];
-    let mut u = UdpPacket::new_unchecked(&mut data);
-    u.set_src_port(sp);
-    u.set_dst_port(dp);
-    u.set_len((8 + payload.len()) as u16);
-    u.payload_mut().copy_from_slice(payload);
-    u.fill_checksum(&src.into(), &dst.into());
+    Udp {
+        src_port: sp,
+        dst_port: dp,
+        payload,
+    }
+    .emit(src.into(), dst.into(), &mut data)
+    .unwrap();
     let mut packet = packet::raw_ipv4(src, dst, 17, 64, &data);
-    Ipv4Packet::new_unchecked(&mut packet).fill_checksum();
+    trames_tcpip_core::wire::ip::fill_v4_checksum(&mut packet).expect("IPv4 header");
     packet
 }
 fn client() -> UdpSocket {
@@ -182,26 +183,22 @@ fn regular_files_cannot_be_attached_as_tap_devices() {
 
 #[test]
 fn published_tcp_reset_reaps_native_half_open_before_sleep() {
-    use smoltcp::wire::TcpPacket;
     let mut g = EthernetGateway::new(2, NetworkMode::Full).unwrap();
     let addr = g.publish((Ipv4Addr::LOCALHOST, 0).into(), 9901, 1).unwrap();
     let _client = TcpStream::connect(addr).unwrap();
     wait(&g);
     let syn = g.poll().pop().unwrap();
     let h = packet::header(syn.payload()).unwrap();
-    let segment = TcpPacket::new_checked(&syn.payload()[h.offset..]).unwrap();
-    assert!(segment.syn());
+    let segment = Tcp::parse(&syn.payload()[h.offset..]).unwrap();
+    assert!(segment.has(SYN));
     let mut bytes = [0; 20];
-    let mut rst = TcpPacket::new_unchecked(&mut bytes);
-    rst.set_header_len(20);
-    rst.set_src_port(segment.dst_port());
-    rst.set_dst_port(segment.src_port());
-    rst.set_rst(true);
-    rst.set_ack(true);
-    rst.set_ack_number(segment.seq_number() + 1);
-    rst.fill_checksum(&v4(2).into(), &v4(1).into());
+    segment
+        .reset()
+        .unwrap()
+        .emit(v4(2).into(), v4(1).into(), &mut bytes)
+        .unwrap();
     let mut p = packet::raw_ipv4(v4(2), v4(1), 6, 64, &bytes);
-    Ipv4Packet::new_unchecked(&mut p).fill_checksum();
+    trames_tcpip_core::wire::ip::fill_v4_checksum(&mut p).expect("IPv4 header");
     g.ingress(&Frame::build(g.mac, ROUTER, 0x0800, &p));
     g.poll();
     assert_eq!(g.stats().native_flows, 0);

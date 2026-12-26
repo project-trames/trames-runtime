@@ -354,7 +354,7 @@ fn main() {
         return;
     }
     for name in crates {
-        let root = Path::new("crates").join(&name).join("src");
+        let root = graph::source_root(&name);
         let mut sources = vec![];
         collect(&root, &mut sources);
         for file in sources {
@@ -391,6 +391,7 @@ fn main() {
             || file.starts_with("crates/trames-execution")
             || file.starts_with("crates/trames-kernel-files")
             || file.starts_with("crates/trames-kernel-net")
+            || file.starts_with("vendor/trames-tcpip")
         {
             None
         } else if file.starts_with("crates/trames-shared") {
@@ -432,6 +433,11 @@ fn main() {
                 println!("{kind}\t{}:{line}\t{name}", file.display());
             }
         } else if mode == "--write" && !result.changes.is_empty() {
+            assert!(
+                !file.starts_with("vendor"),
+                "update pinned sources upstream: {}",
+                file.display()
+            );
             let out = result.rewritten();
             syn::parse_file(&out).unwrap();
             fs::write(file, out).unwrap();

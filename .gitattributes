@@ -1,8 +1,6 @@
-# Preserve published third-party whitespace; local Rust patches are rustfmt checked.
-vendor/smoltcp/** -whitespace
-
 # Preserve the exact original upstream license text.
 THIRD_PARTY_NOTICES.txt -whitespace
 
 # Hash-pinned upstream inputs must retain their original bytes on Windows too.
 crates/trames-native/upstream/** -text
+vendor/trames-tcpip/** -text

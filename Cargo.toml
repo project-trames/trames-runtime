@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor/ext4-view", "vendor/bomalloc"]
+exclude = ["vendor/ext4-view", "vendor/bomalloc", "vendor/trames-tcpip"]
 members = [
     "crates/trames-platform",
     "crates/trames-interpreter",
@@ -56,7 +56,6 @@ overflow-checks = false
 lto = "thin"
 
 [patch.crates-io]
-smoltcp = { path = "vendor/smoltcp" }
 wayland-backend = { path = "vendor/wayland-backend" }
 wayland-sys = { path = "vendor/wayland-sys" }
 wayland-server = { path = "vendor/wayland-server" }

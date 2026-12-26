@@ -2,14 +2,14 @@
 use super::*;
 #[path = "icmp_gateway.rs"]
 mod icmp_gateway;
-use smoltcp::phy::ChecksumCapabilities;
-use smoltcp::wire::{
-    IpProtocol, IpRepr, Ipv4Repr, Ipv6Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
-};
 use trames_shared::collections::{HashMap, HashSet};
+use trames_tcpip_core::wire::{
+    ip::IpHeader,
+    transport::{self, Tcp, ACK, RST, SYN},
+};
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const GATEWAY_BUFFER: usize = 256 * 1024;
-fn gateway_tcp_socket(#[cfg(test)] buffer: usize) -> tcp::Socket<'static> {
+fn gateway_tcp_socket(#[cfg(test)] buffer: usize) -> tcp::Socket {
     #[cfg(not(test))]
     let buffer = GATEWAY_BUFFER;
     tcp_socket_with_buffers(buffer, buffer)
@@ -69,7 +69,7 @@ enum ReplyTo {
     Udp {
         node: u64,
         handle: SocketHandle,
-        peer: IpEndpoint,
+        peer: SocketAddr,
     },
     Tcp {
         handle: SocketHandle,
@@ -126,7 +126,7 @@ pub(super) struct Gateway {
 }
 impl Gateway {
     pub fn new() -> Result<Self> {
-        let mut node = make_node(1, smoltcp::time::Instant::ZERO)?;
+        let mut node = make_node(1, trames_tcpip_core::time::Instant::ZERO)?;
         let mut dns_udp = Vec::new();
         for address in [
             SocketAddr::new(v4(1).into(), 53),
@@ -134,7 +134,7 @@ impl Gateway {
             crate::direct_dns::ROUTABLE_ADDRESS,
         ] {
             let mut u = udp_socket();
-            u.bind(endpoint(address)).unwrap();
+            u.bind(address).unwrap();
             dns_udp.push(node.sockets.add(u));
         }
         Ok(Self {
@@ -236,7 +236,7 @@ impl Gateway {
         p: Vec<u8>,
         h: &packet::Header,
         nodes: &BTreeMap<u64, Box<Node>>,
-        now: smoltcp::time::Instant,
+        now: trames_tcpip_core::time::Instant,
     ) -> bool {
         let Some(ns) = nodes.get(&key).and_then(|n| n.owner.upgrade()) else {
             return false;
@@ -274,13 +274,15 @@ impl Gateway {
                     let tuple = header.tuple;
                     if tuple.destination.port() == 53
                         && gateway_ip(tuple.destination.ip())
-                        && TcpPacket::new_checked(&segment[header.offset..]).is_ok_and(|tcp| {
-                            tcp.syn()
-                                && !tcp.ack()
-                                && !tcp.rst()
-                                && tcp.verify_checksum(
-                                    &ip(tuple.source.ip()),
-                                    &ip(tuple.destination.ip()),
+                        && Tcp::parse(&segment[header.offset..]).is_ok_and(|tcp| {
+                            tcp.has(SYN)
+                                && !tcp.has(ACK)
+                                && !tcp.has(RST)
+                                && transport::valid_checksum(
+                                    tuple.source.ip(),
+                                    tuple.destination.ip(),
+                                    6,
+                                    &segment[header.offset..],
                                 )
                         })
                     {
@@ -296,13 +298,13 @@ impl Gateway {
             } else {
                 p[0] << 4 | p[1] >> 4
             } & !3;
-            let Ok(t) = TcpPacket::new_checked(&p[h.offset..]) else {
+            let Ok(t) = Tcp::parse(&p[h.offset..]) else {
                 return false;
             };
-            if !t.verify_checksum(&ip(tuple.source.ip()), &ip(dest.ip())) {
+            if !transport::valid_checksum(tuple.source.ip(), dest.ip(), 6, &p[h.offset..]) {
                 return false;
             }
-            if self.tcp.find(key, tuple).is_none() && t.syn() && !t.ack() {
+            if self.tcp.find(key, tuple).is_none() && t.has(SYN) && !t.has(ACK) {
                 if !self.tcp.try_reserve_one() {
                     self.rejected += 1;
                     return false;
@@ -378,7 +380,7 @@ impl Gateway {
                     return false;
                 }
                 let mut u = udp_socket();
-                if u.bind(endpoint(dest)).is_err() {
+                if u.bind(dest).is_err() {
                     return false;
                 }
                 self.udp_handles.insert(dest, self.node.sockets.add(u));
@@ -395,53 +397,20 @@ impl Gateway {
         }
     }
     fn reset(&mut self, p: &[u8], h: &packet::Header) {
-        let Ok(t) = TcpPacket::new_checked(&p[h.offset..]) else {
+        let Ok(t) = Tcp::parse(&p[h.offset..]) else {
             return;
         };
         let tuple = h.tuple;
-        let repr = TcpRepr {
-            src_port: tuple.destination.port(),
-            dst_port: tuple.source.port(),
-            control: TcpControl::Rst,
-            seq_number: TcpSeqNumber(0),
-            ack_number: Some(t.seq_number() + 1),
-            window_len: 0,
-            window_scale: None,
-            max_seg_size: None,
-            sack_permitted: false,
-            urgent_pointer: None,
-            sack_ranges: [None; 3],
-            timestamp: None,
-            payload: &[],
-        };
-        let iprepr = match (tuple.destination.ip(), tuple.source.ip()) {
-            (IpAddr::V4(s), IpAddr::V4(d)) => IpRepr::Ipv4(Ipv4Repr {
-                src_addr: s,
-                dst_addr: d,
-                next_header: IpProtocol::Tcp,
-                payload_len: repr.header_len(),
-                hop_limit: 64,
-            }),
-            (IpAddr::V6(s), IpAddr::V6(d)) => IpRepr::Ipv6(Ipv6Repr {
-                src_addr: s,
-                dst_addr: d,
-                next_header: IpProtocol::Tcp,
-                payload_len: repr.header_len(),
-                hop_limit: 64,
-            }),
-            _ => return,
-        };
-        let mut bytes = vec![0; iprepr.buffer_len() + repr.header_len()];
-        iprepr.emit(
-            &mut bytes[..iprepr.buffer_len()],
-            &ChecksumCapabilities::default(),
-        );
-        repr.emit(
-            &mut TcpPacket::new_unchecked(&mut bytes[iprepr.buffer_len()..]),
-            &ip(tuple.destination.ip()),
-            &ip(tuple.source.ip()),
-            &ChecksumCapabilities::default(),
-        );
+        let Some(rst) = t.reset() else { return };
+        let ip = IpHeader::new(tuple.destination.ip(), tuple.source.ip(), 6);
+        let mut bytes = vec![0; ip.size() + rst.header_len()];
+        if ip.emit(&mut bytes, rst.header_len()).is_err()
+            || rst
+                .emit(ip.source, ip.destination, &mut bytes[ip.size()..])
+                .is_err()
+        {
+            return;
+        }
         self.node.port.tx.push_back((bytes, None, 0));
     }
     pub fn publish(
@@ -541,12 +510,8 @@ impl Gateway {
                         #[cfg(test)]
                         self.benchmark_tcp_buffer,
                     );
-                    if t.connect(
-                        self.node.iface.context(),
-                        endpoint(port.guest),
-                        endpoint(local),
-                    )
-                    .is_err()
+                    if t.connect(self.node.iface.context(), port.guest, local)
+                        .is_err()
                     {
                         continue;
                     }
@@ -611,7 +576,7 @@ impl Gateway {
                         .node
                         .sockets
                         .get_mut::<udp::Socket>(handle)
-                        .send_slice(&received.data, endpoint(port.guest));
+                        .send_slice(&received.data, port.guest);
                 }
             }
             for (&peer, binding) in &mut port.peers {
@@ -619,9 +584,9 @@ impl Gateway {
                 for _ in 0..8 {
                     match u.recv() {
                         Ok((data, meta)) => {
-                            if meta.endpoint == endpoint(port.guest) {
+                            if meta.endpoint == port.guest {
                                 binding.last = Instant::now();
-                                let _ = port.native.send(data, 0, Some(peer));
+                                let _ = port.native.send(&data, 0, Some(peer));
                             }
                         }
                         Err(_) => break,
@@ -648,7 +613,7 @@ impl Gateway {
     }
     pub fn service(
         &mut self,
-        now: smoltcp::time::Instant,
+        now: trames_tcpip_core::time::Instant,
         nodes: &BTreeMap<u64, Box<Node>>,
         egress: bool,
     ) {
@@ -709,7 +674,7 @@ impl Gateway {
                     #[cfg(test)]
                     self.benchmark_tcp_buffer,
                 );
-                if t.listen(endpoint(flow.tuple.destination)).is_err() {
+                if t.listen(flow.tuple.destination).is_err() {
                     gone.push(index);
                     continue;
                 }
@@ -755,7 +720,7 @@ impl Gateway {
                     .send(data, if mark == Some(0) { MSG_OOB } else { 0 }, None)
                 {
                     Ok(n) => {
-                        let _ = t.recv(|_| (n, ()));
+                        let _ = t.discard_received(n);
                         flow.last = Instant::now();
                     }
                     Err(NetError(11)) => flow.ready &= !4,
@@ -833,7 +798,7 @@ impl Gateway {
         for (destination, h) in handles {
             for _ in 0..16 {
                 let packet = match self.node.sockets.get_mut::<udp::Socket>(h).recv() {
-                    Ok((data, meta)) => Some((data.to_vec(), address(meta.endpoint))),
+                    Ok((data, meta)) => Some((data, meta.endpoint)),
                     Err(_) => None,
                 };
                 let Some((data, source)) = packet else {
@@ -953,7 +918,7 @@ impl Gateway {
                     }
                     match f.native.recv(65535, 0) {
                         Ok(r) => {
-                            if u.send_slice(&r.data, endpoint(f.tuple.source)).is_err() {
+                            if u.send_slice(&r.data, f.tuple.source).is_err() {
                                 break;
                             }
                             f.last = Instant::now();
@@ -1068,7 +1033,7 @@ impl Gateway {
             true
         });
     }
-    // One smoltcp passive socket consumes one SYN. Keep the socket only
+    // One passive transport slot consumes one SYN. Keep the socket only
     // while that connection exists, including its handshake and shutdown.
     fn listen_dns(&mut self, node: u64, tuple: Tuple) {
         if self.dns_tcp.iter().any(|s| {
@@ -1078,8 +1043,7 @@ impl Gateway {
             return;
         }
         let mut t = tcp_socket();
-        t.listen(endpoint(tuple.destination))
-            .expect("gateway DNS address");
+        t.listen(tuple.destination).expect("gateway DNS address");
         self.dns_tcp.push(DnsTcp {
             node,
             tuple,
@@ -1281,8 +1245,8 @@ impl Gateway {
                 let Ok((data, meta)) = u.recv() else {
                     break;
                 };
-                let source = address(meta.endpoint);
-                let destination = SocketAddr::new(addr(meta.local_address.unwrap()), 53);
+                let source = meta.endpoint;
+                let destination = SocketAddr::new(meta.local_address.unwrap(), 53);
                 let routed_node = self
                     .routed
                     .get(&crate::conntrack::Key {
@@ -1484,7 +1448,7 @@ mod tests {
         let to = ReplyTo::Udp {
             handle,
             node: 7,
-            peer: endpoint("10.0.0.2:44321".parse().unwrap()),
+            peer: "10.0.0.2:44321".parse().unwrap(),
         };
         for id in 0..=capacity {
             gateway.dns_query(dns_packet(id as u16), to.clone(), &BTreeMap::new(), true);

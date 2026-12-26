@@ -10,7 +10,7 @@ trames-kernel-net = { path = "../trames-kernel-net" }
 trames-memory = { path = "../trames-memory", default-features = false }
 trames-shared = { path = "../trames-shared", default-features = false }
 
-smoltcp = { version = "=0.12.0", default-features = false, features = ["alloc", "iface-allocated-addrs", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-reno", "socket-tcp-cubic", "socket-udp", "socket-icmp", "socket-raw", "proto-ipv4-fragmentation", "proto-ipv6-fragmentation", "fragmentation-buffer-size-65536", "reassembly-buffer-size-65536", "reassembly-buffer-count-2"] }
+trames-tcpip-core = { path = "../../vendor/trames-tcpip/crates/trames-tcpip-core" }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
 trames-shared = { path = "../trames-shared", default-features = false, features = ["hosted"] }

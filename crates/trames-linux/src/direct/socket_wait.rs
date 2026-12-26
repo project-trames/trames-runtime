@@ -1297,68 +1297,53 @@ mod tests {
         v.close(accepted).unwrap();
         v.close(fd).unwrap();
     }
-    // Debug smoltcp packet stacks exceed Linux libtest's default 2 MiB.
-    // Only these virtual-handshake fixtures need a larger harness stack.
-    fn packet_stack(case: fn()) {
-        std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(case)
-            .unwrap()
-            .join()
-            .unwrap();
-    }
     #[test]
     fn contended_first_connect_rechecks_the_new_transport_before_sleeping() {
-        packet_stack(|| {
-            let fabric = trames_net::Fabric::new().unwrap();
-            let mut v = Vfs::default();
-            v.configure_virtual_network(&fabric, 2, trames_net::NetworkMode::Outbound)
-                .unwrap();
-            let listener = v.socket(2, 1, 0).unwrap();
-            let server = v.socket_fd(listener).unwrap();
-            server.bind("127.0.0.1:34567".parse().unwrap()).unwrap();
-            server.listen(4).unwrap();
-            let mut m = memory();
-            m.write(
-                0x1000,
-                &trames_net::encode_address(server.local_addr().unwrap()),
-            )
+        let fabric = trames_net::Fabric::new().unwrap();
+        let mut v = Vfs::default();
+        v.configure_virtual_network(&fabric, 2, trames_net::NetworkMode::Outbound)
             .unwrap();
-            let (task, _) = target();
-            let wake = Arc::downgrade(&task);
-            for flags in [0, O_NONBLOCK] {
-                let fd = v.socket(2, 1 | flags, 0).unwrap();
-                let client = v.socket_fd(fd).unwrap();
-                let direct = DirectSyscalls::default().with_resources(v.descriptor_factory());
-                let call = direct
-                    .prepare_socket_call(203, [fd as u64, 0x1000, 16, 0, 0, 0], &m)
-                    .unwrap()
-                    .unwrap();
-                let turn = call.turn().unwrap();
-                let owner = IoSignal::new(1, wake.clone());
-                let signal = IoSignal::new(2, wake.clone());
-                let pending = client
-                    .with_control(&owner, |_| {
-                        let binding = turn.enter(&signal, || ()).unwrap_err();
-                        blocked(turn.unstarted(&direct, call, signal.clone(), binding))
-                    })
-                    .ok()
-                    .unwrap();
-                assert!(pending.signal.ready());
-                let expected = if flags == 0 { Ok(0) } else { Err(Errno(115)) };
-                assert!(
-                    matches!(direct.resume(pending, &mut m), IoAttempt::Complete(r) if r == expected)
-                );
-                assert!(server.accept().is_ok());
-                v.close(fd).unwrap();
-            }
-        });
+        let listener = v.socket(2, 1, 0).unwrap();
+        let server = v.socket_fd(listener).unwrap();
+        server.bind("127.0.0.1:34567".parse().unwrap()).unwrap();
+        server.listen(4).unwrap();
+        let mut m = memory();
+        m.write(
+            0x1000,
+            &trames_net::encode_address(server.local_addr().unwrap()),
+        )
+        .unwrap();
+        let (task, _) = target();
+        let wake = Arc::downgrade(&task);
+        for flags in [0, O_NONBLOCK] {
+            let fd = v.socket(2, 1 | flags, 0).unwrap();
+            let client = v.socket_fd(fd).unwrap();
+            let direct = DirectSyscalls::default().with_resources(v.descriptor_factory());
+            let call = direct
+                .prepare_socket_call(203, [fd as u64, 0x1000, 16, 0, 0, 0], &m)
+                .unwrap()
+                .unwrap();
+            let turn = call.turn().unwrap();
+            let owner = IoSignal::new(1, wake.clone());
+            let signal = IoSignal::new(2, wake.clone());
+            let pending = client
+                .with_control(&owner, |_| {
+                    let binding = turn.enter(&signal, || ()).unwrap_err();
+                    blocked(turn.unstarted(&direct, call, signal.clone(), binding))
+                })
+                .ok()
+                .unwrap();
+            assert!(pending.signal.ready());
+            let expected = if flags == 0 { Ok(0) } else { Err(Errno(115)) };
+            assert!(
+                matches!(direct.resume(pending, &mut m), IoAttempt::Complete(r) if r == expected)
+            );
+            assert!(server.accept().is_ok());
+            v.close(fd).unwrap();
+        }
     }
     #[test]
     fn virtual_connect_timeout_survives_handoff_without_rereading_peer_or_fd() {
-        packet_stack(virtual_connect_timeout_survives_handoff_without_rereading_peer_or_fd_case);
-    }
-    fn virtual_connect_timeout_survives_handoff_without_rereading_peer_or_fd_case() {
         let fabric = trames_net::Fabric::new().unwrap();
         let mut v = Vfs::default();
         v.configure_virtual_network(&fabric, 2, trames_net::NetworkMode::Outbound)
@@ -1417,11 +1402,6 @@ mod tests {
     }
     #[test]
     fn connect_checkpoint_resumes_original_handshake_after_peer_bytes_and_fd_change() {
-        packet_stack(
-            connect_checkpoint_resumes_original_handshake_after_peer_bytes_and_fd_change_case,
-        );
-    }
-    fn connect_checkpoint_resumes_original_handshake_after_peer_bytes_and_fd_change_case() {
         struct NoEvents;
         impl IoWake for NoEvents {
             fn wake_io(&self, _: &Arc<IoSignal>) {}
