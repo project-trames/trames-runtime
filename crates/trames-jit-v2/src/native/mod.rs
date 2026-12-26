@@ -1035,6 +1035,7 @@ mod tests {
                 pc: 0x100000,
                 source: vec![0],
                 translation: emit::Translation {
+                    cold: Default::default(),
                     words: vec![0xd503201f; 768 * 1024 / 4],
                     faults: vec![],
                     successors: vec![],
@@ -1129,6 +1130,85 @@ mod tests {
             assert_eq!(translation.translated, fetched.len());
             assert!(fetched.len() <= 80);
         }
+    }
+    #[test]
+    fn packed_traces_relocate_recovery_vector_resume_and_late_links() {
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        if trames_memory::host_mapping_granule() != PAGE_SIZE as usize {
+            return;
+        }
+        let make = |pc, source: Vec<u32>| code_cache::Compiled {
+            pc,
+            translation: emit::compile_execution(pc, &source, true, true),
+            source,
+        };
+        // TBZ w9,#0,0x2000; LDP q0,q1,[x0]; ADD x1,x1,#1; SVC
+        let head = make(0x1000, vec![0x36008009, 0xad400400, 0x91000421, 0xd4000001]);
+        let hot = head.translation.cold.start.unwrap();
+        let original_bytes = code_cache::aligned_bytes(&head.translation.words);
+        let step = code_cache::aligned_bytes(&head.translation.words[..hot]);
+        assert!(step < original_bytes);
+        let cache = code_cache::Cache::default();
+        let first = cache
+            .publish_batch(vec![head, make(0x3000, vec![0xf9400085, 0xd4000001])])
+            .unwrap();
+        let second = cache.active(0x3000).unwrap();
+        assert_eq!(second.entry, first.entry + step);
+        let mut memory = Memory::default();
+        memory.map(0x2000, PAGE_SIZE * 2, Permissions::RW).unwrap();
+        memory.write_array(0x2ff0, 11u128.to_le_bytes()).unwrap();
+        memory.write_array(0x3000, 22u128.to_le_bytes()).unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        registry.use_fastmem();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_fastmem();
+        let arena = fastmem::Arena::new().unwrap();
+        arena.sync(&mut view);
+        assert!(arena.project(&mut view, 0x2000, false));
+        let run = |entry, x0, branch| {
+            let mut state = Aarch64State::default();
+            state.registers[0] = x0;
+            state.registers[4] = 0x6000;
+            state.registers[9] = branch;
+            state.vectors[0] = 77;
+            let mut token = Stop::default();
+            let context = token.context.get_mut();
+            *context = Context {
+                gpr: state.registers.as_mut_ptr(),
+                vectors: state.vectors.as_mut_ptr(),
+                membase: arena.base().unwrap(),
+                leave: trames_jit2_leave as *const () as usize,
+                ensure_fp: trames_jit2_ensure_fp as *const () as usize,
+                ..Default::default()
+            };
+            // SAFETY: both entries pin the same live publication. The
+            // register bank, reservation and assignment outlive this call.
+            unsafe {
+                trames_jit2_enter(context, entry);
+            }
+            ((context.exit, context.pc, context.fault_instruction), state)
+        };
+        // First take the relocated side stub while unresolved. Then fill
+        // its mutable link slot from a later publication and take it again.
+        assert_eq!(run(first.entry, 0, 0).0, (abi::NEXT, 0x2000, 0));
+        cache
+            .publish_batch(vec![make(0x2000, vec![0xd4000001])])
+            .unwrap();
+        assert_eq!(run(first.entry, 0, 0).0, (abi::SYSCALL, 0x2004, 0));
+        assert_eq!(run(second.entry, 0, 1).0, (abi::MEMORY, 0x3000, 0xf9400085));
+        assert_eq!(run(first.entry, 1 << 34, 1).0, (abi::BAIL, 0x1004, 0));
+        // Fault once at the hot transfer and once at its cold page probe.
+        for address in [0x6000, 0x2ff0] {
+            let (result, state) = run(first.entry, address, 1);
+            assert_eq!(result, (abi::MEMORY, 0x1004, 0xad400400));
+            assert_eq!(state.vectors[0], 77);
+            assert_eq!(state.registers[1], 0);
+        }
+        assert!(arena.project(&mut view, 0x3000, false));
+        let (result, state) = run(first.entry, 0x2ff0, 1);
+        assert_eq!(result, (abi::SYSCALL, 0x1010, 0));
+        assert_eq!(&state.vectors[..2], &[11, 22]);
+        assert_eq!(state.registers[1], 1);
     }
     #[test]
     fn cold_vector_transfer_fault_restores_its_saved_lanes_and_stack() {

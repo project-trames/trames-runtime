@@ -9,7 +9,31 @@ impl Reg {
         Self(number as u32)
     }
 }
+/// One cold suffix per trace. Only local branches crossing the
+/// boundary need another displacement when the suffix is moved.
+#[derive(Default)]
+pub struct ColdSection {
+    pub start: Option<usize>,
+    crossings: Vec<(usize, usize, u32)>,
+}
+impl ColdSection {
+    /// The gap and the branch locations are in instruction words.
+    pub fn relocate(&self, words: &mut [u32], gap: usize) {
+        if gap == 0 {
+            return;
+        }
+        let Some(start) = self.start else { return };
+        for &(at, target, bits) in &self.crossings {
+            let shift = if bits == 26 { 0 } else { 5 };
+            let mask = ((1 << bits) - 1) << shift;
+            let pos = |word| if word >= start { word + gap } else { word };
+            let delta = (pos(target) as i64 - pos(at) as i64) * 4;
+            words[at] = (words[at] & !mask) | (signed(delta, bits) << shift);
+        }
+    }
+}
 pub struct Assembler {
+    pub cold: ColdSection,
     pub counted: bool,
     last_join: usize,
     pub words: Vec<u32>,
@@ -20,6 +44,7 @@ impl Assembler {
             words: Vec::new(),
             counted: true,
             last_join: 0,
+            cold: ColdSection::default(),
         }
     }
     pub fn join(&mut self) {
@@ -92,6 +117,14 @@ impl Assembler {
         self.emit(0x58000000 | (signed(delta, 19) << 5) | rt.0);
     }
     pub fn patch_branch(&mut self, at: usize, target: usize, template: u32, bits: u32, shift: u32) {
+        if self
+            .cold
+            .start
+            .is_some_and(|start| (at < start) != (target < start))
+        {
+            debug_assert_eq!(shift, if bits == 26 { 0 } else { 5 });
+            self.cold.crossings.push((at, target, bits));
+        }
         let delta = (target as i64 - at as i64) * 4;
         self.words[at] = template | (signed(delta, bits) << shift);
     }

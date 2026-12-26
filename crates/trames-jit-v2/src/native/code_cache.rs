@@ -525,14 +525,48 @@ impl Cache {
         let mut faults = Vec::new();
         let mut links = Vec::new();
         let mut local = HashMap::with_capacity(compiled.len());
+        // Keep adjacent hot paths together in the sealed publication.
+        // The shortest cross-section edge (TB[N]Z) spans +/-32 KiB.
+        // Larger or single-block publications keep their original layout.
+        let size: usize = compiled
+            .iter()
+            .map(|b| {
+                let t = &b.translation;
+                let cut = t.cold.start.unwrap_or(t.words.len());
+                aligned_bytes(&t.words[..cut]) + (t.words.len() - cut) * 4
+            })
+            .sum();
+        let pack = compiled.len() > 1 && size <= len.min(32 * 1024);
+        let bytes = if pack { size } else { bytes };
+        let cut = |t: &super::emit::Translation| {
+            if pack {
+                t.cold.start.unwrap_or(t.words.len())
+            } else {
+                t.words.len()
+            }
+        };
+        // SAFETY: this disjoint RW slice of the zeroed anonymous mapping
+        // has never been published. The pool lock owns it until sealing.
+        // The separate link slots begin beyond the whole CODE area.
+        let output = unsafe { std::slice::from_raw_parts_mut(target.cast::<u32>(), bytes / 4) };
         let mut at = 0;
         for block in &compiled {
             let start = target as usize + at;
             local.insert(block.pc, (start + block.translation.body, start));
-            at += aligned_bytes(&block.translation.words);
+            at += aligned_bytes(&block.translation.words[..cut(&block.translation)]);
         }
+        let mut suffix = at;
         for block in compiled {
             let mut translation = block.translation;
+            let split = cut(&translation);
+            let step = aligned_bytes(&translation.words[..split]);
+            let gap = suffix - cursor - split * 4;
+            // Link and fault offsets are bytes relative to the original
+            // contiguous trace, including any cold load or resume label.
+            let place = |offset: usize| cursor + offset + if offset >= split * 4 { gap } else { 0 };
+            if pack {
+                translation.cold.relocate(&mut translation.words, gap / 4);
+            }
             for link in &translation.links {
                 // The hot branch of a side exit already points to its cold
                 // LDR/BR pair. Only a terminal inline condition needs an
@@ -551,12 +585,12 @@ impl Cache {
                     } else {
                         entry
                     };
-                    let first = target as usize + cursor;
+
                     let at = link.load + usize::from(link.call);
                     let normal = (at, if link.call { 0x94000000 } else { 0x14000000 }, 26);
                     let (branch, template, bits) = link.condition.unwrap_or(normal);
                     let dest = if link.call { call_entry } else { entry };
-                    let delta = dest as i64 - (first + branch * 4) as i64;
+                    let delta = dest as i64 - (target as usize + place(branch * 4)) as i64;
                     if delta % 4 == 0
                         && (-(1i64 << (bits + 1))..(1i64 << (bits + 1))).contains(&delta)
                     {
@@ -590,14 +624,14 @@ impl Cache {
                 let mut relocation = super::asm::Assembler::new();
                 relocation.literal(
                     super::asm::reg(17),
-                    slot as i64 - (target as usize + cursor + load * 4) as i64,
+                    slot as i64 - (target as usize + place(load * 4)) as i64,
                 );
                 translation.words[load] = relocation.words[0];
                 // Fresh slots and all immediate relocations are written before
                 // RX publication. No executable byte is patched afterwards.
                 unsafe {
                     let entry = resolved.map_or(
-                        target as usize + cursor + link.miss,
+                        target as usize + place(link.miss),
                         |(entry, call_entry)| {
                             if link.call {
                                 call_entry
@@ -624,24 +658,30 @@ impl Cache {
                             file,
                             "{:x} {:x} jit2_{:x}",
                             target as usize + cursor,
-                            block_bytes,
+                            split * 4,
                             block.pc
-                        )
+                        )?;
+                        if block_bytes > split * 4 {
+                            writeln!(
+                                file,
+                                "{:x} {:x} jit2_{:x}_cold",
+                                target as usize + suffix,
+                                block_bytes - split * 4,
+                                block.pc
+                            )?;
+                        }
+                        Ok(())
                     });
             }
-            // All relocations are block-relative or Context-relative. Moving
-            // the intact block changes neither branch nor constant semantics.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    translation.words.as_ptr().cast::<u8>(),
-                    target.add(cursor),
-                    block_bytes,
-                );
-            }
+            // The two cursors cover disjoint parts of the fresh RW range.
+            // No entry is visible until both parts and the fixups are ready.
+            let (body, cold) = translation.words.split_at(split);
+            output[cursor / 4..][..body.len()].copy_from_slice(body);
+            output[suffix / 4..][..cold.len()].copy_from_slice(cold);
             for site in translation.faults {
                 faults.push(trames_memory::FastmemFault {
-                    instruction: site.instruction + cursor as u32,
-                    recovery: site.recovery + cursor as u32,
+                    instruction: place(site.instruction as usize) as u32,
+                    recovery: place(site.recovery as usize) as u32,
                 });
             }
             entries.push((
@@ -650,7 +690,13 @@ impl Cache {
                 target as usize + cursor,
                 fallback,
             ));
-            cursor += aligned_bytes(&translation.words);
+            cursor += step;
+            suffix += block_bytes - split * 4;
+        }
+        if pack {
+            debug_assert_eq!(suffix, bytes);
+            // Cross-page vector probes can themselves fault in the cold part.
+            faults.sort_unstable_by_key(|site| site.instruction);
         }
         unsafe {
             clean_data(target as usize, bytes);
@@ -932,6 +978,7 @@ mod tests {
             pc: id * 4,
             source: vec![value],
             translation: super::super::emit::Translation {
+                cold: Default::default(),
                 words,
                 faults: if fault {
                     vec![trames_memory::FastmemFault {

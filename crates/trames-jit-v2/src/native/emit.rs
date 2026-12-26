@@ -32,6 +32,7 @@ fn dest(sp: bool) -> Operand {
 }
 
 pub struct Translation {
+    pub cold: super::asm::ColdSection,
     pub words: Vec<u32>,
     pub faults: Vec<trames_memory::FastmemFault>,
     pub successors: Vec<u64>,
@@ -378,6 +379,9 @@ fn compile_loop(
     if base.is_some() && loop_entry.is_none() {
         return compile_loop(pc, source_words, linked, fast, None, preload_fp);
     }
+    if stitch {
+        a.cold.start = Some(a.position());
+    }
     let mut faults = Vec::new();
     if let Some((bounds, check)) = preheader_bounds {
         a.patch_branch(bounds, a.position(), 0xb5000000 | check as u32, 19, 5);
@@ -466,6 +470,7 @@ fn compile_loop(
     super::flow::append_misses(&mut a, &mut links);
     Translation {
         words: a.words,
+        cold: a.cold,
         faults,
         successors,
         translated,
