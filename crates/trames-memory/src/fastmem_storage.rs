@@ -616,6 +616,72 @@ impl FastmemMapping {
         }
         ranges
     }
+    /// Complete one checked, page-crossing store through existing CPU
+    /// grants. Retirement, software monitors and host borrows use these same
+    /// gates. Neither grant can disappear between the two parts of the store.
+    ///
+    /// # Safety
+    /// The caller holds the current mapping and write publication scope for
+    /// both granules, in one reservation, and supplies disjoint host bytes.
+    #[cfg(target_arch = "aarch64")]
+    pub unsafe fn try_write_split(&self, last: &Self, offset: usize, bytes: &[u8]) -> bool {
+        let a = &self.alias;
+        let b = &last.alias;
+        let Some(end) = offset.checked_add(bytes.len()) else {
+            return false;
+        };
+        if offset >= a.len || bytes.is_empty() || bytes.len() > 64 {
+            return false;
+        }
+        if Arc::ptr_eq(a, b) {
+            if end > a.len {
+                return false;
+            }
+        } else if a.target + a.len != b.target || end <= a.len || end > a.len + b.len {
+            return false;
+        }
+        let first = self.owner.fastmem_storage().unwrap();
+        let second = last.owner.fastmem_storage().unwrap();
+        // An imported file can be truncated asynchronously. Only allocator
+        // storage is guaranteed to stay accessible while holding the gates.
+        if first.slab.is_none() || second.slab.is_none() {
+            return false;
+        }
+        let mut low = &first.gate;
+        let mut high = &second.gate;
+        if Arc::as_ptr(low) > Arc::as_ptr(high) {
+            core::mem::swap(&mut low, &mut high);
+        }
+        let Ok(lo) = low.try_lock() else { return false };
+        if lo.borrows != 0 || lo.software_exclusive != 0 {
+            return false;
+        }
+        let _hi = if Arc::ptr_eq(low, high) {
+            None
+        } else {
+            let Ok(hi) = high.try_lock() else {
+                return false;
+            };
+            if hi.borrows != 0 || hi.software_exclusive != 0 {
+                return false;
+            }
+            Some(hi)
+        };
+        for alias in [a, b] {
+            if !alias.active.load(Ordering::Relaxed)
+                || !alias.writable.load(Ordering::Relaxed)
+                || alias.retired.load(Ordering::Relaxed)
+            {
+                return false;
+            }
+        }
+        // SAFETY: both resident aliases are pinned and writable for the
+        // complete range. Ordinary, potentially racing guest bytes never
+        // become Rust references, just as for other raw CPU writes.
+        unsafe { crate::raw::copy(bytes.as_ptr(), (a.target + offset) as *mut u8, bytes.len()) };
+        true
+    }
+
     pub fn same_owner(&self, owner: &Arc<dyn HardwareStorage>) -> bool {
         Arc::ptr_eq(&self.owner, owner)
     }
@@ -681,6 +747,56 @@ impl Drop for FastmemMapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn split_grants_require_both_live_writers_without_monitors_or_borrows() {
+        let g = crate::host_mapping_granule();
+        let arena = crate::FastmemReservation::new(33).unwrap();
+        let mut allocator = FastmemAllocator::default();
+        let owners: Vec<_> = (0..3)
+            .map(|i| {
+                let slot = allocator.allocate((i * g) as u64).unwrap();
+                unsafe { slot.page(0, None) }
+            })
+            .collect();
+        let mappings = unsafe { FastmemStorage::bind_batch(&owners, arena.base(), false) }.unwrap();
+        let write = |second: usize, value: u8| unsafe {
+            mappings[0].try_write_split(&mappings[second], g - 4, &[value; 12])
+        };
+        assert!(unsafe { mappings[0].upgrade_write() });
+        assert!(!write(1, 17));
+        assert!(unsafe { mappings[1].upgrade_write() });
+        assert!(unsafe { mappings[2].upgrade_write() });
+        assert!(!write(0, 17));
+        assert!(!write(2, 17));
+        let same = unsafe { mappings[0].try_write_split(&mappings[0], g - 4, &[7; 4]) };
+        assert!(same);
+        owners[1].begin_host_access();
+        assert!(!write(1, 19));
+        owners[1].end_host_access();
+        assert!(!write(1, 21));
+        assert_eq!(
+            unsafe { ((arena.base() + g - 1) as *const u8).read_volatile() },
+            7
+        );
+        assert!(mappings[1].activate());
+        assert!(write(1, 23));
+        assert_eq!(
+            unsafe { ((arena.base() + g) as *const u8).read_volatile() },
+            23
+        );
+        owners[1]
+            .fastmem_storage()
+            .unwrap()
+            .use_software_exclusives();
+        assert!(!write(1, 25));
+        assert_eq!(
+            unsafe { ((arena.base() + g - 1) as *const u8).read_volatile() },
+            23
+        );
+        assert_eq!(FastmemMapping::retire_batch(&mappings), 1);
+        assert!(!write(1, 29));
+    }
     #[test]
     fn adjacent_aliases_preserve_independent_gates_and_access_modes() {
         let g = crate::host_mapping_granule();

@@ -523,6 +523,23 @@ fn run_inner(
                 if retired >= budget {
                     break;
                 }
+                // The only BAIL carrying an operand is a split store. A
+                // successful resident write is equivalent to its native
+                // counterpart, including its existing publication grant.
+                if fast
+                    && persistent
+                    && context.exit == abi::BAIL
+                    && context.fault_instruction != 0
+                    && emit::MemoryOp::decode(context.fault_instruction as u32).is_some_and(|op| {
+                        op.complete_split(
+                            &mut cpu.inner,
+                            engine.native.arena.as_ref().unwrap(),
+                            memory.fastmem_view().unwrap(),
+                        )
+                    })
+                {
+                    continue;
+                }
                 if context.exit == abi::MEMORY {
                     if engine.statistics {
                         engine.stats.fastmem_faults += 1;

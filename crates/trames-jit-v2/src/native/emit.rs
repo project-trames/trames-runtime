@@ -404,6 +404,12 @@ fn compile_loop(
         exit(&mut a, site.pc, abi::MEMORY, site.retired);
         if let Some(split) = site.split {
             a.patch_branch(split, a.position(), 0x37600010, 14, 5);
+            if linked && fast {
+                // The trampoline flushes all data operands. Retain the
+                // original store word even if a peer changes its code page.
+                a.constant(reg(17), word as u64);
+                a.store(reg(17), reg(CTX), offset_of!(Context, fault_instruction));
+            }
             exit(&mut a, site.pc, abi::BAIL, site.retired);
         }
         if let Some((bounds, register)) = site.bounds {
@@ -1126,6 +1132,102 @@ impl MemoryOp {
             retired,
         }
     }
+    /// At this exit no store or writeback has run. Reconstruct the two
+    /// register operands or the interleaved vectors from the flushed state.
+    pub(super) fn complete_split(
+        self,
+        cpu: &mut trames_interpreter::Cpu,
+        arena: &super::fastmem::Arena,
+        view: &mut trames_memory::parallel::View,
+    ) -> bool {
+        if !self.write {
+            return false;
+        }
+        let mut bytes = [0u8; 64];
+        let rt = (self.word & 31) as usize;
+        let mut delta = self.offset as u64;
+        let len = if self.pair {
+            let width = self.pair_width() as usize / 2;
+            for (out, reg) in bytes
+                .chunks_exact_mut(width)
+                .zip([rt, ((self.word >> 10) & 31) as usize])
+            {
+                let operand = if self.vector {
+                    cpu.vector(reg)
+                } else {
+                    cpu.x(reg) as u128
+                };
+                out.copy_from_slice(&operand.to_le_bytes()[..width]);
+            }
+            2 * width
+        } else if self.structure {
+            // Multiple structures store either consecutive register bytes
+            // or the same lane of each consecutive register in turn.
+            let rm = ((self.word >> 16) & 31) as usize;
+            if self.writeback && rm != 31 {
+                delta = cpu.x(rm);
+            }
+            let len = self.offset as usize;
+            if self.word & (1 << 24) == 0 {
+                let vector_bytes = if self.word & (1 << 30) != 0 { 16 } else { 8 };
+                let count = len / vector_bytes;
+                let unit = if matches!((self.word >> 12) & 15, 0 | 4 | 8) {
+                    1 << ((self.word >> 10) & 3)
+                } else {
+                    vector_bytes
+                };
+                for i in 0..count {
+                    let value = cpu.vector((rt + i) & 31).to_le_bytes();
+                    for (lane, input) in value[..vector_bytes].chunks_exact(unit).enumerate() {
+                        let at = (lane * count + i) * unit;
+                        bytes[at..at + unit].copy_from_slice(input);
+                    }
+                }
+            } else {
+                // For ST1-ST4 of a single lane, Q:S:size selects the byte
+                // offset with the low element-size encoding bits removed.
+                let count = (((self.word >> 12) & 2) | ((self.word >> 21) & 1)) as usize + 1;
+                let unit = len / count;
+                let lane =
+                    ((((self.word >> 27) & 8) | ((self.word >> 10) & 7)) as usize) & !(unit - 1);
+                for (i, out) in bytes[..len].chunks_exact_mut(unit).enumerate() {
+                    let value = cpu.vector((rt + i) & 31).to_le_bytes();
+                    out.copy_from_slice(&value[lane..lane + unit]);
+                }
+            }
+            len
+        } else {
+            return false;
+        };
+        let base = if self.rn == 31 {
+            cpu.sp()
+        } else {
+            cpu.x(self.rn)
+        };
+        let updated = base.wrapping_add(delta);
+        let start = if self.post { base } else { updated };
+        if !arena.write_split(view, start & 0x00ff_ffff_ffff_ffff, &bytes[..len]) {
+            return false;
+        }
+        if self.writeback {
+            if self.rn == 31 {
+                cpu.set_sp(updated);
+            } else {
+                cpu.set_x(self.rn, updated);
+            }
+        }
+        cpu.pc = cpu.pc.wrapping_add(4);
+        true
+    }
+    fn pair_width(self) -> u32 {
+        if self.vector {
+            8 << (self.word >> 30)
+        } else if self.word >> 30 == 2 {
+            16
+        } else {
+            8
+        }
+    }
     fn emit_pair(
         self,
         a: &mut Assembler,
@@ -1135,13 +1237,7 @@ impl MemoryOp {
     ) -> MemorySite {
         let bounds = self.prepare_base(a, cache);
         let offset = if self.post { 0 } else { self.offset };
-        let width = (if self.vector {
-            4 << (self.word >> 30)
-        } else if self.word >> 30 == 2 {
-            8
-        } else {
-            4
-        }) * 2;
+        let width = self.pair_width();
         let split = (self.write || self.vector).then(|| pair_boundary(a, 30, offset, width));
         let cross = if !self.write && self.vector {
             split.map(|branch| CrossLoad {

@@ -871,3 +871,148 @@ fn resident_cross_page_pair_and_structure_reads_never_bail() {
         assert_eq!(engine.stats.fallback_instructions, 0, "resident {word:08x}");
     }
 }
+
+#[test]
+fn resident_split_stores_preserve_tags_operands_and_writeback() {
+    let granule = trames_memory::host_mapping_granule() as u64;
+    let boundary = 0x20000 + granule;
+    let start = boundary - 1;
+    for (word, adjust) in [
+        (0xa900480c, 0),   // STP x12,x18,[x0]
+        (0x29817c01, 8),   // STP w1,wzr,[x0,#8]!
+        (0xa8bf3fe2, 0),   // STP x2,x15,[sp],#-16
+        (0xac3f9003, -16), // STNP q3,q4,[x0,#-16]
+        (0x6d81001f, 16),  // STP d31,d0,[x0,#16]!
+        (0x2c813007, 0),   // STP s7,s12,[x0],#8
+        (0xad000400, 0),   // STP q0,q1,[x0]
+        (0x4c9f201f, 0),   // ST1 {v31.16b-v2.16b},[x0],#64
+        (0x4c8c881f, 0),   // ST2 {v31.4s,v0.4s},[x0],x12
+        (0x4c9f441f, 0),   // ST3 {v31.8h-v1.8h},[x0],#48
+        (0x0c00001e, 0),   // ST4 {v30.8b-v1.8b},[x0]
+        (0x0dbf581f, 0),   // ST2 {v31.h,v0.h}[3],[x0],#4
+        (0x4d8c3800, 0),   // ST3 {v0.b-v2.b}[14],[x0],x12
+        (0x4dbfa01e, 0),   // ST4 {v30.s-v1.s}[2],[x0],#16
+        (0x4d00841f, 0),   // ST1 {v31.d}[1],[x0]
+        (0x0d9fa41e, 0),   // ST3 {v30.d-v0.d}[0],[x0],#24
+    ] {
+        // Reach each granule by a separate ordinary store before the pair.
+        let mut mem = memory(&[0x39000317, 0x39000337, word, 0xd4000001]);
+        if granule > 4096 {
+            mem.map(0x24000, 16384, Permissions::RW).unwrap();
+        }
+        mem.write(start - 8, &[0x67; 80]).unwrap();
+        let mut copy = mem.clone();
+        let tagged = start | 0xa700_0000_0000_0000;
+        let mut reference = trames_interpreter::Cpu::new(0x10000, tagged);
+        for i in 0..32 {
+            reference.set_x(i, 0x91ab_cdef_1234_5650 + i as u64);
+            reference.set_vector(
+                i,
+                u128::from_le_bytes(std::array::from_fn(|j| (17 * i + j) as u8)),
+            );
+        }
+        reference.set_x(0, tagged.wrapping_add_signed(-adjust));
+        reference.set_x(12, 87);
+        reference.set_x(24, boundary - 8);
+        reference.set_x(25, boundary + 64);
+        let mut cpu = Cpu::new(0, 0);
+        cpu.restore_architectural_state(&reference.architectural_state());
+        assert!(matches!(
+            reference.run_slice(&mut copy, 100),
+            SliceOutcome::Syscall { .. }
+        ));
+        let mut registry = Cpu::memory_context();
+        Cpu::initialize_mm(&mut mem).unwrap();
+        let mut view = mem.parallel_view(&mut registry).unwrap();
+        Cpu::bind_access(&mut view);
+        let mut engine = super::super::Engine::default();
+        engine.set_statistics(true);
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+            SliceOutcome::Syscall { .. }
+        ));
+        assert_eq!(
+            cpu.architectural_state(),
+            reference.architectural_state(),
+            "{word:08x}"
+        );
+        assert_eq!(
+            view.read_array::<80>(start - 8).unwrap(),
+            copy.read_array::<80>(start - 8).unwrap(),
+            "{word:08x}"
+        );
+        assert_eq!(engine.stats.fallback_instructions, 0, "{word:08x}");
+    }
+}
+
+#[test]
+fn split_store_cannot_change_the_first_page_or_base_on_a_denied_second_page() {
+    let granule = trames_memory::host_mapping_granule() as u64;
+    let boundary = 0x20000 + granule;
+    let mut mem = memory(&[0x39000317, 0x39400337, 0xa981480c, 0xd4000001]);
+    if granule > 4096 {
+        mem.map(0x24000, 16384, Permissions::RW).unwrap();
+    }
+    mem.write(boundary - 8, &[0x32; 16]).unwrap();
+    mem.protect(boundary, granule, Permissions::R).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut mem).unwrap();
+    let mut view = mem.parallel_view(&mut registry).unwrap();
+    Cpu::bind_access(&mut view);
+    let mut cpu = Cpu::new(0x10000, 0x23ff0);
+    cpu.set_x(0, boundary - 24);
+    cpu.set_x(12, 0x8181);
+    cpu.set_x(18, 0x9284);
+    cpu.set_x(24, boundary - 32);
+    cpu.set_x(25, boundary + 32);
+    let mut engine = super::super::Engine::default();
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+        SliceOutcome::Fault(CpuFault::Memory { pc: 0x10008, .. })
+    ));
+    assert_eq!(cpu.inner.pc, 0x10008);
+    assert_eq!(cpu.inner.x(0), boundary - 24);
+    assert_eq!(view.read_array::<16>(boundary - 8).unwrap(), [0x32; 16]);
+}
+
+#[test]
+fn first_split_store_projects_only_its_two_pages_and_preserves_fork_bytes() {
+    if trames_memory::host_mapping_granule() != 4096 {
+        return;
+    }
+    let mut mem = memory(&[0xa881380d, 0xd4000001]); // STP x13,x14,[x0],#16
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut mem).unwrap();
+    let mut engine = super::super::Engine::default();
+    engine.set_statistics(true);
+    let mut store = |mem: &mut Memory, value: u64| {
+        let mut cpu = Cpu::new(0x10000, 0x23ff0);
+        cpu.set_x(0, 0x20ff8);
+        cpu.set_x(13, value);
+        cpu.set_x(14, !value);
+        {
+            let mut view = mem.parallel_view(&mut registry).unwrap();
+            Cpu::bind_access(&mut view);
+            assert!(matches!(
+                cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+                SliceOutcome::Syscall { .. }
+            ));
+            assert_eq!(cpu.inner.x(0), 0x21008);
+            assert!(view.retained_hardware_page(0x22000).is_none());
+            if value == 7 {
+                assert_eq!(engine.stats.fallback_instructions, 0);
+                for at in [0x20000, 0x21000] {
+                    assert!(view.retained_hardware_page(at).is_some());
+                }
+            }
+        }
+        mem.publish_joined().unwrap();
+    };
+    store(&mut mem, 7);
+    let child = mem.try_fork().unwrap();
+    store(&mut mem, 11);
+    for (m, value) in [(&child, 7u64), (&mem, 11u64)] {
+        assert_eq!(m.read_array(0x20ff8), Ok(value.to_le_bytes()));
+        assert_eq!(m.read_array(0x21000), Ok((!value).to_le_bytes()));
+    }
+}

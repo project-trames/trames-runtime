@@ -185,6 +185,69 @@ impl Arena {
             }
         }
     }
+    /// Cold path only. Ordinary generated stores continue to take no locks.
+    pub(super) fn write_split(&self, view: &mut View, address: u64, bytes: &[u8]) -> bool {
+        if bytes.is_empty() || bytes.len() > 64 || address >= 1 << ARENA_BITS {
+            return false;
+        }
+        let end = address + bytes.len() as u64 - 1;
+        if end >= 1 << ARENA_BITS
+            || address >> REGION_BITS != end >> REGION_BITS
+            || address / PAGE_SIZE == end / PAGE_SIZE
+        {
+            return false;
+        }
+        let mask = trames_memory::host_mapping_granule() as u64 - 1;
+        view.with_mapping_read(|view| {
+            let i = index(address);
+            let Ok(mut shard) = self.shards[i].try_lock() else {
+                return false;
+            };
+            if !self.stamp.matches(Version::read(view)) {
+                return false;
+            }
+            let first_page = address & !mask;
+            let last_page = end & !mask;
+            // A split transfer may be the first access to the next page.
+            // Check the entire architectural operand before exposing either
+            // write grant. Never fault in any extra 4 KiB subpage here.
+            if !shard
+                .resident
+                .get(&first_page)
+                .is_some_and(|page| page.write)
+                || !shard
+                    .resident
+                    .get(&last_page)
+                    .is_some_and(|page| page.write)
+            {
+                let Some(base) = self.base() else {
+                    return false;
+                };
+                if mask + 1 != PAGE_SIZE || view.check(address, bytes.len(), Access::Write).is_err()
+                {
+                    return false;
+                }
+                let before = shard.membership();
+                let granted = shard.project_resident(view, base, address, true)
+                    && shard.project_resident(view, base, last_page, true);
+                self.update(i, before, &shard);
+                if !granted {
+                    return false;
+                }
+            }
+            let first = &shard.resident[&first_page];
+            let last = &shard.resident[&last_page];
+            // SAFETY: the same View and write round own both grants and
+            // the shard pins both mappings until the complete store finishes.
+            first.write
+                && last.write
+                && unsafe {
+                    first
+                        .mapping
+                        .try_write_split(&last.mapping, (address & mask) as usize, bytes)
+                }
+        })
+    }
     pub fn wait_for_access(
         &self,
         memory: &mut impl CpuMemory,
