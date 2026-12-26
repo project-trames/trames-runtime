@@ -1356,6 +1356,7 @@ pub(super) enum Device {
     Fuse,
     Tun,
     SwSync,
+    DmaHeap,
     Binder(u8),
     Render,
     Dxg,
@@ -1394,6 +1395,7 @@ impl Device {
                 0x109 => Self::Urandom,
                 0x10b => Self::Kmsg,
                 0xf200 => Self::SwSync,
+                0xf300 => Self::DmaHeap,
                 0x502 => Self::Ptmx,
                 0xe280 => Self::Render,
                 0x0a7d => Self::Dxg,
@@ -1407,6 +1409,7 @@ impl Device {
             Self::Fuse => 0x0ae5,
             Self::Tun => 0x0ac8,
             Self::SwSync => 0xf200,
+            Self::DmaHeap => 0xf300,
             Self::Binder(device) => 0xf100 + device as u64,
             Self::Unregistered(rdev) => rdev as u64,
             Self::Render => 0xe280,
@@ -1431,7 +1434,9 @@ impl Device {
     pub(super) fn read(self, count: usize) -> Result<Vec<u8>> {
         let mut data = vec![0; count.min(storage::MAX_TRANSFER)];
         match self {
-            Self::Fuse | Self::Tun | Self::Binder(_) | Self::SwSync => return Err(Errno(22)),
+            Self::Fuse | Self::Tun | Self::Binder(_) | Self::SwSync | Self::DmaHeap => {
+                return Err(Errno(22))
+            }
             Self::Unregistered(_) => return Err(Errno(6)),
             Self::Render | Self::Dxg => return Err(Errno(22)),
             Self::Zero | Self::Full => {}
@@ -1448,7 +1453,9 @@ impl Device {
     }
     pub(super) fn write(self, data: &[u8]) -> Result<usize> {
         match self {
-            Self::Fuse | Self::Tun | Self::Binder(_) | Self::SwSync => Err(Errno(22)),
+            Self::Fuse | Self::Tun | Self::Binder(_) | Self::SwSync | Self::DmaHeap => {
+                Err(Errno(22))
+            }
             Self::Unregistered(_) => Err(Errno(6)),
             Self::Render | Self::Dxg => Err(Errno(22)),
             Self::Full => Err(Errno(28)),

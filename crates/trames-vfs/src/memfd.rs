@@ -393,6 +393,70 @@ impl DataAccess<'_> {
     }
 }
 impl Vfs {
+    /// CPU-coherent system heap. The original shmem inode travels through
+    /// Binder/SCM_RIGHTS, with no separate physical-page or mapping registry.
+    pub fn dma_heap_alloc(
+        &mut self,
+        heap: u32,
+        len: u64,
+        flags: u32,
+        copy: impl FnOnce(u32) -> Result<()>,
+    ) -> Result<()> {
+        {
+            let desc = self.descriptor(heap)?;
+            let open = desc.open.borrow();
+            let node = open.node.as_ref().ok_or(Errno(25))?.borrow();
+            if !matches!(node.content, Content::Device(pseudo::Device::DmaHeap)) {
+                return Err(Errno(25));
+            }
+        }
+        if len == 0 || flags & !(O_CLOEXEC | 3) != 0 || flags & 3 == 3 {
+            return Err(Errno(22));
+        }
+        let size = len.checked_add(4095).ok_or(Errno(22))? & !4095;
+        if size > i64::MAX as u64 {
+            return Err(Errno(12));
+        }
+        let slot = self.shared_files().reserve()?;
+        let mut open = self.memfd_open_with(b"system", 0, trames_memory::anonymous_file)?;
+        Self::shared_file_open(&open)?
+            .set_len(size as usize)
+            .map_err(storage::host_errno)?;
+        let shared = Arc::get_mut(&mut open.shared).unwrap();
+        shared.flags = (flags & 3).into();
+        shared.kind = FdKind::Node(b"/dmabuf:system".to_vec());
+        {
+            let mut node = shared.node.as_ref().unwrap().borrow_mut();
+            node.seals = Some(policy::SEAL | policy::SHRINK | policy::GROW);
+            node.mode = 0o100600;
+        }
+        copy(slot.number())?;
+        slot.publish(
+            Descriptor {
+                open: OpenHandle::new(open),
+                cloexec: (flags & O_CLOEXEC != 0).into(),
+            },
+            self.query.is_none().then_some(&self.fds),
+        )?;
+        Ok(())
+    }
+    pub fn dma_buf_sync(&self, fd: u32, flags: u64) -> Result<()> {
+        let desc = self.descriptor(fd)?;
+        let open = desc.open.borrow();
+        if !matches!(&open.kind,FdKind::Node(path) if path == b"/dmabuf:system")
+            || open
+                .node
+                .as_ref()
+                .is_none_or(|node| node.borrow().seals.is_none())
+        {
+            return Err(Errno(25));
+        }
+        if flags & !7 != 0 || flags & 3 == 0 {
+            return Err(Errno(22));
+        }
+        // Both endpoints access the same coherent pages. No cache flush.
+        Ok(())
+    }
     pub fn memfd_create(&mut self, name: &[u8], flags: u32) -> Result<u32> {
         validate(name, flags)?;
         self.memfd_publish(name, flags)
@@ -610,6 +674,46 @@ impl Vfs {
 #[cfg(test)]
 mod allocation_tests {
     use super::*;
+    #[test]
+    fn dma_heap_publishes_fixed_coherent_files_after_successful_copy() {
+        let mut v = Vfs::default();
+        v.mknod_at(AT_FDCWD, b"/system-heap", 0o20666, 0xf300)
+            .unwrap();
+        let heap = v.open_at(AT_FDCWD, b"/system-heap", 0, 0).unwrap();
+        let mut failed = u32::MAX;
+        assert_eq!(
+            v.dma_heap_alloc(heap, 1, 2, |fd| {
+                failed = fd;
+                Err(Errno(14))
+            }),
+            Err(Errno(14))
+        );
+        for (len, flags) in [(0, 2), (u64::MAX, 2), (1, 4), (1, 3)] {
+            assert_eq!(
+                v.dma_heap_alloc(heap, len, flags, |_| Ok(())),
+                Err(Errno(22))
+            );
+        }
+        let mut fd = u32::MAX;
+        v.dma_heap_alloc(heap, 4097, 2 | O_CLOEXEC, |n| {
+            fd = n;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fd, failed);
+        let alias = v.dup(fd, 0, false).unwrap();
+        v.close(fd).unwrap();
+        assert_eq!(v.seek(alias, 0, 2).unwrap(), 8192);
+        assert_eq!(v.truncate_fd(alias, 0), Err(Errno(1)));
+        assert_eq!(v.truncate_fd(alias, 12288), Err(Errno(1)));
+        for flags in [1, 2, 3, 5, 6, 7] {
+            v.dma_buf_sync(alias, flags).unwrap();
+        }
+        assert_eq!(v.dma_buf_sync(alias, 4), Err(Errno(22)));
+        let memfd = v.memfd_create(b"system", 0).unwrap();
+        assert_eq!(v.dma_buf_sync(memfd, 3), Err(Errno(25)));
+        v.close(alias).unwrap();
+    }
     #[test]
     fn memfd_statfs_is_independent_of_root_and_shared_usage() {
         let mut v = Vfs::default();

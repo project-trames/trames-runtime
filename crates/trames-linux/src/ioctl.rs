@@ -21,6 +21,27 @@ pub(crate) fn call_accepted(
     a: [u64; 6],
     memory: &mut impl CpuMemory,
 ) -> Result<u64, Errno> {
+    match a[1] as u32 {
+        0xc018_4800 => {
+            let mut data = memory.read_array::<24>(a[2]).map_err(|_| Errno(14))?;
+            if data[8..12] != [0; 4] || data[16..] != [0; 8] {
+                return Err(Errno(22));
+            }
+            let size = u64::from_le_bytes(data[..8].try_into().unwrap());
+            let flags = u32::from_le_bytes(data[12..16].try_into().unwrap());
+            vfs.dma_heap_alloc(a[0] as u32, size, flags, |fd| {
+                data[8..12].copy_from_slice(&fd.to_le_bytes());
+                memory.write(a[2], &data).map_err(|_| Errno(14))
+            })?;
+            return Ok(0);
+        }
+        0x4008_6200 => {
+            let flags = memory.read_array::<8>(a[2]).map_err(|_| Errno(14))?;
+            vfs.dma_buf_sync(a[0] as u32, u64::from_le_bytes(flags))?;
+            return Ok(0);
+        }
+        _ => (),
+    }
     if a[1] as u32 == trames_vfs::timerfd::TFD_IOC_SET_TICKS {
         if let Ok(timer) = vfs.timerfd_resource(a[0] as u32) {
             return crate::timer::restore_ticks(&timer, a[2], memory);

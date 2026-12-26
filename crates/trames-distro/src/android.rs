@@ -293,6 +293,7 @@ pub fn prepare(vfs: &mut Vfs) -> Result<()> {
     )?;
     let umask = vfs.set_umask(0);
     let result = (|| {
+        directory(vfs, b"/dev/dma_heap", 0o755)?;
         for (name, major, minor, mode) in [
             ("null", 1, 3, 0o666),
             ("zero", 1, 5, 0o666),
@@ -306,6 +307,7 @@ pub fn prepare(vfs: &mut Vfs) -> Result<()> {
             ("hwbinder", 241, 1, 0o666),
             ("vndbinder", 241, 2, 0o666),
             ("sw_sync", 242, 0, 0o666),
+            ("dma_heap/system", 243, 0, 0o666),
         ] {
             vfs.mknod_at(
                 AT_FDCWD,
