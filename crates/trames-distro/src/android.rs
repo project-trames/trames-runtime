@@ -395,7 +395,16 @@ pub fn prepare(vfs: &mut Vfs) -> Result<()> {
     } else {
         ("arm64-v8a", "")
     };
-    let defaults = format!("{heap}ro.lmk.use_new_strategy=true\nro.cold_boot_done=true\nro.zygote=zygote64\ndalvik.vm.dex2oat64.enabled=true\nro.product.cpu.abilist={abi}\nro.product.cpu.abilist64={abi}\nro.product.cpu.abilist32=\nsys.use_memfd=true\nconfig.disable_cameraservice=true\nwaydroid.stub_sensors_hal=true\nwaydroid.xdg_runtime_dir=/run/trames-wayland\nwaydroid.wayland_display=wayland-0\npersist.waydroid.cursor_on_subsurface=true\n");
+    // ActivityManager reads the packed GLES version before an application
+    // creates its EGL context. Without it Android chooses an ES 1 context
+    // even for the Trames Vulkan/ANGLE profile. Respect vendor overrides.
+    let has = |entry: &[u8]| properties.split(|&b| b == b'\n').any(|p| p == entry);
+    let gles = if has(b"ro.hardware.vulkan=trames") && has(b"ro.hardware.egl=angle") {
+        "ro.opengles.version=196609\n" // ES 3.1, (major << 16) | minor
+    } else {
+        ""
+    };
+    let defaults = format!("{heap}{gles}ro.lmk.use_new_strategy=true\nro.cold_boot_done=true\nro.zygote=zygote64\ndalvik.vm.dex2oat64.enabled=true\nro.product.cpu.abilist={abi}\nro.product.cpu.abilist64={abi}\nro.product.cpu.abilist32=\nsys.use_memfd=true\nconfig.disable_cameraservice=true\nwaydroid.stub_sensors_hal=true\nwaydroid.xdg_runtime_dir=/run/trames-wayland\nwaydroid.wayland_display=wayland-0\npersist.waydroid.cursor_on_subsurface=true\n");
     for line in defaults
         .as_bytes()
         .split(|b| *b == b'\n')
@@ -701,6 +710,36 @@ mod tests {
         assert!(core::str::from_utf8(&props)
             .unwrap()
             .contains("config.disable_cameraservice=true\n"));
+    }
+    #[test]
+    fn angle_boot_reports_gles_without_overriding_the_image() {
+        for (vendor, expected) in [
+            ("ro.hardware.egl=angle\n", Some("196609")),
+            (
+                "ro.hardware.egl=angle\nro.opengles.version=196608\n",
+                Some("196608"),
+            ),
+            ("ro.hardware.egl=mesa\n", None),
+        ] {
+            let mut vfs = Vfs::default();
+            for file in [
+                b"/system/bin/init".as_slice(),
+                b"/system/bin/bootstrap/linker64",
+            ] {
+                vfs.import_executable(file, b"fixture".to_vec()).unwrap();
+            }
+            directory(&mut vfs, b"/vendor", 0o755).unwrap();
+            let path = b"/vendor/waydroid.prop";
+            let source = format!("ro.hardware.vulkan=trames\n{vendor}");
+            systemd::file(&mut vfs, path, source.as_bytes()).unwrap();
+            prepare(&mut vfs).unwrap();
+            let props = String::from_utf8(optional_file(&mut vfs, path).unwrap().unwrap()).unwrap();
+            let mut versions = props
+                .lines()
+                .filter_map(|s| s.strip_prefix("ro.opengles.version="));
+            assert_eq!(versions.next(), expected);
+            assert_eq!(versions.next(), None);
+        }
     }
     #[test]
     fn boot_resets_property_socket_state_but_keeps_data_and_user_overlay() {
