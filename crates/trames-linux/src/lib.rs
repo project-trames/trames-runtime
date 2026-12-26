@@ -291,6 +291,7 @@ pub trait GuestOutput {
         _control: alloc::sync::Weak<dyn ResidentControl>,
         _root: &trames_vfs::Vfs,
         _pid1: alloc::sync::Arc<trames_kernel::signal::IoTask>,
+        _directory: alloc::sync::Arc<trames_kernel::signal::IoDirectory>,
     ) -> io::Result<()> {
         Ok(())
     }
@@ -377,6 +378,10 @@ pub trait GuestOutput {
     fn host_signal(&mut self) -> Option<(u32, u32)> {
         None
     }
+    /// A distinct, explicit grant to signal all live guest processes.
+    fn all_signal(&mut self) -> Option<u32> {
+        None
+    }
     /// An authorized signal to the original guest PID 1 task. Live adapters may
     /// publish it from poll_host; delivery does not require a cohort join.
     fn root_signal(&mut self) -> Option<u32> {
@@ -420,6 +425,7 @@ pub mod execution_io {
             _control: alloc::sync::Weak<dyn super::ResidentControl>,
             _root: &trames_vfs::Vfs,
             _pid1: alloc::sync::Arc<trames_kernel::signal::IoTask>,
+            _directory: alloc::sync::Arc<trames_kernel::signal::IoDirectory>,
         ) -> io::Result<()> {
             Ok(())
         }
@@ -490,6 +496,10 @@ pub mod execution_io {
         fn host_signal(&mut self) -> Option<(u32, u32)> {
             None
         }
+        /// A distinct, explicit grant to signal all live guest processes.
+        fn all_signal(&mut self) -> Option<u32> {
+            None
+        }
         /// An authorized signal to the original guest PID 1 task. Live adapters may
         /// publish it from poll_host; delivery does not require a cohort join.
         fn root_signal(&mut self) -> Option<u32> {
@@ -546,8 +556,9 @@ pub mod execution_io {
             resident: alloc::sync::Weak<dyn super::ResidentControl>,
             root: &trames_vfs::Vfs,
             pid1: alloc::sync::Arc<trames_kernel::signal::IoTask>,
+            directory: alloc::sync::Arc<trames_kernel::signal::IoDirectory>,
         ) -> io::Result<()> {
-            super::GuestOutput::bind_resident(self, resident, root, pid1)
+            super::GuestOutput::bind_resident(self, resident, root, pid1, directory)
         }
         fn bind_host_wake(&mut self, wake: alloc::sync::Arc<HostWake>) {
             super::GuestOutput::bind_host_wake(self, wake)
@@ -579,6 +590,9 @@ pub mod execution_io {
         }
         fn root_signal(&mut self) -> Option<u32> {
             super::GuestOutput::root_signal(self)
+        }
+        fn all_signal(&mut self) -> Option<u32> {
+            super::GuestOutput::all_signal(self)
         }
         fn write(&mut self, fd: OutputFd, bytes: &[u8]) -> io::Result<usize> {
             super::GuestOutput::write(self, fd, bytes)

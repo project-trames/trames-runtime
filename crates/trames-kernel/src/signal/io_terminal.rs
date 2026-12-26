@@ -73,11 +73,40 @@ impl IoDirectory {
         }
         self.trusted_group(group, None, signal, Info::default());
     }
+    /// Broadcast a process-directed signal inside this one kernel instance.
+    /// Capture the original TGID groups, not reusable numeric PIDs. Pin one
+    /// group's members at a time, releasing the index before any delivery.
+    pub fn host_signal_all(&self, signal: u32) {
+        if !(1..=64).contains(&signal) {
+            return;
+        }
+        let groups = self
+            .groups
+            .lock()
+            .unwrap()
+            .range((1, 0)..=(1, u32::MAX))
+            .map(|(&(_, tgid), group)| (tgid, group.clone()))
+            .collect::<Vec<_>>();
+        for (tgid, group) in groups {
+            let members = group
+                .members
+                .read()
+                .unwrap()
+                .values()
+                .filter_map(Weak::upgrade)
+                .filter(|t| t.identifies(1, tgid))
+                .collect::<Vec<_>>();
+            Self::trusted_members(&members, None, signal, Info::default());
+        }
+    }
     fn trusted_group(&self, group: u32, session: Option<u32>, signal: u32, info: Info) {
         if group == 0 {
             return;
         }
         let members = self.tasks(2, group);
+        Self::trusted_members(&members, session, signal, info);
+    }
+    fn trusted_members(members: &[Arc<IoTask>], session: Option<u32>, signal: u32, info: Info) {
         let mut sent = BTreeSet::new();
         for task in members
             .iter()

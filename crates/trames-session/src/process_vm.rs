@@ -317,8 +317,13 @@ impl<C: Cpu> Kernel<C> {
         #[cfg(target_os = "none")]
         if let Some(host) = &self.host_context {
             let control = Arc::downgrade(epoch);
-            io.bind_resident(control, &host.vfs, host.root.clone())
-                .map_err(|e| RuntimeError::HostIo(Arc::new(e)))?;
+            io.bind_resident(
+                control,
+                &host.vfs,
+                host.root.clone(),
+                host.directory.clone(),
+            )
+            .map_err(|e| RuntimeError::HostIo(Arc::new(e)))?;
         }
         while !epoch.control.closing() {
             wait.begin();
@@ -374,6 +379,9 @@ impl<C: Cpu> Kernel<C> {
             host.vfs.monotonic.runtime_pause(paused);
             if let Some(epoch) = epoch {
                 epoch.pause_host(paused);
+            }
+            if let Some(signal) = io.all_signal() {
+                host.directory.host_signal_all(signal);
             }
             if let Some(signal) = io.root_signal() {
                 host.root.host_signal(signal);

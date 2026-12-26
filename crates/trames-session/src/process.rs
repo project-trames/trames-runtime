@@ -1128,6 +1128,9 @@ impl<C: Cpu> Kernel<C> {
         if state == HostState::Cancelled || io.cancellation_requested() {
             return Err(RuntimeError::Cancelled);
         }
+        if let Some(signal) = io.all_signal() {
+            host.directory.host_signal_all(signal);
+        }
         if let Some(signal) = io.root_signal() {
             host.root.host_signal(signal);
         }

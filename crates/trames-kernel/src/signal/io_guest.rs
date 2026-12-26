@@ -578,6 +578,35 @@ mod tests {
         signals
     }
     #[test]
+    fn host_broadcast_queues_one_realtime_signal_per_live_process() {
+        let directory = Arc::new(IoDirectory::default());
+        let leader = publish(&directory, 100, 42, 1000, 1000);
+        let sibling = leader.fork(true);
+        sibling.io.share_process(&leader.io);
+        sibling.begin_io();
+        sibling.publish_policy(&PidNamespace::default(), false);
+        directory.publish(&sibling.io, 101, 100, 42, 1000, 1000);
+        let peer = publish(&directory, 200, 42, 2000, 2000);
+        let other = publish(&directory, 300, 300, 1000, 1000);
+        let dead = publish(&directory, 400, 400, 1000, 1000);
+        dead.io.exit();
+        let separate = publish(&Arc::default(), 100, 42, 1000, 1000);
+        directory.host_signal_all(0);
+        directory.host_signal_all(65);
+        assert_eq!(leader.pending_bits(), 0);
+        directory.host_signal_all(37);
+        for process in [&leader, &peer, &other] {
+            assert_eq!(process.io.inbox.bits(), 0);
+            assert_eq!(process.io.process().bits(), 1 << 36);
+            assert_eq!(process.take_signal(37, true).sender, 0);
+            // Realtime signals do not coalesce. A duplicate is observable.
+            assert_eq!(process.pending_bits(), 0);
+        }
+        assert_eq!(sibling.pending_bits(), 0);
+        assert_eq!(dead.pending_bits(), 0);
+        assert_eq!(separate.pending_bits(), 0);
+    }
+    #[test]
     fn host_signal_uses_original_private_inbox_and_live_init_policy() {
         let mut vfs = trames_vfs::Vfs::default();
         vfs.unshare_pid().unwrap();

@@ -961,10 +961,11 @@ impl trames_linux::GuestOutput for Console {
         control: alloc::sync::Weak<dyn trames_linux::ResidentControl>,
         root: &trames_vfs::Vfs,
         pid1: Arc<trames_kernel::signal::IoTask>,
+        directory: Arc<trames_kernel::signal::IoDirectory>,
     ) -> io::Result<()> {
         if let Some((device, launch)) = self.commands.take() {
             self.service = Some(commands::Service::start(
-                device, launch, root, control, pid1,
+                device, launch, root, control, pid1, directory,
             )?);
         }
         Ok(())
