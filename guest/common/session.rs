@@ -1027,8 +1027,18 @@ impl trames_linux::GuestOutput for Console {
         self.tty.as_ref()?.event()
     }
     fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> io::Result<()> {
-        if self.tty.as_ref().is_some_and(|d| d.has_event()) {
-            wait.wake().notify()
+        if let Some(dev) = &self.tty {
+            // A non-PTY session writes straight to the device. Its tasks
+            // and their poll registrations may all be gone before the
+            // monitor acknowledges the last stdout or stderr bytes.
+            // Subscribe to the shared IRQ before flush_output rechecks
+            // both heads. No timer or further input is needed to retire.
+            if !dev.drained() {
+                wait.retain([dev.ready.subscribe(wait.signal())]);
+            }
+            if dev.has_event() {
+                wait.wake().notify()
+            }
         }
         Ok(())
     }

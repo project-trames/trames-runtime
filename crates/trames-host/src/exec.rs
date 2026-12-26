@@ -11,7 +11,6 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::sync::atomic::Ordering;
 #[cfg(test)]
 use std::time::Duration;
 #[cfg(not(target_os = "none"))]
@@ -530,26 +529,18 @@ fn prepare(
     host.set_lock_owner(0);
     host.set_controlling_terminal(None)?;
     let (mut child, input, output, terminal) = if r.tty {
-        let fd = host.open_at(
-            trames_vfs::AT_FDCWD,
-            b"/dev/ptmx",
-            2 | trames_vfs::O_NONBLOCK,
-            0,
-        )?;
-        let pair = host.pty(fd)?.ok_or("PTY unavailable")?.pair.clone();
-        pair.locked.store(false, Ordering::Relaxed);
+        // The embedding grants inherited PTY descriptors just as it
+        // grants pipes. No open performed by the command gains authority.
+        let [master, slave] = host.command_pty()?;
+        let pair = host.pty(master)?.ok_or("PTY unavailable")?.pair.clone();
         let (rows, cols) = r.size.unwrap_or((24, 80));
         pair.resize_from_host(rows, cols);
         let mut child = host.clone();
-        child.close_all();
-        let slave = format!("/dev/pts/{}", pair.number);
-        let fd = child.open_at(trames_vfs::AT_FDCWD, slave.as_bytes(), 2 | 0x100, 0)?;
-        if fd != 0 {
-            child.dup3(fd, 0, 0)?;
-        }
+        // The detached transport table contained only this pair.
+        child.dup3(slave, 0, 0)?;
         child.dup3(0, 1, 0)?;
         child.dup3(0, 2, 0)?;
-        let master = retain(&host, 0)?;
+        let master = retain(&host, master)?;
         (child, master.clone(), [Some(master), None], Some(pair))
     } else {
         let [stdin, input] = host.pipe(0)?;

@@ -162,3 +162,51 @@ fn shared_irq_only_observes_outstanding_rx_or_tx() {
         assert!(events.upgrade().is_none());
     });
 }
+
+#[cfg(not(target_os = "none"))]
+#[test]
+fn device_and_driver_exchange_frames_across_ring_and_index_wrap() {
+    device(2, |nic| {
+        // SAFETY: the fixture holds one aligned, exclusive device grant.
+        let mut backend =
+            unsafe { Device::new(nic.rx.base as *mut u8, nic.rx.dma, nic.rx.layout) }.unwrap();
+        let mut inbound = Vec::new();
+        for seq in 0..=65536 {
+            let f = frame(seq as u8);
+            assert_eq!(nic.send(None, f.clone()), 0);
+            assert!(backend.pop_tx().unwrap().is_none());
+            nic.flush();
+            assert_eq!(backend.pop_tx().unwrap().unwrap().0, f.0);
+            assert!(backend.push_rx(&f).unwrap());
+            nic.receive(2, &mut inbound);
+            assert_eq!(inbound.pop().unwrap().1 .0, f.0);
+        }
+        for n in 0..2 {
+            assert!(backend.push_rx(&frame(n)).unwrap());
+        }
+        assert!(!backend.push_rx(&frame(3)).unwrap());
+        nic.receive(2, &mut inbound);
+        assert_eq!(inbound.len(), 2);
+        assert!(backend.push_rx(&frame(3)).unwrap());
+    })
+}
+
+#[cfg(not(target_os = "none"))]
+#[test]
+fn device_requires_its_own_slot_and_negotiated_lengths() {
+    device(2, |nic| {
+        // SAFETY: fixture owns both ends, with no active driver during edits.
+        let mut backend =
+            unsafe { Device::new(nic.rx.base as *mut u8, nic.rx.dma, nic.rx.layout) }.unwrap();
+        let desc = nic.rx.base as *mut u64;
+        let reserved = unsafe { desc.read() };
+        unsafe { desc.write(reserved + nic.rx.layout.stride as u64) };
+        assert!(backend.push_rx(&frame(1)).is_err());
+        unsafe {
+            desc.write(reserved);
+            desc.add(1).write((u64::from(WRITE) << 32) | 0xffff);
+        }
+        assert!(backend.push_rx(&frame(2)).is_err());
+        assert_eq!(nic.rx.pending(), 0);
+    })
+}

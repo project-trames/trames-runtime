@@ -175,6 +175,7 @@ pub(super) fn decode(run: *const kvm_run, size: usize, index: usize, reason: u32
     match io.port {
         0xf4 if value == (0x4150_0000 | index as u32) => Ok(Event::Offline),
         0xf4 => Ok(Event::Exited(value)),
+        0xe0 | 0xe4 => Ok(Event::Device(Device::Network)),
         0xf7 => Ok(Event::Device(Device::Entropy)),
         0xf8 => Ok(Event::Device(Device::Disk)),
         0xf9 => Ok(Event::Device(Device::Console)),

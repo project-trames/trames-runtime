@@ -101,6 +101,7 @@ pub struct Processor {
 pub enum Device {
     Entropy,
     Disk,
+    Network,
     Console,
     Release,
 }
