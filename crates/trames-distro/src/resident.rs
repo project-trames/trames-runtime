@@ -397,9 +397,11 @@ impl<'a> Foreground<'a> {
                     .unwrap_or_else(|| std::path::Path::new("."))
                     .join("guest")
             });
-        let audio =
-            u8::from(config.components.audio) | (u8::from(config.components.audio_input) << 1);
-        if audio != 0 && !android {
+        let audio = u8::from(config.components.audio)
+            | (u8::from(!android && config.components.audio_input) << 1);
+        if android {
+            crate::android::prepare_audio(&bundle, &mut vfs)?;
+        } else if audio != 0 {
             crate::audio::prepare_available(&bundle, &mut vfs)?;
         }
         let video = !android && crate::prepare_vaapi(&bundle, &mut vfs, &config.components.vaapi)?;
@@ -430,7 +432,7 @@ impl<'a> Foreground<'a> {
             .stderr(Stdio::inherit());
         self.configure_devices(&mut command, video);
         command.env_remove("TRAMES_SESSION_AUDIO");
-        if audio != 0 && !android {
+        if audio != 0 {
             command
                 .env("TRAMES_SESSION_AUDIO", audio.to_string())
                 .env("TRAMES_SESSION_GPU", "1");

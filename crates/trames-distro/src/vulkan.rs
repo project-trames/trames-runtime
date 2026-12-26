@@ -243,7 +243,7 @@ pub fn install_alsa_plugin(
     };
     Ok(plugin || conf)
 }
-fn install_library(
+pub(crate) fn install_library(
     reader: &mut impl Read,
     vfs: &mut Vfs,
     path: &[u8],

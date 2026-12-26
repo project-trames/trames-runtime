@@ -89,6 +89,34 @@ fn optional_file(vfs: &mut Vfs, path: &[u8]) -> Result<Option<Vec<u8>>> {
     closed?;
     Ok(Some(bytes))
 }
+/// Install the primary output even when disabled. The HAL clocks silence in
+/// that case so AudioFlinger never waits for an absent ALSA device.
+#[cfg(not(target_os = "none"))]
+pub fn prepare_audio(bundle: &std::path::Path, vfs: &mut Vfs) -> Result<()> {
+    let path = bundle
+        .join(crate::audio::BUNDLE_ARCH)
+        .join("android/audio.primary.trames.so");
+    if !path.is_file() {
+        return Ok(());
+    }
+    let prop = b"/vendor/waydroid.prop";
+    let mut properties = optional_file(vfs, prop)?.unwrap_or_default();
+    let key = b"ro.hardware.audio.primary=";
+    crate::vulkan::install_library(
+        &mut std::fs::File::open(path)?,
+        vfs,
+        b"/vendor/lib64/hw/audio.primary.trames.so",
+        4 * 1024 * 1024,
+    )?;
+    if !properties
+        .split(|&b| b == b'\n')
+        .any(|line| line.starts_with(key))
+    {
+        properties.extend_from_slice(b"\nro.hardware.audio.primary=trames\n");
+        crate::vulkan::replace_mode(vfs, prop, &properties, 0o644)?;
+    }
+    Ok(())
+}
 fn overlay(vfs: &mut Vfs, name: &str, target: &[u8], bytes: &[u8]) -> Result<()> {
     let source = format!("/run/trames-android/{name}");
     systemd::file(vfs, source.as_bytes(), bytes)
@@ -573,6 +601,36 @@ mod tests {
                 ]
             );
         }
+    }
+    #[test]
+    fn primary_audio_is_installed_once_and_preserves_vendor_properties() {
+        let mut vfs = Vfs::default();
+        let root =
+            std::env::temp_dir().join(format!("trames-android-audio-{}", std::process::id()));
+        let dir = root.join(crate::audio::BUNDLE_ARCH).join("android");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut elf = vec![0; 64];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        use trames_elf::GuestAbi;
+        elf[18..20].copy_from_slice(&crate::SelectedAbi::ELF_MACHINE.to_le_bytes());
+        std::fs::write(dir.join("audio.primary.trames.so"), &elf).unwrap();
+        let prop = b"/vendor/waydroid.prop";
+        vfs.import_executable(prop, b"ro.hardware.egl=angle".to_vec())
+            .unwrap();
+        for _ in 0..2 {
+            prepare_audio(&root, &mut vfs).unwrap();
+            assert_eq!(
+                optional_file(&mut vfs, prop).unwrap().unwrap(),
+                b"ro.hardware.egl=angle\nro.hardware.audio.primary=trames\n"
+            );
+        }
+        assert_eq!(
+            optional_file(&mut vfs, b"/vendor/lib64/hw/audio.primary.trames.so")
+                .unwrap()
+                .unwrap(),
+            elf
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn package_rejects_foreign_init_missing_hal_and_incompatible_contract() {
