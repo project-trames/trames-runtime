@@ -273,7 +273,9 @@ impl HostState {
 /// A resident device may submit the same owned requests as host_spawn even
 /// while the boot CPU is inside an execution turn. It holds only a weak lease.
 #[cfg(target_os = "none")]
-pub trait ResidentControl: Send + Sync {
+// Register timers and device protocols on the live epoch so its hardware
+// timer can return a busy, otherwise tickless user CPU at their deadline.
+pub trait ResidentControl: trames_shared::IoWake {
     fn submit(&self, request: HostSpawn);
     fn stop(&self);
 }
