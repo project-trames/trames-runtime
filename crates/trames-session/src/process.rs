@@ -4069,6 +4069,9 @@ impl<C: Cpu> Kernel<C> {
         {
             return Ok(false);
         }
+        // Initial placement starts only the selected executors. Use the
+        // same effective mask as the live queue, including an inherited
+        // cpuset that excludes the boot CPU. No later wake is guaranteed.
         let mut chosen = assign_cpus(
             members
                 .iter()
@@ -4080,22 +4083,15 @@ impl<C: Cpu> Kernel<C> {
                             || matches!(p.state, State::Blocked(..))
                     }
                 })
-                .map(|(id, _)| {
-                    (
-                        *id,
-                        self.processes.read(id).signals.io.scheduling.affinity(),
-                    )
-                }),
+                .map(|(id, _)| (*id, self.processes.read(id).signals.io.effective_affinity())),
             self.cpu_count,
         );
         if terminal && chosen.is_empty() && !members.is_empty() {
             chosen = assign_cpus(
-                members.iter().take(1).map(|(id, _)| {
-                    (
-                        *id,
-                        self.processes.read(id).signals.io.scheduling.affinity(),
-                    )
-                }),
+                members
+                    .iter()
+                    .take(1)
+                    .map(|(id, _)| (*id, self.processes.read(id).signals.io.effective_affinity())),
                 self.cpu_count,
             );
         }

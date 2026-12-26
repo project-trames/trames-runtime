@@ -20,8 +20,8 @@ pub use task_credentials::capabilities;
 pub use trames_kernel_files::credentials as task_credentials;
 mod cgroup;
 pub use cgroup::{
-    CgroupBirth, CgroupDestination, CgroupResourceContext, CgroupResourceScope, CgroupTask,
-    CpuShare, DeviceGrant,
+    CgroupBirth, CgroupDestination, CgroupInit, CgroupResourceContext, CgroupResourceScope,
+    CgroupTask, CpuShare, DeviceGrant,
 };
 mod deferred_inode;
 mod fs_context;

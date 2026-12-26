@@ -273,6 +273,33 @@ impl CgroupBirth {
         notify_events(self.events);
     }
 }
+/// Placement for the next PID 1 in the same environment. A setup program
+/// has its own task lifetime and can even migrate while it runs. Capture
+/// its original group by inode before starting it. IDs are never recycled
+/// within a Membership, even if a path is removed and created again.
+pub struct CgroupInit {
+    groups: Arc<Membership>,
+    id: u64,
+}
+impl CgroupInit {
+    /// Admit a fresh leader after the preceding Session has retired. Never
+    /// revive an exited member or inherit its signals, wakeups or charges.
+    pub fn admit(self) -> Result<()> {
+        let mut cg = self.groups.borrow_mut();
+        let id = self.id;
+        let group = cg.groups.get(&id).ok_or(Errno(2))?;
+        if !cg.tasks.is_empty() || (id != ROOT && group.subtree != 0) {
+            return Err(Errno(16));
+        }
+        let (result, mut events) = cg.check_fork(1, id);
+        if result.is_ok() {
+            events.extend(cg.fork_member(1, 1, 1, id));
+        }
+        drop(cg);
+        notify_events(events);
+        result
+    }
+}
 /// One actual task's cgroup membership. Retaining it neither retains a PID nor
 /// allows a late exit to remove a replacement that reused the numeric TID.
 #[derive(Clone)]
@@ -1591,6 +1618,13 @@ impl Vfs {
         });
         CgroupBirth { result, events }
     }
+    pub fn init_cgroup(&self) -> Result<CgroupInit> {
+        let id = self.cgroups.borrow().tasks.get(&1).ok_or(Errno(3))?.group();
+        Ok(CgroupInit {
+            groups: self.cgroups.clone(),
+            id,
+        })
+    }
     pub fn cgroup_task(&self, pid: u32) -> Option<CgroupTask> {
         let member = self.cgroups.borrow().tasks.get(&pid)?.clone();
         if let Some(domain) = self.memory_pressure() {
@@ -2432,6 +2466,55 @@ mod tests {
             v.take_cgroup_kills().is_empty(),
             "bound tasks are signalled directly"
         );
+    }
+    #[test]
+    fn next_init_keeps_original_group_and_rechecks_limits_after_setup() {
+        let mut v = setup();
+        let control = v
+            .open_at(AT_FDCWD, b"/sys/fs/cgroup/cgroup.subtree_control", 1, 0)
+            .unwrap();
+        v.write(control, b"+pids +cpuset").unwrap();
+        v.mkdir_at(AT_FDCWD, b"/sys/fs/cgroup/x", 0o755).unwrap();
+        let procs = v
+            .open_at(AT_FDCWD, b"/sys/fs/cgroup/x/cgroup.procs", 1, 0)
+            .unwrap();
+        let limit = v
+            .open_at(AT_FDCWD, b"/sys/fs/cgroup/x/pids.max", 1, 0)
+            .unwrap();
+        v.write(procs, b"0").unwrap();
+        v.write(limit, b"1").unwrap();
+        assert_eq!(v.init_cgroup().unwrap().admit(), Err(Errno(16)));
+        let next = v.init_cgroup().unwrap();
+        let setup = v.cgroup_task(1).unwrap();
+        let root = v
+            .open_at(AT_FDCWD, b"/sys/fs/cgroup/cgroup.procs", 1, 0)
+            .unwrap();
+        v.write(root, b"0").unwrap();
+        setup.exit();
+        next.admit().unwrap();
+        setup.exit();
+        assert_eq!(v.cgroup_path(1), b"/x");
+        assert_eq!(v.cgroup_can_fork(1), Err(Errno(11)));
+        let denied = v.init_cgroup().unwrap();
+        v.write(limit, b"0").unwrap();
+        v.cgroup_exit(1);
+        assert_eq!(denied.admit(), Err(Errno(11)));
+        assert!(v.cgroup_task(1).is_none());
+    }
+    #[test]
+    fn next_init_never_follows_a_reused_group_path() {
+        let mut v = setup();
+        v.mkdir_at(AT_FDCWD, b"/sys/fs/cgroup/x", 0o755).unwrap();
+        let procs = v
+            .open_at(AT_FDCWD, b"/sys/fs/cgroup/x/cgroup.procs", 1, 0)
+            .unwrap();
+        v.write(procs, b"0").unwrap();
+        let next = v.init_cgroup().unwrap();
+        v.cgroup_exit(1);
+        v.unlink_at(AT_FDCWD, b"/sys/fs/cgroup/x", true).unwrap();
+        v.mkdir_at(AT_FDCWD, b"/sys/fs/cgroup/x", 0o755).unwrap();
+        assert_eq!(next.admit(), Err(Errno(2)));
+        assert!(v.cgroup_task(1).is_none());
     }
     #[test]
     fn late_exit_cannot_retire_replacement_membership_and_runs_without_an_owner_view() {
