@@ -258,6 +258,17 @@ impl Vfs {
         )
     }
 
+    /// Construct a child from an embedding's initial kernel credentials.
+    /// Both tables go through the procfs permission, range and quota checks.
+    /// Only publish the namespace after both writes have succeeded.
+    pub fn mapped_user_namespace(&self, uids: &[u8], gids: &[u8]) -> Result<UserNamespace> {
+        let creator = &self.credentials;
+        let namespace = UserNamespace::create(creator, &self.user_namespace_limits())?;
+        for (kind, data) in [(MapKind::Uid, uids), (MapKind::Gid, gids)] {
+            mapping::write(&namespace, creator, creator, kind, data, 0).map_err(Errno)?;
+        }
+        Ok(namespace)
+    }
     pub fn unshare_user(&mut self) -> Result<()> {
         let paths = self.context.paths.borrow();
         if paths
@@ -484,6 +495,26 @@ mod tests {
         assert!(c.has_ns_cap(&grandchild.user_namespace, capabilities::SYS_ADMIN));
         assert!(!grandchild.has_ns_cap(&c.user_namespace, capabilities::SYS_ADMIN));
     }
+    #[test]
+    fn embedding_maps_commit_both_tables_and_preserve_the_creator() {
+        let v = Vfs::default();
+        let ns = v
+            .mapped_user_namespace(b"0 502 1\n1 100000 65535\n", b"0 1000 1\n")
+            .unwrap();
+        assert_eq!(ns.to_global(false, 0), Some(502));
+        assert_eq!(ns.to_global(false, 8), Some(100007));
+        assert_eq!(ns.to_global(true, 8), None);
+        assert_eq!(ns.from_global(true, 1000), Some(0));
+        assert_eq!(ns.parent().unwrap(), v.credentials.user_namespace);
+        assert!(v
+            .mapped_user_namespace(b"0 502 1", b"0 1 2\n1 9 1")
+            .is_err());
+        assert!(v.credentials.user_namespace.is_initial());
+        let mut denied = v.clone();
+        denied.credentials = Credentials::user(1000, 1000);
+        assert!(denied.mapped_user_namespace(b"0 0 1", b"0 0 1").is_err());
+    }
+
     #[test]
     fn maps_are_live_write_once_and_keep_internal_identities_global() {
         let c = child(&Credentials::user(1000, 1001));

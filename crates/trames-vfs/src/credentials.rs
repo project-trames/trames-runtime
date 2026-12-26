@@ -469,14 +469,15 @@ impl Credentials {
         })
     }
     pub fn user(uid: u32, gid: u32) -> Self {
+        Self::user_in_namespace(UserNamespace::default(), uid, gid)
+    }
+    /// Construct an identity from global kernel IDs. Root privileges
+    /// follow UID zero in the requested user namespace.
+    pub fn user_in_namespace(namespace: UserNamespace, uid: u32, gid: u32) -> Self {
         let mut credentials = Self {
             open_identity: 0,
             landlock: Default::default(),
-            identity: Arc::new(task_credentials::Identity::user(
-                UserNamespace::default(),
-                uid,
-                gid,
-            )),
+            identity: Arc::new(task_credentials::Identity::user(namespace, uid, gid)),
         };
         credentials.renew_open_identity();
         credentials

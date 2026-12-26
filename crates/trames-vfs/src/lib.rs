@@ -40,10 +40,10 @@ mod fs_data;
 #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
 #[cfg_attr(target_os = "none", path = "hostfs_guest.rs")]
 mod hostfs;
-#[cfg(all(feature = "hostfs", target_os = "linux"))]
-pub use hostfs::export as export_host_grant;
 #[cfg(all(feature = "hostfs", target_os = "none"))]
 pub use hostfs::grant_reply_capacity;
+#[cfg(all(feature = "hostfs", target_os = "linux"))]
+pub use hostfs::{export as export_host_grant, export_as as export_host_grant_as};
 #[cfg(all(feature = "hostfs", any(target_os = "linux", target_os = "none")))]
 #[path = "hostfs/wire.rs"]
 mod grant_wire;
