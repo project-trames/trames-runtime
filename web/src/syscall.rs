@@ -179,6 +179,7 @@ impl Session {
             exe: t.exe.clone(),
             cmdline: t.cmdline.clone(),
             cpu_ns: 0,
+            start_ticks: self.accounting.elapsed() / crate::NS_PER_TICK,
             cwd: t.cwd.clone(),
             files: t.files.fork(),
             pending: None,
@@ -422,9 +423,8 @@ impl Session {
             }
             56 => {
                 let path = t.path(&self.fs, a, b, c & 0x8000 == 0 && c & 192 != 192)?;
-                if path == "/proc" || path.starts_with("/proc/") {
-                    self.fs
-                        .refresh_proc(&path, t, &self.tasks, self.template.budget())?;
+                if path.starts_with("/proc/") {
+                    self.refresh_proc(&path, t)?;
                 }
                 if t.files.available(0, FD_LIMIT as u32).is_none() {
                     return Err(24);
@@ -652,8 +652,11 @@ impl Session {
             174..=177 => Ok(0),
             179 => {
                 t.mem.write(a, &[0; 112])?;
-                t.mem.put(a, ticks() / 1_000_000_000)?;
-                t.mem.put(a + 32, 64 << 20)?;
+                t.mem.put(a, self.accounting.elapsed() / 1_000_000_000)?;
+                for (i, load) in self.accounting.load.values().into_iter().enumerate() {
+                    t.mem.put(a + 8 + i as u64 * 8, load)?;
+                }
+                t.mem.put(a + 32, crate::memory::RAM_BYTES)?;
                 t.mem.put(a + 40, self.template.budget().available())?;
                 t.mem
                     .write(a + 80, &((self.tasks.len() + 1) as u16).to_le_bytes())?;

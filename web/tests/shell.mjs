@@ -87,6 +87,32 @@ for (const name of ["Trames", "Alpine"]) {
   check("cat /proc/1/cmdline; echo", /\n\/bin\/sh\x00-i\x00\n/);
   check("ps", /\n\s*1\s+root\s+\S+\s+\/bin\/sh -i\n/);
   check("free; df -h", /Mem:\s+65536[\s\S]*trames\s+32\.0M/);
+  // Exercise the actual BusyBox applet in both images, including noncanonical
+  // keystrokes and the timer path while the shell waits for the foreground job.
+  const cpu = () => {
+    const text = run("cat /proc/stat\r");
+    const line = text.match(/^cpu +(.+)$/m)[1];
+    assert.equal(text.match(/^cpu0 +(.+)$/m)[1], line);
+    return line.split(/ +/).map(Number);
+  };
+  const before = cpu();
+  const first = run("top -d 2\r", "timer");
+  assert.match(first, /Mem:.*free[\s\S]*CPU:.*idle[\s\S]*Load average:.*1\/2/);
+  assert.match(first, /\n\s*1\s+0\s+root\s+S\s+[1-9]\d+.*\/bin\/sh -i/);
+  const pid = first.match(/\n\s*(\d+)\s+1\s+root\s+R\s+[1-9]\d+.*top -d 2/)[1];
+  const epoch = vm.fs_epoch();
+  elapsed += 2100;
+  assert.match(run("", "timer"), /CPU:[\s\S]*COMMAND[\s\S]*top -d 2/);
+  assert.equal(vm.fs_epoch(), epoch, "refreshing top must not dirty storage");
+  assert.match(run("q"), /trames:~ #/);
+  check("test ! -e /proc/" + pid + "/task && echo reaped", /\nreaped\n/);
+  const after = cpu();
+  assert.ok(after[0] >= before[0] && after[3] >= before[3] + 200);
+  check("top -b -n 1 -H", /PID.*COMMAND[\s\S]*\/bin\/sh -i/);
+  check("top -b -n 1 -m", /anon:[1-9]\d* map:[1-9]\d*[\s\S]*RSS.*STACK[\s\S]*\/bin\/sh -i/);
+  assert.match(run("top\r", "timer"), /Load average:/);
+  assert.match(run("\x03"), /trames:~ #/);
+  check("echo restored", /\nrestored\n/);
   if (name === "Alpine") {
     check("cat /etc/os-release", /\nID=alpine\n/);
     check("ldd /sbin/apk", /\/lib\/ld-musl-aarch64\.so\.1[\s\S]*libapk\.so/);

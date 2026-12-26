@@ -48,7 +48,19 @@ ps
 free
 df -h
 ./demo.sh
+top -d 1
 ```
+
+In either shell, press **q** to leave `top`. Press **H** to show threads
+(one per process here), **S** for memory details or **1** for the single
+virtual CPU. Use `top -b -n 1` for a snapshot. To see a process appear
+and disappear, run `sleep 10 & top -d 1`.
+
+CPU usage measures time spent running guest tasks in the Worker, including
+syscall handling. Idle time includes waits between slices. The load averages
+use Trames' Linux load accounting for runnable guest tasks. Memory figures
+cover guest mappings and resident frames, including shared executable pages.
+These counters describe this shell session only.
 
 ## Session and storage
 

@@ -14,7 +14,8 @@ const STACK_TOP: u64 = 64 << 20;
 const STACK_SIZE: u64 = 2 << 20;
 const LOADER: u64 = 6 << 20;
 const MMAP_BASE: u64 = 8 << 20;
-const MAX_PAGES: usize = (64 << 20) / PAGE;
+pub const RAM_BYTES: u64 = 64 << 20;
+const MAX_PAGES: usize = RAM_BYTES as usize / PAGE;
 
 type Bytes = [u8; PAGE];
 #[derive(Clone, Default)]
@@ -47,6 +48,7 @@ impl Budget {
 }
 #[derive(Clone)]
 struct Slot {
+    dirty: bool,
     rights: Permissions,
     page: Rc<Page>,
 }
@@ -84,6 +86,82 @@ impl Space {
     }
     pub fn write(&mut self, addr: u64, bytes: &[u8]) -> Result<()> {
         CpuMemory::write(self, addr, bytes).map_err(|_| EFAULT)
+    }
+    // Linux stat reports virtual size in bytes but RSS in pages. Zero-backed
+    // reservations have no private or shared resident frame yet.
+    pub fn usage(&self) -> (usize, usize) {
+        let mut mapped = 0;
+        let mut resident = 0;
+        for slot in self.slots.iter().flatten() {
+            mapped += PAGE;
+            resident += usize::from(!Rc::ptr_eq(&slot.page, &self.zero));
+        }
+        (mapped, resident)
+    }
+    // Count a COW frame only once across processes. Clean frames come from
+    // the ELF loader or private file mappings. Guest writes are anonymous.
+    pub fn resident_kib<'a>(spaces: impl Iterator<Item = &'a Self>) -> [usize; 2] {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut kb = [0; 2];
+        for space in spaces {
+            for slot in space.slots.iter().flatten() {
+                if !Rc::ptr_eq(&slot.page, &space.zero) && seen.insert(Rc::as_ptr(&slot.page)) {
+                    kb[usize::from(slot.dirty)] += PAGE / 1024;
+                }
+            }
+        }
+        kb
+    }
+    // Group contiguous pages with equal permissions on demand. Count actual
+    // frame owners, including the shared executable template, without cloning.
+    pub fn smaps(&self) -> String {
+        use std::fmt::Write;
+        let stack = (STACK_TOP - STACK_SIZE) as usize / PAGE;
+        let mut out = String::new();
+        let mut start = 0;
+        while start < self.slots.len() {
+            let Some(first) = &self.slots[start] else {
+                start += 1;
+                continue;
+            };
+            let rights = first.rights;
+            let mut kb = [0; 4];
+            let mut end = start;
+            for slot in &self.slots[start..] {
+                let Some(s) = slot else { break };
+                if s.rights != rights || (end == stack && start != stack) {
+                    break;
+                }
+                if !Rc::ptr_eq(&s.page, &self.zero) {
+                    let private = Rc::strong_count(&s.page) == 1;
+                    kb[2 * usize::from(private) + usize::from(s.dirty)] += PAGE / 1024;
+                }
+                end += 1;
+            }
+            let label = if start == stack { " [stack]" } else { "" };
+            writeln!(
+                out,
+                "{:08x}-{:08x} {}{}{}p 00000000 00:00 0{label}",
+                start * PAGE,
+                end * PAGE,
+                if rights.read { 'r' } else { '-' },
+                if rights.write { 'w' } else { '-' },
+                if rights.execute { 'x' } else { '-' }
+            )
+            .unwrap();
+            let [sc, sd, pc, pd] = kb;
+            let size = (end - start) * PAGE / 1024;
+            let rss = sc + sd + pc + pd;
+            writeln!(
+                out,
+                "Size: {size} kB\nRss: {rss} kB\n\
+                Shared_Clean: {sc} kB\nShared_Dirty: {sd} kB\n\
+                Private_Clean: {pc} kB\nPrivate_Dirty: {pd} kB\nSwap: 0 kB"
+            )
+            .unwrap();
+            start = end;
+        }
+        out
     }
     pub fn budget(&self) -> &Budget {
         &self.budget
@@ -145,7 +223,11 @@ impl Space {
                 } else {
                     self.zero.clone()
                 };
-                self.slots[index] = Some(Slot { rights, page });
+                self.slots[index] = Some(Slot {
+                    rights,
+                    page,
+                    dirty: false,
+                });
             }
         }
         Ok(())
@@ -213,6 +295,7 @@ impl Space {
             self.slots[i] = Some(Slot {
                 rights,
                 page: self.zero.clone(),
+                dirty: false,
             })
         }
         Ok(())
@@ -265,7 +348,9 @@ impl Space {
             }
         }
         for i in range(base, len)? {
-            self.slots[i].as_mut().unwrap().rights = rights;
+            let slot = self.slots[i].as_mut().unwrap();
+            slot.rights = rights;
+            slot.dirty = false;
         }
         Ok(base)
     }
@@ -429,6 +514,7 @@ impl CpuMemory for Space {
                     .page(Some(&slot.page))
                     .map_err(|_| MemoryError::Unmapped(addr))?;
             }
+            slot.dirty = true;
             Rc::get_mut(&mut slot.page).unwrap().bytes[pos..pos + n].copy_from_slice(&bytes[..n]);
             bytes = &bytes[n..];
             addr += n as u64;

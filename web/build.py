@@ -111,8 +111,8 @@ def build():
         flavor = "alpine" if is_alpine else "busybox"
         image = alpine.read_bytes() if is_alpine else member(apk, "bin/busybox.static")
         name = f"Alpine {pin('VERSION')}" if is_alpine else "BusyBox ash"
-        examples = (["cat /etc/os-release", "uname -m", "apk --version", "ldd /sbin/apk"]
-                    if is_alpine else ["uname -m", "ls -la", "cat ~/hello.txt", "sort ~/colors.txt | uniq -c"])
+        examples = (["cat /etc/os-release", "top", "apk --version", "ldd /sbin/apk"]
+                    if is_alpine else ["uname -m", "ls -la", "top", "sort ~/colors.txt | uniq -c"])
         doc = page.replace("FLAVOR_ID", flavor).replace("SHELL_NAME", name)
         doc = doc.replace("GUEST_DESCRIPTION", "Alpine 根文件系统中的 musl 和 BusyBox"
                           if is_alpine else "静态 BusyBox")

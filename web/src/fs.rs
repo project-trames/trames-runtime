@@ -110,6 +110,8 @@ impl Node {
 pub struct Fs {
     nodes: BTreeMap<String, Rc<Node>>,
     disk: Rc<Disk>,
+    // Reading live counters must not dirty IndexedDB or consume guest disk space.
+    proc_disk: Rc<Disk>,
     next: u64,
 }
 pub fn parent(path: &str) -> &str {
@@ -178,6 +180,7 @@ impl Fs {
         let mut fs = Self {
             nodes: BTreeMap::new(),
             disk: Rc::default(),
+            proc_disk: Rc::default(),
             next: 1,
         };
         fs.create("/", DIR | 0o755)?;
@@ -202,6 +205,17 @@ impl Fs {
             if !fs.nodes.contains_key(path) {
                 fs.create(path, DIR | 0o755)?;
             }
+        }
+        for name in [
+            "stat",
+            "loadavg",
+            "meminfo",
+            "uptime",
+            "self/stat",
+            "self/cmdline",
+            "self/smaps",
+        ] {
+            fs.create(&format!("/proc/{name}"), REG | 0o444)?;
         }
         for name in ["tty", "null", "zero", "random", "urandom"] {
             fs.create(&format!("/dev/{name}"), TTY | 0o666)?;
@@ -320,7 +334,11 @@ printf 'Welcome to your local shell. Try \033[36mls\033[0m or \033[36m./demo.sh\
             mode: Cell::new(mode),
             data: RefCell::new(Vec::new()),
             modified: Cell::new(crate::now()),
-            disk: self.disk.clone(),
+            disk: if path.starts_with("/proc/") {
+                self.proc_disk.clone()
+            } else {
+                self.disk.clone()
+            },
         });
         node.changed();
         self.next += 1;

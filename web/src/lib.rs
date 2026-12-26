@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One browser Worker owns one interpreter session. Parked syscalls retain
 //! guest registers, never a borrowed Rust stack or a JS promise.
+// Share Linux load accounting without pulling in native kernel stack switching.
+extern crate alloc;
 mod fs;
+#[allow(dead_code)]
+#[path = "../../crates/trames-shared/src/load.rs"]
+mod load;
 mod memory;
 mod syscall;
 mod tty;
@@ -42,6 +47,7 @@ struct Task {
     exe: String,
     cmdline: std::rc::Rc<Vec<u8>>,
     cpu_ns: u64,
+    start_ticks: u64,
     files: trames_kernel_files::Table<Fd>,
     pending: Option<SyscallEntry<Aarch64Abi>>,
     deadline: Option<u64>,
@@ -50,7 +56,24 @@ struct Task {
     actions: BTreeMap<u64, [u8; 32]>,
     umask: u32,
 }
+const NS_PER_TICK: u64 = 10_000_000; // Linux USER_HZ = 100
+
+struct Accounting {
+    start_ns: u64,
+    boot_seconds: u64,
+    busy_ns: u64,
+    last_pid: u32,
+    switches: u64,
+    load: load::Load,
+}
+impl Accounting {
+    fn elapsed(&self) -> u64 {
+        ticks().saturating_sub(self.start_ns)
+    }
+}
+
 struct Session {
+    accounting: Accounting,
     template: Space,
     busybox: std::rc::Rc<fs::Node>,
     fs: Fs,
@@ -106,6 +129,7 @@ impl Session {
             exe: path,
             cmdline: std::rc::Rc::new(b"/bin/sh\0-i\0".to_vec()),
             cpu_ns: 0,
+            start_ticks: 0,
             cwd: "/home/demo".into(),
             files,
             pending: None,
@@ -116,6 +140,14 @@ impl Session {
             umask: 0o022,
         };
         Ok(Self {
+            accounting: Accounting {
+                start_ns: ticks(),
+                boot_seconds: now() / 1000,
+                busy_ns: 0,
+                last_pid: 0,
+                switches: 0,
+                load: load::Load::default(),
+            },
             template,
             busybox,
             fs,
@@ -197,6 +229,13 @@ impl Session {
     // Zero requests another slice. A positive result is the next clock
     // deadline; -1 waits exclusively for input and -2 means the shell exited.
     fn pump(&mut self) -> i32 {
+        // Charge a long wait to the tasks runnable before wakeup. A sleeping
+        // terminal needs no periodic timer just to update its load average.
+        let seconds = self.accounting.elapsed() / 1_000_000_000;
+        self.accounting.load.sample(
+            seconds,
+            self.tasks.iter().filter(|t| t.pending.is_none()).count(),
+        );
         let mut budget = 50000;
         let mut stalled = 0;
         while self.exit.is_none() && budget > 0 && self.tty.output.len() < 65536 {
@@ -211,7 +250,17 @@ impl Session {
             let mut task = self.tasks.pop_front().unwrap();
             let start = ticks();
             let used = self.turn(&mut task, budget.min(8192));
-            task.cpu_ns += ticks().saturating_sub(start);
+            // A single virtual CPU. Keep completed tasks' time in the total,
+            // but don't bill blocked syscall retries to sleeping processes.
+            if used != 0 {
+                let ns = ticks().saturating_sub(start);
+                task.cpu_ns += ns;
+                self.accounting.busy_ns += ns;
+                if self.accounting.last_pid != task.pid {
+                    self.accounting.switches += 1;
+                    self.accounting.last_pid = task.pid;
+                }
+            }
             budget -= used;
             if let Some(status) = task.status {
                 self.finish(task, status);
