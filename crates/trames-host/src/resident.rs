@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Native session owner. TRMEXEC1 payloads travel unchanged to the original
+//! Native session owner. Exec payloads travel unchanged to the original
 //! exec service in the VM. No process, credentials or VFS live in this relay.
 use crate::{exec, ipc::Watch, multiplex::*};
 use std::{
@@ -65,119 +65,48 @@ pub fn serve(
 ) -> io::Result<()> {
     device.set_nonblocking(true)?;
     let mut wait = HostWait::new()?;
-    let mut server = None;
+    let mut relay = Relay::default();
     let mut notify = Some(ready);
-    let mut clients = BTreeMap::<u64, Client>::new();
-    let mut last = 0u64;
-    let mut bus = Bus::default();
     let mut wire = VecDeque::<u8>::new();
-    let mut closing = false;
     loop {
         wait.begin();
         let mut progress = false;
-        if !closing && stopping(&mut wait)? {
-            closing = true;
-            server = None;
-            clients.clear();
-            bus.command(STOP, 0);
+        if !relay.closing && stopping(&mut wait)? {
+            relay.close();
             progress = true;
         }
         device.interest(
             &mut wait,
             true,
-            !wire.is_empty() || !bus.outgoing.is_empty(),
+            !wire.is_empty() || !relay.bus.outgoing.is_empty(),
         )?;
         let mut buf = [0; 16384];
         match device.read(&mut buf) {
             // A guest may also power off via its own service manager.
             // The owner still validates the monitor and Session exit record.
-            Ok(0) if closing || server.is_some() => return Ok(()),
+            Ok(0) if relay.closing || relay.ready => return Ok(()),
             Ok(0) => return Err(io::Error::other("resident monitor closed before readiness")),
             Ok(n) => {
-                bus.incoming.extend_from_slice(&buf[..n]);
+                relay.bus.incoming.extend_from_slice(&buf[..n]);
                 progress = true;
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
-        while let Some(frame) = bus.next_frame()? {
-            if closing {
-                continue;
-            }
-            match frame.kind {
-                READY if server.is_none() => {
-                    server = Some(exec::Server::bind(console, Vec::new())?);
-                    notify.take().ok_or(io::ErrorKind::InvalidData)?()?;
-                }
-                DATA | CREDIT => {
-                    if let Some(client) = clients.get_mut(&frame.id) {
-                        client.channel.ingest(frame)?
-                    }
-                }
-                FIN => {
-                    if let Some(client) = clients.get_mut(&frame.id) {
-                        client.finished = true;
-                    }
-                }
-                DROP => {
-                    clients.remove(&frame.id);
-                }
-                _ => return Err(io::ErrorKind::InvalidData.into()),
+        progress |= relay.tick(&mut wait, console)?;
+        if relay.ready {
+            if let Some(notify) = notify.take() {
+                notify()?;
             }
         }
-        if let Some(server) = &server {
-            server.interest(&mut wait)?;
-            match server.listener.accept() {
-                Ok((socket, _)) => {
-                    socket.set_nonblocking(true)?;
-                    last = last.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
-                    bus.command(OPEN, last);
-                    clients.insert(
-                        last,
-                        Client {
-                            socket,
-                            channel: Channel::default(),
-                            finished: false,
-                            closed: false,
-                        },
-                    );
-                    progress = true;
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        clients.retain(|&id, client| {
-            let result = client
-                .socket
-                .interest(
-                    &mut wait,
-                    client.finished || client.channel.capacity() != 0,
-                    !client.channel.pending_bytes().is_empty(),
-                )
-                .and_then(|_| client.pump());
-            match result {
-                Ok(changed) => {
-                    progress |= changed;
-                    client.channel.publish(&mut bus, id);
-                    true
-                }
-                Err(_) => {
-                    bus.command(DROP, id);
-                    progress = true;
-                    false
-                }
-            }
-        });
         // The native monitor sees only ordinary data frames. It cannot
         // interpret an exec request, select a client, or issue a Linux call.
-        if wire.is_empty() && !bus.outgoing.is_empty() {
-            let n = bus.outgoing.len().min(buf.len());
+        if wire.is_empty() && !relay.bus.outgoing.is_empty() {
+            let n = relay.bus.outgoing.len().min(buf.len());
             wire.push_back(0);
             wire.extend((n as u32).to_be_bytes());
-            wire.extend(bus.outgoing.drain(..n));
+            wire.extend(relay.bus.outgoing.drain(..n));
         }
         if !wire.is_empty() {
             if let Some(n) = transfer(device.write(wire.as_slices().0))? {
@@ -188,5 +117,109 @@ pub fn serve(
         if !progress {
             wait.wait()?;
         }
+    }
+}
+
+/// The stream and direct-ring transports share peer lifetime, backpressure
+/// and framing. The embedding owns blocking and device notifications.
+#[derive(Default)]
+pub struct Relay {
+    pub bus: Bus,
+    server: Option<exec::Server>,
+    clients: BTreeMap<u64, Client>,
+    last: u64,
+    closing: bool,
+    ready: bool,
+}
+impl Relay {
+    /// Reserve the endpoint early if the embedding has a separate init
+    /// acknowledgement. No connections are admitted until guest READY.
+    pub fn bind(&mut self, console: &Path) -> io::Result<()> {
+        if self.server.is_none() {
+            self.server = Some(exec::Server::bind(console, Vec::new())?);
+        }
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.closing = true;
+        self.server = None;
+        self.clients.clear();
+        self.bus.command(STOP, 0);
+    }
+    pub fn tick(&mut self, wait: &mut HostWait, console: &Path) -> io::Result<bool> {
+        let mut progress = false;
+        while let Some(frame) = self.bus.next_frame()? {
+            if self.closing {
+                continue;
+            }
+            match frame.kind {
+                READY if !self.ready => {
+                    self.bind(console)?;
+                    self.ready = true;
+                    progress = true;
+                }
+                DATA | CREDIT => {
+                    if let Some(client) = self.clients.get_mut(&frame.id) {
+                        client.channel.ingest(frame)?
+                    }
+                }
+                FIN => {
+                    if let Some(client) = self.clients.get_mut(&frame.id) {
+                        client.finished = true;
+                    }
+                }
+                DROP => {
+                    self.clients.remove(&frame.id);
+                }
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            }
+        }
+        if self.ready && !self.closing {
+            let server = self.server.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+            server.interest(wait)?;
+            match server.listener.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(true)?;
+                    self.last = self.last.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
+                    self.bus.command(OPEN, self.last);
+                    self.clients.insert(
+                        self.last,
+                        Client {
+                            socket,
+                            channel: Channel::default(),
+                            finished: false,
+                            closed: false,
+                        },
+                    );
+                    progress = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(true),
+                Err(e) => return Err(e),
+            }
+        }
+        self.clients.retain(|&id, client| {
+            let result = client
+                .socket
+                .interest(
+                    wait,
+                    client.finished || client.channel.capacity() != 0,
+                    !client.channel.pending_bytes().is_empty(),
+                )
+                .and_then(|_| client.pump());
+            match result {
+                Ok(changed) => {
+                    progress |= changed;
+                    client.channel.publish(&mut self.bus, id);
+                    true
+                }
+                Err(_) => {
+                    self.bus.command(DROP, id);
+                    progress = true;
+                    false
+                }
+            }
+        });
+        Ok(progress)
     }
 }

@@ -105,7 +105,7 @@ impl Vfs {
                     directory_inode: None,
                     fuse_entry: None,
                     indexed_position: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                     retained_directory: None,
                     proc_binding: proc.binding.clone(),
@@ -157,7 +157,7 @@ impl Vfs {
                     directory_inode: None,
                     fuse_entry: None,
                     indexed_position: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                     retained_directory: None,
                     proc_binding: None,
@@ -269,7 +269,7 @@ impl Vfs {
             None => {}
         }
         let id = p.mount.as_ref().map_or(1, |m| m.id);
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = &p.filesystem_ref(self).host {
             if let Some(position) = &p.host_position {
                 let stat = position
@@ -398,7 +398,7 @@ impl Vfs {
         if let Some(namespace) = &o.namespace_resource {
             return Ok(Self::namespace_stat(namespace.id()).into());
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(file) = &o.host_file {
             return file.stat().map(Into::into);
         }
@@ -491,7 +491,7 @@ impl Vfs {
 
 impl DataAccess<'_> {
     pub(super) fn stat_file(&self, o: &OpenDescription) -> Result<Attributes> {
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(file) = &o.host_file {
             return file.stat().map(Into::into);
         }

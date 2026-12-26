@@ -13,6 +13,8 @@ pub const FIN: u8 = 4;
 pub const DROP: u8 = 5;
 pub const READY: u8 = 6;
 pub const STOP: u8 = 7;
+/// Signal for an embedding's foreground PID 1. Other owners reject it.
+pub const SIGNAL: u8 = 8;
 const HEADER: usize = 13;
 const CHUNK: usize = 16384;
 
@@ -45,7 +47,7 @@ impl Bus {
         let id = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
         let value = u32::from_le_bytes(bytes[9..13].try_into().unwrap());
         let len = match (kind, id, value as usize) {
-            (READY | STOP, 0, 0) => 0,
+            (READY | STOP, 0, 0) | (SIGNAL, 1..=64, 0) => 0,
             (_, 0, _) => return Err(io::ErrorKind::InvalidData.into()),
             (DATA, _, n @ 1..=CHUNK) => n,
             (CREDIT, _, 1..=LIMIT) | (OPEN | FIN | DROP, _, 0) => 0,

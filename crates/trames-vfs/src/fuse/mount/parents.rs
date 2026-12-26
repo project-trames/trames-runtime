@@ -59,7 +59,7 @@ impl DirectoryOperand {
         let mut parent = host
             .cloned()
             .map_or_else(|| v.location(&self.node, &self.mount), Ok)?;
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         let position = parent.host_position.clone();
         let indexed = parent.indexed_position.clone();
         if parent.retained_directory.is_some() {
@@ -72,7 +72,7 @@ impl DirectoryOperand {
         if let Some(indexed) = indexed {
             parent.indexed_position = Some(indexed.child(name)?);
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(position) = position {
             parent.host_position = Some(position.child(name)?);
         }
@@ -225,7 +225,7 @@ impl Parent {
         let Some(mount) = &directory.mount else {
             return false;
         };
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if mount.fs.host.is_some() {
             return true;
         }
@@ -360,7 +360,7 @@ impl PendingNamespace {
                     directory_inode: None,
                     fuse_entry: None,
                     indexed_position: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                     retained_directory: None,
                 };

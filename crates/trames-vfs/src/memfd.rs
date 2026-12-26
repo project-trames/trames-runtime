@@ -469,7 +469,7 @@ impl Vfs {
                 runtime_file: None,
                 socket: None,
                 _disk_file: None,
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 host_file: None,
                 native_image: None,
                 mount_resource: trames_shared::Published::new(),

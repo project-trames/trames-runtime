@@ -145,7 +145,7 @@ pub(super) enum Kind {
     Nsfs,
     Mqueue,
     Overlay,
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     Host,
 }
 impl Kind {
@@ -164,7 +164,7 @@ impl Kind {
             Kind::Nsfs => 0x6e736673,
             Kind::Mqueue => 0x19800202,
             Kind::Overlay => 0x794c7630,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             Kind::Host => 0x686f7374,
         }
     }
@@ -648,7 +648,7 @@ impl MountData {
         if Arc::ptr_eq(node, &self.root) {
             return Some(self.root_path());
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = &self.fs.host {
             return host.key_of(&self.fs, node).ok();
         }
@@ -803,7 +803,7 @@ pub struct ResolvedPath {
     pub(super) directory_inode: Option<NodeRef>,
     pub(super) fuse_entry: Option<Arc<fuse::Entry>>,
     pub(super) indexed_position: Option<Arc<path_position::Position>>,
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     pub(super) host_position: Option<Arc<hostfs::Position>>,
 }
 impl core::fmt::Debug for ResolvedPath {
@@ -825,7 +825,7 @@ impl core::ops::DerefMut for ResolvedPath {
         self.directory_inode = None;
         self.fuse_entry = None;
         self.indexed_position = None;
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         {
             self.host_position = None;
         }
@@ -853,7 +853,7 @@ impl PartialEq for ResolvedPath {
             return self.mount.as_ref().map(|m| m.id) == other.mount.as_ref().map(|m| m.id)
                 && Arc::ptr_eq(left, right);
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some((left, right)) = self
             .host_position
             .as_ref()
@@ -882,7 +882,7 @@ impl From<Vec<u8>> for ResolvedPath {
             directory_inode: None,
             fuse_entry: None,
             indexed_position: None,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_position: None,
             retained_directory: None,
             proc_binding: None,
@@ -900,18 +900,18 @@ impl ResolvedPath {
         {
             return None;
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if mount.fs.host.is_some() {
             return None;
         }
         Some(mount.root.clone())
     }
     pub(super) fn host_position_present(&self) -> bool {
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         {
             self.host_position.is_some()
         }
-        #[cfg(not(all(feature = "hostfs", unix)))]
+        #[cfg(not(all(feature = "hostfs", any(unix, target_os = "none"))))]
         {
             false
         }
@@ -935,7 +935,7 @@ impl ResolvedPath {
             .indexed_position
             .as_ref()
             .and_then(|p| p.lookup_parent());
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         {
             p.host_position = self.host_position.as_ref().and_then(|p| p.lookup_parent());
         }
@@ -954,7 +954,7 @@ pub(super) trait PathArg {
     fn indexed_position(&self) -> Option<&Arc<path_position::Position>> {
         None
     }
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     fn host_position(&self) -> Option<&Arc<hostfs::Position>> {
         None
     }
@@ -991,7 +991,7 @@ impl PathArg for ResolvedPath {
     fn indexed_position(&self) -> Option<&Arc<path_position::Position>> {
         self.indexed_position.as_ref()
     }
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     fn host_position(&self) -> Option<&Arc<hostfs::Position>> {
         self.host_position.as_ref()
     }
@@ -1157,7 +1157,7 @@ impl PathDisplay<'_> {
                 directory_inode: Some(node.clone()),
                 fuse_entry: mount.root_entry.clone(),
                 indexed_position: None,
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 host_position: None,
                 retained_directory: None,
                 proc_binding: None,
@@ -1175,13 +1175,13 @@ impl PathDisplay<'_> {
                 directory_inode: Some(node.clone()),
                 fuse_entry: fuse::Entry::directory(node),
                 indexed_position: None,
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 host_position: None,
                 retained_directory: retained.then(|| node.clone()),
                 proc_binding: None,
             });
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some((mount, host)) = mount
             .as_ref()
             .filter(|_| node.directory)
@@ -1219,7 +1219,7 @@ impl PathDisplay<'_> {
                     directory_inode: Some(node.clone()),
                     fuse_entry: None,
                     indexed_position: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                     retained_directory: None,
                     proc_binding: None,
@@ -1234,7 +1234,7 @@ impl PathDisplay<'_> {
                     directory_inode: None,
                     fuse_entry: None,
                     indexed_position: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                     retained_directory: None,
                     proc_binding: None,
@@ -1247,7 +1247,7 @@ impl PathDisplay<'_> {
                     directory_inode: None,
                     fuse_entry: None,
                     indexed_position: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                     retained_directory: None,
                     proc_binding: proc.binding.clone(),
@@ -1258,7 +1258,7 @@ impl PathDisplay<'_> {
                     directory_inode: None,
                     fuse_entry: None,
                     indexed_position: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                     retained_directory: None,
                     proc_binding: None,
@@ -1285,7 +1285,7 @@ impl PathDisplay<'_> {
             directory_inode: (!volatile && node.directory).then(|| node.clone()),
             fuse_entry: None,
             indexed_position: None,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_position: None,
             retained_directory,
             proc_binding: None,
@@ -1312,7 +1312,7 @@ impl PathDisplay<'_> {
                 directory_inode: None,
                 fuse_entry: None,
                 indexed_position: None,
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 host_position: None,
                 retained_directory: None,
                 proc_binding: None,
@@ -1334,9 +1334,9 @@ impl Vfs {
             if !current.has_children.load(Ordering::Relaxed) {
                 return Ok(path);
             }
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             let local = current.fs.host.is_none();
-            #[cfg(not(all(feature = "hostfs", unix)))]
+            #[cfg(not(all(feature = "hostfs", any(unix, target_os = "none"))))]
             let local = true;
             if local
                 && self.node(&path).is_ok_and(|node| {
@@ -1360,7 +1360,7 @@ impl Vfs {
             } else {
                 None
             };
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             let native_node = if current.fs.host.is_some() {
                 if path.host_position.is_none()
                     && path.key.as_slice() == current.root_path_view().as_ref()
@@ -1389,7 +1389,7 @@ impl Vfs {
                                     .as_ref()
                                     .is_some_and(|node| Arc::ptr_eq(node, &a.node));
                             }
-                            #[cfg(all(feature = "hostfs", unix))]
+                            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                             if current.fs.host.is_some() {
                                 return native_node
                                     .as_ref()
@@ -1415,7 +1415,7 @@ impl Vfs {
                     .clone()
                     .or_else(|| fuse::Entry::directory(&next.root)),
                 indexed_position: None,
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 host_position: None,
                 retained_directory: None,
                 proc_binding: binding,
@@ -1451,7 +1451,7 @@ impl Vfs {
                 return Ok(location);
             }
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(position) = &path.host_position {
             let mount = path.mount.as_ref().ok_or(Errno(5))?;
             if !position
@@ -1503,7 +1503,7 @@ impl Vfs {
                 directory_inode: None,
                 fuse_entry: None,
                 indexed_position: None,
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 host_position: None,
                 retained_directory: None,
                 proc_binding: None,
@@ -1539,7 +1539,7 @@ impl Vfs {
                     directory_inode: None,
                     fuse_entry: None,
                     indexed_position: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                     retained_directory: None,
                     proc_binding: None,
@@ -1630,7 +1630,7 @@ impl PathDisplay<'_> {
                 directory_inode: None,
                 fuse_entry: None,
                 indexed_position: None,
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 host_position: None,
                 retained_directory: None,
                 proc_binding: None,
@@ -1752,7 +1752,7 @@ impl Vfs {
                 | Kind::Mqueue
                 | Kind::Overlay,
             ) => false,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             Some(Kind::Host) => false,
             Some(Kind::Root) => {
                 let p = path.key();
@@ -1770,7 +1770,7 @@ impl Vfs {
                     .is_ok_and(|node| Arc::ptr_eq(&node, &mount.root))
             });
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if path.host_position.is_some() {
             return path.mount.as_ref().is_some_and(|mount| {
                 self.node(path)
@@ -1799,7 +1799,7 @@ impl Vfs {
 }
 impl DataAccess<'_> {
     pub(super) fn description_available_bytes(&self, open: &OpenDescription) -> u64 {
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if open.mount.as_ref().is_some_and(|m| m.fs.host.is_some()) {
             // Native volume/quota admission belongs to the actual write. Never
             // scan cached host inodes or charge them to the private store.
@@ -1871,7 +1871,7 @@ impl Vfs {
             directory_inode: Some(file.node),
             fuse_entry,
             indexed_position: None,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_position: None,
             retained_directory: None,
             proc_binding: None,
@@ -1958,7 +1958,7 @@ impl Vfs {
         };
         if flags & REMOUNT != 0 {
             let _change = self.path_change();
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             if flags & MS_RDONLY == 0 && parent.fs.host.as_ref().is_some_and(|host| host.readonly())
             {
                 return Err(Errno(30));
@@ -2892,7 +2892,7 @@ impl Mount {
             Kind::Nsfs => "nsfs",
             Kind::Mqueue => "mqueue",
             Kind::Overlay => "overlay",
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             Kind::Host => "trames-host",
         }
     }
@@ -3191,7 +3191,7 @@ impl Vfs {
             return Ok(self.storage_stat());
         };
         let stat_flags = m.flags.statfs();
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = &m.fs.host {
             return host.statfs(stat_flags);
         }

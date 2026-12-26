@@ -87,7 +87,7 @@ impl Vfs {
             label: p.key.clone(),
             mount: p.mount.clone(),
             file: None,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_file: None,
             _image: None,
             _directory: p

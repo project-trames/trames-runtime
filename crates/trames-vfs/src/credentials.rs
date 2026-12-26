@@ -738,7 +738,7 @@ impl Vfs {
                     fuse_entry: None,
                     indexed_position: None,
                     retained_directory: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                 };
                 return view.access_node(path, &node, mode);
@@ -752,7 +752,7 @@ impl Vfs {
                 fuse_entry: None,
                 indexed_position: None,
                 retained_directory: None,
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 host_position: None,
             };
             return view
@@ -806,12 +806,12 @@ impl Vfs {
                     directory_inode: None,
                     fuse_entry: None,
                     indexed_position: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                     retained_directory: None,
                 };
                 if let Some(node) = open.metadata_node() {
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     if let Some(file) = &open.host_file {
                         // This final inode was retained before native dispatch;
                         // refresh through its fd even after unlink/replacement.
@@ -850,7 +850,7 @@ impl Vfs {
                 }
             }
             Some(ResolvedTarget::Inode(file)) => {
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 if let Some(host) = &file.host_file {
                     host.refresh_permissions(&file.node)?;
                 }
@@ -861,7 +861,7 @@ impl Vfs {
                     directory_inode: None,
                     fuse_entry: None,
                     indexed_position: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                     retained_directory: None,
                 };
@@ -869,7 +869,7 @@ impl Vfs {
             }
             None => {
                 let node = self.node(&path)?;
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 if let Some(position) = &path.host_position {
                     let fs = path.filesystem(self);
                     position
@@ -959,7 +959,7 @@ impl Vfs {
     ) -> Result<()> {
         let (stored_uid, stored_gid) = (ids.stored(false, uid)?, ids.stored(true, gid)?);
         let _metadata = node.metadata.for_caller()?;
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = node.host.get() {
             host.metadata_file()?.refresh_permissions(&node)?;
         }
@@ -987,7 +987,7 @@ impl Vfs {
         if !inode.directory {
             n.revoke_file_caps()?;
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         {
             drop(n);
             if let Some(host) = self.host_for_node(&node) {

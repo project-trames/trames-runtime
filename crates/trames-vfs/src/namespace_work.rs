@@ -592,7 +592,7 @@ impl Vfs {
     }
     pub fn namespace_host_work(&self) -> bool {
         let native = |fs: &FsHandle| {
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             if fs.host.is_some() {
                 return true;
             }
@@ -685,7 +685,7 @@ fn prepare_namespace(view: &mut Vfs, call: &NamespaceCall) -> bool {
             }),
         };
         if let Some(fs) = fs {
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             {
                 host_work |= fs.host.is_some();
             }

@@ -1734,7 +1734,7 @@ impl Vfs {
             label,
             mount: self.mount_for_path(o.mount.as_ref()),
             file: Some(o.shared.clone()),
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_file: o.host_file.clone(),
             _image: None,
             _directory: None,
@@ -1789,21 +1789,21 @@ impl Vfs {
                 .map(|p| p.key)
                 .unwrap_or_default()
         };
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         let label = directory
             .node
             .host
             .get()
             .map(|host| host.key_hint())
             .unwrap_or_else(fallback);
-        #[cfg(not(all(feature = "hostfs", unix)))]
+        #[cfg(not(all(feature = "hostfs", any(unix, target_os = "none"))))]
         let label = fallback();
         Ok(Some(ResolvedInode {
             node: directory.node.clone(),
             label,
             mount,
             file: None,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_file: directory.host_file.clone(),
             _image: None,
             _directory: Some(Arc::new(mounts::MountUse::new(
@@ -1854,7 +1854,7 @@ impl Vfs {
                 .as_ref()
                 .and_then(|mount| self.mount_for_path(Some(&OpenMount::Shared(mount.clone())))),
             file: None,
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host_file: None,
             _image: Some(file),
             _directory: None,
@@ -1900,7 +1900,7 @@ impl Vfs {
                     runtime_file: None,
                     socket: None,
                     _disk_file: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_file: None,
                     native_image: None,
                     mount_resource: Default::default(),

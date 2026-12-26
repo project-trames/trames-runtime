@@ -270,7 +270,7 @@ pub(super) fn has_async_lanes() -> bool {
 pub(super) fn initialize() -> bool {
     word(26) == 1
 }
-pub(super) fn root() -> Result<(Vfs, Option<Remote>), Box<dyn core::error::Error>> {
+fn checked_board() -> Result<Board, Box<dyn core::error::Error>> {
     let start = word(24);
     let stride = word(25);
     let limit = if word(32) != 0 {
@@ -325,10 +325,25 @@ pub(super) fn root() -> Result<(Vfs, Option<Remote>), Box<dyn core::error::Error
             })
             .is_ok());
     }
-    let board = Board {
+    Ok(Board {
         start: (DIRECT + start) as usize,
         stride: stride as usize,
-    };
+    })
+}
+
+#[cfg(session_product)]
+pub(super) fn grants() -> Result<
+    impl Iterator<Item = Arc<dyn trames_vfs::fuse::NativeFilesystem>>,
+    Box<dyn core::error::Error>,
+> {
+    let board = checked_board()?;
+    Ok((0..word(59)).map(move |index| {
+        Arc::new(Export { board, index }) as Arc<dyn trames_vfs::fuse::NativeFilesystem>
+    }))
+}
+
+pub(super) fn root() -> Result<(Vfs, Option<Remote>), Box<dyn core::error::Error>> {
+    let board = checked_board()?;
     let remote = Remote::attach(Arc::new(board), initialize())?;
     let publish = initialize().then(|| remote.clone());
     Ok((
@@ -386,6 +401,8 @@ impl trames_vfs::fuse::NativeFilesystem for Export {
         } else {
             4096
         };
+        #[cfg(session_product)]
+        let reply = trames_vfs::grant_reply_capacity(op, body).unwrap_or(reply);
         let size = body.len().max(reply);
         if size > self.board.max_payload() {
             return Err(Errno(7));

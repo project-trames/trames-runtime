@@ -37,8 +37,16 @@ pub mod sysv_semaphore;
 pub mod sysv_shm;
 pub use path_queries::PathQueries;
 mod fs_data;
-#[cfg(all(feature = "hostfs", unix))]
+#[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
+#[cfg_attr(target_os = "none", path = "hostfs_guest.rs")]
 mod hostfs;
+#[cfg(all(feature = "hostfs", target_os = "linux"))]
+pub use hostfs::export as export_host_grant;
+#[cfg(all(feature = "hostfs", target_os = "none"))]
+pub use hostfs::grant_reply_capacity;
+#[cfg(all(feature = "hostfs", any(target_os = "linux", target_os = "none")))]
+#[path = "hostfs/wire.rs"]
+mod grant_wire;
 mod tmpfile;
 mod tmpfs;
 use fs_context::FsContext;
@@ -348,7 +356,7 @@ struct SharedOpenDescription {
     runtime_file: Option<Arc<proc_file::ProcFile>>,
     socket: Option<Arc<NetSocket>>,
     _disk_file: Option<storage::DiskLease>,
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     host_file: Option<Arc<hostfs::OpenFile>>,
     native_image: Option<Arc<native_images::ImageFile>>,
     mount_resource: trames_shared::Published<Arc<mounts::MountData>>,
@@ -550,7 +558,7 @@ struct LiveInode {
     // Immutable device behavior belongs to inode identity, not its pathname.
     simple_device: Option<simple_device::Kind>,
     mount_target: core::sync::atomic::AtomicBool,
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     host: trames_shared::Published<Arc<hostfs::HostFile>>,
     identity: u64,
     state: MetadataCell<Node>,
@@ -585,7 +593,7 @@ impl LiveInode {
             metadata: Default::default(),
             simple_device: simple_device::Kind::content(&node.content),
             mount_target: core::sync::atomic::AtomicBool::new(false),
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             host: trames_shared::Published::new(),
             identity: node.identity,
             state: MetadataCell::new(node),
@@ -780,7 +788,7 @@ struct ResolvedInode {
     // Acceptance retains the original resource until its operation finishes.
     // Neither the inode cache nor a long-lived query view owns these leases.
     file: Option<Arc<SharedOpenDescription>>,
-    #[cfg(all(feature = "hostfs", unix))]
+    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
     host_file: Option<Arc<hostfs::OpenFile>>,
     _image: Option<Arc<ExecutableFile>>,
     _directory: Option<Arc<mounts::MountUse>>,
@@ -1381,6 +1389,75 @@ impl Vfs {
     }
 }
 
+impl Vfs {
+    /// Start a separate program in this environment, with only new standard
+    /// streams. A normal fork duplicates the table but shares its open file
+    /// descriptions, including the first console bound to each stream.
+    pub fn with_fresh_stdio(&self) -> Self {
+        let mut child = self.host_control_view();
+        child.initialize_stdio();
+        child
+    }
+
+    fn initialize_stdio(&mut self) {
+        for (fd, kind, flags) in [
+            (0, FdKind::Stdin, 0),
+            (1, FdKind::Stdout, 1),
+            (2, FdKind::Stderr, 1),
+        ] {
+            self.fds.insert(
+                fd,
+                Descriptor {
+                    open: OpenHandle::new(OpenDescription {
+                        shared: Arc::new(SharedOpenDescription {
+                            _write_access: None,
+                            console: Default::default(),
+                            oom: None,
+                            sysctl_control: None,
+                            mount_file: None,
+                            runtime_file: None,
+                            socket: None,
+                            _disk_file: None,
+                            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
+                            host_file: None,
+                            native_image: None,
+                            mount_resource: trames_shared::Published::new(),
+                            mount_use: Default::default(),
+                            directory_mount: Default::default(),
+                            namespace_resource: None,
+                            landlock_denied: 0,
+                            link_credentials: None,
+                            file_authority: Default::default(),
+                            epoll_parents: Default::default(),
+                            socket_namespace: None,
+                            control: None,
+                            read_node: None,
+                            id: self.open_id(),
+                            owner: (self.credentials.fsuid, self.credentials.fsgid),
+                            kind,
+                            flags: flags.into(),
+                            file_position: Arc::default(),
+                            flock: trames_shared::Published::new(),
+                            ofd_records: Default::default(),
+                            node: None,
+                            pipe: None,
+                            pty: None,
+                            local: None,
+                            bridge: None,
+                            kernel_log: None,
+                            notification: None,
+                        }),
+                        anonymous: None,
+                        namespace: None,
+                        mount: None,
+                    }),
+                    cloexec: (false).into(),
+                },
+            );
+        }
+    }
+}
+
 impl Default for Vfs {
     fn default() -> Self {
         let mut v = Self::empty(FsHandle::new(Filesystem {
@@ -1403,61 +1480,7 @@ impl Default for Vfs {
             .expect("dev");
         v.insert(b"/dev/null".to_vec(), Content::Null, 0o20666)
             .expect("null");
-        for (fd, kind, flags) in [
-            (0, FdKind::Stdin, 0),
-            (1, FdKind::Stdout, 1),
-            (2, FdKind::Stderr, 1),
-        ] {
-            v.fds.insert(
-                fd,
-                Descriptor {
-                    open: OpenHandle::new(OpenDescription {
-                        shared: Arc::new(SharedOpenDescription {
-                            _write_access: None,
-                            console: Default::default(),
-                            oom: None,
-                            sysctl_control: None,
-                            mount_file: None,
-                            runtime_file: None,
-                            socket: None,
-                            _disk_file: None,
-                            #[cfg(all(feature = "hostfs", unix))]
-                            host_file: None,
-                            native_image: None,
-                            mount_resource: trames_shared::Published::new(),
-                            mount_use: Default::default(),
-                            directory_mount: Default::default(),
-                            namespace_resource: None,
-                            landlock_denied: 0,
-                            link_credentials: None,
-                            file_authority: Default::default(),
-                            epoll_parents: Default::default(),
-                            socket_namespace: None,
-                            control: None,
-                            read_node: None,
-                            id: v.open_id(),
-                            owner: (v.credentials.fsuid, v.credentials.fsgid),
-                            kind,
-                            flags: flags.into(),
-                            file_position: Arc::default(),
-                            flock: trames_shared::Published::new(),
-                            ofd_records: Default::default(),
-                            node: None,
-                            pipe: None,
-                            pty: None,
-                            local: None,
-                            bridge: None,
-                            kernel_log: None,
-                            notification: None,
-                        }),
-                        anonymous: None,
-                        namespace: None,
-                        mount: None,
-                    }),
-                    cloexec: (false).into(),
-                },
-            );
-        }
+        v.initialize_stdio();
         v.initialize_mounts().expect("initial mount namespace");
         v
     }
@@ -1473,6 +1496,24 @@ mod stat_ops;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fresh_stdio_shares_filesystem_but_no_console_or_extra_fds() {
+        let mut root = Vfs::default();
+        root.import_file(b"/data", b"shared".to_vec()).unwrap();
+        let other = root.open_at(AT_FDCWD, b"/data", 0, 0).unwrap();
+        let mut child = root.with_fresh_stdio();
+        let provider: Arc<dyn ConsoleIo> = Arc::new(CapturedConsole::default());
+        child.bind_console(provider.clone());
+        for fd in 0..=2 {
+            assert!(Arc::ptr_eq(&provider, &child.bound_console(fd).unwrap()));
+            assert!(root.bound_console(fd).is_none());
+        }
+        assert!(child.descriptor(other).is_err());
+        assert!(root.descriptor(other).is_ok());
+        child.unlink_at(AT_FDCWD, b"/data", false).unwrap();
+        assert!(root.open_at(AT_FDCWD, b"/data", 0, 0).is_err());
+    }
+
     #[test]
     fn reverse_path_hint_validates_rename_unlink_and_replacement_inode() {
         let mut v = Vfs::default();

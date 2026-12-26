@@ -71,6 +71,8 @@ impl<'a> Input<'a> {
 
 pub(super) struct Launch {
     pub session: Runtime<cpu::User>,
+    #[cfg(session_product)]
+    pub process: Option<(trames_session::ProcessPolicy, bool)>,
     pub commands: Option<super::commands::Launch>,
     pub init: Option<alloc::sync::Arc<init::Driver>>,
     pub install: Option<trames_vfs::disk_provider::device::Remote>,
@@ -81,6 +83,10 @@ pub(super) fn load(
     options: RuntimeOptions,
     output: &trames_linux::CapturedOutput,
 ) -> Result<Launch> {
+    #[cfg(session_product)]
+    if transport.bytes().starts_with(super::product::MAGIC) {
+        return super::product::load(transport, options);
+    }
     let image = transport.bytes();
     let existing = disk::present() && !disk::initialize();
     // V2 carries the deployment policy separately from the executable.
@@ -146,6 +152,8 @@ pub(super) fn load(
     if image.starts_with(b"\x7fELF") {
         super::display::attach(&mut vfs, 0, 0, &mut Vec::new())?;
         return Ok(Launch {
+            #[cfg(session_product)]
+            process: None,
             session: Runtime::load_with_options(image, &["init".into()], &[], vfs, options)?,
             init: None,
             commands: None,
@@ -252,6 +260,8 @@ pub(super) fn load(
     };
     let file = vfs.executable_file_at(AT_FDCWD, command.as_bytes(), 0)?;
     Ok(Launch {
+        #[cfg(session_product)]
+        process: None,
         session: Runtime::load_file_with_options(file, &argv, &envp, vfs, options)?,
         init: monitor,
         commands,

@@ -35,7 +35,7 @@ impl Vfs {
         if exclusive {
             self.landlock_check_parent(&path, None, landlock::make(mode))?;
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = &filesystem.host {
             let node = host.create(
                 &filesystem,
@@ -61,7 +61,7 @@ impl Vfs {
                 directory_inode: None,
                 fuse_entry: None,
                 indexed_position: None,
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 host_position: None,
                 retained_directory: None,
                 proc_binding: None,
@@ -165,7 +165,7 @@ impl Vfs {
             // filesystem-name whitelist (which used to exclude mqueue roots).
             query.pin_mount(path.mount());
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(position) = path.host_position() {
             let fs = path
                 .mount()
@@ -216,7 +216,7 @@ impl Vfs {
                 return Ok(node);
             }
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(mount) = path.mount() {
             if let Some(host) = &mount.fs.host {
                 return host.lookup(&mount.fs, key);
@@ -462,7 +462,7 @@ impl Vfs {
                     directory_inode: None,
                     fuse_entry: None,
                     indexed_position: None,
-                    #[cfg(all(feature = "hostfs", unix))]
+                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                     host_position: None,
                     retained_directory: None,
                     proc_binding: None,
@@ -627,9 +627,9 @@ impl Vfs {
     pub(super) fn pin_topology_entry(&self, mut entry: ResolvedEntry) -> Result<ResolvedEntry> {
         if entry.1.is_none() {
             let node = self.node(&entry.0)?;
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             let native = entry.0.filesystem_ref(self).host.is_some();
-            #[cfg(not(all(feature = "hostfs", unix)))]
+            #[cfg(not(all(feature = "hostfs", any(unix, target_os = "none"))))]
             let native = false;
             // A named host walk already retains its accepted native position.
             // Its projected cache need not exist in the mount's owner index.
@@ -729,7 +729,7 @@ impl Vfs {
         Ok((path, node))
     }
     pub(super) fn filesystem_native_work(fs: &FsHandle) -> bool {
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if fs.host.is_some() {
             return true;
         }
@@ -742,7 +742,7 @@ impl Vfs {
         match target {
             Some(ResolvedTarget::Descriptor(open)) => {
                 let open = open.borrow();
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 if open.host_file.is_some() {
                     return true;
                 }
@@ -827,10 +827,10 @@ impl Vfs {
                 // Scheduling advice has no lookup or filesystem effect. Stop
                 // before an ordinary native path stage, retaining the original
                 // current directory and unconsumed components for its executor.
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 let anchored = current.host_position.is_some()
                     || current.indexed_position.is_some() && self.path_native_work(&current);
-                #[cfg(not(all(feature = "hostfs", unix)))]
+                #[cfg(not(all(feature = "hostfs", any(unix, target_os = "none"))))]
                 let anchored =
                     current.indexed_position.is_some() && self.path_native_work(&current);
                 let next = if let Some(part) = parts.front().filter(|p| {
@@ -896,7 +896,7 @@ impl Vfs {
             }
             let Some(part) = parts.pop_front() else { break };
             let parent_node = self.node(&current)?;
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             if let Some(position) = &current.host_position {
                 let fs = current.filesystem_ref(self);
                 position
@@ -1014,7 +1014,7 @@ impl Vfs {
             if let Some(position) = &parent.indexed_position {
                 self.descend_indexed(position, &mut current, &part)?;
             }
-            #[cfg(all(feature = "hostfs", unix))]
+            #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
             if let Some(position) = &parent.host_position {
                 current.host_position = Some(position.child(&part)?);
             }
@@ -1077,7 +1077,7 @@ impl Vfs {
                                     directory_inode: None,
                                     fuse_entry: None,
                                     indexed_position: None,
-                                    #[cfg(all(feature = "hostfs", unix))]
+                                    #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                                     host_position: None,
                                     retained_directory: None,
                                     proc_binding: None,
@@ -1189,7 +1189,7 @@ impl Vfs {
                                 directory_inode: None,
                                 fuse_entry: None,
                                 indexed_position: None,
-                                #[cfg(all(feature = "hostfs", unix))]
+                                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                                 host_position: None,
                                 retained_directory: None,
                                 proc_binding: None,
@@ -1207,7 +1207,7 @@ impl Vfs {
                                 directory_inode: None,
                                 fuse_entry: None,
                                 indexed_position: None,
-                                #[cfg(all(feature = "hostfs", unix))]
+                                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                                 host_position: None,
                                 retained_directory: None,
                                 proc_binding: None,
@@ -1237,7 +1237,7 @@ impl Vfs {
                                 directory_inode: None,
                                 fuse_entry: None,
                                 indexed_position: None,
-                                #[cfg(all(feature = "hostfs", unix))]
+                                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                                 host_position: None,
                                 retained_directory: None,
                                 proc_binding: None,
@@ -1252,7 +1252,7 @@ impl Vfs {
                         if !matches!(file.node.borrow().content, Content::Directory) {
                             return Err(Errno(20));
                         }
-                        #[cfg(all(feature = "hostfs", unix))]
+                        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                         if file
                             .mount
                             .as_ref()
@@ -1430,7 +1430,7 @@ impl Vfs {
                 label: current.key.clone(),
                 mount: current.mount.clone(),
                 file: None,
-                #[cfg(all(feature = "hostfs", unix))]
+                #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
                 host_file: None,
                 _image: None,
                 _directory: directory,

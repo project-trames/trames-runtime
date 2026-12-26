@@ -3,8 +3,8 @@
 use super::*;
 use alloc::ffi::CString;
 use core::ffi::CStr;
-mod path_syscalls;
 use core::sync::atomic::AtomicBool;
+mod path_syscalls;
 #[cfg(target_os = "linux")]
 use path_syscalls::open_beneath;
 use path_syscalls::with_c_path;
@@ -14,11 +14,16 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Mutex;
+mod attach;
+#[cfg(target_os = "linux")]
+mod export;
 #[cfg(target_os = "linux")]
 mod metadata_cache;
 pub(super) mod native_wait;
 pub(super) mod notify;
 mod path;
+#[cfg(target_os = "linux")]
+pub use export::export;
 #[cfg(target_os = "linux")]
 mod posix_acl;
 mod private_map;
@@ -50,15 +55,7 @@ fn status(result: libc::c_int) -> Result<()> {
         Ok(())
     }
 }
-fn validate_component(name: &[u8]) -> Result<()> {
-    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
-        return Err(Errno(22));
-    }
-    if name.contains(&0) {
-        return Err(Errno(22));
-    }
-    Ok(())
-}
+use attach::validate_component;
 fn component(name: &[u8]) -> Result<CString> {
     if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
         return Err(Errno(22));
@@ -457,33 +454,7 @@ fn creation_mode(parent: &File, mode: u32, umask: u32) -> Result<u32> {
     let _ = parent;
     Ok(mode & !umask)
 }
-struct FileState {
-    handles: [Vec<alloc::sync::Weak<OpenFile>>; 4],
-    metadata: alloc::sync::Weak<OpenFile>,
-}
-impl FileState {
-    fn retained(&mut self, write: Option<bool>) -> Option<Arc<OpenFile>> {
-        for access in [2u32, 0, 1, 3] {
-            if write.is_some_and(|write| {
-                if write {
-                    !fd_can_write(access)
-                } else {
-                    !fd_can_read(access)
-                }
-            }) {
-                continue;
-            }
-            let handles = &mut self.handles[access as usize];
-            while let Some(handle) = handles.last() {
-                if let Some(file) = handle.upgrade() {
-                    return Some(file);
-                }
-                handles.pop();
-            }
-        }
-        None
-    }
-}
+use attach::FileState;
 pub(super) struct HostFile {
     root: Arc<Root>,
     identity: (u64, u64),
@@ -654,6 +625,9 @@ impl HostFile {
             self.mapping_events.resized(old, length);
             trames_memory::backing_changed();
         }
+    }
+    pub(super) fn blocks(&self) -> Result<u64> {
+        Ok(self.metadata()?.blocks())
     }
     pub fn metadata(&self) -> Result<Metadata> {
         self.any_file()?.file.metadata().map_err(errno)
@@ -918,24 +892,7 @@ impl HostFs {
                         target.truncate(count as usize);
                         Content::Symlink(target)
                     }
-                    _ => Content::File(storage::FileData::disk(storage::DiskObject {
-                        capabilities: None,
-                        #[cfg(test)]
-                        issued: None,
-                        #[cfg(any(target_os = "none", test))]
-                        writeback: None,
-                        backing: Arc::new(storage::DiskBacking {
-                            length: (meta.st_size.max(0) as u64).into(),
-                            files: trames_shared::state::Slot::new(Default::default()),
-                            charge: trames_shared::Published::new(),
-                            preallocated_on_load: 0,
-                            dirty: Default::default(),
-                            remove_on_drop: AtomicBool::new(false),
-                            _store: None,
-                            host: Some(file.clone()),
-                            inode: meta.st_ino,
-                        }),
-                    })),
+                    _ => attach::regular(&file, identity, meta.st_size.max(0) as u64),
                 };
                 let node = Arc::new(Inode::new(Node {
                     identity: 0,
@@ -1371,9 +1328,6 @@ fn stat_times(meta: &libc::stat) -> [storage::Timestamp; 3] {
 }
 
 impl Vfs {
-    pub(super) fn host_for_node(&self, node: &NodeRef) -> Option<Arc<HostFile>> {
-        node.host.get().cloned()
-    }
     /// Cold embedding control on the original namespace. Cloning a view retains
     /// its shared resources; it neither forks a guest nor stops execution slots.
     pub fn mount_host_authorized(
@@ -1424,57 +1378,6 @@ impl Vfs {
             self.credentials.fsgid,
         )?;
         self.mount_host_backend(target, backend)
-    }
-    fn mount_host_backend(&mut self, target: &[u8], backend: Arc<HostFs>) -> Result<()> {
-        let readonly = backend.readonly();
-        use mounts::{Attachment, Kind, MountInit, MS_NODEV, MS_NOSUID, MS_RDONLY};
-        if self.mounts.is_none() {
-            self.initialize_mounts()?;
-        }
-        let admin = self.mount_admin()?;
-        let _lease = admin.for_caller()?;
-        let target = self.mount_location(target, true)?;
-        let node = self.node(&target)?;
-        if matches!(node.borrow().content, Content::Directory) == backend.root.single_file {
-            return Err(Errno(if backend.root.single_file { 21 } else { 20 }));
-        }
-        let mut filesystem = FsHandle::new(Filesystem {
-            shared_budget: trames_shared::SharedBudget::default(),
-            paths: BTreeMap::new().into(),
-            live_inodes: Arc::new(()),
-            inodes: Vec::new(),
-            next_inode: 1,
-            limits: StorageLimits {
-                file_bytes: i64::MAX as u64,
-                nodes: usize::MAX,
-            },
-            disk: None,
-            volume: None,
-        });
-        filesystem.host = Some(backend.clone());
-        let root = backend.lookup(&filesystem, b"/")?;
-        let mount = Arc::new(Mount::new(MountInit {
-            idmap: None,
-            id: mounts::new_mount_id()?,
-            fs: filesystem,
-            root,
-            root_key: b"/".to_vec(),
-            root_entry: None,
-            kind: Kind::Host,
-            display: Default::default(),
-            namespace: None,
-            pid_namespace: None,
-            devpts: None,
-            flags: Cell::new(MS_NODEV | MS_NOSUID | if readonly { MS_RDONLY } else { 0 }),
-            writers: Arc::default(),
-            parent: RefCell::new(Some(Attachment {
-                parent: target.mount.ok_or(Errno(22))?,
-                node,
-                fuse_entry: None,
-                fallback: target.key,
-            })),
-        }));
-        self.publish_mounts(self.mounts.as_ref().unwrap(), vec![mount], || {})
     }
 }
 

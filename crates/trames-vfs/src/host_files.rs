@@ -36,7 +36,7 @@ impl Vfs {
         if !filesystem.same_data(&self.fs) {
             return Ok(false);
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if filesystem.host.is_some() {
             return Ok(false);
         }

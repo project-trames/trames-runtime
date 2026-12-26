@@ -22,7 +22,7 @@ mod link_tests;
 mod mount_fd_tests;
 #[path = "namespace_tests.rs"]
 mod namespace_tests;
-#[cfg(all(feature = "hostfs", unix))]
+#[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
 #[path = "native_walk_tests.rs"]
 mod native_walk_tests;
 #[path = "parent_tests.rs"]

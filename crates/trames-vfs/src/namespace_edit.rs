@@ -251,7 +251,7 @@ impl Vfs {
         let source = &source;
         let dest = &dest;
         let source_path = source;
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         let host_source = source.clone();
         let source = match retained.filter(|node| {
             node.tmpfile.load(Ordering::Relaxed) & tmpfile::LINKABLE != 0
@@ -311,7 +311,7 @@ impl Vfs {
         let parent_times = directory::EntryTimes::lock(parent.as_deref(), None)?;
         let now = storage::Timestamp::now();
         let source_metadata = source.metadata.for_caller()?;
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = &filesystem.host {
             host.link(&filesystem, &host_source, dest)?;
         }
@@ -564,7 +564,7 @@ impl Vfs {
             self.check_parent_write(&p)?;
         }
         let filesystem = p.filesystem(self);
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if let Some(host) = &filesystem.host {
             host.unlink(&filesystem, &p, directory)?;
             let mut fs = filesystem.borrow_mut();

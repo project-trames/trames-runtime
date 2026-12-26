@@ -330,7 +330,7 @@ impl FileTarget {
         {
             return false;
         }
-        #[cfg(all(feature = "hostfs", unix))]
+        #[cfg(all(feature = "hostfs", any(unix, target_os = "none")))]
         if open.host_file.is_some()
             && matches!(
                 operation,
