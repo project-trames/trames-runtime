@@ -31,7 +31,18 @@ struct Export {
 /// Consume one already opened grant. A single-file export never has a
 /// directory handle and cannot be used as the base of any path operation.
 pub fn export(file: File, readonly: bool) -> Result<Arc<dyn NativeFilesystem>> {
-    let host = HostFs::from_file(file, readonly, 0, 0)?;
+    export_as(file, readonly, 0, 0)
+}
+
+/// As in Vfs::mount_host_file, the owner substitution uses global IDs
+/// in the kernel that consumes this grant, before namespace translation.
+pub fn export_as(
+    file: File,
+    readonly: bool,
+    uid: u32,
+    gid: u32,
+) -> Result<Arc<dyn NativeFilesystem>> {
+    let host = HostFs::from_file(file, readonly, uid, gid)?;
     let fs = host.filesystem();
     Ok(Arc::new(Export {
         host,

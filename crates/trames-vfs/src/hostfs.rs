@@ -23,7 +23,7 @@ pub(super) mod native_wait;
 pub(super) mod notify;
 mod path;
 #[cfg(target_os = "linux")]
-pub use export::export;
+pub use export::{export, export_as};
 #[cfg(target_os = "linux")]
 mod posix_acl;
 mod private_map;
@@ -1371,12 +1371,25 @@ impl Vfs {
     /// share the native open description with users of its offset/status flags.
     /// A file mount admits no directory traversal and survives rename/unlink.
     pub fn mount_host_file(&mut self, target: &[u8], grant: File, readonly: bool) -> Result<()> {
-        let backend = HostFs::from_file(
+        self.mount_host_file_as(
+            target,
             grant,
             readonly,
             self.credentials.fsuid,
             self.credentials.fsgid,
-        )?;
+        )
+    }
+    /// Select global owner IDs before translating into a process user
+    /// namespace. Supplying the native IDs preserves on-disk ownership.
+    pub fn mount_host_file_as(
+        &mut self,
+        target: &[u8],
+        grant: File,
+        readonly: bool,
+        uid: u32,
+        gid: u32,
+    ) -> Result<()> {
+        let backend = HostFs::from_file(grant, readonly, uid, gid)?;
         self.mount_host_backend(target, backend)
     }
 }

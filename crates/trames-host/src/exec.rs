@@ -506,10 +506,13 @@ impl<S: Stream> Peer<S> {
 /// namespace, access restrictions and the permitted root capability set.
 pub fn set_identity(child: &mut Vfs, uid: u32, gid: u32) {
     if (uid, gid) != (child.credentials.euid, child.credentials.egid) {
-        let mut credentials = trames_vfs::Credentials::user(uid, gid);
-        credentials.user_namespace = child.credentials.user_namespace.clone();
+        let mut credentials = trames_vfs::Credentials::user_in_namespace(
+            child.credentials.user_namespace.clone(),
+            uid,
+            gid,
+        );
         credentials.landlock = child.credentials.landlock.clone();
-        if uid == 0 {
+        if credentials.user_namespace.from_global(false, uid) == Some(0) {
             credentials.caps = child.credentials.caps.clone();
         } else if child.credentials.caps.no_new_privs.get() {
             credentials.caps.no_new_privs.set();
@@ -570,7 +573,9 @@ fn prepare(
         if !login.user_found && user != "root" {
             return Err(format!("unknown exec user: {user}").into());
         }
-        set_identity(&mut child, login.uid, login.gid);
+        let uid = child.credentials.mapped_id(false, login.uid)?;
+        let gid = child.credentials.mapped_id(true, login.gid)?;
+        set_identity(&mut child, uid, gid);
     }
     if let Some(cwd) = &r.cwd {
         child.chdir(cwd.as_bytes())?;
