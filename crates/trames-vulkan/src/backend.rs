@@ -3401,15 +3401,14 @@ fn visibility_stages(raw: u64) -> Result<vk::ShaderStageFlags> {
     Ok(vk::ShaderStageFlags::from_raw(raw as u32))
 }
 fn compute_stage(mut stage: u32) -> Result<vk::PipelineStageFlags> {
-    // Mesa's aggregate shader barriers include all graphics stages, even in
-    // GLES contexts without tessellation/geometry. Those stages cannot execute
-    // in this profile; retain every active producer/consumer, omit empty stages.
+    // Mesa aggregates potential shader producers even when tessellation
+    // and geometry are unavailable. A transform feedback dependency names
+    // the possible last vertex stages, without fragment or tessellation
+    // control. Only vertex can run before rasterization in this profile.
     let absent = vk::PipelineStageFlags::TESSELLATION_CONTROL_SHADER
         | vk::PipelineStageFlags::TESSELLATION_EVALUATION_SHADER
         | vk::PipelineStageFlags::GEOMETRY_SHADER;
-    let graphics =
-        absent | vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER;
-    if stage & graphics.as_raw() == graphics.as_raw() {
+    if stage & vk::PipelineStageFlags::VERTEX_SHADER.as_raw() != 0 {
         stage &= !absent.as_raw();
     }
     let allowed = vk::PipelineStageFlags::TOP_OF_PIPE
@@ -3668,6 +3667,23 @@ mod tests {
         ] {
             assert!(specialization_entries(&invalid, 16).is_err());
         }
+    }
+    #[test]
+    fn aggregate_vertex_producers_keep_active_stages_and_reject_unknown_bits() {
+        use vk::PipelineStageFlags as Stage;
+        let producers =
+            Stage::VERTEX_SHADER | Stage::TESSELLATION_EVALUATION_SHADER | Stage::GEOMETRY_SHADER;
+        for extra in [Stage::empty(), Stage::TRANSFER | Stage::COMPUTE_SHADER] {
+            assert_eq!(
+                compute_stage((producers | extra).as_raw()).unwrap(),
+                Stage::VERTEX_SHADER | extra
+            );
+        }
+        assert!(compute_stage((producers | Stage::RAY_TRACING_SHADER_KHR).as_raw()).is_err());
+        assert!(compute_stage(
+            (Stage::GEOMETRY_SHADER | Stage::TESSELLATION_EVALUATION_SHADER).as_raw()
+        )
+        .is_err());
     }
     #[test]
     fn wait_stages_support_selected_graphics_but_reject_unknown_extension_bits() {

@@ -70,6 +70,47 @@ def draw(egl):
     if err or bytes(pixels) != row * 16:
         raise RuntimeError(f'pixel mismatch, GL error {err:#x}, first row {bytes(pixels[:64]).hex()}')
     print('GLES draw and readback passed, 256 pixels', flush=True)
+    gl('glDisable', None, U)(0x0C11)  # clear the entire target after the scissored draw
+    pack_readback(gl)
+
+
+def pack_readback(gl):
+    """Check successive GPU writes to one pack buffer, including deferred mapping."""
+    pack = 0x88EB  # GL_PIXEL_PACK_BUFFER
+    size = 16 * 16 * 4
+    buffer = U()
+    gl('glGenBuffers', None, I, P)(1, c.byref(buffer))
+    bind = gl('glBindBuffer', None, U, U)
+    bind(pack, buffer)
+    clear_color = gl('glClearColor', None, *([c.c_float] * 4))
+    clear = gl('glClear', None, U)
+    read = gl('glReadPixels', None, I, I, I, I, U, U, P)
+    finish = gl('glFinish', None)
+    map_range = gl('glMapBufferRange', P, U, c.c_ssize_t, c.c_ssize_t, U)
+    unmap = gl('glUnmapBuffer', c.c_ubyte, U)
+    error = gl('glGetError', U)
+    try:
+        gl('glBufferData', None, U, c.c_ssize_t, P, U)(pack, size, None, 0x88E1)
+        for frame, rgba in enumerate(((1, 0, 0, 1), (0, 1, 0, 1), (0, 0, 1, 1), (1, 1, 0, 1))):
+            clear_color(*rgba)
+            clear(0x4000)
+            finish()
+            read(0, 0, 16, 16, 0x1908, 0x1401, None)
+            finish()
+            if frame == 2:
+                continue  # overwrite a complete frame before the CPU reads it
+            address = map_range(pack, 0, size, 1)  # GL_MAP_READ_BIT
+            if not address:
+                raise RuntimeError(f'pack buffer mapping failed, GL error {error():#x}')
+            pixels = c.string_at(address, size)
+            valid = unmap(pack)
+            err = error()
+            if not valid or err or pixels != bytes(v * 255 for v in rgba) * 256:
+                raise RuntimeError(f'pack frame {frame} mismatch, GL error {err:#x}, first pixel {pixels[:4].hex()}')
+    finally:
+        bind(pack, 0)
+        gl('glDeleteBuffers', None, I, P)(1, c.byref(buffer))
+    print('GLES pack readback passed, 4 frames', flush=True)
 
 
 def main():
