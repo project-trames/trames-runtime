@@ -76,7 +76,7 @@ impl Interface {
         let peer = SocketAddr::new(h.source, message.src_port);
         let local = SocketAddr::new(h.destination, message.dst_port);
         if let Some(handle) = self.udp_owner(sockets, local, peer, meta.ingress_index) {
-            let socket = sockets.get_mut::<udp::Socket>(handle);
+            let socket = sockets.udp_receiver(handle);
             let empty = !socket.can_recv();
             match socket.deliver(
                 peer,
@@ -85,15 +85,15 @@ impl Interface {
                 p.payload,
                 (self.cx.config.receive_clock)(),
             ) {
-                Ok(true) if empty => {
-                    if let Some(token) = socket.reader {
+                Ok(true) => {
+                    if empty && let Some(token) = socket.reader {
                         self.cx.udp_ready.push(token);
                     }
+                    self.cx.udp_pressure |= socket.receive_pressure(message.payload.len());
                 }
                 Err(_) if v4 => self.cx.counters.udp_rcvbuf_errors += 1,
                 _ => {}
             }
-            self.cx.udp_pressure |= !socket.receive_room(message.payload.len());
             return None;
         }
         if h.destination.is_multicast() || matches!(h.destination,IpAddr::V4(a) if a.is_broadcast())
@@ -282,7 +282,15 @@ impl Interface {
         }
         let local = SocketAddr::new(h.destination, seg.dst_port);
         let peer = SocketAddr::new(h.source, seg.src_port);
-        self.cx.counters.in_segs += 1;
+        let segments = if meta.tcp_segment_size == 0 {
+            1
+        } else {
+            seg.payload
+                .len()
+                .div_ceil(usize::from(meta.tcp_segment_size))
+                .clamp(1, 64)
+        };
+        self.cx.counters.in_segs += segments as u64;
         let mut owner = sockets.stream(local, peer, meta.ingress_index);
         let opening = seg.dst_port != 0 && seg.has(SYN) && !seg.has(ACK | RST);
         // Keep the old timer and tuple until the new SYN has passed
@@ -325,6 +333,7 @@ impl Interface {
         if let Some(handle) = owner {
             let socket = sockets.get_mut::<tcp::Socket>(handle);
             socket.input(&mut self.cx, local, peer, seg, p.payload);
+            socket.received_segments(segments);
             if let Some((old, sequence)) = reopening
                 && socket.state() == tcp::State::SynReceived
             {

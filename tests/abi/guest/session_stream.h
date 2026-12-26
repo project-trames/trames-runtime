@@ -190,9 +190,20 @@ static void net_open(void *ram) {
         net_count = 256; // virtqueue depth, independent of flow and packet counts
     }
 #endif
-    struct net_layout r = net_reserve(ram, net_count);
+    // Small guests keep the existing memory budget. A private gateway
+    // offers 64 KiB slots only on a board with at least 512 MiB of RAM.
+    int offer = net_outbound && ((uint64_t *)((unsigned char *)ram + 0x100000))[2] >= (512ull << 20);
+    if (offer) net_count = 32;
+    struct net_layout r = offer ? net_reserve_stride(ram, net_count, NET_GSO_STRIDE)
+                                : net_reserve(ram, net_count);
     net_rx = net_queue_at(r, 0);
     net_tx = net_queue_at(r, 1);
+    if (offer) {
+        uint16_t *words = net_gso_words(&net_tx);
+        if (!words) net_invalid("offload offer");
+        net_store(words + 1, 0);
+        net_store(words, 0x5453);
+    }
     if (net_outbound) return;
     net_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     struct sockaddr_in addr = {0};
@@ -316,6 +327,11 @@ static void net_close(void) {
     if (screen_port) screen_close();
 #endif
 #ifdef SESSION_DISK
+#ifdef SESSION_NET_STATS
+    if (net_owner)
+        fprintf(stderr, "Ethernet gso=%d rx_batches=%llu tx_batches=%llu rx_bytes=%llu tx_bytes=%llu\n",
+                net_tcp_gso, net_gso_rx, net_gso_tx, net_gso_rx_bytes, net_gso_tx_bytes);
+#endif
     if (net_owner) session_net_close(net_owner);
 #endif
 #ifdef SESSION_NET_STATS

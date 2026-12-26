@@ -1101,6 +1101,7 @@ dependencies = [
  "cc",
  "nix",
  "parking_lot",
+ "smallvec",
  "socket2",
  "trames-kernel-net",
  "trames-memory",

@@ -29,14 +29,25 @@ impl<'a> Udp<'a> {
     }
     pub fn emit(&self, src: IpAddr, dst: IpAddr, buf: &mut [u8]) -> Result<usize> {
         let n = 8 + self.payload.len();
-        let len = u16::try_from(n).map_err(|_| Error::TooLarge)?;
+        u16::try_from(n).map_err(|_| Error::TooLarge)?;
         let data = buf.get_mut(..n).ok_or(Error::Short)?;
-        put(data, 0, self.src_port);
-        put(data, 2, self.dst_port);
-        put(data, 4, len);
         data[8..].copy_from_slice(self.payload);
+        Self::emit_header(self.src_port, self.dst_port, data)?;
         fill_checksum(src, dst, UDP, data)?;
         Ok(n)
+    }
+    /// Fill a header in front of an in-place payload. The caller supplies
+    /// the checksum after source selection, unless IPv4 omission is requested.
+    pub fn emit_header(src_port: u16, dst_port: u16, data: &mut [u8]) -> Result<()> {
+        let len = u16::try_from(data.len()).map_err(|_| Error::TooLarge)?;
+        if data.len() < 8 {
+            return Err(Error::Short);
+        }
+        put(data, 0, src_port);
+        put(data, 2, dst_port);
+        put(data, 4, len);
+        put(data, 6, 0);
+        Ok(())
     }
 }
 

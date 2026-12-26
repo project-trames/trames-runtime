@@ -8,10 +8,17 @@ impl Inner {
         view: &crate::netdev::View,
         actions: impl IntoIterator<Item = Action>,
     ) {
-        self.ethernet.extend(
+        Self::extend_frames(&mut self.ethernet, view, actions);
+    }
+    fn extend_frames(
+        queue: &mut VecDeque<(crate::netdev::View, Action)>,
+        view: &crate::netdev::View,
+        actions: impl IntoIterator<Item = Action>,
+    ) {
+        queue.extend(
             actions
                 .into_iter()
-                .take(1024usize.saturating_sub(self.ethernet.len()))
+                .take(1024usize.saturating_sub(queue.len()))
                 .map(|a| (view.clone(), a)),
         );
     }
@@ -25,18 +32,15 @@ impl Inner {
         })
     }
     pub(super) fn ethernet_timers(&mut self, now: Instant) {
-        let views: Vec<_> = self
-            .nodes
-            .values()
-            .filter_map(|n| n.owner.upgrade())
-            .filter_map(|o| o.routing.get().cloned())
-            .collect();
-        for view in views {
+        for owner in self.nodes.values().filter_map(|node| node.owner.upgrade()) {
+            let Some(view) = owner.routing.get() else {
+                continue;
+            };
             let graph = view.graph.read().unwrap();
             graph.retire_packet_blocks(view.namespace, &mut self.notifications);
             let actions = graph.ethernet_timers(view.namespace, now);
             drop(graph);
-            self.queue_frames(&view, actions);
+            Self::extend_frames(&mut self.ethernet, view, actions);
         }
     }
     pub(super) fn pump_ethernet(&mut self) {
@@ -63,12 +67,13 @@ impl Inner {
                         .unwrap()
                         .ethernet_endpoint(ns, index, &frame);
                     self.queue_frames(&view, actions);
-                    if !consumed && self.injected.len() < 96 {
+                    if !consumed && self.transit.len() < 96 {
                         if let Some(key) = self.node_key(&view, ns) {
-                            self.injected.push_back(InjectedPacket {
+                            self.transit.push_back(TransitPacket {
+                                segment_size: 0,
                                 node: key,
-                                interface: index,
-                                kind: frame.ingress_type(true),
+                                ingress: Some((index, frame.ingress_type(true))),
+                                route: None,
                                 source: frame.source(),
                                 mark: frame.1,
                                 bytes: frame.payload().to_vec(),
@@ -140,7 +145,7 @@ impl Inner {
             if !rx.receive_packet(frame.payload().to_vec()) {
                 return;
             }
-            let Some((packet, _, _)) = rx.rx.pop_front() else {
+            let Some((packet, _, _, _)) = rx.rx.pop_front() else {
                 return;
             };
             let Some(h) = packet::header(&packet) else {
@@ -204,6 +209,7 @@ impl Inner {
         let mut packets = Vec::new();
         link.receive(64, &mut packets);
         let id = link.local_id();
+        let private = link.private_tcp_gso();
         for (peer, frame) in &packets {
             self.ethernet_switch
                 .learn(0, frame.source(), u32::from(*peer), 30000);
@@ -215,12 +221,13 @@ impl Inner {
             .and_then(|n| n.owner.upgrade())
             .and_then(|o| o.routing.get().cloned());
         if let Some(view) = view {
-            self.queue_frames(
-                &view,
-                packets
-                    .into_iter()
-                    .map(|(_, f)| Action::Receive(view.namespace, 2, f)),
-            );
+            for (_, frame) in packets {
+                if private && frame.0.len() > packet::MTU + 14 {
+                    self.receive_tcp_batch(&view, id, frame);
+                } else {
+                    self.queue_frames(&view, [Action::Receive(view.namespace, 2, frame)]);
+                }
+            }
         }
     }
 }

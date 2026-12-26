@@ -5,7 +5,7 @@ use alloc::{collections::VecDeque, vec, vec::Vec};
 
 #[derive(Debug)]
 pub struct PacketQueue<M> {
-    items: VecDeque<(M, Vec<u8>)>,
+    items: VecDeque<(M, Vec<u8>, usize)>,
     records: usize,
     limit: usize,
     bytes: usize,
@@ -42,13 +42,30 @@ impl<M> PacketQueue<M> {
         self.items.len() < self.records
             && self.bytes.checked_add(n).is_some_and(|s| s <= self.limit)
     }
+    /// A scheduling hint only. Leave headroom for arrivals while a reader
+    /// wakes, including messages with no payload. Admission is unchanged.
+    pub(crate) fn under_pressure(&self, next: usize) -> bool {
+        !self.admits(next)
+            || self.items.len() >= self.records - self.records / 4
+            || self.bytes >= self.limit - self.limit / 4
+    }
     pub fn enqueue(&mut self, size: usize, meta: M) -> Result<&mut [u8]> {
+        self.enqueue_packet(size, meta, 0)
+    }
+    /// Keep protocol headroom with the owned buffer, but charge only payload
+    /// against the byte limit. A caller may have supplied unframed records.
+    pub(crate) fn enqueue_packet(
+        &mut self,
+        size: usize,
+        meta: M,
+        prefix: usize,
+    ) -> Result<&mut [u8]> {
         if !self.admits(size) {
             return Err(Error::Exhausted);
         }
-        self.items.push_back((meta, vec![0; size]));
+        self.items.push_back((meta, vec![0; prefix + size], prefix));
         self.bytes += size;
-        Ok(&mut self.items.back_mut().unwrap().1)
+        Ok(&mut self.items.back_mut().unwrap().1[prefix..])
     }
     pub fn push(&mut self, meta: M, bytes: &[u8]) -> Result<()> {
         self.push_datagram(meta, bytes, false)
@@ -64,19 +81,26 @@ impl<M> PacketQueue<M> {
         {
             return Err(Error::Exhausted);
         }
-        self.items.push_back((meta, bytes.to_vec()));
+        self.items.push_back((meta, bytes.to_vec(), 0));
         self.bytes += bytes.len();
         Ok(())
     }
     pub fn peek(&self) -> Result<(&M, &[u8])> {
         self.items
             .front()
-            .map(|(m, b)| (m, b.as_slice()))
+            .map(|(m, b, start)| (m, &b[*start..]))
             .ok_or(Error::Exhausted)
     }
     pub fn dequeue(&mut self) -> Result<(M, Vec<u8>)> {
-        let (m, data) = self.items.pop_front().ok_or(Error::Exhausted)?;
-        self.bytes -= data.len();
+        let (m, mut data, start) = self.dequeue_packet()?;
+        if start != 0 {
+            data.drain(..start);
+        }
         Ok((m, data))
+    }
+    pub(crate) fn dequeue_packet(&mut self) -> Result<(M, Vec<u8>, usize)> {
+        let record = self.items.pop_front().ok_or(Error::Exhausted)?;
+        self.bytes -= record.1.len() - record.2;
+        Ok(record)
     }
 }

@@ -12,10 +12,15 @@ use trames_tcpip_core::{
 type Frame = (Vec<u8>, PacketMeta);
 #[derive(Default)]
 struct Link {
+    gso: usize,
+    credit: Option<usize>,
     rx: VecDeque<Frame>,
     tx: VecDeque<Frame>,
 }
 impl Device for Link {
+    fn tcp_gso_max_size(&self, _: SocketAddr, _: SocketAddr) -> usize {
+        self.gso
+    }
     fn mtu(&self) -> usize {
         1500
     }
@@ -23,6 +28,12 @@ impl Device for Link {
         self.rx.pop_front()
     }
     fn transmit(&mut self, p: Vec<u8>, m: PacketMeta) -> Result<(), Vec<u8>> {
+        if let Some(credit) = &mut self.credit {
+            if *credit == 0 {
+                return Err(p);
+            }
+            *credit -= 1;
+        }
         self.tx.push_back((p, m));
         Ok(())
     }
@@ -583,4 +594,183 @@ fn forwarder_may_defer_and_then_admit_a_reopened_tuple() {
     b.poll(21);
     assert_eq!(b.set.get::<Socket>(h).state(), State::Established);
     assert_eq!(a.socket().state(), State::Established);
+}
+
+#[test]
+fn private_link_batches_keep_mss_counters_window_wakes_and_wire_handoff() {
+    use trames_tcpip_core::iface::VirtualTcp;
+    for v6 in [false, true] {
+        let (mut a, mut b) = connected(v6, 256 * 1024);
+        let (mut tx, mut rx) = (VirtualTcp::new(&a.iface), VirtualTcp::new(&b.iface));
+        let mss = a.socket().send_mss();
+        let bytes: Vec<_> = (0..180_777).map(|i| (i % 251) as u8).collect();
+        let before = a.iface.transport_counters();
+        assert_eq!(a.socket().send_slice(&bytes), Ok(bytes.len()));
+        let mut segments = 0;
+        let mut sent = 0;
+        let mut batches = 0;
+        for ms in 10..100 {
+            let now = Instant::from_millis(ms);
+            if let Some(batch) = tx.transmit(now, a.socket(), &mut rx, b.socket()).unwrap() {
+                assert!(batch.payload <= 65535);
+                assert_eq!(batch.segments, batch.payload.div_ceil(mss));
+                assert_eq!(
+                    batch.bytes,
+                    batch.payload + batch.segments * if v6 { 60 } else { 40 }
+                );
+                segments += batch.segments;
+                sent += batch.payload;
+                batches += 1;
+            }
+            rx.transmit(now, b.socket(), &mut tx, a.socket()).unwrap();
+            if a.socket().send_queue() == 0 {
+                break;
+            }
+        }
+        assert_eq!(sent, bytes.len());
+        assert!(batches * 4 < segments);
+        assert_eq!(a.socket().send_queue(), 0);
+        assert_eq!(a.socket().send_mss(), mss);
+        assert_eq!(b.socket().receive_timestamp(sent), Some(77));
+        assert_eq!(rx.drain_ready().collect::<Vec<_>>(), [b.h]);
+        let mut data = vec![0; bytes.len()];
+        assert_eq!(b.socket().recv_slice(&mut data), Ok(bytes.len()));
+        assert_eq!(data, bytes);
+        tx.flush(&mut a.iface);
+        tx.flush(&mut a.iface);
+        rx.flush(&mut b.iface);
+        assert_eq!(
+            a.iface.transport_counters().orig_data_sent - before.orig_data_sent,
+            segments as u64
+        );
+        // The same sockets can return to a real MTU-limited link immediately.
+        let tail = vec![0x48; 3 * mss];
+        a.socket().send_slice(&tail).unwrap();
+        a.send(&mut b, 120);
+        assert_eq!(b.link.rx.len(), 3);
+        assert!(b.link.rx.iter().all(|f| f.0.len() <= 1500));
+        b.send(&mut a, 121);
+        a.poll(122);
+        assert_eq!(b.socket().peek(tail.len()).unwrap(), tail);
+    }
+}
+
+#[test]
+fn private_link_rejects_filters_half_close_and_unpaired_sockets_before_sending() {
+    use trames_tcpip_core::{iface::VirtualTcp, socket::ReceiveFilter};
+    #[derive(Debug)]
+    struct DropAll;
+    impl ReceiveFilter for DropAll {
+        fn keep(&self, _: &[u8]) -> usize {
+            0
+        }
+    }
+    let (mut a, mut b) = connected(false, 65536);
+    let (mut c, _) = connected(true, 65536);
+    let (mut tx, mut rx) = (VirtualTcp::new(&a.iface), VirtualTcp::new(&b.iface));
+    let now = Instant::from_millis(7);
+    a.socket().send_slice(&[1; 4096]).unwrap();
+    assert!(tx.transmit(now, a.socket(), &mut rx, c.socket()).is_err());
+    b.socket()
+        .set_receive_filter(Some(std::sync::Arc::new(DropAll)));
+    assert!(tx.transmit(now, a.socket(), &mut rx, b.socket()).is_err());
+    assert_eq!(a.socket().send_queue(), 4096);
+    assert_eq!(b.socket().recv_queue(), 0);
+    b.socket().set_receive_filter(None);
+    b.socket().close();
+    assert!(tx.transmit(now, a.socket(), &mut rx, b.socket()).is_err());
+}
+
+#[test]
+fn negotiated_device_gso_can_be_resegmented_for_an_observer() {
+    use trames_tcpip_core::device::segment_tcp;
+    for v6 in [false, true] {
+        for aggregate in [false, true] {
+            let (mut a, mut b) = connected(v6, 256 * 1024);
+            a.link.gso = 16360;
+            let mss = a.socket().send_mss();
+            let data: Vec<_> = (0..10241).map(|n| (n % 251) as u8).collect();
+            assert_eq!(a.socket().send_slice(&data), Ok(data.len()));
+            a.poll(7);
+            assert_eq!(a.link.tx.len(), 1);
+            let (packet, meta) = a.link.tx.pop_front().unwrap();
+            assert_eq!(meta.tcp_segment_size as usize, mss);
+            assert!(packet.len() <= a.link.gso);
+            let mut bad = packet.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            assert!(segment_tcp(&bad, meta.tcp_segment_size).is_err());
+            assert!(segment_tcp(&packet, 0).is_err());
+            if aggregate {
+                b.link.rx.push_back((packet, meta));
+            } else {
+                let parts = segment_tcp(&packet, meta.tcp_segment_size).unwrap();
+                assert_eq!(parts.len(), data.len().div_ceil(mss));
+                for part in parts {
+                    assert!(part.len() <= 1500);
+                    b.link.rx.push_back((part, PacketMeta::default()));
+                }
+            }
+            let before = b.iface.transport_counters().in_segs;
+            b.send(&mut a, 8);
+            assert!(!a.link.rx.is_empty());
+            assert_eq!(
+                b.iface.transport_counters().in_segs - before,
+                data.len().div_ceil(mss) as u64
+            );
+            let mut received = vec![0; data.len()];
+            assert_eq!(b.socket().recv_slice(&mut received), Ok(data.len()));
+            assert_eq!(received, data);
+            a.poll(9);
+            a.link.gso = 0;
+            a.socket().send_slice(&data).unwrap();
+            a.poll(10);
+            assert!(a.link.tx.len() > 1);
+            assert!(
+                a.link
+                    .tx
+                    .iter()
+                    .all(|(p, m)| p.len() <= 1500 && m.tcp_segment_size == 0)
+            );
+        }
+    }
+}
+
+#[test]
+fn blocked_batch_loses_its_grant_before_retry_and_preserves_order_on_another_block() {
+    for v6 in [false, true] {
+        let (mut a, mut b) = connected(v6, 256 * 1024);
+        let data: Vec<_> = (0..9999).map(|i| (i % 239) as u8).collect();
+        let mss = a.socket().send_mss();
+        a.link.gso = 16360;
+        a.link.credit = Some(0);
+        assert_eq!(a.socket().send_slice(&data), Ok(data.len()));
+        assert!(
+            a.iface
+                .poll(Instant::from_millis(7), &mut a.link, &mut a.set)
+                .blocked
+        );
+        assert!(a.link.tx.is_empty());
+        assert_eq!(a.deadline(7), Some(7));
+        // A newly attached observer withdraws GSO before any wire bytes.
+        a.link.gso = 0;
+        a.link.credit = Some(2);
+        assert!(
+            a.iface
+                .poll(Instant::from_millis(8), &mut a.link, &mut a.set)
+                .blocked
+        );
+        assert_eq!(a.link.tx.len(), 2);
+        a.link.credit = None;
+        a.poll(9);
+        assert_eq!(a.link.tx.len(), data.len().div_ceil(mss));
+        for (part, meta) in a.link.tx.drain(..) {
+            assert!(part.len() <= 1500);
+            assert_eq!(meta.tcp_segment_size, 0);
+            b.link.rx.push_back((part, meta));
+        }
+        b.poll(10);
+        let mut received = vec![0; data.len()];
+        assert_eq!(b.socket().recv_slice(&mut received), Ok(data.len()));
+        assert_eq!(received, data);
+    }
 }

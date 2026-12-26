@@ -1156,3 +1156,69 @@ fn moved_tap_can_reopen_after_detach_and_wakes_on_namespace_teardown() {
     assert_eq!(tap.read(128), Err(NetError(5)));
     assert_eq!(tap.write(&frame.0), Err(NetError(5)));
 }
+
+#[test]
+fn main_route_lookup_preserves_prefix_metric_and_device_order() {
+    use crate::netdev::{Route, RouteContext};
+    let root = Network::new(NetworkMode::Full);
+    let net = root.isolated().unwrap();
+    let first = bridge(&net, b"br-a");
+    let second = bridge(&net, b"br-b");
+    assign(&net, first, "192.0.2.10", 24);
+    assign(&net, first, "192.0.2.11", 24);
+    assign(&net, second, "198.51.100.10", 24);
+    let ns = net.namespace_id();
+    let lookup = |ip: &str, device| {
+        net.1.graph.read().unwrap().source_for(
+            ns,
+            ip.parse().unwrap(),
+            RouteContext {
+                device,
+                ..Default::default()
+            },
+        )
+    };
+    let install = |dest: &str, prefix, device, gw: &str, metric| {
+        net.1
+            .graph
+            .write()
+            .unwrap()
+            .route(
+                ns,
+                Route {
+                    destination: Address {
+                        ip: dest.parse().unwrap(),
+                        prefix,
+                    },
+                    device,
+                    gateway: Some(gw.parse().unwrap()),
+                    metric,
+                    onlink: false,
+                    protocol: 3,
+                },
+                true,
+                false,
+                false,
+            )
+            .unwrap()
+    };
+    let dst = "192.0.2.73";
+    let direct = (addr("192.0.2.10", 0).ip(), first, None);
+    assert_eq!(lookup(dst, None), Ok(direct));
+    install("192.0.2.0", 24, second, "198.51.100.1", 10);
+    assert_eq!(lookup(dst, None), Ok(direct));
+    assert_eq!(lookup(dst, Some(second)).unwrap().1, second);
+    install("192.0.2.0", 24, second, "198.51.100.2", 0);
+    assert_eq!(
+        lookup(dst, None).unwrap().2,
+        Some(addr("198.51.100.2", 0).ip())
+    );
+    install("192.0.2.64", 26, first, "192.0.2.1", 100);
+    assert_eq!(
+        lookup(dst, None).unwrap().2,
+        Some(addr("192.0.2.1", 0).ip())
+    );
+    net.set_device_up(first, false).unwrap();
+    assert_eq!(lookup(dst, None).unwrap().1, second);
+    assert_eq!(lookup(dst, Some(first)), Err(NetError(101)));
+}

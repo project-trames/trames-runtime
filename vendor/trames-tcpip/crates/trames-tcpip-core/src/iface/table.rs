@@ -194,6 +194,20 @@ impl<'a> SocketSet<'a> {
         }
         T::get_mut(&mut entry.socket).expect("wrong socket type")
     }
+    // Receive-only UDP operations cannot change the binding, peer or next
+    // transmission. Do not enqueue a slot for index/deadline reconciliation.
+    pub(super) fn udp_receiver(&mut self, h: SocketHandle) -> &mut crate::socket::udp::Socket {
+        assert_eq!(self.slots[h.0].1, h.1, "stale socket handle");
+        let entry = self.slots[h.0].0.as_mut().expect("vacant socket slot");
+        TypedSocket::get_mut(&mut entry.socket).expect("wrong socket type")
+    }
+    /// Consume one datagram without scheduling protocol work.
+    pub fn recv_udp(
+        &mut self,
+        h: SocketHandle,
+    ) -> crate::wire::Result<(Vec<u8>, crate::socket::udp::UdpMetadata)> {
+        self.udp_receiver(h).recv()
+    }
     pub fn iter(&self) -> impl Iterator<Item = (SocketHandle, &Socket)> {
         self.slots
             .iter()

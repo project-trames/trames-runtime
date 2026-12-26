@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! TCP segmentation for the private, terminating virtio gateway only.
+//! GSO is never inferred from a large raw IP datagram. Only the protocol
+//! engine can tag a transmission, and only the negotiated NIC can return one.
+//! Unlike the in-fabric typed link, a VM crossing always verifies checksums.
+use super::*;
+use crate::ethernet::{Action, Frame, Mac};
+use trames_tcpip_core::device::segment_tcp;
+
+pub(super) const ROUTER: Mac = [2, 0x54, 0x72, 0x61, 0, 1];
+const fn mac(id: u8) -> Mac {
+    [2, 0x54, 0x72, 0x61, 0, id]
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Device {
+    Guest(u8),
+    #[cfg(not(target_os = "none"))]
+    Gateway(u8),
+}
+impl Device {
+    pub(super) fn limit(self, local: SocketAddr, peer: SocketAddr) -> usize {
+        let (id, guest, remote) = match self {
+            Self::Guest(id) => (id, local.ip(), peer.ip()),
+            #[cfg(not(target_os = "none"))]
+            Self::Gateway(id) => (id, peer.ip(), local.ip()),
+        };
+        if (guest == IpAddr::V4(v4(id)) || guest == IpAddr::V6(v6(id)))
+            && (!private_ip(remote) || router_ip(remote))
+            && !remote.is_loopback()
+            && !remote.is_multicast()
+        {
+            crate::virtio::GSO_IP
+        } else {
+            0
+        }
+    }
+}
+
+impl Node {
+    // Revalidate immediately before delivery. An observer can be installed
+    // while the packet is in flight, after it left the opposite TCP engine.
+    fn gateway_path(
+        &mut self,
+        flow: crate::conntrack::Key,
+        now: Tick,
+    ) -> Option<crate::netdev::TcpPath> {
+        if !self.raw.is_empty() || self.packet_endpoint() {
+            return None;
+        }
+        let owner = self.owner.upgrade()?;
+        if !matches!(owner.mode, NetworkMode::Outbound | NetworkMode::Full) || owner.finished.get()
+        {
+            return None;
+        }
+        let t = flow.tuple;
+        if Device::Guest(self.id).limit(t.source, t.destination) == 0 {
+            return None;
+        }
+        let h = self.sockets.tcp_flow(now, t.source, t.destination, 2)?;
+        if !self.sockets.get::<tcp::Socket>(h).can_aggregate() {
+            return None;
+        }
+        owner
+            .routing
+            .get()?
+            .tcp_path(flow, Some((self.id, 1)), Instant::now())
+    }
+}
+
+use trames_tcpip_core::time::Instant as Tick;
+impl Inner {
+    pub(super) fn private_gateway(&self) -> Option<u8> {
+        let link = self.external.as_ref()?;
+        (link.private_tcp_gso()
+            && link.owns_gateway()
+            && !link.nat
+            && self.drop_every == 0
+            && self.corrupt_every == 0)
+            .then(|| link.local_id())
+    }
+
+    // Never let an aggregate fall through to ordinary IP fragmentation.
+    // Reinsert the original logical segments in order if the route changed.
+    pub(super) fn send_tcp_batch(&mut self, source: u64, mss: u16, p: Vec<u8>, time: Instant) {
+        if let Some(batch) = crate::virtio::TcpBatch::parse(&p).filter(|b| b.mss == mss) {
+            let segments = batch.segments();
+            let bytes = batch.ip_bytes(&p);
+            if source == 0 {
+                #[cfg(not(target_os = "none"))]
+                if let Some(Device::Gateway(id)) = self.gateway.node.port.offload {
+                    if let Some(peer) = self
+                        .nodes
+                        .values_mut()
+                        .find(|n| n.id == id && n.packet_endpoint())
+                    {
+                        if !peer.port.receive_batch(p, 2, mss) {
+                            self.stats.dropped += segments
+                        }
+                        self.stats.packets += segments;
+                        return;
+                    }
+                }
+            } else if let Some(id) = self.private_gateway() {
+                let now = self.now();
+                if let Some(node) = self.nodes.get_mut(&source).filter(|n| n.id == id) {
+                    if let Some(path) = node.gateway_path(batch.flow, now) {
+                        let frame = Frame::build(mac(id), ROUTER, batch.protocol, &p);
+                        path.record_traffic(time);
+                        path.account(bytes, segments, true);
+                        node.links[1].tx_packets += segments;
+                        node.links[1].tx_bytes += bytes;
+                        self.stats.packets += segments;
+                        let drops = self.external.as_mut().unwrap().send_tcp_batch(frame);
+                        self.stats.dropped += drops as u64 * segments;
+                        self.offload_stats.tcp_batches += 1;
+                        self.offload_stats.tcp_aggregates += 1;
+                        self.offload_stats.tcp_segments += segments;
+                        self.offload_stats.tcp_payload_bytes += batch.payload as u64;
+                        return;
+                    }
+                }
+            }
+        }
+        match segment_tcp(&p, mss) {
+            Ok(parts) => {
+                for bytes in parts.into_iter().rev() {
+                    self.transit.push_front(TransitPacket::outgoing(
+                        source,
+                        packet::Outgoing {
+                            bytes,
+                            route: None,
+                            mark: 0,
+                            segment_size: 0,
+                        },
+                    ));
+                }
+            }
+            Err(_) => self.stats.dropped += 1,
+        }
+    }
+
+    pub(super) fn receive_tcp_batch(&mut self, view: &crate::netdev::View, id: u8, frame: Frame) {
+        let ip = frame.payload();
+        let Some(batch) = crate::virtio::TcpBatch::parse(ip) else {
+            self.stats.dropped += 1;
+            return;
+        };
+        if frame.source() != ROUTER
+            || frame.destination() != mac(id)
+            || frame.outer_protocol() != batch.protocol
+            || !packet::valid_transport(ip)
+        {
+            self.stats.dropped += 1;
+            return;
+        }
+        let now = self.now();
+        // Never move data ahead of a control packet waiting for L3 input.
+        if self.transit.is_empty() && self.ethernet.is_empty() && self.private_gateway() == Some(id)
+        {
+            if let Some(node) = self.nodes.values_mut().find(|n| n.id == id) {
+                if let Some(path) = node.gateway_path(batch.flow.reverse(), now) {
+                    let bytes = batch.ip_bytes(ip);
+                    let segments = batch.segments();
+                    path.record_traffic(Instant::now());
+                    path.account(bytes, segments, false);
+                    node.links[1].tx_bytes += bytes;
+                    node.links[1].tx_packets += segments;
+                    node.links[1].rx_bytes += bytes;
+                    node.links[1].rx_packets += segments;
+                    self.stats.packets += segments;
+                    if !node.port.receive_batch(ip.to_vec(), 2, batch.mss) {
+                        self.stats.dropped += segments
+                    }
+                    return;
+                }
+            }
+        }
+        match segment_tcp(ip, batch.mss) {
+            Ok(parts) => self.queue_frames(
+                view,
+                parts.into_iter().map(|p| {
+                    Action::Receive(
+                        view.namespace,
+                        2,
+                        Frame::build(ROUTER, mac(id), batch.protocol, &p),
+                    )
+                }),
+            ),
+            Err(_) => self.stats.dropped += 1,
+        }
+    }
+}

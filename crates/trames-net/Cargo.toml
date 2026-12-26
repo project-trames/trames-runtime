@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+smallvec = { version = "1.16.3", default-features = false }
 trames-kernel-net = { path = "../trames-kernel-net" }
 trames-memory = { path = "../trames-memory", default-features = false }
 trames-shared = { path = "../trames-shared", default-features = false }

@@ -1,6 +1,41 @@
 use super::*;
 type Output = (Vec<u8>, PacketMeta);
 
+/// A borrow of the retransmission queue. Only the wire sink serializes IP
+/// and TCP headers. A private link consumes the typed segment synchronously.
+struct Segment<'a> {
+    ip: ip::IpHeader,
+    tcp: Tcp<'a>,
+    tail: &'a [u8],
+    mark: u32,
+    segments: usize,
+    tcp_segment_size: u16,
+}
+impl Segment<'_> {
+    fn encode(self) -> Option<Output> {
+        let head = self.ip.size();
+        let n = self.tcp.header_len() + self.tcp.payload.len() + self.tail.len();
+        let mut packet = vec![0; head + n];
+        self.ip.emit(&mut packet, n).ok()?;
+        self.tcp
+            .emit_with_tail(
+                self.ip.source,
+                self.ip.destination,
+                &mut packet[head..],
+                self.tail,
+            )
+            .ok()?;
+        Some((
+            packet,
+            PacketMeta {
+                mark: self.mark,
+                tcp_segment_size: self.tcp_segment_size,
+                ..Default::default()
+            },
+        ))
+    }
+}
+
 fn earlier(slot: &mut Option<Instant>, next: Option<Instant>) {
     if let Some(t) = next
         && slot.is_none_or(|old| old > t)
@@ -120,13 +155,80 @@ impl Socket {
         }
         o
     }
-    pub(crate) fn output(&mut self, cx: &mut Context) -> Option<Output> {
+    pub(crate) fn output(
+        &mut self,
+        cx: &mut Context,
+        device: &impl crate::device::Device,
+    ) -> Option<Output> {
         let old = self.readiness();
-        let result = self.emit(cx);
+        let size =
+            if self.can_aggregate() && self.tx.pending() > self.send_mss() && !self.fin_needed() {
+                self.local
+                    .zip(self.peer)
+                    .map_or(0, |(a, b)| device.tcp_gso_max_size(a, b))
+            } else {
+                0
+            };
+        let result = self.emit::<false>(cx, size).and_then(Segment::encode);
         self.check_ready(old, cx);
         result
     }
-    fn emit(&mut self, cx: &mut Context) -> Option<Output> {
+    /// The transport is established, has been accepted, and has no
+    /// per-segment filter or out-of-band state. The link owner is still
+    /// responsible for checking routing, capture and endpoint ownership.
+    pub fn can_aggregate(&self) -> bool {
+        self.state == State::Established
+            && !self.queued
+            && self.filter.is_none()
+            && !self.no_reader
+            && !self.reset
+            && self.tx.urgent.is_none()
+            && self.mark == 0
+            && self.local.is_some()
+    }
+    pub(crate) fn virtual_peer(&self, other: &Self) -> bool {
+        self.can_aggregate() && self.local == other.peer && self.tx.next() == other.rx.ack()
+    }
+
+    pub(crate) fn received_segments(&mut self, segments: usize) {
+        if segments > 1 && self.ack_due.is_some() {
+            self.immediate = true;
+        }
+    }
+
+    // Called only after both endpoints and the link have admitted offload.
+    pub(crate) fn deliver_virtual(
+        &mut self,
+        cx: &mut Context,
+        receiver: &mut Self,
+        rx: &mut Context,
+    ) -> Option<crate::iface::VirtualTransfer> {
+        let old = self.readiness();
+        let result = self.emit::<true>(cx, 65535).map(|output| {
+            let t = output.tcp;
+            debug_assert!(output.tail.is_empty());
+            let segments = output.segments;
+            let bytes = t.payload.len() + (output.ip.size() + t.header_len()) * segments;
+            rx.counters.in_segs += segments as u64;
+            let local = SocketAddr::new(output.ip.destination, t.dst_port);
+            let peer = SocketAddr::new(output.ip.source, t.src_port);
+            receiver.input(rx, local, peer, t, &[]);
+            // A coalesced receive represents more than one ACK opportunity.
+            receiver.received_segments(segments);
+            crate::iface::VirtualTransfer {
+                segments,
+                bytes,
+                payload: t.payload.len(),
+            }
+        });
+        self.check_ready(old, cx);
+        result
+    }
+    fn emit<const TYPED: bool>(
+        &mut self,
+        cx: &mut Context,
+        gso_max_size: usize,
+    ) -> Option<Segment<'_>> {
         let local = self.local?;
         let peer = self.peer?;
         let now = cx.now;
@@ -162,6 +264,8 @@ impl Socket {
         let mut seq = self.tx.next();
         let mut start = self.tx.flight;
         let mut count = 0;
+        let mut segments = 1;
+        let mut tcp_segment_size = 0;
         let mut urgent = 0;
         if self.reset {
             flags = RST | ACK;
@@ -219,13 +323,28 @@ impl Socket {
                 self.tx.blocked = Some(now + self.path.rto());
             } else {
                 if self.data_ready(now) {
-                    count = self.tx.pending().min(self.send_room()).min(mss);
+                    // Only new, in-order payload may be batched. Keep the real
+                    // MSS for SYN, congestion control, SACK and retransmission.
+                    let available = self.tx.pending().min(self.send_room());
+                    count = available.min(mss);
+                    if gso_max_size != 0 && available > mss {
+                        let headers = if local.is_ipv4() { 40 } else { 60 } + options.size();
+                        let cap = gso_max_size.min(65535).saturating_sub(headers) / mss;
+                        count = available.min(mss * cap.clamp(1, 64));
+                        if self.cork && !self.fin_needed() && self.tx.push.is_none() {
+                            count -= count % mss;
+                        }
+                        segments = count.div_ceil(mss);
+                        if segments > 1 {
+                            tcp_segment_size = mss as u16;
+                        }
+                    }
                     self.tx.flight += count;
                     self.tx.cork_until = None;
                     if self.tx.pending() == 0 {
                         flags |= PSH;
                     }
-                    cx.counters.orig_data_sent += 1;
+                    cx.counters.orig_data_sent += segments as u64;
                 }
                 if self.fin_needed() && self.tx.pending() == 0 && self.send_room() > 0 {
                     flags |= FIN;
@@ -264,7 +383,6 @@ impl Socket {
         ip.hop_limit = self.hops;
         ip.traffic_class = self.class[usize::from(local.is_ipv6())];
         ip.dont_fragment = self.df && local.is_ipv4();
-        let head = ip.size();
         let window = self.rx.window(syn);
         self.rx.advertised(window, syn);
         self.rx.duplicate = None;
@@ -273,8 +391,11 @@ impl Socket {
         // The unacknowledged queue can wrap between packets. Copy just
         // this segment into its final wire allocation, leaving the rest
         // in place for cumulative ACK or retransmission.
-        let (a, b) = self.tx.data.as_slices();
         let end = start + count;
+        if TYPED && count != 0 && end > self.tx.data.as_slices().0.len() {
+            self.tx.data.make_contiguous();
+        }
+        let (a, b) = self.tx.data.as_slices();
         let payload = &a[start.min(a.len())..end.min(a.len())];
         let tail = &b[start.saturating_sub(a.len())..end.saturating_sub(a.len())];
         let segment = Tcp {
@@ -288,22 +409,17 @@ impl Socket {
             urgent,
             payload,
         };
-        let n = segment.header_len() + count;
-        let mut packet = vec![0; head + n];
-        ip.emit(&mut packet, n).ok()?;
-        segment
-            .emit_with_tail(local.ip(), peer.ip(), &mut packet[head..], tail)
-            .ok()?;
-        cx.counters.out_segs += 1;
+        cx.counters.out_segs += segments as u64;
         if flags & RST != 0 {
             cx.counters.out_rsts += 1;
         }
-        Some((
-            packet,
-            PacketMeta {
-                mark: self.mark,
-                ..Default::default()
-            },
-        ))
+        Some(Segment {
+            ip,
+            tcp: segment,
+            tail,
+            mark: self.mark,
+            segments,
+            tcp_segment_size,
+        })
     }
 }

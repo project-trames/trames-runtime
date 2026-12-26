@@ -124,7 +124,7 @@ impl Socket {
             socket.set_owner_uid(uid);
         }
     }
-    pub(super) fn guest_for_close(&self) -> Option<Arc<virtualnet::Socket>> {
+    pub(super) fn active_guest(&self) -> Option<Arc<virtualnet::Socket>> {
         if self.path.get() == Path::Guest {
             self.guest.borrow().clone()
         } else {

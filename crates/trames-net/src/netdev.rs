@@ -39,7 +39,10 @@ pub(crate) fn refresh_native(
 }
 #[path = "netdev_router.rs"]
 mod router;
+#[path = "netdev_tcp.rs"]
+mod tcp;
 pub(crate) use router::NativeForward;
+pub(crate) use tcp::TcpPath;
 #[path = "netdev_ipv6.rs"]
 mod ipv6;
 #[path = "netdev_policy.rs"]
@@ -133,6 +136,11 @@ impl Counters {
             tx_packets: values[4],
             tx_dropped: values[5],
         }
+    }
+    fn account_batch(&self, bytes: u64, packets: u64, tx: bool) {
+        let at = if tx { 3 } else { 0 };
+        self.0[at].fetch_add(bytes, Relaxed);
+        self.0[at + 1].fetch_add(packets, Relaxed);
     }
     fn account(&self, len: usize, tx: bool, dropped: bool) {
         let at = if tx { 3 } else { 0 };
@@ -1413,21 +1421,48 @@ impl Topology {
         if destination.is_loopback() {
             return Err(NetError(if destination.is_ipv4() { 101 } else { 99 }));
         }
-        let mut routes = self.routes(id);
-        routes.sort_by_key(|r| (core::cmp::Reverse(r.destination.prefix), r.metric));
-        for r in routes {
-            let d = self.device(id, r.device)?;
-            if d.up
-                && d.master.is_none()
-                && device.is_none_or(|index| index == d.index)
-                && r.destination.contains(destination)
-            {
-                if let Some(a) = source_address(&d.addresses, destination) {
-                    return Ok((a, d.index, r.gateway));
+        // Keep the same order as routes(): installed routes precede connected
+        // prefixes and the first equal prefix/metric wins. Repeated prefixes
+        // on one link have identical next hops and need no deduplication here.
+        let installed = self
+            .spaces
+            .get(&id)
+            .into_iter()
+            .flat_map(|s| &s.routes)
+            .map(|r| (r.destination, r.metric, r.device, r.gateway));
+        let connected = self
+            .devices
+            .range((id, 0)..=(id, u32::MAX))
+            .filter(|(_, d)| device.is_none_or(|wanted| wanted == d.index))
+            .filter_map(|(_, d)| {
+                // All of a link's connected prefixes share their source and
+                // next hop. Select only its best match before source lookup.
+                let best = d
+                    .addresses
+                    .iter()
+                    .filter(|a| a.contains(destination))
+                    .max_by_key(|a| a.prefix)?;
+                Some((*best, 0, d.index, None))
+            });
+        installed
+            .chain(connected)
+            .filter(|(prefix, _, index, _)| {
+                device.is_none_or(|wanted| wanted == *index) && prefix.contains(destination)
+            })
+            .filter_map(|(prefix, metric, index, gateway)| {
+                let d = self.devices.get(&(id, index))?;
+                if d.master.is_some() || !self.device_up(d) {
+                    return None;
                 }
-            }
-        }
-        Err(NetError(101))
+                let source = source_address(&d.addresses, destination)?;
+                Some((
+                    (core::cmp::Reverse(prefix.prefix), metric),
+                    (source, index, gateway),
+                ))
+            })
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, route)| route)
+            .ok_or(NetError(101))
     }
     pub(super) fn directed_broadcast(&self, id: u64, interface: Option<u32>, ip: Ipv4Addr) -> bool {
         let range = (id, interface.unwrap_or(0))..=(id, interface.unwrap_or(u32::MAX));

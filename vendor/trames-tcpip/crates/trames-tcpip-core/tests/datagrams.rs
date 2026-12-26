@@ -362,3 +362,71 @@ fn raw_empty_queue_exception_is_opt_in_and_peek_does_not_release_credit() {
         assert!(!sink.enqueue_ip_packet(&packet, 1, 2));
     }
 }
+
+#[test]
+fn udp_headroom_is_not_charged_and_preloaded_records_still_work() {
+    for (a, b) in pairs() {
+        let mut queue = PacketQueue::new(3, 8);
+        let mut meta = udp::UdpMetadata::from(b);
+        meta.local_port = a.port();
+        meta.meta.tcp_segment_size = 1200;
+        queue.push(meta, b"old!").unwrap();
+        let mut socket = udp::Socket::new(PacketQueue::new(1, 8), queue);
+        socket.bind(a).unwrap();
+        socket.send_slice(b"new!", b).unwrap();
+        socket.send_slice(b"", b).unwrap();
+        assert_eq!(socket.send_queue(), 8);
+        assert_eq!(socket.send_slice(b"!", b), Err(udp::SendError::BufferFull));
+        let mut src = SocketSet::new(vec![]);
+        let mut dst = SocketSet::new(vec![]);
+        let tx = src.add(socket);
+        let rx = dst.add(udp(b));
+        let mut link = Link {
+            credit: 4,
+            ..Link::default()
+        };
+        iface(a.ip()).poll(NOW, &mut link, &mut src);
+        assert_eq!(src.get::<udp::Socket>(tx).send_queue(), 0);
+        assert!(link.tx.iter().all(|(_, meta)| meta.tcp_segment_size == 0));
+        link.rx.append(&mut link.tx);
+        iface(b.ip()).poll(NOW, &mut link, &mut dst);
+        for expected in [b"old!".as_slice(), b"new!", b""] {
+            assert_eq!(dst.recv_udp(rx).unwrap().0, expected);
+        }
+        assert!(dst.recv_udp(rx).is_err());
+    }
+}
+
+#[test]
+fn udp_pressure_leaves_the_last_quarter_available_to_the_sender() {
+    for (a, b) in pairs() {
+        for (records, bytes, data) in [(4, 64, b"".as_slice()), (8, 16, b"data")] {
+            let mut source = udp(a);
+            source.send_slice(data, b).unwrap();
+            let mut senders = SocketSet::new(vec![]);
+            senders.add(source);
+            let mut link = Link {
+                credit: 1,
+                ..Default::default()
+            };
+            iface(a.ip()).poll(NOW, &mut link, &mut senders);
+            let packet = link.tx.pop_front().unwrap();
+            let mut dest = udp(b);
+            dest.resize_receive_buffer(records, bytes);
+            let mut receivers = SocketSet::new(vec![]);
+            let rx = receivers.add(dest);
+            let mut server = iface(b.ip());
+            for count in 1..=4 {
+                link.rx.push_back(packet.clone());
+                let progress = server.poll(NOW, &mut link, &mut receivers);
+                assert_eq!(progress.udp_pressure, count >= 3);
+            }
+            link.rx.push_back(packet.clone());
+            assert!(!server.poll(NOW, &mut link, &mut receivers).udp_pressure);
+            for _ in 0..4 {
+                assert_eq!(receivers.recv_udp(rx).unwrap().0, data);
+            }
+            assert!(receivers.recv_udp(rx).is_err());
+        }
+    }
+}

@@ -351,7 +351,13 @@ impl Inbound {
                 && bytes.len() >= 4 + u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize
         }
     }
-    fn receive(&mut self, local: u8, limit: usize, out: &mut Vec<(u8, Frame)>) -> io::Result<()> {
+    fn receive(
+        &mut self,
+        local: u8,
+        limit: usize,
+        out: &mut Vec<(u8, Frame)>,
+        scratch: &mut [u8],
+    ) -> io::Result<()> {
         if out.len() >= limit {
             return Ok(());
         }
@@ -392,11 +398,10 @@ impl Inbound {
             if reads == 8 {
                 break;
             }
-            let mut temp = [0u8; 65536];
-            match (&*self.stream).read(&mut temp) {
+            match (&*self.stream).read(scratch) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => {
-                    self.buffer.extend_from_slice(&temp[..n]);
+                    self.buffer.extend_from_slice(&scratch[..n]);
                     reads += 1;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -423,6 +428,9 @@ pub(super) struct Wire {
     pub path: PathBuf,
     pub id: u8,
     incoming: Vec<Inbound>,
+    // Only the current read borrows this space. Incomplete headers and
+    // frames remain in the respective Inbound, never in the shared scratch.
+    read_scratch: Vec<u8>,
     outgoing: BTreeMap<u8, Outbound>,
 }
 impl Wire {
@@ -445,6 +453,7 @@ impl Wire {
                 path: path.clone(),
                 id,
                 incoming: vec![],
+                read_scratch: vec![],
                 outgoing: BTreeMap::new(),
             })
         })();
@@ -509,8 +518,15 @@ impl Wire {
         if notified && self.incoming.len() < 254 {
             let _ = self.accept.rearm();
         }
-        self.incoming
-            .retain_mut(|rx| rx.receive(self.id, limit, out).is_ok());
+        // Read requires initialized memory, including for a would-block
+        // return. Initialize it once per active wire, not for each probe.
+        if !self.incoming.is_empty() && self.read_scratch.is_empty() {
+            self.read_scratch.resize(65536, 0);
+        }
+        self.incoming.retain_mut(|rx| {
+            rx.receive(self.id, limit, out, &mut self.read_scratch)
+                .is_ok()
+        });
     }
     #[cfg(test)]
     pub fn receive(&mut self, limit: usize) -> Vec<(u8, Frame)> {
@@ -584,6 +600,59 @@ mod tests {
         assert!(a.outgoing[&3].queue.is_empty());
         assert!(!a.runnable());
         drop((a, b));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn partial_records_stay_with_their_peer_when_the_read_buffer_is_reused() {
+        use trames_shared::io::Write;
+        let dir = std::env::temp_dir().join(format!("tn-wire-short-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut wire = Wire::bind(dir.join("p3"), 3).unwrap();
+        let record = |id: u8, n| {
+            let frame = Frame::build(
+                [2, 1, 2, 3, 4, id],
+                [2, 6, 7, 8, 9, 3],
+                0x88b5,
+                &vec![id; n],
+            );
+            let mut bytes = HELLO.to_vec();
+            bytes.extend_from_slice(&[id, 0, 0, 0]);
+            bytes.extend_from_slice(&(frame.0.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&frame.0);
+            bytes
+        };
+        let mut a = UnixStream::connect(dir.join("p3")).unwrap();
+        let mut b = UnixStream::connect(dir.join("p3")).unwrap();
+        let first = record(2, 43);
+        let second = record(4, 1400);
+        // Leave one payload and another peer's length field incomplete.
+        let (a_head, a_tail) = first.split_at(29);
+        let (b_head, b_tail) = second.split_at(10);
+        a.write_all(a_head).unwrap();
+        b.write_all(b_head).unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        let buffered = |wire: &Wire, id, head: &[u8]| {
+            wire.incoming
+                .iter()
+                .any(|p| p.peer == Some(id) && p.buffer == head[8..])
+        };
+        while !buffered(&wire, 2, a_head) || !buffered(&wire, 4, b_head) {
+            assert!(Instant::now() < end);
+            assert!(wire.receive(1).is_empty());
+        }
+        let mut receive = |id, expected: &[u8]| loop {
+            assert!(Instant::now() < end);
+            if let Some((peer, frame)) = wire.receive(1).pop() {
+                assert_eq!(id, peer);
+                assert_eq!(frame.payload(), expected);
+                break;
+            }
+        };
+        b.write_all(b_tail).unwrap();
+        receive(4, &[4; 1400]);
+        a.write_all(a_tail).unwrap();
+        receive(2, &[2; 43]);
+        drop((a, b, wire));
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

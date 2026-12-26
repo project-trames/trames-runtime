@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Ethernet over a pair of split virtqueues. The board negotiates coherent
-//! little-endian queues, no offload, no merged buffers and no EVENT_IDX.
+//! little-endian queues, optional private TCP GSO, no merged buffers or EVENT_IDX.
 //! Only the device grant is DMA-visible. The fabric owns both driver cursors.
 use crate::{EthernetFrame, ExternalLink, LinkSignal, LinkWait};
 use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{fence, AtomicU16, Ordering::*};
+
+#[path = "virtio_gso.rs"]
+mod gso;
+pub(crate) use gso::{TcpBatch, GSO_IP};
 
 #[cfg(not(target_os = "none"))]
 mod device;
@@ -91,7 +95,7 @@ impl Queue {
             .load(Acquire)
             .wrapping_sub(self.retired.load(Relaxed))
     }
-    fn post(&mut self, packet: Option<&EthernetFrame>) {
+    fn post(&mut self, packet: Option<(&EthernetFrame, [u8; HEADER])>) {
         let id = self.free.pop().unwrap();
         let slot = self.slot(id);
         let desc = (self.base + 16 * usize::from(id)) as *mut u64;
@@ -102,9 +106,9 @@ impl Queue {
         // SAFETY: the descriptor and slot are private until avail.idx
         // release. No chain, indirect access or shared payload alias.
         unsafe {
-            let (len, flags) = if let Some(frame) = packet {
+            let (len, flags) = if let Some((frame, header)) = packet {
                 let buf = (self.base + slot) as *mut u8;
-                buf.write_bytes(0, HEADER);
+                buf.copy_from_nonoverlapping(header.as_ptr(), HEADER);
                 buf.add(HEADER)
                     .copy_from_nonoverlapping(frame.0.as_ptr(), frame.0.len());
                 (frame.0.len() + HEADER, 0)
@@ -183,7 +187,8 @@ pub struct Nic {
     tx: Queue,
     kick: fn(u16),
     signal: Arc<LinkSignal>,
-    backlog: VecDeque<EthernetFrame>,
+    private_gso: bool,
+    backlog: VecDeque<(EthernetFrame, [u8; HEADER])>,
     events: Option<Arc<Completions>>,
 }
 impl Nic {
@@ -205,6 +210,7 @@ impl Nic {
         dma.checked_add(layout.bytes() as u64)?;
         let mut rx = Queue::new(base, dma, layout);
         let tx = Queue::new(base + layout.span, dma + layout.span as u64, layout);
+        let private_gso = tx.negotiate_tcp_gso();
         for _ in 0..layout.count {
             rx.post(None);
         }
@@ -220,6 +226,7 @@ impl Nic {
             tx,
             kick,
             signal,
+            private_gso,
             backlog: VecDeque::new(),
             events: Some(events),
         })
@@ -227,6 +234,25 @@ impl Nic {
     /// The board must not keep a detached link alive.
     pub fn completions(&self) -> alloc::sync::Weak<Completions> {
         self.events.as_ref().map(Arc::downgrade).unwrap_or_default()
+    }
+    fn submit(&mut self, frame: EthernetFrame, header: [u8; HEADER]) -> usize {
+        if self.events.is_none() || frame.0.len() > self.tx.layout.stride - HEADER {
+            return 1;
+        }
+        if self.tx.free.is_empty() {
+            self.drain_tx();
+        }
+        if self.events.is_none() {
+            return 1;
+        }
+        if !self.tx.free.is_empty() {
+            self.tx.post(Some((&frame, header)));
+        } else if self.backlog.len() < usize::from(self.tx.layout.count) {
+            self.backlog.push_back((frame, header));
+        } else {
+            return 1;
+        }
+        0
     }
     fn drain_tx(&mut self) {
         for _ in 0..self.tx.layout.count {
@@ -240,10 +266,10 @@ impl Nic {
             }
         }
         while !self.tx.free.is_empty() {
-            let Some(frame) = self.backlog.pop_front() else {
+            let Some((frame, header)) = self.backlog.pop_front() else {
                 break;
             };
-            self.tx.post(Some(&frame));
+            self.tx.post(Some((&frame, header)));
         }
     }
 }
@@ -254,24 +280,23 @@ impl ExternalLink for Nic {
     fn owns_gateway(&self) -> bool {
         true
     }
+    fn private_tcp_gso(&self) -> bool {
+        self.private_gso
+    }
     fn send(&mut self, _: Option<u8>, frame: EthernetFrame) -> usize {
-        if self.events.is_none() || frame.0.len() > self.tx.layout.stride - HEADER {
+        if self.private_gso && frame.0.len() > 1514 {
             return 1;
         }
-        if self.tx.free.is_empty() {
-            self.drain_tx();
-        }
-        if self.events.is_none() {
+        self.submit(frame, [0; HEADER])
+    }
+    fn send_tcp_batch(&mut self, frame: EthernetFrame) -> usize {
+        if !self.private_gso {
             return 1;
         }
-        if !self.tx.free.is_empty() {
-            self.tx.post(Some(&frame));
-        } else if self.backlog.len() < usize::from(self.tx.layout.count) {
-            self.backlog.push_back(frame);
-        } else {
+        let Some(header) = frame.tcp_gso_header() else {
             return 1;
-        }
-        0
+        };
+        self.submit(frame, header)
     }
     fn flush(&mut self) -> usize {
         if self.events.is_some() {
@@ -304,8 +329,13 @@ impl ExternalLink for Nic {
                 let bytes = unsafe {
                     core::slice::from_raw_parts((self.rx.base + self.rx.slot(id)) as *const u8, len)
                 };
-                if bytes[0] == 0 && bytes[1] == 0 {
-                    if let Ok(f) = EthernetFrame::new(&bytes[HEADER..]) {
+                if let Ok(f) = EthernetFrame::new(&bytes[HEADER..]) {
+                    let allowed = if self.private_gso && f.0.len() > 1514 {
+                        f.tcp_gso_header().is_some_and(|h| h == bytes[..HEADER])
+                    } else {
+                        bytes[0] == 0 && bytes[1] == 0 && (!self.private_gso || f.0.len() <= 1514)
+                    };
+                    if allowed {
                         out.push((1, f));
                     }
                 }

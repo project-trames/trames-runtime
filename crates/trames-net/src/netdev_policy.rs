@@ -47,7 +47,7 @@ pub(crate) struct Entry {
 }
 #[derive(Clone)]
 pub(super) struct Policy {
-    active: bool,
+    pub(super) active: bool,
     rules: Vec<Rule>,
     tables: BTreeMap<u32, Vec<Entry>>,
 }

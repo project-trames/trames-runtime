@@ -282,7 +282,7 @@ impl Topology {
                 None,
             ));
         }
-        let d = self.device(ns, out).ok()?;
+        let d = self.devices.get(&(ns, out))?;
         if d.kind == DeviceKind::Direct && input.is_some() && track.status & 16 == 0 {
             return None;
         }
@@ -375,7 +375,7 @@ impl Topology {
                     tunnel: false,
                 });
             }
-            let d = self.device(ns, out).ok()?;
+            let d = self.devices.get(&(ns, out))?;
             if d.kind == DeviceKind::Tun {
                 return Some(Delivery {
                     namespace: ns,

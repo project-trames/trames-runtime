@@ -10,6 +10,10 @@ pub struct PacketMeta {
     pub traffic_class: u8,
     pub dont_fragment: bool,
     pub omit_udp_checksum: bool,
+    /// Logical TCP payload per segment of a negotiated aggregate, or zero.
+    /// The IP and transport checksums still cover the complete packet.
+    /// This never authorizes skipping validation of received bytes.
+    pub tcp_segment_size: u16,
 }
 
 /// A device transfers ownership of datagrams. A failed transmit must return
@@ -22,6 +26,16 @@ pub trait Device {
     /// MTU-sized packets. This does not change MSS or clear IPv4 DF.
     fn fragments_at_egress(&self) -> bool {
         false
+    }
+    /// Largest complete IP packet this device can segment for this route.
+    /// Zero keeps ordinary MTU sized output. An opt-in device must segment
+    /// before any wire or observer, including after a queued TX retry.
+    fn tcp_gso_max_size(
+        &self,
+        _local: core::net::SocketAddr,
+        _remote: core::net::SocketAddr,
+    ) -> usize {
+        0
     }
     fn receive(&mut self) -> Option<(Vec<u8>, PacketMeta)>;
     fn transmit(&mut self, bytes: Vec<u8>, meta: PacketMeta) -> Result<(), Vec<u8>>;
@@ -51,4 +65,70 @@ impl Device for Loopback {
         self.queue.push_back((bytes, meta));
         Ok(())
     }
+}
+
+/// Materialize a locally emitted TCP aggregate before handing it to a packet
+/// observer or a device that lost its offload capability. Only the data format
+/// emitted by this stack is accepted. Preserve TCP options byte for byte.
+/// Reject corrupt input rather than repairing it during segmentation.
+pub fn segment_tcp(packet: &[u8], segment_size: u16) -> crate::wire::Result<Vec<Vec<u8>>> {
+    use crate::wire::{
+        Error,
+        ip::{IpPacket, TCP},
+        transport::{self, ACK, PSH, Tcp},
+    };
+    let p = IpPacket::parse(packet)?;
+    let mut h = p.header;
+    if h.protocol != TCP
+        || !p.valid_checksum()
+        || p.fragment.is_some()
+        || h.size() != p.prefix.len()
+        || p.prefix.len() + p.payload.len() != packet.len()
+        || !transport::valid_checksum(h.source, h.destination, TCP, p.payload)
+    {
+        return Err(Error::Invalid);
+    }
+    let t = Tcp::parse(p.payload)?;
+    let mss = usize::from(segment_size);
+    if mss == 0
+        || t.payload.len() <= mss
+        || t.payload.len() > 64 * mss
+        || !t.has(ACK)
+        || t.flags & !(ACK | PSH) != 0
+        || t.urgent != 0
+    {
+        return Err(Error::Invalid);
+    }
+    let header = &p.payload[..p.payload.len() - t.payload.len()];
+    let count = t.payload.len().div_ceil(mss);
+    let mut packets = Vec::with_capacity(count);
+    for (i, data) in t.payload.chunks(mss).enumerate() {
+        let mut part = alloc::vec![0; h.size()+header.len()+data.len()];
+        h.emit(&mut part, header.len() + data.len())?;
+        h.id = h.id.wrapping_add(1);
+        let tcp = &mut part[h.size()..];
+        tcp[..header.len()].copy_from_slice(header);
+        tcp[4..8].copy_from_slice(&t.seq.wrapping_add((i * mss) as u32).to_be_bytes());
+        if i + 1 != count {
+            tcp[13] &= !PSH;
+        }
+        tcp[header.len()..].copy_from_slice(data);
+        transport::fill_checksum(h.source, h.destination, TCP, tcp)?;
+        packets.push(part);
+    }
+    Ok(packets)
+}
+
+/// Recheck the egress grant for a queued TCP transmission after a turn.
+pub(crate) fn accepts_tcp_batch(device: &impl Device, packet: &[u8]) -> bool {
+    use core::net::SocketAddr;
+    let Ok(ip) = crate::wire::ip::IpPacket::parse(packet) else {
+        return false;
+    };
+    let Ok(t) = crate::wire::transport::Tcp::parse(ip.payload) else {
+        return false;
+    };
+    let local = SocketAddr::new(ip.header.source, t.src_port);
+    let peer = SocketAddr::new(ip.header.destination, t.dst_port);
+    device.tcp_gso_max_size(local, peer) >= packet.len()
 }

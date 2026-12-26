@@ -32,10 +32,17 @@ pub(super) const MTU: usize = 1500;
 const QUEUE: usize = 96;
 pub(crate) mod reassembly;
 use reassembly::{Fragment, Reassembly};
+pub(super) struct Outgoing {
+    pub bytes: Vec<u8>,
+    pub route: Option<IpAddr>,
+    pub mark: u32,
+    pub segment_size: u16,
+}
 #[derive(Default)]
 pub(crate) struct Port {
-    pub rx: VecDeque<(Vec<u8>, u32, u32)>,
-    pub tx: VecDeque<(Vec<u8>, Option<IpAddr>, u32)>,
+    pub rx: VecDeque<(Vec<u8>, u32, u32, u16)>,
+    pub(super) tx: VecDeque<Outgoing>,
+    pub(super) offload: Option<super::gso::Device>,
     // Benchmark-only propagation, absent from production builds. The caller
     // drives the existing fabric; no timer or background thread is introduced.
     #[cfg(test)]
@@ -93,8 +100,20 @@ impl Port {
         if self.tx.len() >= QUEUE {
             return Err(NetError(11));
         }
-        self.tx.push_back((packet, route, mark));
+        self.tx.push_back(Outgoing {
+            bytes: packet,
+            route,
+            mark,
+            segment_size: 0,
+        });
         Ok(())
+    }
+    pub(super) fn receive_batch(&mut self, p: Vec<u8>, ingress: u32, mss: u16) -> bool {
+        if self.rx.len() >= QUEUE {
+            return false;
+        }
+        self.rx.push_back((p, ingress, 0, mss));
+        true
     }
     pub fn receive_packet(&mut self, p: Vec<u8>) -> bool {
         self.receive_on(p, 0)
@@ -131,13 +150,16 @@ impl Port {
                 }
             }
         };
-        self.rx.push_back((packet.0, ingress, packet.1));
+        self.rx.push_back((packet.0, ingress, packet.1, 0));
         true
     }
 }
 impl Device for Port {
     fn mtu(&self) -> usize {
         MTU
+    }
+    fn tcp_gso_max_size(&self, local: SocketAddr, peer: SocketAddr) -> usize {
+        self.offload.map_or(0, |link| link.limit(local, peer))
     }
     fn fragments_at_egress(&self) -> bool {
         // L3 policy and NAT consume whole datagrams. The selected Ethernet,
@@ -151,7 +173,7 @@ impl Device for Port {
         #[cfg(test)]
         if !self.propagation.is_zero() {
             let now = Instant::now();
-            while let Some((packet, index, mark)) = self.rx.pop_front() {
+            while let Some((packet, index, mark, _)) = self.rx.pop_front() {
                 self.delayed
                     .push_back((now + self.propagation, packet, index, mark));
             }
@@ -168,11 +190,12 @@ impl Device for Port {
                 },
             ));
         }
-        let (p, ingress_index, mark) = self.rx.pop_front()?;
+        let (p, ingress_index, mark, tcp_segment_size) = self.rx.pop_front()?;
         Some((
             p,
             PacketMeta {
                 ingress_index,
+                tcp_segment_size,
                 mark,
                 ..Default::default()
             },
@@ -194,7 +217,12 @@ impl Device for Port {
             let label = trames_shared::flows::ipv6_label(p[6], &p[8..44]);
             ip::set_flow_label(&mut p, label).expect("IPv6 header");
         }
-        self.tx.push_back((p, None, meta.mark));
+        self.tx.push_back(Outgoing {
+            bytes: p,
+            route: None,
+            mark: meta.mark,
+            segment_size: meta.tcp_segment_size,
+        });
         Ok(())
     }
 }
@@ -493,7 +521,7 @@ mod tests {
         atomic[42..44].fill(0);
         atomic[48..].fill(0x5a);
         assert!(port.receive_marked(atomic, 5, 33, Some(start)));
-        let (packet, ingress, mark) = port.rx.pop_front().unwrap();
+        let (packet, ingress, mark, _) = port.rx.pop_front().unwrap();
         assert_eq!((ingress, mark), (5, 33));
         assert_eq!(packet[6], 17);
         assert_eq!(packet.len(), frames[0].len() - 8);
@@ -502,7 +530,7 @@ mod tests {
         for part in &frames[1..] {
             assert!(port.receive_marked(part.clone(), 5, 42, Some(start)));
         }
-        assert_eq!(port.rx.pop_front().unwrap(), (original, 5, 17));
+        assert_eq!(port.rx.pop_front().unwrap(), (original, 5, 17, 0));
         assert_eq!(port.fragments.deadline(), None);
     }
 

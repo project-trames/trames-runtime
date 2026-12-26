@@ -4,7 +4,12 @@
 use trames_net::{EthernetFrame, EthernetGateway, NetworkMode};
 use trames_platform::fd::BorrowedFd;
 
-type Receive = extern "C" fn(*const u8, usize);
+type Receive = extern "C" fn(*const u8, usize, *const u8);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn session_net_tcp_gso(owner: &mut EthernetGateway) {
+    owner.enable_private_tcp_gso();
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn session_net_open(devices: &super::Devices) -> *mut EthernetGateway {
@@ -44,19 +49,37 @@ pub unsafe extern "C" fn session_net_send(
     data: *const u8,
     size: usize,
     receive: Receive,
-) {
+) -> i32 {
     // SAFETY: the length was checked against the monitor's private buffer.
-    if let Ok(frame) = EthernetFrame::new(unsafe { std::slice::from_raw_parts(data, size) }) {
-        if let Some(reply) = owner.ingress(&frame) {
-            receive(reply.0.as_ptr(), reply.0.len());
-        }
+    let snapshot = unsafe { std::slice::from_raw_parts(data, size) };
+    let Some((hdr, packet)) = snapshot.split_at_checked(10) else {
+        return 0;
+    };
+    let Ok(frame) = EthernetFrame::new(packet) else {
+        return 1;
+    };
+    if hdr[0] != 0 || hdr[1] != 0 {
+        return i32::from(owner.ingress_tcp_batch(&frame, hdr));
     }
+    if let Some(reply) = owner.ingress(&frame) {
+        receive(reply.0.as_ptr(), reply.0.len(), std::ptr::null());
+    }
+    1
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn session_net_poll(owner: &mut EthernetGateway, receive: Receive) {
     for frame in owner.poll() {
-        receive(frame.0.as_ptr(), frame.0.len());
+        let header = if frame.0.len() > 1514 {
+            frame.tcp_gso_header()
+        } else {
+            None
+        };
+        receive(
+            frame.0.as_ptr(),
+            frame.0.len(),
+            header.as_ref().map_or(std::ptr::null(), |h| h.as_ptr()),
+        );
     }
 }
 

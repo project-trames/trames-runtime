@@ -42,6 +42,14 @@ static struct net_queue net_queue_at(struct net_layout r, unsigned tx) {
     if (!tx) net_store(net_flags(&q), 1);
     return q;
 }
+// The two words follow used_event in the unused aligned tail of avail.
+// Neither legacy stream devices nor vhost ever offer gateway offload.
+static uint16_t *net_gso_words(struct net_queue *tx) {
+    struct net_layout *r = &tx->ring;
+    size_t at = r->avail + 8 + 2 * r->count;
+    if (!tx->tx || r->stride != NET_GSO_STRIDE || at + 4 > r->used) return NULL;
+    return (uint16_t *)(r->base + at);
+}
 enum net_empty { NET_WAIT, NET_DROP };
 static int net_next(struct net_queue *q, struct net_buffer *buf, enum net_empty empty) {
     const struct net_layout *r = &q->ring;
@@ -65,10 +73,10 @@ static int net_next(struct net_queue *q, struct net_buffer *buf, enum net_empty 
     uint64_t words[2];
     memcpy(words, r->base + 16 * id, sizeof words);
     unsigned size = (uint32_t)words[1];
-    size_t offset = r->data + NET_STRIDE * id;
+    size_t offset = r->data + r->stride * id;
     if (words[0] != r->dma + offset ||
-        (q->tx ? (words[1] >> 32) != 0 || size < NET_HEADER + 14 || size > NET_STRIDE
-               : words[1] != (UINT64_C(2) << 32) + NET_STRIDE)) return -1;
+        (q->tx ? (words[1] >> 32) != 0 || size < NET_HEADER + 14 || size > r->stride
+               : words[1] != (UINT64_C(2) << 32) + r->stride)) return -1;
     buf->data = r->base + offset;
     buf->size = size;
     buf->id = id;

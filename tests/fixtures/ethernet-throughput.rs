@@ -11,7 +11,16 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(feature = "allocation-profile")]
+mod ethernet_allocations;
 mod ethernet_process;
+
+// The allocator belongs to the executable. A separate process spawned by
+// this fixture runs the same binary and therefore uses the same allocator.
+#[cfg(all(feature = "bomalloc", not(feature = "allocation-profile")))]
+#[global_allocator]
+static ALLOCATOR: bomalloc::BoGlobalAllocator = bomalloc::BoGlobalAllocator;
+
 use trames_net::{Fabric, NetError, Network, NetworkMode, Socket};
 use trames_shared::{HostProtocol, IoSignal, IoWake};
 
@@ -569,6 +578,11 @@ fn main() {
         return;
     }
     let samples = args.first().map_or(3, |s| s.parse::<usize>().unwrap());
+    #[cfg(feature = "allocation-profile")]
+    if args.get(4).is_some_and(|a| a == "--allocations") {
+        ethernet_allocations::profile(samples);
+        return;
+    }
     let seconds = args.get(1).map_or(0.5, |s| s.parse::<f64>().unwrap());
     let iterations = args.get(2).map_or(2000, |s| s.parse::<usize>().unwrap());
     assert!(samples > 0 && seconds > 0. && iterations > 0);
@@ -584,7 +598,8 @@ fn main() {
             window: 1,
         });
     }
-    for flows in [1, 4] {
+    let eight_flows = filter.split(':').nth(3) == Some("8");
+    for flows in [1, 4].into_iter().chain(eight_flows.then_some(8)) {
         cases.push(Case {
             protocol: Protocol::Tcp,
             kind: "bulk",
@@ -632,7 +647,7 @@ fn main() {
                     case.kind,
                     case.flows
                 );
-                if !filter.is_empty() && key != filter {
+                if !filter.is_empty() && key != filter && format!("{key}:{}", case.size) != filter {
                     continue;
                 }
                 serial += 1;

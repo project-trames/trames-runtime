@@ -213,7 +213,12 @@ impl Gateway {
         });
         for packet in replies {
             if self.node.port.tx.len() < 96 {
-                self.node.port.tx.push_back((packet, None, 0));
+                self.node.port.tx.push_back(packet::Outgoing {
+                    bytes: packet,
+                    route: None,
+                    mark: 0,
+                    segment_size: 0,
+                });
             }
         }
     }

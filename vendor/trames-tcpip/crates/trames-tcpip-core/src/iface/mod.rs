@@ -1,7 +1,9 @@
 //! IP interface driven by packets, endpoint operations and protocol deadlines.
 mod forwarder;
 mod fragment;
+mod virtual_tcp;
 pub use forwarder::{Decision, Flow, Forwarder};
+pub use virtual_tcp::{VirtualTcp, VirtualTransfer};
 mod input;
 mod table;
 use crate::{
@@ -61,6 +63,7 @@ impl IpCidr {
 }
 /// Independent monotonic and civil clocks keep timeout processing stable
 /// across wall-clock changes. Supply a distinct random seed per interface.
+#[derive(Clone, Copy)]
 pub struct Config {
     pub receive_clock: fn() -> u64,
     pub random_seed: u64,
@@ -139,8 +142,9 @@ pub struct Progress {
     pub transmitted: usize,
     pub blocked: bool,
     pub budget_exhausted: bool,
-    /// At least one UDP queue could not hold another datagram of the same
-    /// size. A caller sharing an IO turn with readers can let them drain.
+    /// A delivered UDP datagram left at least three quarters of the byte
+    /// or record budget in use, or no room for another of the same size.
+    /// A caller can give readers a turn. Drops do not request a handoff.
     pub udp_pressure: bool,
 }
 pub struct Interface {
@@ -148,6 +152,8 @@ pub struct Interface {
     any_ip: bool,
     retry: Option<Output>,
     fragments: Option<fragment::Transmit>,
+    // Only needed if the link withdraws GSO with an outstanding packet.
+    segments: Option<(alloc::vec::IntoIter<Vec<u8>>, PacketMeta)>,
     reassembly: fragment::Reassembly,
     serial: u32,
     more: bool,
@@ -173,6 +179,7 @@ impl Interface {
             any_ip: false,
             retry: None,
             fragments: None,
+            segments: None,
             serial,
             reassembly: fragment::Reassembly::default(),
             more: false,
@@ -236,7 +243,8 @@ impl Interface {
     }
     pub fn poll_at(&mut self, now: Instant, sockets: &mut SocketSet<'_>) -> Option<Instant> {
         sockets.reconcile(now);
-        if self.more || self.retry.is_some() || self.fragments.is_some() {
+        if self.more || self.retry.is_some() || self.fragments.is_some() || self.segments.is_some()
+        {
             return Some(now);
         }
         sockets
@@ -267,6 +275,17 @@ impl Interface {
     ) -> Progress {
         self.exchange(now, device, sockets, Some(forwarder))
     }
+    fn queue_output(&mut self, device: &impl Device, packet: Vec<u8>, meta: PacketMeta) {
+        if meta.tcp_segment_size == 0
+            && packet.len() > device.mtu()
+            && !device.fragments_at_egress()
+        {
+            self.serial = self.serial.wrapping_add(1);
+            self.fragments = fragment::Transmit::new(packet, meta, device.mtu(), self.serial);
+        } else {
+            self.retry = Some((packet, meta));
+        }
+    }
     fn exchange(
         &mut self,
         now: Instant,
@@ -282,6 +301,18 @@ impl Interface {
         let limit = self.cx.config.batch.max(1);
         self.more = false;
         sockets.reconcile(now);
+        // A blocked descriptor or expired work budget may span a route
+        // change. Never hand a retained aggregate to an ordinary device.
+        if let Some((p, meta)) = &self.retry
+            && meta.tcp_segment_size != 0
+            && !crate::device::accepts_tcp_batch(device, p)
+        {
+            let (p, mut meta) = self.retry.take().unwrap();
+            let mss = core::mem::take(&mut meta.tcp_segment_size);
+            self.segments = crate::device::segment_tcp(&p, mss)
+                .ok()
+                .map(|parts| (parts.into_iter(), meta));
+        }
         // Alternate eligible egress with ingress. A perpetual receive
         // stream must not starve ACKs, retransmissions or another writer.
         for _ in 0..limit {
@@ -304,6 +335,15 @@ impl Interface {
                 self.retry = Some((p, meta));
                 continue;
             }
+            if let Some((parts, meta)) = &mut self.segments {
+                let meta = *meta;
+                let packet = parts.next().unwrap();
+                if parts.len() == 0 {
+                    self.segments = None;
+                }
+                self.queue_output(device, packet, meta);
+                continue;
+            }
             let incoming = if self.prefer_output && sockets.deadline().is_some_and(|at| at <= now) {
                 None
             } else {
@@ -317,7 +357,7 @@ impl Interface {
                 result
             } else if let Some((_handle, s)) = sockets.pop_due(now) {
                 match s {
-                    Socket::Tcp(s) => s.output(&mut self.cx),
+                    Socket::Tcp(s) => s.output(&mut self.cx, device),
                     Socket::Udp(u) => {
                         let output = u.output(|peer| self.cx.source_for(peer));
                         if output.as_ref().is_some_and(|(p, _)| p[0] >> 4 == 4) {
@@ -341,13 +381,7 @@ impl Interface {
             };
             sockets.reconcile(now);
             if let Some((packet, meta)) = output {
-                if packet.len() > device.mtu() && !device.fragments_at_egress() {
-                    self.serial = self.serial.wrapping_add(1);
-                    self.fragments =
-                        fragment::Transmit::new(packet, meta, device.mtu(), self.serial);
-                } else {
-                    self.retry = Some((packet, meta));
-                }
+                self.queue_output(device, packet, meta);
             }
         }
         self.more = true;

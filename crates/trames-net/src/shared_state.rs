@@ -145,9 +145,14 @@ impl<T> State<T> {
         }
     }
 }
-/// The userspace packet stack has one actual mutable fabric transaction. It
-/// does not protect independent fabrics or the native TCP byte path.
+/// The registry serializes control and packet processing on one fabric.
+/// Active local TCP exchanges have their own per-connection custody.
 pub(crate) trait AfterUnlock {
+    /// Enter the full control plane only after any independently driven
+    /// transports have returned their state to the original socket slots.
+    fn prepare(&mut self, _signal: Option<&Arc<IoSignal>>) -> Result<(), IoSubscription> {
+        Ok(())
+    }
     fn take_callbacks(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
         vec![]
     }
@@ -166,8 +171,21 @@ impl<T: AfterUnlock> Clone for FabricState<T> {
 }
 pub(crate) struct FabricGuard<'a, T: AfterUnlock>(Option<CustodyWrite<'a, Body<T>>>);
 impl<T: AfterUnlock> FabricGuard<'_, T> {
-    pub fn unlock_fair(mut self) {
-        finish(self.0.take().unwrap(), CustodyWrite::unlock_fair);
+    /// Give a waiting consumer priority when a UDP queue is filling.
+    /// An outer admission keeps custody until its own release. Never
+    /// yield the CPU while holding that permit or inside a Guest turn.
+    pub fn handoff_udp(mut self) {
+        let body = self.0.take().unwrap();
+        #[cfg(not(target_os = "none"))]
+        let released = !body.scoped;
+        finish(body, CustodyWrite::unlock_fair);
+        #[cfg(not(target_os = "none"))]
+        if released {
+            // A runnable reader may be between calls rather than parked
+            // on the lock. Only a successful high-water delivery asks
+            // for this hint. No retries or waits on a full queue.
+            std::thread::yield_now();
+        }
     }
 }
 impl<T: AfterUnlock> core::ops::Deref for FabricGuard<'_, T> {
@@ -240,13 +258,20 @@ impl<T: AfterUnlock> FabricState<T> {
     pub fn member<U>(&self, value: U) -> FabricMember<T, U> {
         self.0.member(value)
     }
+    #[cfg(any(test, not(target_os = "none")))]
     pub fn same(&self, other: &Self) -> bool {
         self.0.same(&other.0)
     }
     pub fn borrow_on(&self, signal: &Arc<IoSignal>) -> Result<FabricGuard<'_, T>, IoSubscription> {
-        self.0
-            .borrow_mut_on(signal)
-            .map(|guard| FabricGuard(Some(guard)))
+        let mut guard = self.borrow_registry_on(signal)?;
+        guard.prepare(Some(signal))?;
+        Ok(guard)
+    }
+    pub(crate) fn borrow_registry_on(
+        &self,
+        signal: &Arc<IoSignal>,
+    ) -> Result<FabricGuard<'_, T>, IoSubscription> {
+        Ok(FabricGuard(Some(self.0.borrow_mut_on(signal)?)))
     }
     pub fn with_admission<R>(
         &self,
@@ -257,6 +282,9 @@ impl<T: AfterUnlock> FabricState<T> {
         T: 'static,
     {
         let _scope = Scope::begin(self.0.admit_on(signal)?.write());
+        // Never begin a resumable control operation while a data owner
+        // would force its first socket access to wait synchronously.
+        self.borrow_registry_on(signal)?.prepare(Some(signal))?;
         Ok(f())
     }
     /// Keep custody, never a borrow, between steps of a synchronous
@@ -272,9 +300,22 @@ impl<T: AfterUnlock> FabricState<T> {
         Scope::begin(self.0.write_owned_control())
     }
     pub fn borrow(&self) -> FabricGuard<'_, T> {
-        FabricGuard(Some(self.0.borrow_mut_control()))
+        self.borrow_mut()
+    }
+    pub(crate) fn try_borrow_mut(&self) -> Option<FabricGuard<'_, T>> {
+        let mut guard = FabricGuard(Some(self.0.try_borrow_mut()?));
+        guard.prepare(None).ok()?;
+        Some(guard)
     }
     pub fn borrow_mut(&self) -> FabricGuard<'_, T> {
+        let mut guard = self.borrow_registry();
+        if guard.prepare(None).is_err() {
+            unreachable!("synchronous control has no subscription");
+        }
+        guard
+    }
+    /// Registration only. Other connections may own their transport slots.
+    pub(crate) fn borrow_registry(&self) -> FabricGuard<'_, T> {
         FabricGuard(Some(self.0.borrow_mut_control()))
     }
 }

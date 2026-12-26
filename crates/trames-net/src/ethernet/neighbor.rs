@@ -318,6 +318,11 @@ impl Family {
 }
 
 impl NeighborCache {
+    pub(crate) fn reachable(&self, key: Key, now: Instant) -> Option<Mac> {
+        self.family(key.1)
+            .table
+            .inspect(|t| t.entries.get(&key).and_then(|e| e.reachable(now)))
+    }
     fn family(&self, ip: IpAddr) -> &Family {
         &self.0[usize::from(ip.is_ipv6())]
     }

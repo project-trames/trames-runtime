@@ -238,6 +238,17 @@ impl Gateway {
         nodes: &BTreeMap<u64, Box<Node>>,
         now: trames_tcpip_core::time::Instant,
     ) -> bool {
+        self.ingress_tcp_batch(key, p, h, nodes, now, 0)
+    }
+    pub(super) fn ingress_tcp_batch(
+        &mut self,
+        key: u64,
+        p: Vec<u8>,
+        h: &packet::Header,
+        nodes: &BTreeMap<u64, Box<Node>>,
+        now: trames_tcpip_core::time::Instant,
+        mss: u16,
+    ) -> bool {
         let Some(ns) = nodes.get(&key).and_then(|n| n.owner.upgrade()) else {
             return false;
         };
@@ -259,6 +270,9 @@ impl Gateway {
                 || h.protocol == 17 && self.ports.bound(dest)
                 || !crate::conntrack::key(&p).is_some_and(|k| self.routed.contains_key(&k)))
         {
+            if mss != 0 {
+                return self.node.port.receive_batch(p, 0, mss);
+            }
             let before = self.node.port.rx.len();
             if !self.node.port.receive_packet(p) {
                 return false;
@@ -372,6 +386,9 @@ impl Gateway {
                     return true;
                 }
             }
+            if mss != 0 {
+                return self.node.port.receive_batch(p, 0, mss);
+            }
             self.node.port.receive_packet(p)
         } else if h.protocol == 17 {
             if h.first && !self.udp_handles.contains_key(&dest) {
@@ -411,7 +428,12 @@ impl Gateway {
         {
             return;
         }
-        self.node.port.tx.push_back((bytes, None, 0));
+        self.node.port.tx.push_back(packet::Outgoing {
+            bytes,
+            route: None,
+            mark: 0,
+            segment_size: 0,
+        });
     }
     pub fn publish(
         &mut self,

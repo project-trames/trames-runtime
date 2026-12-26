@@ -5,7 +5,7 @@ use crate::{
     storage::PacketQueue,
     wire::{self, Error, Result, ip, transport::Udp},
 };
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::net::{IpAddr, SocketAddr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,7 +193,12 @@ impl Socket {
         meta.local_port = self.local.port;
         meta.local_address = meta.local_address.or(self.local.addr);
         meta.meta.hop_limit.get_or_insert(self.hops);
-        self.tx.push(meta, bytes).map_err(|_| SendError::BufferFull)
+        let prefix = if target.is_ipv4() { 28 } else { 48 };
+        self.tx
+            .enqueue_packet(bytes.len(), meta, prefix)
+            .map_err(|_| SendError::BufferFull)?
+            .copy_from_slice(bytes);
+        Ok(())
     }
     pub(crate) fn rank(
         &self,
@@ -256,8 +261,8 @@ impl Socket {
         )?;
         Ok(true)
     }
-    pub(crate) fn receive_room(&self, n: usize) -> bool {
-        self.rx.admits(n)
+    pub(crate) fn receive_pressure(&self, n: usize) -> bool {
+        self.rx.under_pressure(n)
     }
     pub(crate) fn pending(&self) -> bool {
         !self.tx.is_empty()
@@ -266,7 +271,7 @@ impl Socket {
         &mut self,
         source: impl FnOnce(IpAddr) -> Option<IpAddr>,
     ) -> Option<(Vec<u8>, PacketMeta)> {
-        let (m, data) = self.tx.dequeue().ok()?;
+        let (m, mut packet, start) = self.tx.dequeue_packet().ok()?;
         let dst = m.endpoint.ip();
         let src = m
             .local_address
@@ -277,17 +282,22 @@ impl Socket {
         h.traffic_class = m.meta.traffic_class;
         h.dont_fragment = src.is_ipv4() && m.meta.dont_fragment;
         let n = h.size();
-        let mut packet = vec![0; n + 8 + data.len()];
-        h.emit(&mut packet, 8 + data.len()).ok()?;
-        let udp = wire::transport::Udp {
-            src_port: m.local_port,
-            dst_port: m.endpoint.port(),
-            payload: &data,
-        };
-        udp.emit(src, dst, &mut packet[n..]).ok()?;
-        if m.meta.omit_udp_checksum && src.is_ipv4() {
-            packet[n + 6..n + 8].fill(0);
+        let payload = packet.len() - start;
+        if start != n + 8 {
+            // PacketQueue may be populated before it is given to Socket::new.
+            debug_assert_eq!(start, 0);
+            packet.resize(n + 8 + payload, 0);
+            packet.copy_within(..payload, n + 8);
         }
-        Some((packet, m.meta))
+        h.emit(&mut packet, 8 + payload).ok()?;
+        Udp::emit_header(m.local_port, m.endpoint.port(), &mut packet[n..]).ok()?;
+        if !m.meta.omit_udp_checksum || !src.is_ipv4() {
+            wire::transport::fill_checksum(src, dst, ip::UDP, &mut packet[n..]).ok()?;
+        }
+        // Only TCP output may tag an aggregate. Applications can reuse
+        // received metadata, including on a pre-populated transmit queue.
+        let mut meta = m.meta;
+        meta.tcp_segment_size = 0;
+        Some((packet, meta))
     }
 }

@@ -4,7 +4,10 @@ use trames_shared::prelude::*;
 #[path = "conntrack_icmp.rs"]
 mod icmp;
 use crate::virtualnet::packet::{self, Tuple};
-use alloc::collections::BTreeMap;
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
 use core::{net::IpAddr, net::SocketAddr, time::Duration};
 use trames_shared::time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -172,11 +175,55 @@ impl Track {
         })
     }
 }
-#[derive(Clone)]
+// Only established private TCP flows need an independent last-use clock.
+// The table owns it. Removal, NAT or a packet-path state transition retires
+// the old clock; a reused tuple never refreshes a different connection.
+pub(crate) struct TcpActivity {
+    origin: Instant,
+    until: crate::shared_state::Cell<u64>,
+}
+
+impl TcpActivity {
+    fn new(now: Instant, expires: Instant) -> Self {
+        Self {
+            origin: now,
+            until: crate::shared_state::Cell::new(
+                expires.saturating_duration_since(now).as_nanos() as u64,
+            ),
+        }
+    }
+    pub(crate) fn expires(&self) -> Instant {
+        self.origin + Duration::from_nanos(self.until.get())
+    }
+    pub(crate) fn record(&self, now: Instant) {
+        // A single paired transport owns this field. Both halves of a
+        // loopback connection use the same time for one data turn.
+        let until = now.saturating_duration_since(self.origin) + Duration::from_secs(300);
+        self.until
+            .set(until.as_nanos().min(u64::MAX as u128) as u64);
+    }
+}
 struct Entry {
     track: Track,
     expires: Instant,
+    activity: Option<Arc<TcpActivity>>,
     seen_reply: bool,
+}
+impl Entry {
+    fn expires(&self) -> Instant {
+        self.activity.as_ref().map_or(self.expires, |a| a.expires())
+    }
+}
+impl Clone for Entry {
+    fn clone(&self) -> Self {
+        // A route preview owns a snapshot, never a live connection clock.
+        Self {
+            track: self.track,
+            expires: self.expires(),
+            activity: None,
+            seen_reply: self.seen_reply,
+        }
+    }
 }
 #[derive(Clone, Default)]
 pub(crate) struct State {
@@ -186,10 +233,28 @@ pub(crate) struct State {
     index: BTreeMap<(u16, Key), (u64, bool)>,
 }
 impl State {
+    // NAT survives rule deletion, so an empty ruleset alone is insufficient.
+    pub(crate) fn local_tcp(&mut self, key: Key, now: Instant) -> Option<Weak<TcpActivity>> {
+        let &(id, _) = self.index.get(&(0, key))?;
+        let entry = self.entries.get_mut(&id)?;
+        let t = &entry.track;
+        if key.protocol != 6
+            || !entry.seen_reply
+            || entry.expires() <= now
+            || t.closing
+            || t.status & (8 | 16 | 32) != 8
+            || t.original != t.translated
+        {
+            return None;
+        }
+        Some(Arc::downgrade(entry.activity.get_or_insert_with(|| {
+            Arc::new(TcpActivity::new(now, entry.expires))
+        })))
+    }
     pub fn original_destination(&self, key: Key) -> Option<SocketAddr> {
         let (id, _) = self.index.get(&(0, key))?;
         let entry = self.entries.get(id)?;
-        (entry.expires > Instant::now() && entry.track.status & 8 != 0)
+        (entry.expires() > Instant::now() && entry.track.status & 8 != 0)
             .then_some(entry.track.original.tuple.destination)
     }
 
@@ -204,7 +269,7 @@ impl State {
             let expired: Vec<_> = self
                 .entries
                 .iter()
-                .filter(|(_, e)| e.expires <= now)
+                .filter(|(_, e)| e.expires() <= now)
                 .map(|(&id, _)| id)
                 .collect();
             for id in expired {
@@ -260,6 +325,7 @@ impl State {
             Entry {
                 track: t,
                 expires: now + Duration::from_secs(10),
+                activity: None,
                 seen_reply: false,
             },
         );
@@ -396,6 +462,7 @@ impl State {
             e.seen_reply |= t.reply;
         }
         e.track = saved;
+        e.activity = None;
         e.expires = Instant::now()
             + Duration::from_secs(if t.closing {
                 10
@@ -412,7 +479,7 @@ impl State {
         Some(
             self.entries
                 .get(&id)?
-                .expires
+                .expires()
                 .saturating_duration_since(Instant::now())
                 .as_secs()
                 .min(u64::from(u32::MAX)) as u32,
@@ -422,11 +489,11 @@ impl State {
         let now = Instant::now();
         self.entries
             .values()
-            .filter(|e| e.expires > now)
+            .filter(|e| e.expires() > now)
             .map(|e| {
                 (
                     e.track,
-                    e.expires
+                    e.expires()
                         .saturating_duration_since(now)
                         .as_secs()
                         .min(u32::MAX as u64) as u32,
@@ -518,6 +585,39 @@ pub(crate) fn message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_tcp_activity_expires_on_idle_and_does_not_follow_a_reused_tuple() {
+        let (a, b, _, _) = endpoints(false);
+        let mut state = State::default();
+        let syn = message(a, b, 6, 2, b"");
+        let k = key(&syn).unwrap();
+        let open = state.begin(&syn, 0).unwrap();
+        state.finish(open, true);
+        assert!(state.local_tcp(k, Instant::now()).is_none());
+        let reply = state.begin(&message(b, a, 6, 18, b""), 0).unwrap();
+        state.finish(reply, true);
+        let time = Instant::now();
+        let first = state.local_tcp(k, time).unwrap();
+        let before = first.upgrade().unwrap().expires();
+        let active = time + Duration::from_secs(20);
+        let peer = state.local_tcp(k.reverse(), active).unwrap();
+        assert_eq!(peer.upgrade().unwrap().expires(), before);
+        first.upgrade().unwrap().record(active);
+        assert_eq!(
+            peer.upgrade().unwrap().expires(),
+            active + Duration::from_secs(300)
+        );
+        assert!(state
+            .local_tcp(k, active + Duration::from_secs(301))
+            .is_none());
+        let preview = state.clone();
+        assert!(preview.entries[&open.id].activity.is_none());
+        state.delete(open.id);
+        let next = state.begin(&syn, 0).unwrap();
+        state.finish(next, true);
+        assert_ne!(next.id, open.id);
+        assert!(first.upgrade().is_none() && peer.upgrade().is_none());
+    }
     fn endpoints(v6: bool) -> (SocketAddr, SocketAddr, IpAddr, IpAddr) {
         if v6 {
             (

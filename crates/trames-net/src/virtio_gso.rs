@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Private terminating gateway. The descriptor always owns a single complete
+//! packet with valid checksums. No partial sums, chains or guest pointers.
+use super::*;
+use trames_tcpip_core::wire::{
+    ip::{IpPacket, TCP},
+    transport::{Tcp, ACK, PSH},
+};
+
+pub(crate) const GSO_STRIDE: usize = 65536;
+pub(crate) const GSO_IP: usize = GSO_STRIDE - HEADER - 14;
+pub(crate) struct TcpBatch {
+    pub flow: crate::conntrack::Key,
+    pub mss: u16,
+    pub protocol: u16,
+    pub payload: usize,
+}
+
+impl TcpBatch {
+    /// Validate the geometry of an explicitly tagged TCP packet. Never
+    /// use this alone to infer offload capability or checksum status.
+    pub(crate) fn parse(p: &[u8]) -> Option<Self> {
+        if !(1501..=GSO_IP).contains(&p.len()) {
+            return None;
+        }
+        let ip = IpPacket::parse(p).ok()?;
+        let h = ip.header;
+        if h.protocol != TCP
+            || ip.fragment.is_some()
+            || h.size() != ip.prefix.len()
+            || !ip.valid_checksum()
+            || ip.prefix.len() + ip.payload.len() != p.len()
+        {
+            return None;
+        }
+        let tcp = Tcp::parse(ip.payload).ok()?;
+        if !tcp.has(ACK) || tcp.flags & !(ACK | PSH) != 0 || tcp.urgent != 0 {
+            return None;
+        }
+        let headers = p.len() - tcp.payload.len();
+        Some(Self {
+            flow: crate::conntrack::key(p)?,
+            mss: (1500 - headers) as u16,
+            protocol: if h.source.is_ipv4() { 0x0800 } else { 0x86dd },
+            payload: tcp.payload.len(),
+        })
+    }
+    pub(crate) fn segments(&self) -> u64 {
+        self.payload.div_ceil(self.mss as usize) as u64
+    }
+    pub(crate) fn ip_bytes(&self, p: &[u8]) -> u64 {
+        self.payload as u64 + (p.len() - self.payload) as u64 * self.segments()
+    }
+}
+
+impl EthernetFrame {
+    /// Virtio TCPv4/TCPv6 GSO header for the negotiated private gateway.
+    /// The aggregate has a complete checksum. Never set NEEDS_CSUM.
+    pub fn tcp_gso_header(&self) -> Option<[u8; HEADER]> {
+        let batch = TcpBatch::parse(self.payload())?;
+        if self.outer_protocol() != batch.protocol {
+            return None;
+        }
+        let mut header = [0; HEADER];
+        header[1] = if batch.protocol == 0x0800 { 1 } else { 4 };
+        header[2..4].copy_from_slice(&((self.0.len() - batch.payload) as u16).to_le_bytes());
+        header[4..6].copy_from_slice(&batch.mss.to_le_bytes());
+        Some(header)
+    }
+}
+
+impl Queue {
+    /// The offer and acknowledgement occupy two unused words after the
+    /// available ring (including used_event). The old 2 KiB device, vhost
+    /// and an unmodified guest never exchange either word.
+    pub(super) fn negotiate_tcp_gso(&self) -> bool {
+        let slot = self.layout.avail + 8 + 2 * usize::from(self.layout.count);
+        if self.layout.stride != GSO_STRIDE
+            || slot + 4 > self.layout.used
+            || self.word(slot).load(Acquire) != 0x5453
+        {
+            return false;
+        }
+        self.word(slot + 2).store(0x5347, Release);
+        true
+    }
+}

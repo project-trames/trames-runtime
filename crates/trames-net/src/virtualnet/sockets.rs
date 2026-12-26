@@ -25,6 +25,162 @@ pub(super) fn addresses_overlap(a: SocketAddr, a_dual: bool, b: SocketAddr, b_du
     })
 }
 
+/// Options which affect a stream read. A local connection keeps the snapshot
+/// only until the next control-plane operation on either socket.
+#[derive(Clone, Copy)]
+pub(super) struct TcpRead {
+    read_closed: bool,
+    receive_inq: bool,
+    receive_low_water: i32,
+    oob_inline: bool,
+    timestamp_option: u32,
+}
+impl From<&State> for TcpRead {
+    fn from(s: &State) -> Self {
+        Self {
+            read_closed: s.read_closed,
+            receive_inq: s.receive_inq,
+            receive_low_water: s.receive_low_water,
+            oob_inline: s.oob_inline,
+            timestamp_option: s.timestamp_option,
+        }
+    }
+}
+impl TcpRead {
+    pub(super) fn receive(
+        self,
+        s: &mut tcp::Socket,
+        count: usize,
+        flags: u32,
+        wait_all: bool,
+    ) -> Result<Received> {
+        let mark = s.urgent_offset();
+        let peek = flags & MSG_PEEK != 0;
+        if flags & MSG_OOB != 0 {
+            if self.oob_inline || mark.is_none() || s.urgent_consumed() {
+                return Err(NetError(22));
+            }
+            let byte = s.urgent_byte(peek).ok_or(NetError(11))?;
+            let length = count.min(1);
+            return Ok(Received {
+                stream_minimum: 0,
+                packet_address: None,
+                netlink_address: None,
+                credentials: None,
+                ip: Default::default(),
+                packet_info: None,
+                data: if length != 0 && flags & MSG_TRUNC == 0 {
+                    vec![byte]
+                } else {
+                    Vec::new()
+                },
+                address: None,
+                length,
+                truncated: false,
+            });
+        }
+        // A normal read stops before the mark. Starting at it includes
+        // the byte inline or skips it, without advancing a peeking reader.
+        let skip = mark == Some(0) && !self.oob_inline && s.can_recv();
+        if skip && !peek && count != 0 {
+            s.discard_received(1).map_err(|_| NetError(11))?;
+        }
+        let skip_peek = skip && peek;
+        let readable = s.recv_queue().saturating_sub(usize::from(skip_peek));
+        if count == 0 || readable == 0 {
+            if count != 0 {
+                if let Some(failure) = s.take_failure() {
+                    return Err(NetError(tcp_errno(failure)));
+                }
+                if s.may_recv() && !self.read_closed {
+                    return Err(NetError(11));
+                }
+            }
+            return Ok(Received {
+                stream_minimum: 0,
+                packet_address: None,
+                netlink_address: None,
+                credentials: None,
+                ip: crate::ReceivedIp {
+                    tcp_inq: self.receive_inq.then(|| s.receive_queue_hint()),
+                    ..Default::default()
+                },
+                packet_info: None,
+                data: Vec::new(),
+                address: None,
+                length: 0,
+                truncated: false,
+            });
+        }
+        let available = count
+            .min(readable)
+            .min(mark.filter(|offset| *offset != 0).unwrap_or(usize::MAX));
+        let timestamp = if self.timestamp_option != 0 {
+            s.receive_timestamp(available)
+                .map(|ns| (self.timestamp_option, ns))
+        } else {
+            None
+        };
+        let (bytes, size) = if flags & MSG_TRUNC != 0 {
+            let size = if flags & MSG_PEEK == 0 {
+                s.discard_received(available).map_err(|_| NetError(11))?
+            } else {
+                available
+            };
+            (Vec::new(), size)
+        } else {
+            let mut bytes = vec![0; available];
+            let size = if skip_peek {
+                Ok(s.peek_after_urgent(&mut bytes))
+            } else if peek {
+                s.peek_slice(&mut bytes)
+            } else {
+                s.recv_slice(&mut bytes)
+            }
+            .map_err(|_| NetError(11))?;
+            bytes.truncate(size);
+            (bytes, size)
+        };
+        let stream_minimum = if mark == Some(available)
+            || self.read_closed
+            || !matches!(
+                s.state(),
+                tcp::State::Established | tcp::State::FinWait1 | tcp::State::FinWait2
+            ) {
+            0
+        } else {
+            self.receive_low_water as usize
+        };
+        if flags & (MSG_PEEK | MSG_DONTWAIT) == MSG_PEEK && stream_minimum != 0 {
+            let target = if wait_all {
+                count
+            } else {
+                count.min(stream_minimum)
+            };
+            if size < target {
+                s.wait_for_readable_bytes(target);
+            }
+        }
+        let tcp_inq = self.receive_inq.then(|| s.receive_queue_hint());
+        Ok(Received {
+            stream_minimum,
+            packet_address: None,
+            netlink_address: None,
+            credentials: None,
+            ip: crate::ReceivedIp {
+                tcp_inq,
+                timestamp,
+                ..Default::default()
+            },
+            packet_info: None,
+            data: bytes,
+            address: None,
+            length: size,
+            truncated: false,
+        })
+    }
+}
+
 impl Socket {
     pub fn subscribe_tcp_ready(
         &self,
@@ -925,6 +1081,14 @@ impl Socket {
         socket.uid.set(self.uid.get());
         socket.mark.set(self.mark.get());
         socket.route_device.set(self.route_device.get());
+        if connected {
+            self.network
+                .0
+                .fabric
+                .0
+                .borrow_mut()
+                .pair_tcp(&socket, local, peer, handle);
+        }
         Ok((socket, self.presented(peer)))
     }
     pub fn disconnect_udp(&self) -> Result<()> {
@@ -1266,6 +1430,24 @@ impl Socket {
         destination: Option<SocketAddr>,
         control: crate::DatagramControl,
     ) -> Result<usize> {
+        // A paired endpoint revalidates both route revisions, its egress
+        // grant and all observers. Unpaired sends keep the regular checks.
+        if self.kind == 1
+            && control == Default::default()
+            && flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) == 0
+            && bytes.len() <= MAX_TRANSFER
+        {
+            if let Some(result) = self.local_io(|s, _| {
+                let count = s.send_slice(bytes).map_err(|_| NetError(32))?;
+                if count == 0 && !bytes.is_empty() {
+                    Err(NetError(11))
+                } else {
+                    Ok(count)
+                }
+            }) {
+                return result;
+            }
+        }
         let info = control.packet_info;
         if self.kind == 1 && self.network.0.managed_uplink {
             if let Some(peer) = self.state.borrow().peer {
@@ -1420,10 +1602,27 @@ impl Socket {
             // A full queue can still own pending IP fragments. Advance that
             // original resource before returning EAGAIN, as on successful IO.
             i.tick();
+            if self.empty_udp_at.get() != 0 && i.external.is_none() && !i.dynamic_sources() {
+                // A request/reply endpoint often reads while the responder
+                // is still in its turn. Recheck after the send, including
+                // self delivery, all wildcard binds and asynchronous errors.
+                let state = self.state.borrow();
+                if !state.read_closed
+                    && !state.udp_errors.as_ref().unwrap().ready()
+                    && i.nodes.get(&self.network.0.key).is_some_and(|n| {
+                        state
+                            .handles
+                            .iter()
+                            .all(|h| !n.sockets.get::<udp::Socket>(*h).can_recv())
+                    })
+                {
+                    self.empty_udp_at.set(i.transaction);
+                }
+            }
             if i.udp_pressure {
                 // Let an already waiting local reader take the fabric
                 // before the producer can fill and drop the next datagram.
-                i.unlock_fair();
+                i.handoff_udp();
             }
             sent?;
             return Ok(bytes.len());
@@ -1510,7 +1709,29 @@ impl Socket {
         if self.kind == 4 {
             return self.recv_raw(count, flags);
         }
-        let mut i = self.network.0.fabric.0.borrow_mut();
+        if self.kind == 1 && flags & MSG_OOB == 0 {
+            if let Some(result) =
+                self.local_io(|s, options| options.receive(s, count, flags, wait_all))
+            {
+                return result;
+            }
+        }
+        let fabric = &self.network.0.fabric;
+        // A failed try alone never implies EAGAIN. Only reuse a proven
+        // empty queue from the last fully released transaction. A later
+        // commit (including shutdown and errors) invalidates this hint.
+        // With no contender always drive the ordinary timers and ingress.
+        let mut i = if self.kind == 2 {
+            match fabric.0.try_borrow_mut() {
+                Some(guard) => guard,
+                None if self.empty_udp_at.get() == fabric.1.committed.get() => {
+                    return Err(NetError(11))
+                }
+                None => fabric.0.borrow_mut(),
+            }
+        } else {
+            fabric.0.borrow_mut()
+        };
         // Buffered data belongs to this socket. Do not advance unrelated
         // protocol resources just to dequeue it; progress only on exhaustion.
         i.observe_unless(|i| {
@@ -1577,141 +1798,18 @@ impl Socket {
         let n = i.nodes.get_mut(&self.network.0.key).ok_or(NetError(100))?;
         if self.kind == 1 {
             let s = n.sockets.get_mut::<tcp::Socket>(state.handles[0]);
-            let mark = s.urgent_offset();
-            let peek = flags & MSG_PEEK != 0;
-            if flags & MSG_OOB != 0 {
-                if state.oob_inline || mark.is_none() || s.urgent_consumed() {
-                    return Err(NetError(22));
-                }
-                let byte = s.urgent_byte(peek).ok_or(NetError(11))?;
-                let length = count.min(1);
-                return Ok(Received {
-                    stream_minimum: 0,
-                    packet_address: None,
-                    netlink_address: None,
-                    credentials: None,
-                    ip: Default::default(),
-                    packet_info: None,
-                    data: if length != 0 && flags & MSG_TRUNC == 0 {
-                        vec![byte]
-                    } else {
-                        Vec::new()
-                    },
-                    address: None,
-                    length,
-                    truncated: false,
-                });
-            }
-            // A normal read stops before the mark. Starting at it includes
-            // the byte inline or skips it, without advancing a peeking reader.
-            let skip = mark == Some(0) && !state.oob_inline && s.can_recv();
-            if skip && !peek && count != 0 {
-                s.discard_received(1).map_err(|_| NetError(11))?;
-            }
-            let skip_peek = skip && peek;
-            let readable = s.recv_queue().saturating_sub(usize::from(skip_peek));
-            if count == 0 || readable == 0 {
-                if count != 0 {
-                    if let Some(failure) = s.take_failure() {
-                        return Err(NetError(tcp_errno(failure)));
-                    }
-                    if s.may_recv() && !state.read_closed {
-                        return Err(NetError(11));
-                    }
-                }
-                return Ok(Received {
-                    stream_minimum: 0,
-                    packet_address: None,
-                    netlink_address: None,
-                    credentials: None,
-                    ip: crate::ReceivedIp {
-                        tcp_inq: state.receive_inq.then(|| s.receive_queue_hint()),
-                        ..Default::default()
-                    },
-                    packet_info: None,
-                    data: Vec::new(),
-                    address: None,
-                    length: 0,
-                    truncated: false,
-                });
-            }
-            let available = count
-                .min(readable)
-                .min(mark.filter(|offset| *offset != 0).unwrap_or(usize::MAX));
-            let timestamp = if state.timestamp_option != 0 {
-                s.receive_timestamp(available)
-                    .map(|ns| (state.timestamp_option, ns))
-            } else {
-                None
-            };
-            let (bytes, size) = if flags & MSG_TRUNC != 0 {
-                let size = if flags & MSG_PEEK == 0 {
-                    s.discard_received(available).map_err(|_| NetError(11))?
-                } else {
-                    available
-                };
-                (Vec::new(), size)
-            } else {
-                let mut bytes = vec![0; available];
-                let size = if skip_peek {
-                    Ok(s.peek_after_urgent(&mut bytes))
-                } else if peek {
-                    s.peek_slice(&mut bytes)
-                } else {
-                    s.recv_slice(&mut bytes)
-                }
-                .map_err(|_| NetError(11))?;
-                bytes.truncate(size);
-                (bytes, size)
-            };
-            let stream_minimum = if mark == Some(available)
-                || state.read_closed
-                || !matches!(
-                    s.state(),
-                    tcp::State::Established | tcp::State::FinWait1 | tcp::State::FinWait2
-                ) {
-                0
-            } else {
-                state.receive_low_water as usize
-            };
-            if flags & (MSG_PEEK | MSG_DONTWAIT) == MSG_PEEK && stream_minimum != 0 {
-                let target = if wait_all {
-                    count
-                } else {
-                    count.min(stream_minimum)
-                };
-                if size < target {
-                    s.wait_for_readable_bytes(target);
-                }
-            }
-            // Dequeuing preserves the cumulative ACK number. Only a newly
-            // advertisable window needs an extra fabric poll.
-            let advertise = flags & MSG_PEEK == 0 && size != 0 && s.window_to_update();
-            let tcp_inq = state.receive_inq.then(|| s.receive_queue_hint());
+            let result = TcpRead::from(&*state).receive(s, count, flags, wait_all)?;
+            let advertise =
+                flags & (MSG_PEEK | MSG_OOB) == 0 && result.length != 0 && s.window_to_update();
             n.dirty |= advertise;
             drop(state);
             if advertise {
                 i.tick();
             }
-            Ok(Received {
-                stream_minimum,
-                packet_address: None,
-                netlink_address: None,
-                credentials: None,
-                ip: crate::ReceivedIp {
-                    tcp_inq,
-                    timestamp,
-                    ..Default::default()
-                },
-                packet_info: None,
-                data: bytes,
-                address: None,
-                length: size,
-                truncated: false,
-            })
+            Ok(result)
         } else {
             for h in &state.handles {
-                let s = n.sockets.get_mut::<udp::Socket>(*h);
+                let s = n.sockets.get::<udp::Socket>(*h);
                 if let Ok((data, meta)) = s.peek() {
                     // Peer filtering occurs on ingress. Datagrams queued before
                     // connect retain their original source and delivery order.
@@ -1725,7 +1823,7 @@ impl Socket {
                     let bytes = if flags & MSG_PEEK != 0 {
                         data[..count.min(size)].to_vec()
                     } else {
-                        let (mut bytes, _) = s.recv().map_err(|_| NetError(11))?;
+                        let (mut bytes, _) = n.sockets.recv_udp(*h).map_err(|_| NetError(11))?;
                         bytes.truncate(count);
                         bytes
                     };
@@ -1834,6 +1932,9 @@ impl Socket {
                     length: 0,
                     truncated: false,
                 });
+            }
+            if !state.read_closed && i.external.is_none() && !i.dynamic_sources() {
+                self.empty_udp_at.set(i.transaction);
             }
             Err(NetError(11))
         }

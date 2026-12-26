@@ -29,6 +29,15 @@ pub trait ExternalLink: Send {
     fn owns_gateway(&self) -> bool {
         false
     }
+    /// True only for an explicitly negotiated, private terminating gateway.
+    /// A wire, TAP, or an ordinary Ethernet device never accepts aggregates.
+    fn private_tcp_gso(&self) -> bool {
+        false
+    }
+    /// Separate entry so a raw oversized frame cannot opt into GSO.
+    fn send_tcp_batch(&mut self, _frame: Frame) -> usize {
+        1
+    }
     fn send(&mut self, peer: Option<u8>, frame: Frame) -> usize;
     fn receive(&mut self, limit: usize, out: &mut Vec<(u8, Frame)>);
     fn flush(&mut self) -> usize;
@@ -64,6 +73,7 @@ mod tests {
         incoming: Vec<(u8, Frame)>,
         sent: Vec<(Option<u8>, Frame)>,
         closed: bool,
+        private: bool,
     }
     struct MemoryLink {
         state: Arc<parking_lot::Mutex<State>>,
@@ -72,6 +82,16 @@ mod tests {
     impl ExternalLink for MemoryLink {
         fn local_id(&self) -> u8 {
             2
+        }
+        fn owns_gateway(&self) -> bool {
+            self.state.lock().private
+        }
+        fn private_tcp_gso(&self) -> bool {
+            self.state.lock().private
+        }
+        fn send_tcp_batch(&mut self, frame: Frame) -> usize {
+            assert!(self.private_tcp_gso());
+            self.send(None, frame)
         }
         fn send(&mut self, peer: Option<u8>, frame: Frame) -> usize {
             self.state.lock().sent.push((peer, frame));
@@ -189,5 +209,119 @@ mod tests {
         drop(n);
         drop(fabric);
         assert!(state.lock().closed);
+    }
+
+    #[test]
+    fn private_gateway_transfers_batches_but_resegments_before_a_new_tap() {
+        use std::net::TcpListener;
+        use trames_shared::io::{Read, Write};
+        let state = Arc::new(parking_lot::Mutex::new(State {
+            private: true,
+            ..Default::default()
+        }));
+        let f = Fabric::new().unwrap();
+        let net = crate::Network::virtual_network(&f, 2, NetworkMode::Full).unwrap();
+        f.attach_link(
+            Box::new(MemoryLink {
+                state: state.clone(),
+                wait: Arc::default(),
+            }),
+            false,
+        )
+        .unwrap();
+        let mut gateway = EthernetGateway::new(2, NetworkMode::Full).unwrap();
+        gateway.host_services().unwrap();
+        gateway.enable_private_tcp_gso();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = SocketAddr::new(HOST_V4, listener.local_addr().unwrap().port());
+        let client = net.socket(2, 1, 0).unwrap();
+        assert_eq!(client.connect(target), Err(NetError(115)));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut exchange = || {
+            assert!(Instant::now() < deadline, "guest gateway did not progress");
+            f.tick();
+            let mut l = state.lock();
+            let mut sent_larges = 0;
+            let mut answers = vec![];
+            for (_, frame) in l.sent.drain(..) {
+                if frame.0.len() > 1514 {
+                    let h = frame.tcp_gso_header().unwrap();
+                    assert_eq!(&h[..6], &[0, 1, 54, 0, 180, 5]);
+                    sent_larges += 1;
+                    assert!(gateway.ingress_tcp_batch(&frame, &h));
+                    continue;
+                }
+                if let Some(reply) = gateway.ingress(&frame) {
+                    answers.push(reply);
+                }
+            }
+            answers.extend(gateway.poll());
+            let replies = answers.iter().filter(|a| a.0.len() > 1514).count();
+            l.incoming
+                .extend(answers.into_iter().map(|frame| (1, frame)));
+            (sent_larges, replies)
+        };
+        while !client.connect_complete().unwrap() {
+            exchange();
+        }
+        let (mut host, _) = listener.accept().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let data: Vec<_> = (0..8192).map(|i| (i % 251) as u8).collect();
+        assert_eq!(client.send(&data, 0, None), Ok(data.len()));
+        let (sent, _) = exchange();
+        assert!(sent > 0, "no Guest TX batch: {:?}", f.offload_stats());
+        for _ in 0..3 {
+            exchange();
+        }
+        let mut read = vec![0; data.len()];
+        host.read_exact(&mut read).unwrap();
+        assert_eq!(read, data);
+        for observe in [false, true] {
+            host.write_all(&data).unwrap();
+            while exchange().1 == 0 {
+                std::thread::yield_now();
+            }
+            // A batch has already left the gateway. Bind the observer before
+            // handing the queued descriptor to the receiving stack.
+            let mut inflight = core::mem::take(&mut state.lock().incoming);
+            let tap = observe.then(|| {
+                let s = net.socket(17, 3, 3u16.to_be().into()).unwrap();
+                s.bind_bytes(&crate::packet_socket::address(2, 3, 0, [0; 6]))
+                    .unwrap();
+                s
+            });
+            state.lock().incoming.append(&mut inflight);
+            let mut read = vec![];
+            while read.len() < data.len() {
+                exchange();
+                match client.recv(data.len(), 0) {
+                    Ok(p) => read.extend_from_slice(&p.data),
+                    Err(NetError(11)) => {}
+                    Err(e) => panic!("recv {e:?}"),
+                }
+            }
+            assert_eq!(read, data);
+            if let Some(s) = tap {
+                let mut captured = 0;
+                while let Ok(p) = s.recv(65536, MSG_DONTWAIT) {
+                    let frame = Frame::new(&p.data).unwrap();
+                    assert!(frame.0.len() <= 1514);
+                    if frame.source() != [2, 0x54, 0x72, 0x61, 0, 1] || frame.protocol() != 0x800 {
+                        continue;
+                    }
+                    let ip = frame.payload();
+                    assert!(packet::valid_transport(ip));
+                    let header = packet::header(ip).unwrap();
+                    if header.protocol == 6 {
+                        captured +=
+                            trames_tcpip_core::wire::transport::Tcp::parse(&ip[header.offset..])
+                                .unwrap()
+                                .payload
+                                .len();
+                    }
+                }
+                assert_eq!(captured, data.len());
+            }
+        }
     }
 }

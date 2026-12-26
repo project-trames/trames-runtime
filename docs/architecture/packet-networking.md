@@ -65,6 +65,53 @@ restores wire fragments. A plain bridge forwards fragments without inspecting
 transport headers. Virtual gateway endpoints also reassemble wire fragments
 before flow lookup; large native UDP replies are fragmented for Ethernet MTU.
 
+## Private TCP and packet visibility
+
+Two accepted endpoints of one established TCP connection can share a
+connection lock. The registry retains the original handles and generations.
+Activation checks both tuples, routes, link and neighbor state, unmodified
+conntrack entries and empty transit queues. A private loopback pair or two
+directly attached Ethernet neighbors can qualify. A separate permit covers
+a resumable data syscall. The actual transport borrow lasts only for the IO
+operation. No pair holder waits for the registry or a topology writer.
+Other pairs can transmit concurrently even while the registry is busy.
+
+The two TCP engines exchange typed segments directly from the sender's
+retransmission queue. New data is grouped into at most 64 logical segments
+and 65,535 IP bytes. The advertised MSS, congestion window, receive credit,
+ACKs and protocol deadlines still apply. The typed path avoids constructing
+and checksumming a byte representation. Counters account for the logical
+packets and headers. Only delivered traffic refreshes connection expiry.
+
+Each turn rechecks topology revisions, capture, firewall state and connection
+liveness. Control operations, timers and teardown put both original sockets,
+queued bytes and pending readiness edges back in the interface before access.
+A busy resumable operation returns a subscription. Link faults, raw readers,
+packet sockets, socket filters, NAT, policy routes, bridge forwarding and
+external Ethernet peers use the packet path. These controls remain serialized
+within their fabric. A registry lookup or wake publication is separate from
+moving stream data. Callbacks run after release.
+
+### Private Guest gateway
+
+A Session monitor terminating a private outbound grant can negotiate TCP
+segmentation with its Guest. For boards with at least 512 MiB of RAM, each
+split ring reserves 32 slots of 64 KiB, adding 3 MiB across both rings
+compared with the original two sets of 256 slots of 2 KiB. The offer and
+acknowledgement occupy unused words after the TX available ring and its event
+index. An old peer never acknowledges the offer. Smaller boards, external
+streams, TAP and vhost use their existing layouts.
+
+Only a negotiated descriptor can carry a TCPv4 or TCPv6 batch. The virtio
+header declares the TCP payload limit and header length. There are no partial
+checksums or cross-VM pointers. The monitor copies the bounded descriptor
+before validation. The Guest and gateway check complete checksums at the VM
+boundary. Neither endpoint grants a route or access to a host service based
+on an offload tag. Before a newly observed packet can reach a filter, tap,
+or ordinary link, the stack reconstructs the individual TCP segments with
+their sequence numbers, flags, IP lengths and transport checksums. A regular
+large datagram retains its normal IP fragmentation semantics.
+
 ## Linux controls
 
 | Interface | Implemented scope |
@@ -103,11 +150,12 @@ Absent packet observers, capture skips its observer/queue lock and packet copy.
 Private Trames networks transport length-framed Ethernet through nonblocking
 Unix streams. Each peer owns its connection, partial-write offset and bounded
 2 MiB pending-frame queue. A frame is retained across short writes; actual
-writable readiness resumes a blocked connection. Receive decoding preserves
-partial frames and accepts full-size IP datagrams instead of truncating them
-at 4 KiB. The existing executor observes one stable resource event source;
-no connection-broker thread is added. Learned unicast avoids directory discovery; floods discover
-peers only within that named network. The transport is internal to Trames and
+writable readiness resumes a blocked connection. The wire allocates one 64 KiB
+read buffer on its first incoming connection. Each peer retains its own
+incomplete header or payload. Decoding accepts full-size IP datagrams across
+reads. The existing executor observes one stable resource event source.
+Learned unicast avoids directory discovery. Flooding discovers peers only
+within that named network. The transport is internal to Trames and
 requires matching runtime versions at both ends. It never exposes the LAN's L2
 segment. STP/RSTP, distributed loop detection, LACP and multicast snooping are
 not implemented; userspace relays must not form forwarding cycles. The bounded
@@ -122,9 +170,14 @@ below occupied data preserves the queue and blocks enqueue until it drains.
 The IP port carries whole datagrams through routing and NAT. Egress fragments
 IPv4 and IPv6 at the selected link MTU. A busy port retains unsent packets
 for retry.
-When a local UDP reader cannot fit another datagram of the same size,
-a Hosted sender gives a waiting executor priority on the existing fabric
-lock. Guest uses the usual scheduler notifications. TCP half-close also
+When an accepted datagram leaves a UDP queue at least three quarters full
+by bytes or records, or unable to fit another equal datagram, a Hosted
+sender gives a waiting reader priority on unlock. After an outer release
+it yields once to runnable readers. Full-queue drops never wait or retry.
+Guest uses the usual scheduler notifications. A contended empty read can
+reuse EAGAIN only for the last completed transaction of a local fabric with
+no dynamic sources. Delivery, errors and shutdown invalidate this hint.
+TCP half-close also
 notifies local waiters after unlock, including when the peer window is zero.
 A full nonblocking writer advances its own pending protocol work before
 returning EAGAIN, without reacquiring the fabric or borrowing a guest task.
@@ -138,12 +191,12 @@ timeout. Overlaps invalidate a datagram. An IPv6 atomic fragment bypasses
 incomplete entries even when its ID matches. Pure bridge forwarding does
 not reassemble packets.
 
-The mutable fabric transaction remains the owner of the shared protocol stack.
-Within it, only dirty nodes, queued ingress and due protocol deadlines poll
-interfaces. Buffered socket reads do not progress unrelated nodes. Empty
-firewall policy and non-translating conntrack hits avoid redundant rule locks,
-route lookups and transport checksum rewrites. This reduces work inside the
-transaction; it does not claim per-flow parallel protocol execution.
+The fabric owns registration, packet processing, forwarding, shared protocol
+timers and control operations. Only dirty nodes, queued ingress and due
+deadlines poll interfaces. Buffered reads do not advance unrelated nodes.
+Eligible private TCP data uses the per-connection path above. Empty policy
+and non-translating conntrack hits avoid redundant rule locks, route lookups
+and transport checksum rewrites.
 
 A weak protocol-resource handle registers its actual native/Unix event sources
 and earliest protocol deadline with the existing executor. It can complete ARP
@@ -179,6 +232,9 @@ target/debug/trames-run --network full --cpus 2 --max-instructions 100000000 tar
 The [migration report](../validation/trames-tcpip-20261226.md) records the
 pinned upstream version, platform checks, Linux interoperability, original
 gVisor socket results and paired measurements against the previous stack.
+The [offload report](../validation/trames-tcpip-offload-20261226.md) covers
+small datagrams, per-connection TCP execution, private device negotiation
+and measured HVF and WHPX guest transfers.
 
 ## Validation checkpoint — 2026-11-17
 

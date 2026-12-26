@@ -81,7 +81,9 @@ pub use native::{
 pub use trames_tcpip_core::iface::TransportCounters;
 #[cfg(not(target_os = "none"))]
 pub use virtualnet::EthernetGateway;
-pub use virtualnet::{ExternalLink, Fabric, LinkStats, LinkWait, NetworkInfo, NetworkStats};
+pub use virtualnet::{
+    ExternalLink, Fabric, LinkStats, LinkWait, NetworkInfo, NetworkStats, OffloadStats,
+};
 type Result<T> = core::result::Result<T, NetError>;
 use trames_kernel_net::{linger_bytes, parse_linger};
 
@@ -678,6 +680,21 @@ impl Socket {
                 Ok(run(self))
             }
         };
+        if !control {
+            let local = match &self.backend {
+                SocketBackend::Virtual(socket) => socket.admit_local_tcp(signal)?,
+                SocketBackend::Hybrid(socket) if socket.uses_guest_transport() => {
+                    match socket.active_guest() {
+                        Some(guest) => guest.admit_local_tcp(signal)?,
+                        None => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(_turn) = local {
+                return enter();
+            }
+        }
         match &fabric {
             Some(fabric) => fabric.with_admission(signal, enter)?,
             None => enter(),
@@ -1132,7 +1149,7 @@ impl Socket {
     pub fn into_linger(self) -> Option<TcpLinger> {
         let socket = match &self.backend {
             SocketBackend::Virtual(s) => s.clone(),
-            SocketBackend::Hybrid(s) => s.guest_for_close()?,
+            SocketBackend::Hybrid(s) => s.active_guest()?,
             _ => return None,
         };
         let deadline = trames_shared::time::Instant::now() + socket.start_linger()?;

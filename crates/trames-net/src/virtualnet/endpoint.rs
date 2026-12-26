@@ -17,6 +17,7 @@ pub struct EthernetGateway {
     network: Network,
     mac: Mac,
     serial: u32,
+    private_gso: bool,
 }
 
 impl EthernetGateway {
@@ -37,7 +38,49 @@ impl EthernetGateway {
             network,
             mac: [2, 0x54, 0x72, 0x61, 0, id],
             serial: 0,
+            private_gso: false,
         })
+    }
+
+    /// Enable the private device only after it acknowledged the offer.
+    /// Never use this mode on the standalone framed Ethernet stream.
+    pub fn enable_private_tcp_gso(&mut self) {
+        self.network
+            .0
+            .fabric
+            .0
+            .borrow_mut()
+            .gateway
+            .node
+            .port
+            .offload = Some(gso::Device::Gateway(self.mac[5]));
+        self.private_gso = true;
+    }
+
+    /// Accept only an explicitly tagged aggregate. An invalid virtio
+    /// header is a device error. Normal IP rejection remains a packet drop.
+    pub fn ingress_tcp_batch(&mut self, frame: &Frame, header: &[u8]) -> bool {
+        if !self.private_gso
+            || !frame
+                .tcp_gso_header()
+                .is_some_and(|expected| expected == header)
+        {
+            return false;
+        }
+        let key = self.network.0.key;
+        let mut inner = self.network.0.fabric.0.borrow_mut();
+        if frame.source() != self.mac
+            || frame.destination() != ROUTER
+            || !self.accept_ip(
+                &mut inner,
+                key,
+                frame,
+                u16::from_le_bytes([header[4], header[5]]),
+            )
+        {
+            inner.stats.dropped += 1;
+        }
+        true
     }
 
     /// Give this private fabric an explicit host loopback alias. Direct
@@ -93,13 +136,13 @@ impl EthernetGateway {
         if let Some(reply) = crate::netdev::ethernet_gateway(frame, ROUTER, v4(1), v6(1)) {
             return Some(reply);
         }
-        if frame.destination() != ROUTER || !self.accept_ip(&mut inner, key, frame) {
+        if frame.destination() != ROUTER || !self.accept_ip(&mut inner, key, frame, 0) {
             inner.stats.dropped += 1;
         }
         None
     }
 
-    fn accept_ip(&self, inner: &mut Inner, key: u64, frame: &Frame) -> bool {
+    fn accept_ip(&self, inner: &mut Inner, key: u64, frame: &Frame, mss: u16) -> bool {
         let data = frame.payload();
         let Some(h) = packet::header(data) else {
             return false;
@@ -130,11 +173,19 @@ impl EthernetGateway {
         {
             return false;
         }
+        // A validated batch has no IP fragments. Retain the explicit
+        // descriptor tag, never promote an ordinary reassembled datagram.
+        if mss != 0 {
+            let now = inner.now();
+            return inner
+                .gateway
+                .ingress_tcp_batch(key, data.to_vec(), &h, &inner.nodes, now, mss);
+        }
         let input = &mut inner.nodes.get_mut(&key).unwrap().gateway_rx;
         if !input.receive_packet(data.to_vec()) {
             return false;
         }
-        let Some((ip, _, _)) = input.rx.pop_front() else {
+        let Some((ip, _, _, _)) = input.rx.pop_front() else {
             return true;
         };
         let Some(header) = packet::header(&ip) else {
@@ -154,7 +205,12 @@ impl EthernetGateway {
             let node = inner.nodes.get_mut(&self.network.0.key).unwrap();
             core::mem::take(&mut node.port.rx)
         };
-        for (ip, _, _) in packets {
+        for (ip, _, _, mss) in packets {
+            if mss != 0 && self.private_gso {
+                let protocol = if ip[0] >> 4 == 4 { 0x0800 } else { 0x86dd };
+                out.push(Frame::build(ROUTER, self.mac, protocol, &ip));
+                continue;
+            }
             self.serial = self.serial.wrapping_add(1);
             let protocol = if ip[0] >> 4 == 4 { 0x0800 } else { 0x86dd };
             if let Some(parts) = packet::fragment_link(ip, packet::MTU, self.serial) {

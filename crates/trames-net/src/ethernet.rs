@@ -47,12 +47,17 @@ impl Frame {
         Ok(f)
     }
     pub fn build(source: Mac, destination: Mac, protocol: u16, payload: &[u8]) -> Self {
-        let mut v = Vec::with_capacity(14 + payload.len());
-        v.extend_from_slice(&destination);
-        v.extend_from_slice(&source);
-        v.extend_from_slice(&protocol.to_be_bytes());
-        v.extend_from_slice(payload);
-        Self(v.into(), 0)
+        // Keep the single allocation and copy the payload as a slice. A
+        // chained iterator can turn a whole GSO batch into a byte loop.
+        let mut bytes = Arc::<[u8]>::new_uninit_slice(14 + payload.len());
+        let data = Arc::get_mut(&mut bytes).unwrap();
+        data[..6].write_copy_of_slice(&destination);
+        data[6..12].write_copy_of_slice(&source);
+        data[12..14].write_copy_of_slice(&protocol.to_be_bytes());
+        data[14..].write_copy_of_slice(payload);
+        // SAFETY: the four disjoint writes above cover the entire fresh
+        // allocation before the first shared reference can escape.
+        Self(unsafe { bytes.assume_init() }, 0)
     }
     pub fn source(&self) -> Mac {
         self.0[6..12].try_into().unwrap()
@@ -387,6 +392,9 @@ impl Switch {
         self.table.edit(|t| t.retain(|e| e.entry.port != port));
     }
 }
+// Most link steps have exactly one successor. Preserve fanout and fragment
+// ordering by spilling only the exceptional multi-frame cases.
+pub(crate) type Actions = smallvec::SmallVec<[Action; 1]>;
 #[derive(Clone)]
 pub(crate) enum Action {
     Send(u64, u32, Frame),
@@ -397,3 +405,19 @@ pub(crate) enum Action {
 }
 mod neighbor;
 pub(crate) use neighbor::{Event as NeighborEvent, NeighborCache};
+
+#[test]
+fn shared_frame_initializes_the_entire_header_and_payload() {
+    let src = [2, 12, 13, 14, 15, 16];
+    let dst = [2, 32, 33, 34, 35, 36];
+    for len in [0, 1, 92, 1500, 16360, 65512] {
+        let data: Vec<_> = (0..len).map(|n| (n % 251) as u8).collect();
+        let frame = Frame::build(src, dst, 0x86dd, &data);
+        assert_eq!(frame.0.len(), len + 14);
+        assert_eq!(frame.source(), src);
+        assert_eq!(frame.destination(), dst);
+        assert_eq!(frame.outer_protocol(), 0x86dd);
+        assert_eq!(frame.payload(), data);
+        assert_eq!(frame.1, 0);
+    }
+}

@@ -19,9 +19,12 @@ use trames_shared::flows;
 #[cfg(not(target_os = "none"))]
 pub use wire::{WireSource, WireWait};
 mod gateway;
+mod gso;
 mod link;
+mod local_tcp;
 use crate::LinkSignal;
 pub use link::{ExternalLink, LinkWait};
+pub use local_tcp::OffloadStats;
 #[cfg(test)]
 mod icmp_tests;
 pub(crate) mod packet;
@@ -58,29 +61,58 @@ const BUFFER: usize = 65536;
 // Reading an event-source revision must not open a packet transaction.
 // Only the fabric owner writes the counter. It is a hint for rearming,
 // never a publication channel for socket state.
-pub struct Fabric(FabricState<Inner>, Arc<Cell<u64>>);
+pub struct Fabric(FabricState<Inner>, Arc<Revisions>);
+struct Revisions {
+    uplink: Cell<u64>,
+    committed: Cell<u64>,
+}
 pub(crate) struct ProtocolSnapshot {
     pub external: Option<LinkWait>,
     pub deadline: Option<Instant>,
     pub dns: Option<(Arc<LinkSignal>, Instant)>,
     pub native: Vec<(Arc<native::Socket>, u16)>,
 }
-struct InjectedPacket {
+struct TransitPacket {
+    segment_size: u16,
     mark: u32,
     node: u64,
-    interface: u32,
-    kind: PacketType,
+    ingress: Option<(u32, PacketType)>,
+    route: Option<IpAddr>,
     source: [u8; 6],
     bytes: Vec<u8>,
 }
+impl TransitPacket {
+    fn outgoing(node: u64, tx: packet::Outgoing) -> Self {
+        let packet::Outgoing {
+            bytes,
+            route,
+            mark,
+            segment_size,
+        } = tx;
+        Self {
+            segment_size,
+            node,
+            ingress: None,
+            source: [0; 6],
+            route,
+            mark,
+            bytes,
+        }
+    }
+}
 struct Inner {
+    // Last complete control transaction. A contended nonblocking reader
+    // may reuse its empty observation until another turn publishes state.
+    transaction: u64,
     drivers: Vec<Weak<trames_shared::Readiness>>,
+    active_tcp: Vec<Arc<local_tcp::Pair>>,
+    offload_stats: local_tcp::OffloadStats,
     driver_dirty: bool,
     udp_pressure: bool,
     armed_until: Option<Instant>,
     close_batch_until: Option<Instant>,
     notifications: Vec<Arc<trames_shared::Readiness>>,
-    injected: VecDeque<InjectedPacket>,
+    transit: VecDeque<TransitPacket>,
     ethernet: VecDeque<(crate::netdev::View, crate::ethernet::Action)>,
     ethernet_switch: crate::ethernet::Switch,
     started: Instant,
@@ -92,7 +124,7 @@ struct Inner {
     drop_every: u32,
     corrupt_every: u32,
     external: Option<link::External>,
-    revision: Arc<Cell<u64>>,
+    revision: Arc<Revisions>,
 }
 struct DetachedTcp {
     reuse_addr: bool,
@@ -392,6 +424,8 @@ pub(super) struct SocketMeta {
     // under its actual fabric. A registry observer can outlive Socket and
     // retains the gate, never a second socket or a close callback.
     state: FabricMember<Inner, State>,
+    local_tcp: trames_shared::Published<local_tcp::Endpoint>,
+    empty_udp_at: Cell<u64>,
     // SO_LINGER is one socket option. A final close with no wait needs
     // neither the transport state nor a separate pass through the fabric.
     linger_policy: Cell<[u32; 2]>,
@@ -678,15 +712,21 @@ fn make_node(id: u8, now: trames_tcpip_core::time::Instant) -> Result<Box<Node>>
 }
 impl Fabric {
     pub fn new() -> Result<Self> {
-        let revision = Arc::default();
+        let revision = Arc::new(Revisions {
+            uplink: Cell::new(0),
+            committed: Cell::new(1),
+        });
         let inner = Inner {
+            transaction: 1,
             drivers: Vec::new(),
+            active_tcp: Vec::new(),
+            offload_stats: Default::default(),
             driver_dirty: false,
             udp_pressure: false,
             armed_until: None,
             close_batch_until: None,
             notifications: Vec::new(),
-            injected: VecDeque::new(),
+            transit: VecDeque::new(),
             ethernet: VecDeque::new(),
             ethernet_switch: Default::default(),
             started: Instant::now(),
@@ -767,7 +807,7 @@ impl Fabric {
     fn protocol_delay(inner: &mut Inner) -> Option<Duration> {
         let now = inner.now();
         if !inner.ethernet.is_empty()
-            || !inner.injected.is_empty()
+            || !inner.transit.is_empty()
             || inner.external.as_ref().is_some_and(|e| e.has_pending())
             || inner
                 .nodes
@@ -869,7 +909,7 @@ impl Fabric {
         Ok(())
     }
     pub(super) fn revision(&self) -> u64 {
-        self.1.get()
+        self.1.uplink.get()
     }
     /// Explicit trusted native service mapping; never callable by a guest syscall.
     pub fn map_host_ip(&self, virtual_ip: IpAddr, host_ip: IpAddr) -> Result<()> {
@@ -902,6 +942,7 @@ impl Fabric {
         s.stack_sockets = i.handles();
         s
     }
+    #[cfg(any(test, not(target_os = "none")))]
     pub(super) fn same(&self, other: &Self) -> bool {
         self.0.same(&other.0)
     }
@@ -1060,10 +1101,11 @@ impl Fabric {
 // Reserved documentation prefixes are not native Internet destinations.
 const HOST_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
 const HOST_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2));
-fn gateway_ip(a: IpAddr) -> bool {
-    a == IpAddr::V4(v4(1))
-        || a == IpAddr::V6(v6(1))
-        || a == crate::direct_dns::ROUTABLE_ADDRESS.ip()
+pub(crate) fn router_ip(a: IpAddr) -> bool {
+    a == IpAddr::V4(v4(1)) || a == IpAddr::V6(v6(1))
+}
+pub(crate) fn gateway_ip(a: IpAddr) -> bool {
+    router_ip(a) || a == crate::direct_dns::ROUTABLE_ADDRESS.ip()
 }
 fn private_ip(a: IpAddr) -> bool {
     match a {
@@ -1072,10 +1114,18 @@ fn private_ip(a: IpAddr) -> bool {
     }
 }
 impl crate::shared_state::AfterUnlock for Inner {
+    fn prepare(
+        &mut self,
+        signal: Option<&Arc<trames_shared::IoSignal>>,
+    ) -> core::result::Result<(), trames_shared::IoSubscription> {
+        self.transaction = self.transaction.wrapping_add(1).max(1);
+        self.restore_tcp(signal)
+    }
     fn take_callbacks(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
         core::mem::take(&mut self.gateway.dns_kicks)
     }
     fn take_notifications(&mut self) -> Vec<Arc<trames_shared::Readiness>> {
+        self.revision.committed.set(self.transaction);
         // Like socket interests, protocol registration precedes the first
         // check under this same fabric lock. Deliver both after releasing it.
         if core::mem::take(&mut self.driver_dirty) {
@@ -1083,7 +1133,9 @@ impl crate::shared_state::AfterUnlock for Inner {
                 let Some(source) = driver.upgrade() else {
                     return false;
                 };
-                self.notifications.push(source);
+                if source.observed() {
+                    self.notifications.push(source);
+                }
                 true
             });
         }
@@ -1102,7 +1154,9 @@ impl Inner {
     }
 
     fn uplink_changed(&mut self) {
-        self.revision.set(self.revision.get().wrapping_add(1));
+        self.revision
+            .uplink
+            .set(self.revision.uplink.get().wrapping_add(1));
         self.driver_dirty = true;
     }
     fn now(&self) -> trames_tcpip_core::time::Instant {
@@ -1169,9 +1223,13 @@ impl Inner {
         self.ethernet_timers(time);
         self.pump_ethernet();
         let now = self.now();
+        let private_nic = self.private_gateway();
         self.gateway.node.expire_fragments(time);
         for node in self.nodes.values_mut() {
             node.expire_fragments(time);
+            node.port.offload = private_nic
+                .filter(|id| *id == node.id && node.raw.is_empty())
+                .map(gso::Device::Guest);
             // Keep the last complete interface image on allocation failure.
             // The revision stays pending and the next fabric transaction retries.
             if node.configure_dynamic().is_err() {
@@ -1186,20 +1244,6 @@ impl Inner {
             self.pump_ethernet();
             let egress = self.external.as_ref().is_none_or(|link| link.nat);
             self.gateway.service(now, &self.nodes, egress);
-            let mut packets: Vec<_> = self
-                .injected
-                .drain(..)
-                .map(|p| {
-                    (
-                        p.node,
-                        Some((p.interface, p.kind)),
-                        p.source,
-                        None,
-                        p.mark,
-                        p.bytes,
-                    )
-                })
-                .collect();
             for (&key, node) in &mut self.nodes {
                 let poll = node.dirty
                     || !node.port.rx.is_empty()
@@ -1250,8 +1294,8 @@ impl Inner {
                         self.notifications.push(source.clone());
                     }
                 }
-                while let Some((p, route, mark)) = node.port.tx.pop_front() {
-                    packets.push((key, None, [0; 6], route, mark, p));
+                while let Some(tx) = node.port.tx.pop_front() {
+                    self.transit.push_back(TransitPacket::outgoing(key, tx));
                 }
             }
             self.gateway.node.iface.poll(
@@ -1259,13 +1303,28 @@ impl Inner {
                 &mut self.gateway.node.port,
                 &mut self.gateway.node.sockets,
             );
-            while let Some((p, route, mark)) = self.gateway.node.port.tx.pop_front() {
-                packets.push((0, None, [0; 6], route, mark, p));
+            while let Some(tx) = self.gateway.node.port.tx.pop_front() {
+                self.transit.push_back(TransitPacket::outgoing(0, tx));
             }
-            if packets.is_empty() {
+            if self.transit.is_empty() {
                 break;
             }
-            for (source, ingress, peer, route, mut mark, mut p) in packets {
+            // Reuse the queue allocation, keeping packets generated by this
+            // round for the next one, after its ingress and protocol work.
+            for _ in 0..self.transit.len() {
+                let TransitPacket {
+                    segment_size,
+                    node: source,
+                    ingress,
+                    source: peer,
+                    route,
+                    mut mark,
+                    bytes: mut p,
+                } = self.transit.pop_front().unwrap();
+                if segment_size != 0 {
+                    self.send_tcp_batch(source, segment_size, p, time);
+                    continue;
+                }
                 let injected = ingress.map(|(index, _)| index);
                 let packet_type = ingress.map_or(PacketType::Host, |(_, kind)| kind);
                 // The packet stays immutable until fault injection, reassembly
@@ -1326,7 +1385,7 @@ impl Inner {
                         self.stats.dropped += 1;
                         continue;
                     }
-                    let Some((complete, _, reassembled_mark)) = rx.rx.pop_front() else {
+                    let Some((complete, _, reassembled_mark, _)) = rx.rx.pop_front() else {
                         continue;
                     };
                     mark = reassembled_mark;
@@ -1402,24 +1461,20 @@ impl Inner {
                     let incoming = injected
                         .or_else(|| routed_reply.as_ref().map(|r| r.1))
                         .or_else(|| (source == 0).then_some(2));
-                    if let Some(index) = incoming {
-                        let d = view
-                            .graph
-                            .read()
-                            .unwrap()
-                            .device(view.namespace, index)
-                            .ok();
-                        if let Some(d) = d {
-                            if source == 0 && d.kind == crate::DeviceKind::Ethernet {
-                                let actions = view.graph.read().unwrap().ethernet_arrival(
-                                    view.namespace,
-                                    index,
-                                    [2, 0x54, 0x72, 0x61, 0, 1],
-                                    p,
-                                );
-                                self.queue_frames(view, actions);
-                                continue;
-                            }
+                    if let Some(index) = incoming.filter(|_| source == 0) {
+                        let graph = view.graph.read().unwrap();
+                        if graph.device_kind(view.namespace, index)
+                            == Some(crate::DeviceKind::Ethernet)
+                        {
+                            let actions = graph.ethernet_arrival(
+                                view.namespace,
+                                index,
+                                [2, 0x54, 0x72, 0x61, 0, 1],
+                                p,
+                            );
+                            drop(graph);
+                            self.queue_frames(view, actions);
+                            continue;
                         }
                     }
 
@@ -1655,7 +1710,9 @@ impl Inner {
             });
         }
         if dns_waiting != self.gateway.dns_active() {
-            self.revision.set(self.revision.get().wrapping_add(1));
+            self.revision
+                .uplink
+                .set(self.revision.uplink.get().wrapping_add(1));
         }
     }
 }
@@ -1920,7 +1977,7 @@ impl Network {
         }
         let view = self.0.routing.get().ok_or(NetError(95))?;
         let mut inner = self.0.fabric.0.borrow_mut();
-        if inner.injected.len() >= 96 {
+        if inner.transit.len() >= 96 {
             return Err(NetError(11));
         }
         if packet.len() > 65575 {
@@ -1947,10 +2004,11 @@ impl Network {
         ) {
             return Ok(());
         }
-        inner.injected.push_back(InjectedPacket {
+        inner.transit.push_back(TransitPacket {
+            segment_size: 0,
             node: self.0.key,
-            interface,
-            kind: PacketType::Host,
+            ingress: Some((interface, PacketType::Host)),
+            route: None,
             source: [0; 6],
             mark: 0,
             bytes: packet.to_vec(),
@@ -2195,6 +2253,8 @@ impl Network {
                 kind,
                 protocol,
                 state: self.0.fabric.0.member(state),
+                local_tcp: Default::default(),
+                empty_udp_at: Cell::new(0),
                 linger_policy: Cell::default(),
                 mark: Cell::new(0),
                 uid: Cell::new(0),
@@ -2869,7 +2929,7 @@ mod shared_lifetime_tests {
                 .port
                 .tx
                 .iter()
-                .find_map(|(p, _, _)| {
+                .find_map(|packet::Outgoing { bytes: p, .. }| {
                     let h = packet::header(p)?;
                     if h.protocol != 6 {
                         return None;
@@ -3807,6 +3867,51 @@ mod work_tests {
         assert!(polls() > attempts);
         assert!(!old_signal.ready());
     }
+    #[test]
+    fn udp_empty_hint_is_only_valid_until_a_delivery_error_or_shutdown() {
+        let fabric = Fabric::new().unwrap();
+        let a = fabric.environment(2, NetworkMode::Outbound).unwrap();
+        let b = fabric.environment(3, NetworkMode::Outbound).unwrap();
+        let rx = a.socket(2, 2, 0).unwrap();
+        let tx = b.socket(2, 2, 0).unwrap();
+        let addr = SocketAddr::new(v4(2).into(), 34802);
+        rx.bind(addr).unwrap();
+        let empty = || assert_eq!(rx.recv(16, MSG_DONTWAIT).err(), Some(NetError(11)));
+        let current = || rx.empty_udp_at.get() == fabric.1.committed.get();
+        empty();
+        assert!(current());
+        // A connection registration can hold the registry without changing
+        // the last completed delivery. An empty reader need not queue on it.
+        std::thread::scope(|scope| {
+            let (done, ready) = std::sync::mpsc::channel();
+            let held = fabric.0.borrow_registry();
+            scope.spawn(move || {
+                empty();
+                done.send(()).unwrap();
+            });
+            let result = ready.recv_timeout(Duration::from_secs(2));
+            drop(held);
+            result.unwrap();
+        });
+        assert_eq!(tx.send(b"", 0, Some(addr)), Ok(0));
+        assert!(!current());
+        assert_eq!(rx.recv(16, MSG_DONTWAIT).unwrap().length, 0);
+        empty();
+        assert_eq!(rx.send(b"self", 0, Some(addr)), Ok(4));
+        assert!(!current());
+        assert_eq!(rx.recv(16, MSG_DONTWAIT).unwrap().data, b"self");
+        rx.connect(SocketAddr::new(v4(3).into(), 34803)).unwrap();
+        empty();
+        assert_eq!(rx.send(b"closed port", 0, None), Ok(11));
+        assert!(!current());
+        assert_eq!(rx.recv(16, MSG_DONTWAIT).err(), Some(NetError(111)));
+        empty();
+        assert!(current());
+        rx.shutdown(0).unwrap();
+        assert!(!current());
+        assert_eq!(rx.recv(16, 0).unwrap().length, 0);
+    }
+
     #[test]
     fn empty_reads_and_buffered_udp_do_not_poll_unrelated_protocol_resources() {
         let fabric = Fabric::new().unwrap();

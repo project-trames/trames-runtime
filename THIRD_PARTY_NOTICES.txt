@@ -984,15 +984,15 @@ trames-tcpip-core 0.1.0
 Source: https://github.com/project-trames/trames-tcpip
 Declared: Apache-2.0 OR MIT
 Selected: MIT
-Original notice: sha256:074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff (https://github.com/project-trames/trames-tcpip/blob/84b33ea32800beb5a616c30f0100e35f068a4f26/LICENSE-APACHE)
-Original notice: sha256:72ac18427ab7b2a3df51282293581a7750ec4ef8b41cbbf04626518b28c38f4a (https://github.com/project-trames/trames-tcpip/blob/84b33ea32800beb5a616c30f0100e35f068a4f26/LICENSE-MIT)
+Original notice: sha256:074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff (https://github.com/project-trames/trames-tcpip/blob/64b53f8d293a9e9431732410662e10dba8609bc3/LICENSE-APACHE)
+Original notice: sha256:72ac18427ab7b2a3df51282293581a7750ec4ef8b41cbbf04626518b28c38f4a (https://github.com/project-trames/trames-tcpip/blob/64b53f8d293a9e9431732410662e10dba8609bc3/LICENSE-MIT)
 
 trames-tcpip-wire 0.1.0
 Source: https://github.com/project-trames/trames-tcpip
 Declared: Apache-2.0 OR MIT
 Selected: MIT
-Original notice: sha256:074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff (https://github.com/project-trames/trames-tcpip/blob/84b33ea32800beb5a616c30f0100e35f068a4f26/LICENSE-APACHE)
-Original notice: sha256:72ac18427ab7b2a3df51282293581a7750ec4ef8b41cbbf04626518b28c38f4a (https://github.com/project-trames/trames-tcpip/blob/84b33ea32800beb5a616c30f0100e35f068a4f26/LICENSE-MIT)
+Original notice: sha256:074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff (https://github.com/project-trames/trames-tcpip/blob/64b53f8d293a9e9431732410662e10dba8609bc3/LICENSE-APACHE)
+Original notice: sha256:72ac18427ab7b2a3df51282293581a7750ec4ef8b41cbbf04626518b28c38f4a (https://github.com/project-trames/trames-tcpip/blob/64b53f8d293a9e9431732410662e10dba8609bc3/LICENSE-MIT)
 
 typed-path 0.13.0
 Source: https://github.com/chipsenkbeil/typed-path

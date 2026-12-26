@@ -30,14 +30,14 @@ static void check_queue(struct net_queue q) {
     avail[2] = (uint16_t)r.count;
     assert(net_next(&q, &b, NET_WAIT) < 0);
     avail[2] = 0;
-    uint64_t flags = q.tx ? 24 : (UINT64_C(2) << 32) + NET_STRIDE;
+    uint64_t flags = q.tx ? 24 : (UINT64_C(2) << 32) + r.stride;
     desc[1] = flags;
     desc[0] = r.dma;
     assert(net_next(&q, &b, NET_WAIT) < 0);
     desc[0] = r.dma + r.data;
     desc[1] = flags - 1;
     assert(net_next(&q, &b, NET_WAIT) < 0);
-    desc[1] = NET_STRIDE + 1;
+    desc[1] = r.stride + 1;
     assert(net_next(&q, &b, NET_WAIT) < 0);
     desc[1] = flags | (UINT64_C(1) << 32);
     assert(net_next(&q, &b, NET_WAIT) < 0);
@@ -45,7 +45,7 @@ static void check_queue(struct net_queue q) {
     for (unsigned i = 0; i < 131073; ++i) {
         unsigned slot = i % r.count, id = r.count - 1 - slot;
         unsigned len = q.tx ? 0 : 1510;
-        size_t pos = r.data + id * NET_STRIDE;
+        size_t pos = r.data + id * r.stride;
         desc[2 * id] = r.dma + pos;
         desc[2 * id + 1] = flags;
         avail[2 + slot] = (uint16_t)id;
@@ -77,6 +77,21 @@ int main(void) {
     assert(h[5] == LOW_RAM + 2 * r.span && h[21] == 32 && h[22] == NET_STRIDE);
     check_queue(net_queue_at(r, 0));
     check_queue(net_queue_at(r, 1));
+    struct net_queue tx = net_queue_at(r, 1);
+    assert(!net_gso_words(&tx));
+    memset(ram, 0, HIGH_IPA);
+    h[2] = HIGH_IPA;
+    h[5] = LOW_RAM;
+    r = net_reserve_stride(ram, 4, NET_GSO_STRIDE);
+    assert(h[22] == NET_GSO_STRIDE);
+    tx = net_queue_at(r, 1);
+    uint16_t *offer = net_gso_words(&tx);
+    assert(offer && !net_load(offer + 1));
+    net_store(offer, 0x5453);
+    net_store(offer + 1, 0x5347);
+    check_queue(net_queue_at(r, 0));
+    check_queue(tx);
+    assert(net_load(offer) == 0x5453 && net_load(offer + 1) == 0x5347);
     free(ram);
     puts("split queue geometry, descriptors, ownership and wrap passed");
     return 0;

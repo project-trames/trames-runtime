@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Measure the product guest kernel with real Alpine iperf3 and curl.
+
+Pass a native product CLI with a sibling kernel/ directory and the architecture's
+official Alpine 3.22 rootfs for a disposable Trames home. Alternatively, pass
+--environment for a stopped benchmark guest with iperf3 and curl installed.
+That mode preserves the configured home and skips setup and package changes.
+Only loopback listeners are opened on the host. The published route goes out of
+the guest and back into the same VM, so it counts two gateway traversals.
+CSV goes to stdout. Boot, package setup and file verification are outside timing.
+"""
+import argparse
+import contextlib
+import csv
+import hashlib
+import http.server
+import json
+import math
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HOST = '192.0.2.2'
+CASES = ('loopback', 'local-ip', 'published', 'host', 'host-reverse', 'download', 'file', 'https')
+ALPINE = {
+    'aarch64': '821565fa8f3953eefd12497b166b4b50add2f7c57fb312e75862f5867e06fefe',
+    'x86_64': '27694aaa55fd7a9e3ef596e0ad4eb66802308bb20172b17030cd5f4d8ae9bac2',
+}
+
+
+def log(*values):
+    print(*values, file=sys.stderr, flush=True)
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+@contextlib.contextmanager
+def download_server(path, mib):
+    # Serve a real, reproducible file. The null sink separates the cost of
+    # transporting bytes from the filesystem and page-cache costs of the file case.
+    digest = hashlib.sha256()
+    with path.open('wb') as f:
+        for i in range(mib):
+            block = hashlib.shake_128(str(i).encode()).digest(1 << 20)
+            f.write(block)
+            digest.update(block)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != '/payload':
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Length', str(mib << 20))
+            self.end_headers()
+            with path.open('rb') as f:
+                while chunk := f.read(1 << 20):
+                    self.wfile.write(chunk)
+
+        def log_message(self, *args):
+            pass
+
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f'http://{HOST}:{server.server_port}/payload', digest.hexdigest()
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@contextlib.contextmanager
+def peer(case, native):
+    port = free_port()
+    if case.startswith('host'):
+        with subprocess.Popen([native.resolve(), '-s', '-1', '-B', '127.0.0.1', '-p', str(port)],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as server:
+            try:
+                time.sleep(0.2)
+                if server.poll() is not None:
+                    raise RuntimeError(f'host iperf3 exited with {server.returncode} before port {port} was used')
+                yield HOST, port, ['--host'], ''
+                if server.wait(timeout=10):
+                    raise RuntimeError(f'host iperf3 exited with {server.returncode}')
+            finally:
+                if server.poll() is None:
+                    server.kill()
+    else:
+        bind = '127.0.0.1' if case == 'loopback' else '10.0.0.2'
+        target, options = bind, ['--outbound']
+        if case == 'published':
+            target = HOST
+            options = ['--host', '--publish', f'tcp,127.0.0.1:{port},5201']
+        else:
+            port = 5201
+        yield target, port, options, f'''iperf3 -s -1 -B {bind} >/dev/null 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+sleep 1
+'''
+
+
+def iperf(run, args, case, streams):
+    with peer(case, args.host_iperf) as (address, port, options, start):
+        reverse = '-R' if case == 'host-reverse' else ''
+        script = (start + f'timeout {args.seconds + 20} iperf3 -J -c {address} -p {port} '
+                  f'-t {args.seconds} -P {streams} {reverse}\n')
+        if start:
+            script += 'wait "$pid"\ntrap - EXIT\n'
+        output = run(script, options)
+        report = json.loads(output)
+        if 'error' in report:
+            raise RuntimeError(report['error'])
+        connected = report['start']['connected']
+        if len(connected) != streams or any(c['remote_host'] != address for c in connected):
+            raise RuntimeError(f'unexpected peer or stream count {connected}')
+        received = report['end']['sum_received']
+        return received['bytes'], received['seconds'], report
+
+
+def download(run, case, local, arch, mib):
+    if case == 'https':
+        url = (f'https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/{arch}/'
+               f'alpine-minirootfs-3.22.6-{arch}.tar.gz')
+        digest = ALPINE[arch]
+    else:
+        url, digest = local
+    save = case != 'download'
+    setup = """file=$(mktemp /tmp/bench.XXXXXXXX)
+trap 'rm -f "$file"' EXIT
+""" if save else 'file=/dev/null\n'
+    script = (setup + 'curl --fail --silent --show-error --max-time 120 -o "$file" '
+              f"-w '%{{size_download}} %{{time_total}}\\n' {url}\n")
+    if save:
+        script += 'sha256sum "$file"\n'
+    output = run(script, ['--outbound' if case == 'https' else '--host']).splitlines()
+    if not output:
+        raise RuntimeError('missing curl measurement')
+    size, seconds = output[0].split()
+    if case != 'https' and int(size) != mib << 20:
+        raise RuntimeError(f'short download, received {size} bytes')
+    if save and (len(output) != 2 or output[1].split()[:1] != [digest]):
+        raise RuntimeError('download checksum mismatch')
+    return int(size), float(seconds), dict(url=url, sink='/tmp' if save else '/dev/null',
+                                          sha256=digest if save else None)
+
+
+def benchmark(args, home):
+    env = dict(os.environ)
+    if not args.environment:
+        env['TRAMES_HOME'] = str(home / 'store')
+
+    def cli(*params):
+        p = subprocess.run([args.runner.resolve(), *params], stdin=subprocess.DEVNULL,
+                           env=env, capture_output=True, timeout=max(180, args.seconds + 90))
+        if p.returncode:
+            raise RuntimeError((params, p.returncode, p.stdout[-1400:], p.stderr[-1400:]))
+        # Instrumented monitors can report the negotiated device and actual
+        # descriptor counts. Preserve those separately from application JSON.
+        for line in p.stderr.decode(errors='replace').splitlines():
+            if line.startswith(('Ethernet gso=', 'Ethernet rx=')):
+                log(line)
+        return p.stdout.decode().strip()
+
+    def run(script, options):
+        return cli('env', 'run', args.environment or 'bench', '--kernel', 'guest', '--cpus', str(args.cpus),
+                   '--memory-mib', str(args.memory_mib), *options, '--', '/bin/sh', '-ec', script)
+
+    if not args.environment:
+        options = ('--distro', 'alpine', '--cpus', str(args.cpus)) if os.name == 'nt' else ()
+        if os.name != 'nt':
+            cli('config', '--global', 'set', 'defaults.resources.cpus', str(args.cpus),
+                'defaults.display.windows', 'false', 'defaults.components.vulkan', 'false',
+                'defaults.components.thunking', 'false')
+        log(cli('env', 'create', 'bench', '--archive', args.archive.resolve(), *options))
+        if os.name == 'nt':
+            cli('env', 'config', 'set', 'bench', 'display.windows', 'false',
+                'components.vulkan', 'false')
+        log(run('apk add --no-cache iperf3 curl', ['--outbound']))
+    log(run('uname -a; iperf3 -v; curl --version', ['--outbound']))
+    arch = run('uname -m', ['--outbound'])
+    if arch not in ALPINE:
+        raise RuntimeError(f'unsupported guest architecture {arch}')
+    writer = csv.writer(sys.stdout, lineterminator='\n')
+    writer.writerow(['arch', 'cpus', 'memory_mib', 'case', 'streams', 'sample', 'bytes',
+                     'seconds', 'gbps', 'status'])
+    failed = False
+    with contextlib.ExitStack() as stack:
+        local = None
+        if {'download', 'file'}.intersection(args.cases):
+            local = stack.enter_context(download_server(home / 'payload.bin', args.mib))
+        for sample in range(args.samples):
+            for case in args.cases:
+                tcp = case not in ('download', 'file', 'https')
+                for streams in (args.streams if tcp else [1]):
+                    key = [arch, args.cpus, args.memory_mib, case, streams, sample]
+                    log('running', *key)
+                    try:
+                        if tcp:
+                            size, seconds, raw = iperf(run, args, case, streams)
+                        else:
+                            size, seconds, raw = download(run, case, local, arch, args.mib)
+                        if not (size > 0 and seconds > 0 and math.isfinite(seconds)):
+                            raise RuntimeError('invalid measurement')
+                        if args.raw:
+                            path = args.raw / f'{case}-{streams}-{sample}.json'
+                            path.write_text(json.dumps(raw, indent=2) + '\n')
+                        writer.writerow(key + [size, seconds, f'{8 * size / seconds / 1e9:.6f}', 'ok'])
+                    except (ValueError, KeyError, TypeError, RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+                        log('failed', e)
+                        writer.writerow(key + ['', '', '', 'failed'])
+                        failed = True
+                    sys.stdout.flush()
+    return int(failed)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('runner', type=Path)
+    p.add_argument('archive', type=Path, nargs='?', help='official Alpine 3.22 archive for a new temporary home')
+    p.add_argument('--environment', help='reuse a stopped, prepared guest in the current home')
+    p.add_argument('--cpus', type=int, default=2)
+    p.add_argument('--memory-mib', type=int, default=1024)
+    p.add_argument('--seconds', type=int, default=5)
+    p.add_argument('--samples', type=int, default=3)
+    p.add_argument('--streams', type=int, nargs='+', default=[1, 4])
+    p.add_argument('--mib', type=int, default=128, help='size of the host file')
+    p.add_argument('--cases', choices=CASES, nargs='+')
+    p.add_argument('--host-iperf', type=Path, help='native iperf3 peer for host and host-reverse')
+    p.add_argument('--raw', type=Path, help='directory for individual JSON reports')
+    args = p.parse_args()
+    if bool(args.archive) == bool(args.environment):
+        p.error('specify either the Alpine archive or --environment')
+    if min(args.cpus, args.memory_mib, args.samples, args.seconds, args.mib, *args.streams) < 1:
+        p.error('sizes, counts and durations must be positive')
+    if not args.cases:
+        args.cases = [c for c in CASES if args.host_iperf or not c.startswith('host')]
+    if not args.host_iperf and any(c.startswith('host') for c in args.cases):
+        p.error('--host-iperf is required for a host peer')
+    if args.raw:
+        args.raw.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(prefix='trames-guest-net-') as tmp:
+        return benchmark(args, Path(tmp))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

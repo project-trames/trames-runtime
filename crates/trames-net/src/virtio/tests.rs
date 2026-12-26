@@ -101,7 +101,7 @@ fn split_indices_roll_over_and_notification_suppression_is_respected() {
     device(1, |nic| {
         let f = frame(1);
         for i in 0..=65536 {
-            nic.tx.post(Some(&f));
+            nic.tx.post(Some((&f, [0; HEADER])));
             nic.tx
                 .word(nic.tx.layout.used)
                 .store((i % 2) as u16, Release);
@@ -148,7 +148,7 @@ fn shared_irq_only_observes_outstanding_rx_or_tx() {
         assert!(irq());
         assert_eq!(nic.rx.take(), Ok(Some((0, 0))));
         assert!(!irq());
-        nic.tx.post(Some(&frame(1)));
+        nic.tx.post(Some((&frame(1), [0; HEADER])));
         nic.tx.publish();
         complete(&nic.tx, 0, 0);
         assert!(irq());
@@ -209,4 +209,66 @@ fn device_requires_its_own_slot_and_negotiated_lengths() {
         assert!(backend.push_rx(&frame(2)).is_err());
         assert_eq!(nic.rx.pending(), 0);
     })
+}
+
+#[test]
+fn private_gso_needs_both_an_offer_and_explicit_valid_tcp_metadata() {
+    let layout = Layout::new(4, gso::GSO_STRIDE).unwrap();
+    let packet = crate::conntrack::message(
+        "10.0.0.2:4001".parse().unwrap(),
+        "192.0.2.2:4002".parse().unwrap(),
+        6,
+        0x18,
+        &[5; 4096],
+    );
+    let f = EthernetFrame::build([2, 0, 0, 0, 0, 2], [2, 0, 0, 0, 0, 1], 0x0800, &packet);
+    let header = f.tcp_gso_header().unwrap();
+    assert_eq!(header, [0, 1, 54, 0, 180, 5, 0, 0, 0, 0]);
+    for offer in [false, true] {
+        let alloc = Allocation::from_size_align(layout.bytes(), 4096).unwrap();
+        // SAFETY: aligned zeroed storage remains exclusively owned by this test.
+        let grant = Grant(unsafe { alloc_zeroed(alloc) } as usize, alloc);
+        assert_ne!(grant.0, 0);
+        let word = grant.0 + layout.span + layout.avail + 8 + 2 * layout.count as usize;
+        // SAFETY: the two aligned negotiation words are in the unused tail
+        // of this four-entry TX avail ring. No other thread accesses it.
+        if offer {
+            unsafe { (word as *mut u16).write(0x5453) }
+        }
+        // SAFETY: the caller owns the complete grant until Nic drops.
+        let mut nic =
+            unsafe { Nic::new(grant.0, 0x200000, layout, Arc::default(), |_| {}) }.unwrap();
+        assert_eq!(nic.private_tcp_gso(), offer);
+        assert_eq!(
+            nic.tx.word(word + 2 - nic.tx.base).load(Acquire),
+            if offer { 0x5347 } else { 0 }
+        );
+        assert_eq!(nic.send_tcp_batch(f.clone()), usize::from(!offer));
+        if offer {
+            assert_eq!(nic.send(None, f.clone()), 1, "no raw promotion");
+            let start = nic.tx.base + nic.tx.slot(0);
+            // SAFETY: the mock device inspects a slot after the driver filled it.
+            assert_eq!(
+                unsafe { core::slice::from_raw_parts(start as *const u8, HEADER) },
+                header
+            );
+        }
+        let mut out = Vec::new();
+        for (id, valid) in [false, true].into_iter().enumerate() {
+            let mut h = header;
+            if !valid {
+                h[4] ^= 1;
+            }
+            let slot = (nic.rx.base + nic.rx.slot(id as u16)) as *mut u8;
+            // SAFETY: the fake device owns both posted slots until completion.
+            unsafe {
+                slot.copy_from_nonoverlapping(h.as_ptr(), HEADER);
+                slot.add(HEADER)
+                    .copy_from_nonoverlapping(f.0.as_ptr(), f.0.len());
+            }
+            complete(&nic.rx, id as u32, (HEADER + f.0.len()) as u32);
+        }
+        nic.receive(4, &mut out);
+        assert_eq!(out.len(), usize::from(offer));
+    }
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Real Ethernet forwarding. The bridge looks at MAC/VLAN, never destination IP.
 use super::*;
-use crate::ethernet::{Action, Frame};
+use crate::ethernet::{Action, Actions, Frame};
 impl Topology {
     pub fn ethernet_step(
         &self,
@@ -10,9 +10,9 @@ impl Topology {
         frame: Frame,
         outgoing: bool,
         wakes: &mut Vec<Arc<trames_shared::Readiness>>,
-    ) -> Vec<Action> {
+    ) -> Actions {
         let Some(d) = self.devices.get(&(ns, index)).filter(|d| d.up) else {
-            return vec![];
+            return smallvec::smallvec![];
         };
         if !matches!(
             d.kind,
@@ -23,15 +23,16 @@ impl Topology {
                 | DeviceKind::Ethernet
                 | DeviceKind::Dummy
         ) {
-            return vec![];
+            return smallvec::smallvec![];
         }
         if (d.kind != DeviceKind::Tap || outgoing) && frame.0.len() > d.mtu as usize + 22 {
             self.account(ns, index, frame.0.len(), outgoing, true);
-            return vec![];
+            return smallvec::smallvec![];
         }
-        self.spaces[&ns]
-            .packets
-            .observe_wire(&d.snapshot(), &frame, outgoing, wakes);
+        let hub = &self.spaces[&ns].packets;
+        if hub.active() {
+            hub.observe_wire(&d.snapshot(), &frame, outgoing, wakes);
+        }
         let dropped = outgoing
             && d.kind == DeviceKind::Tap
             && !self
@@ -40,35 +41,35 @@ impl Topology {
         self.account(ns, index, frame.0.len(), outgoing, dropped);
         if outgoing {
             return match d.kind {
-                DeviceKind::Loopback => vec![Action::Receive(ns, index, frame)],
+                DeviceKind::Loopback => smallvec::smallvec![Action::Receive(ns, index, frame)],
                 DeviceKind::Veth { peer } => {
                     self.peer_device(peer)
                         .filter(|d| d.up)
-                        .map_or_else(Vec::new, |p| {
+                        .map_or_else(Actions::new, |p| {
                             let frame = if ns == p.namespace {
                                 frame
                             } else {
                                 frame.with_mark(0)
                             };
-                            vec![Action::Receive(p.namespace, p.index, frame)]
+                            smallvec::smallvec![Action::Receive(p.namespace, p.index, frame)]
                         })
                 }
-                DeviceKind::Tap => vec![],
+                DeviceKind::Tap => smallvec::smallvec![],
                 DeviceKind::Bridge => self.ethernet_bridge(ns, index, 0, frame, wakes),
-                DeviceKind::Ethernet => vec![Action::External(ns, index, frame)],
-                _ => vec![],
+                DeviceKind::Ethernet => smallvec::smallvec![Action::External(ns, index, frame)],
+                _ => smallvec::smallvec![],
             };
         }
         if let Some(master) = d.master {
             if frame.source()[0] & 1 != 0 || frame.source() == [0; 6] {
-                return vec![];
+                return smallvec::smallvec![];
             }
             return self.ethernet_bridge(ns, master, index, frame, wakes);
         }
         if frame.destination() == d.mac || frame.multicast() {
-            vec![Action::Local(ns, index, frame)]
+            smallvec::smallvec![Action::Local(ns, index, frame)]
         } else {
-            vec![]
+            smallvec::smallvec![]
         }
     }
     fn ethernet_bridge(
@@ -78,28 +79,28 @@ impl Topology {
         input: u32,
         mut frame: Frame,
         wakes: &mut Vec<Arc<trames_shared::Readiness>>,
-    ) -> Vec<Action> {
+    ) -> Actions {
         let Some(br) = self
             .devices
             .get(&(ns, bridge))
             .filter(|d| d.up && d.kind == DeviceKind::Bridge)
         else {
-            return vec![];
+            return smallvec::smallvec![];
         };
         let port = if input == 0 {
             br
         } else {
             let Some(p) = self.devices.get(&(ns, input)) else {
-                return vec![];
+                return smallvec::smallvec![];
             };
             p
         };
         if !matches!(port.l2.state, 2 | 3) {
-            return vec![];
+            return smallvec::smallvec![];
         }
         let vid = if br.bridge_config.vlan_filtering {
             let Some(v) = port.l2.ingress(&frame) else {
-                return vec![];
+                return smallvec::smallvec![];
             };
             v
         } else {
@@ -116,7 +117,7 @@ impl Topology {
                 .learn(vid, frame.source(), input, br.bridge_config.ageing);
         }
         if port.l2.state != 3 {
-            return vec![];
+            return smallvec::smallvec![];
         }
         if input != 0 {
             self.spaces[&ns]
@@ -136,7 +137,7 @@ impl Topology {
             },
             |e| e.local,
         );
-        let mut actions = Vec::new();
+        let mut actions = Actions::new();
         // A bridge port's own destination is PACKET_HOST only on ingress
         // through that port. Another port's local MAC terminates forwarding
         // but remains PACKET_OTHERHOST for the bridge IP stack.

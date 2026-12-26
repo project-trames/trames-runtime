@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Ethernet endpoint ARP/NDP and object-owned resolution queues.
 use super::*;
-use crate::ethernet::{Action, Frame, Mac, NeighborEvent};
+use crate::ethernet::{Action, Actions, Frame, Mac, NeighborEvent};
 use core::time::Duration;
 use trames_shared::time::Instant;
 impl Topology {
@@ -12,12 +12,12 @@ impl Topology {
         target: IpAddr,
         packet: Vec<u8>,
         mark: u32,
-    ) -> Vec<Action> {
-        let Ok(d) = self.device(ns, index) else {
-            return vec![];
+    ) -> Actions {
+        let Some(d) = self.devices.get(&(ns, index)) else {
+            return smallvec::smallvec![];
         };
-        if !d.up {
-            return vec![];
+        if !self.device_up(d) {
+            return smallvec::smallvec![];
         }
         let multicast=match target {
             IpAddr::V4(ip) if ip.is_multicast()=>{let b=ip.octets();Some([1,0,0x5e,b[1]&127,b[2],b[3]])},
@@ -29,7 +29,7 @@ impl Topology {
         }
         if let Some(e) = self.spaces[&ns].neighbors.get(&(index, target)) {
             if e.state & (1 | 32) != 0 {
-                return vec![];
+                return smallvec::smallvec![];
             }
             if let Some(mac) = e.mac {
                 return self.ethernet_datagrams(ns, index, mac, packet, mark);
@@ -40,17 +40,17 @@ impl Topology {
             (packet, mark),
             Instant::now(),
         );
-        let mut actions = ready.map_or_else(Vec::new, |(mac, (p, mark))| {
+        let mut actions = ready.map_or_else(Actions::new, |(mac, (p, mark))| {
             self.ethernet_datagrams(ns, index, mac, p, mark)
         });
         if probe {
-            if let Some(frame) = self.neighbor_probe(&d, target) {
+            if let Some(frame) = self.neighbor_probe(d, target) {
                 actions.push(Action::Send(ns, index, frame));
             }
         }
         actions
     }
-    fn neighbor_probe(&self, d: &Device, target: IpAddr) -> Option<Frame> {
+    fn neighbor_probe(&self, d: &Link, target: IpAddr) -> Option<Frame> {
         match target {
             IpAddr::V4(target) => {
                 let source = d.addresses.iter().find_map(|a| {
@@ -104,8 +104,8 @@ impl Topology {
             .filter_map(|event| match event {
                 NeighborEvent::Failed(packet) => Some(Action::NeighborFailed(ns, packet)),
                 NeighborEvent::Probe(index, target) => {
-                    let d = self.device(ns, index).ok()?;
-                    self.neighbor_probe(&d, target)
+                    let d = self.devices.get(&(ns, index))?;
+                    self.neighbor_probe(d, target)
                         .map(|frame| Action::Send(ns, index, frame))
                 }
             })
@@ -127,21 +127,15 @@ impl Topology {
         mac: Mac,
         packet: Vec<u8>,
         mark: u32,
-    ) -> Vec<Action> {
+    ) -> Actions {
         self.ethernet_ip_frames(ns, index, mac, None, packet)
             .into_iter()
             .map(|f| Action::Send(ns, index, f.with_mark(mark)))
             .collect()
     }
-    pub fn ethernet_arrival(
-        &self,
-        ns: u64,
-        index: u32,
-        source: Mac,
-        packet: Vec<u8>,
-    ) -> Vec<Action> {
+    pub fn ethernet_arrival(&self, ns: u64, index: u32, source: Mac, packet: Vec<u8>) -> Actions {
         let Some(d) = self.devices.get(&(ns, index)) else {
-            return vec![];
+            return smallvec::smallvec![];
         };
         self.ethernet_ip_frames(ns, index, d.mac, Some(source), packet)
             .into_iter()
@@ -155,14 +149,14 @@ impl Topology {
         mac: Mac,
         source: Option<Mac>,
         packet: Vec<u8>,
-    ) -> Vec<Frame> {
+    ) -> smallvec::SmallVec<[Frame; 1]> {
         let Some(d) = self.devices.get(&(ns, index)) else {
-            return vec![];
+            return smallvec::smallvec![];
         };
         let protocol = if packet[0] >> 4 == 4 { 0x0800 } else { 0x86dd };
         let source = source.unwrap_or(d.mac);
         if packet.len() <= d.mtu as usize {
-            return vec![Frame::build(source, mac, protocol, &packet)];
+            return smallvec::smallvec![Frame::build(source, mac, protocol, &packet)];
         }
         let serial = self.spaces[&ns].ip_serial.fetch_add(1, Relaxed) as u32;
         crate::virtualnet::packet::fragment_link(packet, d.mtu as usize, serial)
@@ -176,7 +170,7 @@ impl Topology {
         if f.vlan().is_some() {
             return (true, vec![]);
         }
-        let Ok(d) = self.device(ns, index) else {
+        let Some(d) = self.devices.get(&(ns, index)) else {
             return (true, vec![]);
         };
         let p = f.payload();

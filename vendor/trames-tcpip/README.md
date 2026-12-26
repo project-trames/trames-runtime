@@ -43,6 +43,33 @@ The IP layer fragments transmissions and bounds retained reassembly data.
 A software router can opt into `Device::fragments_at_egress` to apply its
 actual link MTU after routing.
 
+## Private TCP links
+
+Ordinary IP devices, including TUN, use the link MTU by default. There are
+two opt-in paths for a link owner that controls both endpoints.
+
+* `iface::VirtualTcp` drives an established, accepted socket pair directly.
+  Keep one context per half and exclusive access to both original sockets.
+  Check `eligible`, alternate `transmit` calls with a bounded work budget,
+  drain readiness and arm the next `deadline`. A typed transfer borrows the
+  retransmission queue and needs no serialized IP packet or checksum. The
+  caller must rule out traffic in flight, filters, observers, loss, route
+  changes and third-party receivers. Recheck on each turn. Before resuming
+  ordinary polling, `flush` each context to its owning interface and restore
+  the same sockets, including pending bytes and their original handles.
+* `Device::tcp_gso_max_size` advertises the maximum **complete IP length**
+  for a negotiated route. `PacketMeta::tcp_segment_size` carries the logical
+  TCP payload limit, in bytes. A nonzero value requires the device to retain
+  the tag on retries and use `device::segment_tcp` before delivery to a wire
+  or packet observer. The aggregate and each generated segment carry complete
+  checksums. Incoming bytes always undergo checksum validation.
+
+Both paths keep the negotiated MSS, congestion and receive windows, normal
+control packets and retransmission logic. Only new data can be coalesced, to
+at most 64 logical segments and 65,535 IP bytes. Never infer eligibility from
+length alone. See the [stream tests](crates/trames-tcpip-core/tests/streams.rs)
+for handoff, backpressure, checksums and IPv4/IPv6 examples.
+
 ## Flow admission and TUN
 
 `poll_with_forwarder` offers an unmatched unicast TCP SYN or UDP datagram to

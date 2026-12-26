@@ -188,7 +188,7 @@ fn gateway_syn_negotiates_scaling_and_advertises_more_than_64k_after_handshake()
             source
                 .iface
                 .poll(now, &mut source.port, &mut source.sockets);
-            while let Some((bytes, _, _)) = source.port.tx.pop_front() {
+            while let Some(packet::Outgoing { bytes, .. }) = source.port.tx.pop_front() {
                 let h = packet::header(&bytes).unwrap();
                 let repr = Tcp::parse(&bytes[h.offset..]).unwrap();
                 assert!(transport::valid_checksum(
@@ -220,7 +220,7 @@ fn gateway_syn_negotiates_scaling_and_advertises_more_than_64k_after_handshake()
         a.iface.poll(at, &mut a.port, &mut a.sockets);
     }
     let mut segments = 0;
-    while let Some((bytes, _, _)) = a.port.tx.pop_front() {
+    while let Some(packet::Outgoing { bytes, .. }) = a.port.tx.pop_front() {
         segments += 1;
         assert!(b.port.receive_packet(bytes));
     }
@@ -230,7 +230,7 @@ fn gateway_syn_negotiates_scaling_and_advertises_more_than_64k_after_handshake()
         !b.port.tx.is_empty(),
         "two full segments must ACK immediately"
     );
-    while let Some((bytes, _, _)) = b.port.tx.pop_front() {
+    while let Some(packet::Outgoing { bytes, .. }) = b.port.tx.pop_front() {
         a.port.receive_packet(bytes);
     }
     a.iface.poll(at, &mut a.port, &mut a.sockets);
@@ -241,7 +241,7 @@ fn gateway_syn_negotiates_scaling_and_advertises_more_than_64k_after_handshake()
         .unwrap();
     let at = trames_tcpip_core::time::Instant::from_millis(2);
     a.iface.poll(at, &mut a.port, &mut a.sockets);
-    while let Some((bytes, _, _)) = a.port.tx.pop_front() {
+    while let Some(packet::Outgoing { bytes, .. }) = a.port.tx.pop_front() {
         b.port.receive_packet(bytes);
     }
     b.iface.poll(at, &mut b.port, &mut b.sockets);

@@ -131,6 +131,10 @@ impl Socket {
         h.emit(&mut packet, data.len()).ok()?;
         packet[n..].copy_from_slice(&data);
         icmp::fill_checksum(src, m.peer, &mut packet[n..]).ok()?;
-        Some((packet, m.ip))
+        // Only TCP output may tag an aggregate. Applications can reuse
+        // received metadata, including on a pre-populated transmit queue.
+        let mut meta = m.ip;
+        meta.tcp_segment_size = 0;
+        Some((packet, meta))
     }
 }
