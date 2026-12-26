@@ -68,6 +68,36 @@ pub fn compile(pc: u64, source_words: &[u32]) -> Translation {
 pub fn compile_mode(pc: u64, source_words: &[u32], linked: bool) -> Translation {
     compile_execution(pc, source_words, linked, false)
 }
+// A trace contains one linear path, never a graph or a second register
+// allocation pass. The contiguous source is retained by the cache, including
+// any short gap skipped by a forward B.
+fn path(words: &[u32], pc: u64, stitch: bool) -> impl Iterator<Item = (usize, u32, bool)> + '_ {
+    let mut resume = 0;
+    let mut blocks = 1;
+    words
+        .iter()
+        .copied()
+        .enumerate()
+        .filter_map(move |(i, word)| {
+            if i < resume {
+                return None;
+            }
+            let here = pc.wrapping_add(i as u64 * 4);
+            let step = (stitch && blocks < super::flow::MAX_BLOCKS && ends_block(word))
+                .then(|| super::flow::forward_step(word, here))
+                .flatten()
+                .filter(|&step| {
+                    i + step < words.len().min(64)
+                        && (pc ^ here.wrapping_add(step as u64 * 4)) < trames_memory::PAGE_SIZE
+                });
+            if let Some(step) = step {
+                resume = i + step;
+                blocks += 1;
+            }
+            Some((i, word, step.is_some()))
+        })
+}
+
 pub fn compile_execution(pc: u64, source_words: &[u32], linked: bool, fast: bool) -> Translation {
     let mut uses = [0usize; 32];
     let mut preload_fp = false;
@@ -78,7 +108,7 @@ pub fn compile_execution(pc: u64, source_words: &[u32], linked: bool, fast: bool
                 .contains(&pc)
         })
     {
-        for &word in source_words {
+        for (_, word, _) in path(source_words, pc, true) {
             if let Some(op) = MemoryOp::decode(word) {
                 preload_fp |= op.vector;
                 if !op.zero && !op.literal && !op.register && !op.writeback {
@@ -131,16 +161,66 @@ fn compile_loop(
     let mut successors = Vec::new();
     let mut translated = 0;
     let mut exclusive_end = None;
-    for (i, &word) in source_words.iter().enumerate() {
+    let stitch = linked && fast;
+    let mut pending = Vec::<(super::flow::Side, Proof)>::new();
+    // There can be only one terminal backedge. Remember just its label
+    // and entry requirements if it targets the interior of this trace.
+    let inner_target = source_words.last().and_then(|&last| {
+        let end = pc.wrapping_add((source_words.len() as u64 - 1) * 4);
+        super::flow::loop_target(last, end)
+            .filter(|&target| stitch && target > pc && (pc ^ end) < trames_memory::PAGE_SIZE)
+    });
+    let mut label = None;
+    for (i, word, follow) in path(source_words, pc, stitch) {
         let here = pc.wrapping_add(i as u64 * 4);
-        if exclusive_end.is_some_and(|end| i < end)
-            && super::flow::conditional_target(word, here).is_some()
-        {
-            super::flow::exclusive_branch(&mut a, &mut links, word, here, retired + 1, linked);
-            successors.push(super::flow::conditional_target(word, here).unwrap());
+        let current = Proof {
+            address: base_cache,
+            fp_loaded,
+        };
+        if exclusive_end.is_none_or(|end| i > end) {
+            pending.retain(|&(edge, proof)| {
+                if edge.target == here && proof.covers(current) {
+                    edge.resolve(&mut a);
+                    false
+                } else {
+                    true
+                }
+            });
+            if inner_target == Some(here) {
+                label = Some((a.position(), current));
+            }
+        }
+        let condition = super::flow::conditional_target(word, here);
+        if let Some(target) = condition.filter(|_| exclusive_end.is_some_and(|end| i < end)) {
+            super::flow::Side::emit(&mut a, word, target).defer(
+                &mut links,
+                retired + 1,
+                linked,
+                target <= here,
+            );
+            successors.push(target);
             retired += 1;
             translated += 1;
             continue;
+        }
+        if follow {
+            if let Some(target) = condition.filter(|&target| target != here.wrapping_add(4)) {
+                pending.push((super::flow::Side::emit(&mut a, word, target), current));
+            }
+            retired += 1;
+            translated += 1;
+            continue;
+        }
+        if let Some((at, _)) =
+            label.filter(|&(_, required)| i + 1 == source_words.len() && current.covers(required))
+        {
+            super::flow::backedge(&mut a, &mut links, word, here, at);
+            if condition.is_some() {
+                successors.push(here.wrapping_add(4));
+            }
+            translated += 1;
+            terminated = true;
+            break;
         }
         if if linked {
             super::flow::control(&mut a, &mut links, word, here, retired)
@@ -225,13 +305,19 @@ fn compile_loop(
         translated += 1;
     }
     if !terminated {
+        // Short forward jumps retire once even though they skip source bytes.
+        let next = pc.wrapping_add(source_words.len() as u64 * 4);
         if linked {
             account(&mut a, retired);
-            super::flow::direct(&mut a, &mut links, pc.wrapping_add(retired * 4), true);
+            super::flow::direct(&mut a, &mut links, next, true);
         } else {
-            exit(&mut a, pc.wrapping_add(retired * 4), abi::NEXT, retired);
+            exit(&mut a, next, abi::NEXT, retired);
         }
-        successors.push(pc.wrapping_add(retired * 4));
+        successors.push(next);
+    }
+    for (edge, _) in pending {
+        edge.defer(&mut links, 0, true, false);
+        successors.push(edge.target);
     }
     if base.is_some() && loop_entry.is_none() {
         return compile_loop(pc, source_words, linked, fast, None, preload_fp);
@@ -374,7 +460,22 @@ impl Clobber {
     }
 }
 
-#[derive(Default)]
+// The guest register bank, NZCV and SP already flow across native branches.
+// A taken side path may bypass a check only if it supplies every fact the
+// destination assumed. A changed value in Rn is fine with a fresh x30 proof.
+#[derive(Clone, Copy)]
+struct Proof {
+    address: BaseCache,
+    fp_loaded: bool,
+}
+impl Proof {
+    fn covers(self, required: Self) -> bool {
+        (!required.fp_loaded || self.fp_loaded)
+            && (!required.address.arena_prefix || self.address.arena_prefix)
+            && (required.address.base.is_none() || self.address.base == required.address.base)
+    }
+}
+#[derive(Clone, Copy, Default)]
 struct BaseCache {
     base: Option<usize>,
     arena_prefix: bool,
@@ -1508,6 +1609,56 @@ fn system(a: &mut Assembler, word: u32, fp_loaded: &mut bool) -> Option<Clobber>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_diamonds_resolve_only_with_compatible_state() {
+        let body = [
+            0xf9400022, 0xb400004c, 0x91000442, 0x3600004d, 0x91000842, 0xf9000022, 0xf1000400,
+            0x54ffff21,
+        ];
+        let code = compile_execution(0x1000, &body, true, true);
+        assert_eq!(code.translated, body.len());
+        assert_eq!(code.faults.len(), 2);
+        assert!(code.loop_entry.is_some());
+        assert_eq!(code.successors, [0x1020, 0x1000]);
+        assert_eq!(code.links.len(), 2);
+        // Each cold branch operand is read into x16. No intervening slot,
+        // miss or indirect landing pad between the two memory operations.
+        let hot = &code.words
+            [code.faults[0].instruction as usize / 4..=code.faults[1].instruction as usize / 4];
+        assert_eq!(hot.len(), 8);
+        assert_eq!(hot[2], 0xb4000050);
+        assert_eq!(hot[5], 0x36000050);
+        let counted = compile_execution(0x1000, &body, true, false);
+        assert_eq!(counted.translated, 2);
+        let fp = compile_execution(
+            0x1000,
+            &[0x3600004c, 0x4e21d400, 0x4e21d402, 0xd4000001],
+            true,
+            true,
+        );
+        assert_eq!(fp.words.iter().filter(|&&w| w == 0xd63f0200).count(), 1);
+        assert!(fp.links.iter().any(|link| link.target == 0x1008));
+    }
+
+    #[test]
+    fn inner_loop_uses_a_local_backedge_with_an_inline_stop_check() {
+        let body = [
+            0x91002021, 0x91000421, 0xb400004d, 0x91000442, 0xf1000400, 0x54ffff81,
+        ];
+        let code = compile_execution(0x1000, &body, true, true);
+        assert_eq!(code.translated, body.len());
+        assert_eq!(code.successors, [0x1018]);
+        let at = code
+            .words
+            .iter()
+            .position(|w| w & 0xff00001f == 0x54000001)
+            .unwrap();
+        assert_eq!(code.words[at - 2] & 0xffc003ff, 0xb9400391);
+        assert_eq!(code.words[at - 1] & 0xff00001f, 0x35000011);
+        let delta = sign((code.words[at] >> 5) & 0x7ffff, 19);
+        assert_eq!(code.words[(at as i64 + delta) as usize], 0x91000421);
+    }
+
     #[test]
     fn base_proof_distinguishes_scratch_pressure_flags_sp_and_cold_destinations() {
         let mut a = Assembler::new();

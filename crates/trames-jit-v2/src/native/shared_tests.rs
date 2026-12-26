@@ -153,7 +153,14 @@ fn host_borrow_waits(wrapped: bool) {
 
 #[test]
 fn six_workers_leave_native_loops_on_one_invalidation() {
-    let mut memory = memory(&[0x91000442, 0x17ffffff]);
+    invalidate_six_workers(&[0x91000442, 0x17ffffff]);
+    // A leading CBZ selects a side target, then an internal backedge spins
+    // entirely inside the trace. Both must keep the same cooperative stop.
+    invalidate_six_workers(&[0xb4000040, 0x91000421, 0x91000442, 0x17ffffff]);
+}
+
+fn invalidate_six_workers(words: &[u32]) {
+    let mut memory = memory(words);
     let mut registry = Cpu::memory_context();
     Cpu::initialize_mm(&mut memory).unwrap();
     let vm = memory.execution_state::<shared::Vm>().unwrap();

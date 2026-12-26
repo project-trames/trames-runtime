@@ -451,7 +451,10 @@ impl Cache {
         for block in compiled {
             let mut translation = block.translation;
             for link in &translation.links {
-                let instruction = target as usize + cursor + link.load * 4;
+                // The hot branch of a side exit already points to its cold
+                // LDR/BR pair. Only a terminal inline condition needs an
+                // inverted predicate when its target is unresolved or far.
+                let inline = link.condition.filter(|&(at, _, _)| at == link.load);
                 let resolved = local.get(&link.target).copied().or_else(|| {
                     pool.active
                         .get(&link.target)
@@ -465,21 +468,18 @@ impl Cache {
                     } else {
                         entry
                     };
-                    let (from, to, bits, template) = if let Some((template, bits)) = link.condition
-                    {
-                        (instruction, entry, bits, template)
-                    } else if link.call {
-                        (instruction + 4, call_entry, 26, 0x94000000)
-                    } else {
-                        (instruction, entry, 26, 0x14000000)
-                    };
-                    let delta = to as i64 - from as i64;
+                    let first = target as usize + cursor;
+                    let at = link.load + usize::from(link.call);
+                    let normal = (at, if link.call { 0x94000000 } else { 0x14000000 }, 26);
+                    let (branch, template, bits) = link.condition.unwrap_or(normal);
+                    let dest = if link.call { call_entry } else { entry };
+                    let delta = dest as i64 - (first + branch * 4) as i64;
                     if delta % 4 == 0
                         && (-(1i64 << (bits + 1))..(1i64 << (bits + 1))).contains(&delta)
                     {
-                        let count = if link.condition.is_some() { 3 } else { 2 };
+                        let count = if inline.is_some() { 3 } else { 2 };
                         translation.words[link.load..link.load + count].fill(0xd503201f);
-                        translation.words[link.load + usize::from(link.call)] = template
+                        translation.words[branch] = template
                             | (((delta / 4) as u32 & ((1 << bits) - 1))
                                 << if bits == 26 { 0 } else { 5 });
                         continue;
@@ -487,8 +487,8 @@ impl Cache {
                 }
                 let slot = unsafe { chunk.base.as_ptr().add(CODE + pool.link_used) } as usize;
                 pool.link_used += 8;
-                let load = link.load + usize::from(link.condition.is_some());
-                if let Some((template, _)) = link.condition {
+                let load = link.load + usize::from(inline.is_some());
+                if let Some((_, template, _)) = inline {
                     // Unresolved/out-of-range conditional edge: invert the
                     // original condition over its LDR/BR pair. CB/TB use bit24.
                     let inverse = template
@@ -766,6 +766,37 @@ mod tests {
         }
         cache.publish_batch(vec![sample(3, false)]).unwrap();
         assert!(!Arc::ptr_eq(&old, &cache.generation()));
+    }
+    #[test]
+    fn nearby_side_exit_is_one_direct_conditional_branch() {
+        let cache = Cache::default();
+        let block = |pc, source: Vec<u32>| Compiled {
+            pc,
+            translation: super::super::emit::compile_execution(pc, &source, true, true),
+            source,
+        };
+        let source = block(0x1000, vec![0x36008000, 0xd4000001]);
+        let side = source
+            .translation
+            .links
+            .iter()
+            .find(|l| l.target == 0x2000)
+            .unwrap();
+        let (branch, _, bits) = side.condition.unwrap();
+        assert!(branch < side.load);
+        assert_eq!(bits, 14);
+        let offset = branch * 4 - source.translation.body;
+        let first = cache
+            .publish_batch(vec![source, block(0x2000, vec![0xd4000001])])
+            .unwrap();
+        let from = first.entry + offset;
+        let word = unsafe { *(from as *const u32) };
+        assert_eq!(word & !0x7ffe0, 0x36000000);
+        let delta = super::super::emit::sign((word >> 5) & 0x3fff, 14) * 4;
+        assert_eq!(
+            from.wrapping_add_signed(delta as isize),
+            cache.active(0x2000).unwrap().entry
+        );
     }
     #[test]
     fn self_edge_is_immediate_and_memory_loop_skips_only_its_proved_preheader() {

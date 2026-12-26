@@ -13,7 +13,9 @@ pub struct Link {
     pub target: u64,
     pub call: bool,
     pub miss: usize,
-    pub condition: Option<(u32, u32)>,
+    // Conditional instruction, template, displacement width. For a
+    // stitched side exit the instruction precedes the cold link slot.
+    pub condition: Option<(usize, u32, u32)>,
 }
 struct Cold {
     at: usize,
@@ -68,6 +70,12 @@ impl Flow {
                     if cold.link {
                         account(a, cold.retired);
                         direct(a, self, pc, cold.poll);
+                        if self.fast && !cold.poll && cold.retired == 0 {
+                            // A resolved side exit can branch straight to its
+                            // target. Never bypass a stop or retirement update.
+                            self.links.last_mut().unwrap().condition =
+                                Some((cold.at, cold.template, cold.bits));
+                        }
                     } else {
                         exit(a, pc, cold.reason, cold.retired);
                     }
@@ -185,18 +193,34 @@ pub fn conditional_target(word: u32, pc: u64) -> Option<u64> {
     };
     Some(pc.wrapping_add((sign((word >> 5) & ((1 << bits) - 1), bits) * 4) as u64))
 }
-/// A bounded exclusive window follows its fallthrough without a block exit.
-/// The side exit runs only when the guest condition is taken.
-pub fn exclusive_branch(
-    a: &mut Assembler,
-    flow: &mut Flow,
-    word: u32,
-    pc: u64,
-    retired: u64,
-    linked: bool,
-) {
-    let target = conditional_target(word, pc).expect("proved conditional");
-    let (template, bits) = if word & 0xff000010 == 0x54000000 {
+pub const MAX_BLOCKS: usize = 4;
+
+/// Keep the not-taken path linear. A short B can also skip a few words
+/// without losing the source page's single contiguous validation record.
+pub fn forward_step(word: u32, pc: u64) -> Option<usize> {
+    if word & 0xfc00_0000 == 0x1400_0000 {
+        let distance = (word & 0x03ff_ffff) as usize;
+        return (1..=8).contains(&distance).then_some(distance);
+    }
+    if word & 0xff00_001e == 0x5400_000e {
+        return None; // AL and NV are always taken.
+    }
+    conditional_target(word, pc)
+        .filter(|&target| target > pc)
+        .map(|_| 1)
+}
+
+pub fn loop_target(word: u32, pc: u64) -> Option<u64> {
+    let target = if word & 0xfc00_0000 == 0x1400_0000 {
+        pc.wrapping_add((sign(word & 0x03ff_ffff, 26) * 4) as u64)
+    } else {
+        conditional_target(word, pc)?
+    };
+    (target <= pc).then_some(target)
+}
+
+fn condition(a: &mut Assembler, word: u32) -> (u32, u32) {
+    if word & 0xff000010 == 0x54000000 {
         (word & !0x00ffffe0, 19)
     } else {
         let rt = read(a, (word & 31) as u8, false, 16);
@@ -205,19 +229,66 @@ pub fn exclusive_branch(
         } else {
             ((word & !0x0007ffff) | rt as u32, 14)
         }
-    };
-    flow.cold.push(Cold {
-        at: a.position(),
-        template,
-        bits,
-        pc: Some(target),
-        reason: abi::NEXT,
-        retired,
-        link: linked,
-        poll: target <= pc,
-    });
-    a.emit(0);
+    }
 }
+
+/// A single conditional relocation. Resolve directly only if the target
+/// can inherit this edge's register state. Otherwise use an ordinary link
+/// in a cold stub, with no placeholders left in the fallthrough path.
+#[derive(Clone, Copy)]
+pub struct Side {
+    at: usize,
+    template: u32,
+    bits: u32,
+    pub target: u64,
+}
+impl Side {
+    pub fn emit(a: &mut Assembler, word: u32, target: u64) -> Self {
+        let (template, bits) = condition(a, word);
+        let at = a.position();
+        a.emit(0);
+        Self {
+            at,
+            template,
+            bits,
+            target,
+        }
+    }
+    pub fn resolve(self, a: &mut Assembler) {
+        a.patch_branch(self.at, a.position(), self.template, self.bits, 5);
+    }
+    pub fn defer(self, flow: &mut Flow, retired: u64, linked: bool, poll: bool) {
+        flow.cold.push(Cold {
+            at: self.at,
+            template: self.template,
+            bits: self.bits,
+            pc: Some(self.target),
+            reason: abi::NEXT,
+            retired,
+            link: linked,
+            poll,
+        });
+    }
+}
+
+pub fn backedge(a: &mut Assembler, flow: &mut Flow, word: u32, pc: u64, label: usize) {
+    debug_assert!(flow.fast);
+    safepoint(a, flow, Some(pc));
+    let conditional = word & 0xfc00_0000 != 0x1400_0000;
+    let (template, bits, shift) = if conditional {
+        let (template, bits) = condition(a, word);
+        (template, bits, 5)
+    } else {
+        (0x1400_0000, 26, 0)
+    };
+    let at = a.position();
+    a.emit(0);
+    a.patch_branch(at, label, template, bits, shift);
+    if conditional {
+        direct(a, flow, pc.wrapping_add(4), false);
+    }
+}
+
 pub fn append_misses(a: &mut Assembler, flow: &mut Flow) {
     flow.finish(a);
     for link in &mut flow.links {
@@ -245,16 +316,7 @@ pub fn control(a: &mut Assembler, flow: &mut Flow, word: u32, pc: u64, retired: 
     {
         // Account before loading a cold CBZ/TBZ operand into a scratch register.
         account(a, retired + 1);
-        let (template, bits) = if word & 0xff000010 == 0x54000000 {
-            (word & !0x00ffffe0, 19)
-        } else {
-            let rt = read(a, (word & 31) as u8, false, 16);
-            if word & 0x7e000000 == 0x34000000 {
-                ((word & !0x00ffffff) | rt as u32, 19)
-            } else {
-                ((word & !0x0007ffff) | rt as u32, 14)
-            }
-        };
+        let (template, bits) = condition(a, word);
         let target = pc.wrapping_add((sign((word >> 5) & ((1 << bits) - 1), bits) * 4) as u64);
         if flow.fast {
             // Poll before the guest condition, preserving its NZCV and PC on
@@ -271,7 +333,7 @@ pub fn control(a: &mut Assembler, flow: &mut Flow, word: u32, pc: u64, retired: 
                 target,
                 call: false,
                 miss: 0,
-                condition: Some((template, bits)),
+                condition: Some((load, template, bits)),
             });
             direct(a, flow, next, false);
         } else {

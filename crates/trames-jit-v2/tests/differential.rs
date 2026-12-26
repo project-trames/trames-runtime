@@ -1909,3 +1909,88 @@ fn cooperative_pair_and_simd_loops_preserve_state_across_faults_and_backedges() 
         }
     }
 }
+
+#[test]
+fn stitched_conditional_exits_preserve_address_and_fp_proofs() {
+    let mut s = initial();
+    s.registers[0] = 29;
+    s.registers[1] = 0x2340;
+    for condition in 0..4 {
+        s.registers[12] = condition & 1;
+        s.registers[13] = condition >> 1;
+        for words in [
+            // Two short forward diamonds and a backward B.NE to the trace head.
+            &[
+                0xf9400022, 0xb400004c, 0x91000442, 0x3600004d, 0x91000842, 0xf9000022, 0xf1000400,
+                0x54ffff21, 0xd4000001,
+            ][..],
+            // Taken path bypasses a base change or the first FP helper.
+            &[0xb500004c, 0x91002021, 0xf9000022, 0xd4000001],
+            &[0x3600004c, 0x4e21d400, 0x4e21d402, 0xd4000001],
+            // Interior loop label. X1 must not be incremented by the prologue twice.
+            &[
+                0x91002021, 0x91000421, 0xb400004d, 0x91000442, 0xf1000400, 0x54ffff81, 0xd4000001,
+            ],
+        ] {
+            compare_cooperative_data(words, &s);
+            compare_with_data(words, &s, 4096, true);
+        }
+    }
+}
+
+#[test]
+fn stitched_short_jump_skips_padding_and_recovers_exact_middle_fault_pc() {
+    let mut s = initial();
+    for base in [0x2210, 0x2ffc, 0x4000, 0x4_0000_2210] {
+        for skip in [0, 1] {
+            s.registers[1] = base;
+            s.registers[12] = skip;
+            // B +12 skips BRK and LDXR. ADR and post-index LDR must refer to
+            // their real source PCs, even when the LDR takes a bounds exit.
+            let words = [
+                0x14000003, 0xd4200060, 0xc85f7d84, 0x10000006, 0xb500004c, 0xf8408422, 0xd4000001,
+            ];
+            compare_cooperative_data(&words, &s);
+            compare_with_data(&words, &s, 100, true);
+        }
+    }
+}
+
+#[test]
+fn stitched_side_target_and_next_page_are_revalidated_after_rewrite_and_protect() {
+    // The first conditional can skip the first ADD. Its join is the last
+    // instruction on the source page, followed by a separate linked block.
+    let mut m = Memory::default();
+    m.map(0x1000, 2 * PAGE_SIZE, Permissions::RW).unwrap();
+    m.write_array(0x1ff4, 0xb400004cu32.to_le_bytes()).unwrap();
+    m.write_array(0x1ff8, 0x91000400u32.to_le_bytes()).unwrap();
+    m.write_array(0x1ffc, 0x91000800u32.to_le_bytes()).unwrap();
+    m.write_array(0x2000, 0x91001000u32.to_le_bytes()).unwrap();
+    m.write_array(0x2004, 0xd4000001u32.to_le_bytes()).unwrap();
+    m.protect(0x1000, 2 * PAGE_SIZE, Permissions::RX).unwrap();
+    let mut engine = Engine::default();
+    let mut run = |m: &mut Memory, base, executable| {
+        for take in [true, false] {
+            let mut cpu = Cpu::new(0x1ff4, 0x3000);
+            cpu.set_x(12, u64::from(!take));
+            let outcome = cpu.run_cooperative(&mut engine, m, u64::MAX);
+            if executable {
+                assert!(matches!(outcome, SliceOutcome::Syscall { .. }));
+            } else {
+                assert!(matches!(outcome, SliceOutcome::Fault(_)));
+                assert_eq!(cpu.architectural_state().pc, 0x2000);
+            }
+            assert_eq!(cpu.x(0), base + u64::from(!take));
+        }
+    };
+    run(&mut m, 6, true);
+    m.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    m.write_array(0x1ffc, 0x91002000u32.to_le_bytes()).unwrap();
+    m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+    run(&mut m, 12, true);
+    m.protect(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+    run(&mut m, 8, false);
+    m.write_array(0x2000, 0x91004000u32.to_le_bytes()).unwrap();
+    m.protect(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
+    run(&mut m, 24, true);
+}

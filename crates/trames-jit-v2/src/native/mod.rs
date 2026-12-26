@@ -337,7 +337,7 @@ fn run_inner(
                 Some(block) => Ok(block),
                 None => {
                     let old = engine.native.cache.epoch();
-                    let words = match fetch_words(memory, pc) {
+                    let words = match fetch_words(memory, pc, fast && linked) {
                         Ok(words) => words,
                         Err(error) => {
                             cpu.fault_retired = retired;
@@ -645,34 +645,66 @@ fn fault_source_index(pc: u64, block_start: u64) -> usize {
     (pc.wrapping_sub(block_start) / 4) as usize
 }
 
-fn fetch_words(memory: &impl CpuMemory, pc: u64) -> Result<Vec<u32>, trames_memory::MemoryError> {
+fn fetch_words(
+    memory: &impl CpuMemory,
+    pc: u64,
+    stitch: bool,
+) -> Result<Vec<u32>, trames_memory::MemoryError> {
     let mut words = Vec::with_capacity(80);
     let mut exclusive = None;
-    for i in 0..80 {
+    let mut blocks = 1;
+    let mut resume = 0;
+    for i in 0..80usize {
+        let here = pc.wrapping_add(i as u64 * 4);
+        if blocks > 1 && (i >= 64 || (pc ^ here) >= trames_memory::PAGE_SIZE) {
+            // Leave a crossing exclusive window for the normal standalone
+            // path, which may still extend a single block by up to 16 words.
+            if let Some(start) = exclusive {
+                words.truncate(start);
+            }
+            break;
+        }
         if i >= 64 && exclusive.is_none_or(|start| i >= start + 17) {
             break;
         }
-        match memory.fetch_u32(pc.wrapping_add(i * 4)) {
-            Ok(word) => {
-                words.push(word);
-                if let Some(op) = emit::AtomicOp::decode(word) {
-                    if op.load_exclusive() {
-                        exclusive = Some(i);
-                    }
-                    if op.store_exclusive() {
-                        exclusive = None;
-                    }
-                }
-                if emit::ends_block(word)
-                    && !(exclusive.is_some_and(|start| i - start <= 16)
-                        && flow::conditional_target(word, pc.wrapping_add(i * 4)).is_some())
-                {
-                    break;
-                }
-            }
+        let word = match memory.fetch_u32(here) {
+            Ok(word) => word,
             Err(error) if i == 0 => return Err(error),
             Err(_) => break,
+        };
+        words.push(word);
+        // Keep a contiguous byte proof even over skipped instructions.
+        // Padding cannot open an exclusive window or terminate the trace.
+        if i < resume {
+            continue;
         }
+        if let Some(op) = emit::AtomicOp::decode(word) {
+            if op.load_exclusive() {
+                exclusive = Some(i);
+            }
+            if op.store_exclusive() {
+                exclusive = None;
+            }
+        }
+        if !emit::ends_block(word) {
+            continue;
+        }
+        if exclusive.is_some_and(|start| i - start <= 16)
+            && flow::conditional_target(word, here).is_some()
+        {
+            continue;
+        }
+        if stitch && blocks < flow::MAX_BLOCKS && exclusive.is_none() {
+            if let Some(step) = flow::forward_step(word, here) {
+                let next = here.wrapping_add(step as u64 * 4);
+                if i + step < 64 && (pc ^ next) < trames_memory::PAGE_SIZE {
+                    blocks += 1;
+                    resume = i + step;
+                    continue;
+                }
+            }
+        }
+        break;
     }
     Ok(words)
 }
@@ -716,7 +748,7 @@ fn compile_batch_mode(
         if !seen.insert(pc) {
             continue;
         }
-        let Ok(source) = fetch_words(memory, pc) else {
+        let Ok(source) = fetch_words(memory, pc, fast && linked) else {
             continue;
         };
         fetched += source.len();
@@ -745,6 +777,59 @@ fn compile_batch_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn traces_bound_forward_edges_source_pages_and_exclusive_windows() {
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+        let mut m = Memory::default();
+        m.map(0x1000, 2 * PAGE_SIZE, Permissions::RW).unwrap();
+        for (pc, source) in [
+            (0x1000, vec![0xb4000040; 12]),
+            (
+                0x1100,
+                vec![0x14000003, 0xd4200060, 0xc85f7d84, 0x10000006, 0xd4000001],
+            ),
+            (0x1200, vec![0x14000009, 0xd4000001]),
+            (0x1300, vec![0x5400004e, 0xd4000001]),
+            (0x1400, [vec![0xb4000040], vec![0xd503201f; 80]].concat()),
+            (
+                0x1600,
+                [
+                    vec![0xb4000040],
+                    vec![0xd503201f; 61],
+                    vec![0xc85ffc01, 0x91000084, 0xc802fc01],
+                ]
+                .concat(),
+            ),
+            (
+                0x1ff0,
+                vec![0xb4000040, 0xd503201f, 0xd503201f, 0xd503201f, 0xd4000001],
+            ),
+        ] {
+            for (i, word) in source.into_iter().enumerate() {
+                m.write_array(pc + 4 * i as u64, u32::to_le_bytes(word))
+                    .unwrap();
+            }
+        }
+        m.protect(0x1000, 2 * PAGE_SIZE, Permissions::RX).unwrap();
+        for (pc, len) in [
+            (0x1000, flow::MAX_BLOCKS),
+            (0x1100, 5),
+            (0x1200, 1),
+            (0x1300, 1),
+            (0x1400, 64),
+            (0x1600, 62),
+            (0x1ff0, 4),
+            (0x1ffc, 2),
+        ] {
+            assert_eq!(fetch_words(&m, pc, true).unwrap().len(), len, "{pc:x}");
+        }
+        assert_eq!(fetch_words(&m, 0x1000, false).unwrap().len(), 1);
+        let jump = fetch_words(&m, 0x1100, true).unwrap();
+        let code = emit::compile_execution(0x1100, &jump, true, true);
+        assert_eq!(code.translated, 3);
+        assert!(code.links.is_empty());
+    }
+
     // Linux permits ordinary Rust callees to use x18. Check the actual assembly
     // entry, with no compiler-generated Rust between the two observations.
     // Android must retain the real SCS pointer even in this test wrapper.
@@ -886,7 +971,7 @@ mod tests {
         }
         memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         let cache = code_cache::Cache::default();
-        let first = fetch_words(&memory, 0x1000).unwrap();
+        let first = fetch_words(&memory, 0x1000, false).unwrap();
         let batch = compile_batch(&cache, &memory, 0x1000, &first);
         assert_eq!(
             batch.iter().map(|b| b.pc).collect::<Vec<_>>(),
@@ -895,7 +980,9 @@ mod tests {
         let block = cache.publish_batch(batch).unwrap();
         let granule = trames_memory::host_mapping_granule();
         for pc in [0x1008, 0x1010] {
-            let successor = cache.get(pc, &fetch_words(&memory, pc).unwrap()).unwrap();
+            let successor = cache
+                .get(pc, &fetch_words(&memory, pc, false).unwrap())
+                .unwrap();
             assert_eq!(block.entry / granule, successor.entry / granule);
         }
     }
@@ -916,7 +1003,7 @@ mod tests {
                     .unwrap();
             }
             memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
-            let fetched = fetch_words(&memory, 0x1000).unwrap();
+            let fetched = fetch_words(&memory, 0x1000, false).unwrap();
             assert_eq!(fetched.len(), start + 17);
             assert_eq!(fetched.last(), Some(&0xc802fc01));
             let translation = emit::compile_execution(0x1000, &fetched, true, true);
