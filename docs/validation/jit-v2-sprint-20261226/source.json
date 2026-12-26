@@ -1,0 +1,35 @@
+{
+  "description": "Runtime overlay for P14 Session performance binaries. Starting at base, take the files in from_revision at revision and those in from_stack at stack_revision. Paths are workspace-relative. Source trees used for correctness checks stayed on main.",
+  "base": "922c6a736374fa9251aace8014f44b1196183bab",
+  "revision": "f4daf27be2987e5a7c767b8356b5168a964586a4",
+  "from_revision": [
+    "Cargo.lock",
+    "crates/trames-jit-v2/Cargo.toml",
+    "crates/trames-jit-v2/src/native/asm.rs",
+    "crates/trames-jit-v2/src/native/code_cache.rs",
+    "crates/trames-jit-v2/src/native/emit.rs",
+    "crates/trames-jit-v2/src/native/fastmem.rs",
+    "crates/trames-jit-v2/src/native/flow.rs",
+    "crates/trames-jit-v2/src/native/mod.rs",
+    "crates/trames-jit-v2/src/native/shared_tests.rs",
+    "crates/trames-jit-v2/src/native/trampoline.S",
+    "crates/trames-jit-v2/tests/differential.rs",
+    "crates/trames-memory/src/cpu_memory.rs",
+    "crates/trames-memory/src/fastmem.rs",
+    "crates/trames-memory/src/fastmem_storage.rs",
+    "crates/trames-memory/src/fork.rs",
+    "crates/trames-memory/src/lib.rs",
+    "crates/trames-memory/src/parallel.rs",
+    "crates/trames-memory/src/parallel/access.rs",
+    "crates/trames-memory/src/parallel/commit.rs",
+    "crates/trames-memory/src/parallel/hardware.rs",
+    "crates/trames-memory/src/parallel/snapshot.rs",
+    "crates/trames-shared/Cargo.toml",
+    "crates/trames-shared/src/kernel_stack.rs"
+  ],
+  "stack_revision": "3d54bbefa4758e04106a0c54813a32aecdca639a",
+  "from_stack": [
+    "crates/trames-shared/src/kernel_stack/native.rs",
+    "crates/trames-shared/src/kernel_stack/tests.rs"
+  ]
+}

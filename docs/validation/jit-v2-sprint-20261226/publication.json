@@ -1,0 +1,146 @@
+{
+  "method": "12,000 publications of 8 synthetic blocks of 12 source words. Process pinned to Linux CPU 2. Setup and drop excluded. Six forward / reverse rounds. Sequential uses one source page for eight batches. The mixed (random_ns) case cycles across 1,536 pages with two duplicate successors per batch after the first. No translated code executed.",
+  "implementations": {
+    "edits": "P9",
+    "seal": "seal once and check keys in place",
+    "pagework": "also update sources by page and use groups of 64 pages",
+    "leaf": "P10, also optimize appends and reserve local target metadata"
+  },
+  "initial": {
+    "edits": {
+      "sequential_ns": [
+        93313088,
+        78182011,
+        74400169,
+        76964050,
+        75580172,
+        75995549
+      ],
+      "random_ns": [
+        71546997,
+        73896835,
+        71819247,
+        71072079,
+        72310165,
+        69334908
+      ],
+      "sha256": "e3ea05dee5620ef83951c5b2a9dab43d843592529d99df0b2ef62de09c714abd"
+    },
+    "seal": {
+      "sequential_ns": [
+        74531211,
+        72664624,
+        94201798,
+        72864250,
+        81408602,
+        73453126
+      ],
+      "random_ns": [
+        76310215,
+        67956197,
+        66540360,
+        67764863,
+        73451459,
+        64917357
+      ],
+      "sha256": "0aa29084b7c810c317f8345b51ddb7728860d33fefb8afb5c137df9e6f4ed67f"
+    },
+    "pagework": {
+      "sequential_ns": [
+        58265758,
+        59150843,
+        61312598,
+        58189966,
+        60580096,
+        60846138
+      ],
+      "random_ns": [
+        49781530,
+        50497324,
+        50892824,
+        49789863,
+        54090540,
+        52581579
+      ],
+      "sha256": "51fbde47b3756b24f28f3195816cd2690900a93b3b3e9aa7b02c172f55887ef9"
+    }
+  },
+  "retest": {
+    "edits": {
+      "sequential_ns": [
+        91731578,
+        77823798,
+        73741539,
+        82868934,
+        85407106,
+        86655151
+      ],
+      "random_ns": [
+        77761214,
+        73265787,
+        68530861,
+        78015964,
+        73696663,
+        68929278
+      ],
+      "sha256": "e3ea05dee5620ef83951c5b2a9dab43d843592529d99df0b2ef62de09c714abd"
+    },
+    "seal": {
+      "sequential_ns": [
+        83097142,
+        76552212,
+        75726917,
+        76842587,
+        78504007,
+        91489119
+      ],
+      "random_ns": [
+        73977122,
+        71899910,
+        73444871,
+        73948914,
+        70084780,
+        74986957
+      ],
+      "sha256": "0aa29084b7c810c317f8345b51ddb7728860d33fefb8afb5c137df9e6f4ed67f"
+    },
+    "pagework": {
+      "sequential_ns": [
+        63556099,
+        73599455,
+        138380599,
+        79104676,
+        59357215,
+        79672094
+      ],
+      "random_ns": [
+        55119248,
+        54757371,
+        111305539,
+        65043894,
+        66994816,
+        61433803
+      ],
+      "sha256": "51fbde47b3756b24f28f3195816cd2690900a93b3b3e9aa7b02c172f55887ef9"
+    },
+    "leaf": {
+      "sequential_ns": [
+        54843496,
+        108963491,
+        71424575,
+        68281151,
+        99769554,
+        75045958
+      ],
+      "random_ns": [
+        49085025,
+        85859857,
+        60140174,
+        76347336,
+        54120703,
+        62588139
+      ],
+      "sha256": "5f59c8c92898d9d9ee456856187c246906d3176d6cd3a01906553c0b4138b22c"
+    }
+  }
+}

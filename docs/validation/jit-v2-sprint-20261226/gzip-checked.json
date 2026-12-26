@@ -1,0 +1,63 @@
+{
+  "description": "Interleaved Linux gzip on CPU 2. Each run reports the median JIT time of the last seven samples vs the same native input before and after it, omitting each first sample. Times in ms. Raw samples are in measurements.json.",
+  "order": [
+    "placed+v13-a",
+    "checked+v13-b",
+    "checked+v13-c",
+    "placed+v13-d",
+    "placed+v13-e",
+    "checked+v13-f",
+    "checked+v13-g",
+    "placed+v13-h"
+  ],
+  "ms": {
+    "v13-a": {
+      "v": "placed",
+      "jit_ms": 161.913125,
+      "native_ms": 142.4789635,
+      "ratio": 1.1364002167239238
+    },
+    "v13-b": {
+      "v": "checked",
+      "jit_ms": 165.229333,
+      "native_ms": 148.846966,
+      "ratio": 1.1100618134198315
+    },
+    "v13-c": {
+      "v": "checked",
+      "jit_ms": 306.83799,
+      "native_ms": 271.344323,
+      "ratio": 1.130806742546075
+    },
+    "v13-d": {
+      "v": "placed",
+      "jit_ms": 325.426803,
+      "native_ms": 396.918652,
+      "ratio": 0.8198828685934366
+    },
+    "v13-e": {
+      "v": "placed",
+      "jit_ms": 168.459458,
+      "native_ms": 152.954647,
+      "ratio": 1.1013686821819806
+    },
+    "v13-f": {
+      "v": "checked",
+      "jit_ms": 176.298584,
+      "native_ms": 151.1371105,
+      "ratio": 1.16648110723276
+    },
+    "v13-g": {
+      "v": "checked",
+      "jit_ms": 158.391416,
+      "native_ms": 138.766914,
+      "ratio": 1.1414206126973463
+    },
+    "v13-h": {
+      "v": "placed",
+      "jit_ms": 158.283792,
+      "native_ms": 139.34666,
+      "ratio": 1.1358994323940022
+    }
+  }
+}

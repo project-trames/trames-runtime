@@ -1,0 +1,258 @@
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -17,7 +17,7 @@
+         release { isMinifyEnabled = false }
+         create("validation") {
+             initWith(getByName("release"))
+-            applicationIdSuffix = ".jitv2validation"
++            applicationIdSuffix = ".jitv2sprint"
+             isDebuggable = false
+             signingConfig = signingConfigs.getByName("debug")
+         }
+--- a/app/src/androidTest/java/org/trames/android/CommandAcceptance.java
++++ b/app/src/androidTest/java/org/trames/android/CommandAcceptance.java
+@@ -171,7 +171,16 @@
+                     }
+                     if (SystemClock.uptimeMillis() >= nextStatus) {
+                         JSONObject state = NativeBridge.request("status", "id", id);
+-                        if(SystemClock.uptimeMillis()>=nextMapStatus){Bundle info=new Bundle();info.putInt("host_vma_count",NativeBridge.benchmarkMapCount());instrumentation.sendStatus(0,info);nextMapStatus=SystemClock.uptimeMillis()+60000;}
++                        if (SystemClock.uptimeMillis() >= nextMapStatus) {
++                            int[] maps = NativeBridge.benchmarkMapCount();
++                            if (maps != null) {
++                                Bundle info = new Bundle();
++                                info.putInt("host_vma_count", maps[0]);
++                                info.putString("host_vma_detail",java.util.Arrays.toString(maps));
++                                instrumentation.sendStatus(0,info);
++                            }
++                            nextMapStatus = SystemClock.uptimeMillis() + 5000;
++                        }
+
+                         File stop =
+                                 new File(
+--- a/app/src/androidTest/java/org/trames/android/JitV2Performance.java
++++ b/app/src/androidTest/java/org/trames/android/JitV2Performance.java
+@@ -10,7 +10,7 @@
+   while(true){try{NativeBridge.request("images");break;}catch(Exception e){if(SystemClock.uptimeMillis()>end)throw e;Thread.sleep(40);}}
+   java.io.File fixture=new java.io.File(test.getTargetContext().getCacheDir(),"jitv2-perf.tar.gz");
+   try(java.io.InputStream in=test.getTargetContext().getAssets().open("jitv2-perf.bin");java.io.OutputStream out=new java.io.FileOutputStream(fixture)){byte[] bytes=new byte[65536];int n;while((n=in.read(bytes))!=-1)out.write(bytes,0,n);}
+-  JSONObject made=NativeBridge.request("create","name","JIT v2 physical performance","distribution","custom","archive",fixture.getPath(),"sha256","e3e403c21642bfa76d9ab746e6e729f3b9c80c332168ea12367f37b83d69db91");
++  JSONObject made=NativeBridge.request("create","name","JIT v2 physical performance","distribution","custom","archive",fixture.getPath(),"sha256","52a95df72b29cc9d235c2442625e5be91adb3525884d88f0f635a23879409489");
+   String id=made.getString("id");result.putString("performance_environment",id);
+   Bundle command=new Bundle();command.putString("id",id);command.putString("timeout_seconds","180");
+   command.putString("commands",new JSONArray(new String[]{"for copies in 1 4; do : >/tmp/host-cost-input; i=0; while [ $i -lt $copies ]; do cat /bin/busybox >>/tmp/host-cost-input; i=$((i+1)); done; echo CASE-$copies; for sample in 0 1 2 3 4 5 6 7; do /usr/local/bin/host-cost-timer /tmp/host-cost.gz /bin/busybox gzip -n -c /tmp/host-cost-input || exit 1; done; sha256sum /tmp/host-cost.gz; stat -c '%s %n' /tmp/host-cost-input /tmp/host-cost.gz; done"}).toString());
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+     <uses-permission android:name="android.permission.INTERNET" />
+-    <application android:name=".TramesApplication" android:label="Trames" android:icon="@drawable/brand" android:allowBackup="false" android:supportsRtl="true" android:usesCleartextTraffic="true" android:theme="@android:style/Theme.Material.Light.NoActionBar">
++    <application android:name=".TramesApplication" android:label="Trames JIT Sprint" android:icon="@drawable/brand" android:allowBackup="false" android:supportsRtl="true" android:usesCleartextTraffic="true" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+         <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|smallestScreenSize|keyboard|keyboardHidden|uiMode" android:enableOnBackInvokedCallback="true">
+             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+         </activity>
+--- a/app/src/main/cpp/bridge.cpp
++++ b/app/src/main/cpp/bridge.cpp
+@@ -69,7 +69,41 @@
+
+ #include <android/log.h>
+ extern "C" void trames_android_panic_log(const char* text) { __android_log_write(ANDROID_LOG_ERROR,"TramesJitDiagnostic",text); }
+-extern "C" JNIEXPORT jint JNICALL Java_org_trames_android_NativeBridge_benchmarkMapCount(JNIEnv*, jclass) {
+-    FILE* f=fopen("/proc/self/maps","r"); if(!f)return -1;
+-    char line[4096]; int n=0; while(fgets(line,sizeof(line),f))++n; fclose(f); return n;
++#include <cstring>
++#include <cstdlib>
++// Diagnostic counters only. No mapping addresses or names leave the app.
++extern "C" JNIEXPORT jintArray JNICALL Java_org_trames_android_NativeBridge_benchmarkMapCount(JNIEnv* env, jclass) {
++    FILE* f = fopen("/proc/self/maps", "r");
++    if (!f) return nullptr;
++    jint n[14]{};
++    char line[4096];
++    while (fgets(line, sizeof(line), f)) {
++        ++n[0];
++        char* perms = strchr(line, ' ');
++        if (!perms) continue;
++        ++perms;
++        char* end;
++        const auto lo = strtoull(line, &end, 16);
++        const auto bytes = strtoull(end + 1, nullptr, 16) - lo;
++        if (perms[3] == 's') {
++            if (perms[1] == 'w') ++n[1];
++            else if (perms[0] == 'r') ++n[2];
++            else ++n[3];
++            if (bytes == 4096) ++n[4];
++            if (bytes == 1048576) ++n[5];
++            if (bytes == 2097152) ++n[12];
++            if (bytes == 8388608) ++n[13];
++        } else {
++            if (perms[2] == 'x') ++n[6];
++            else if (perms[1] == 'w') ++n[7];
++            else if (perms[0] == 'r') ++n[8];
++            else ++n[9];
++            if (bytes == 4096) ++n[10];
++            if (bytes >= (1ULL << 30)) ++n[11];
++        }
++    }
++    fclose(f);
++    auto a = env->NewIntArray(14);
++    if (a) env->SetIntArrayRegion(a, 0, 14, n);
++    return a;
+ }
+--- a/app/src/main/java/org/trames/android/NativeBridge.java
++++ b/app/src/main/java/org/trames/android/NativeBridge.java
+@@ -14,7 +14,7 @@
+
+     public static native String cpuProbe();
+     public static native int benchmarkPin(int cpu);
+-    public static native int benchmarkMapCount();
++    public static native int[] benchmarkMapCount();
+
+     private static native byte[] nativeRequest(byte[] request);
+
+--- /dev/null
++++ b/crates/trames-android-core/examples/geekbench-session.rs
+@@ -0,0 +1,133 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Uses the product control/PTY boundary on a disposable host fixture. Never
++//! accesses a phone or an existing application environment.
++use serde_json::{json, Value};
++use std::{
++    ffi::{c_char, CStr, CString},
++    fs,
++    path::PathBuf,
++    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
++};
++extern "C" {
++    fn trames_android_request(request: *const c_char) -> *mut c_char;
++    fn trames_android_string_free(string: *mut c_char);
++    fn trames_android_input(
++        id: *const c_char,
++        terminal: u64,
++        bytes: *const u8,
++        len: usize,
++    ) -> usize;
++    fn trames_android_read(id: *const c_char, terminal: u64, bytes: *mut u8, len: usize) -> usize;
++}
++fn request(value: Value) -> Value {
++    let text = CString::new(value.to_string()).unwrap();
++    // SAFETY: NUL-terminated request lives through the call; its returned string
++    // is read then freed exactly once through the matching product boundary.
++    let result = unsafe {
++        let p = trames_android_request(text.as_ptr());
++        assert!(!p.is_null());
++        let s = CStr::from_ptr(p).to_string_lossy().into_owned();
++        trames_android_string_free(p);
++        s
++    };
++    let response: Value = serde_json::from_str(&result).unwrap();
++    assert_eq!(response["ok"], true, "{response}");
++    response["value"].clone()
++}
++struct Fixture {
++    id: String,
++    path: PathBuf,
++}
++impl Drop for Fixture {
++    fn drop(&mut self) {
++        request(json!({"action":"stop","id":self.id}));
++        if std::env::var_os("TRAMES_GEEKBENCH_KEEP").is_some() {
++            eprintln!("retained fixture: {}", self.path.display());
++            return;
++        }
++        request(json!({"action":"delete","id":self.id}));
++        fs::remove_dir_all(&self.path).unwrap();
++    }
++}
++fn main() {
++    #[cfg(feature = "jit")]
++    if !trames_jit::NATIVE_COMPILED {
++        eprintln!(
++            "This application comparison requires the actual native JIT; use AArch64 Linux/Android"
++        );
++        std::process::exit(2);
++    }
++    // Retain the product library containing the C control symbols; this does
++    // not execute the probe or add a per-instruction bridge.
++    std::hint::black_box(
++        trames_android_core::probe as fn() -> Result<trames_android_core::Probe, String>,
++    );
++    let args: Vec<_> = std::env::args().collect();
++    assert_eq!(args.len(), 4, "ARCHIVE SHA256 TIMEOUT_SECONDS");
++    let path = std::env::temp_dir().join(format!(
++        "trames-geekbench-linux-{}-{}",
++        std::process::id(),
++        SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .unwrap()
++            .as_nanos()
++    ));
++    fs::create_dir(&path).unwrap();
++    eprintln!("fixture: {}", path.display());
++    request(
++        json!({"action":"initialize","root":path.join("environments"),"cache":path.join("cache")}),
++    );
++    let id=request(json!({"action":"create","name":"Linux JIT v2 Geekbench","distribution":"custom","archive":args[1],"sha256":args[2]}))["id"].as_str().unwrap().to_owned();
++    let fixture = Fixture { id, path };
++    request(json!({"action":"update","id":fixture.id,"name":"Linux JIT v2 Geekbench","cpus":6,"memory_mib":4096,"shell":"","cwd":""}));
++    let terminal = request(json!({"action":"open","id":fixture.id}))["terminal"]
++        .as_u64()
++        .unwrap();
++    let id = CString::new(fixture.id.as_str()).unwrap();
++    let command = r#"cd /opt/geekbench && sha256sum geekbench6 geekbench_aarch64 geekbench.plar geekbench-workload.plar && ./geekbench6 --sysinfo && ./geekbench6 --cpu; result=$?; printf '\nLINUX_GEEKBENCH_DONE:%s\n' "$result"
++"#;
++    let input = command.as_bytes();
++    let mut sent = 0;
++    let mut output = Vec::new();
++    let mut check_status = Instant::now() + Duration::from_secs(1);
++    let end = Instant::now() + Duration::from_secs(args[3].parse().unwrap());
++    while Instant::now() < end {
++        if sent < input.len() {
++            // SAFETY: original id and the unsent byte span live through the call.
++            sent += unsafe {
++                trames_android_input(
++                    id.as_ptr(),
++                    terminal,
++                    input[sent..].as_ptr(),
++                    input.len() - sent,
++                )
++            };
++        }
++        let mut bytes = [0u8; 65536];
++        // SAFETY: original id and the complete writable destination are live.
++        let count =
++            unsafe { trames_android_read(id.as_ptr(), terminal, bytes.as_mut_ptr(), bytes.len()) };
++        if count != 0 { eprint!("{}", String::from_utf8_lossy(&bytes[..count])); }
++        output.extend_from_slice(&bytes[..count]);
++        if String::from_utf8_lossy(&output).contains("\nLINUX_GEEKBENCH_DONE:") {
++            break;
++        }
++        if Instant::now() >= check_status {
++            let status = request(json!({"action":"status","id":fixture.id}));
++            if matches!(status["phase"].as_str(), Some("failed" | "stopped")) {
++                eprintln!("session ended before completion marker: {status}");
++                break;
++            }
++            check_status = Instant::now() + Duration::from_secs(1);
++        }
++        std::thread::sleep(Duration::from_millis(2));
++    }
++    let transcript = String::from_utf8(output).unwrap();
++    println!(
++        "{}",
++        json!({"backend":if cfg!(feature="jit") {"jit"}else{"interpreter"},"transcript":transcript,"completed":transcript.contains("\nLINUX_GEEKBENCH_DONE:0")})
++    );
++    eprintln!("guest completed: {}", transcript.contains("\nLINUX_GEEKBENCH_DONE:0"));
++    eprintln!("final status: {}", request(json!({"action":"status","id":fixture.id})));
++    request(json!({"action":"close","id":fixture.id,"terminal":terminal}));
++}
+--- a/crates/trames-android-core/examples/host-cost-app.rs
++++ b/crates/trames-android-core/examples/host-cost-app.rs
+@@ -93,7 +93,7 @@
+         .as_u64()
+         .unwrap();
+     let id = CString::new(fixture.id.as_str()).unwrap();
+-    let command="for copies in 1 4; do : >/tmp/host-cost-input; i=0; while [ $i -lt $copies ]; do cat /bin/busybox >>/tmp/host-cost-input; i=$((i+1)); done; echo CASE-$copies; for sample in 0 1 2 3; do /usr/local/bin/host-cost-timer /tmp/host-cost.gz /bin/busybox gzip -n -c /tmp/host-cost-input || break; done; sha256sum /tmp/host-cost.gz; wc -c /tmp/host-cost-input /tmp/host-cost.gz; done; printf '\\nHOST_COST_DONE\\n'\n";
++    let command="for copies in 1 4; do : >/tmp/host-cost-input; i=0; while [ $i -lt $copies ]; do cat /bin/busybox >>/tmp/host-cost-input; i=$((i+1)); done; echo CASE-$copies; for sample in 0 1 2 3 4 5 6 7; do /usr/local/bin/host-cost-timer /tmp/host-cost.gz /bin/busybox gzip -n -c /tmp/host-cost-input || break; done; sha256sum /tmp/host-cost.gz; stat -c '%s %n' /tmp/host-cost-input /tmp/host-cost.gz; done; printf '\\nHOST_COST_DONE\\n'\n";
+     let input = command.as_bytes();
+     let mut sent = 0;
+     let mut output = Vec::new();
