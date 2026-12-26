@@ -70,6 +70,7 @@ pub fn compile_mode(pc: u64, source_words: &[u32], linked: bool) -> Translation 
 }
 pub fn compile_execution(pc: u64, source_words: &[u32], linked: bool, fast: bool) -> Translation {
     let mut uses = [0usize; 32];
+    let mut preload_fp = false;
     if linked
         && fast
         && source_words.last().is_some_and(|&word| {
@@ -79,22 +80,19 @@ pub fn compile_execution(pc: u64, source_words: &[u32], linked: bool, fast: bool
     {
         for &word in source_words {
             if let Some(op) = MemoryOp::decode(word) {
-                if !op.vector
-                    && !op.pair
-                    && !op.zero
-                    && !op.literal
-                    && !op.register
-                    && !op.writeback
-                {
+                preload_fp |= op.vector;
+                if !op.zero && !op.literal && !op.register && !op.writeback {
                     uses[op.rn] += 1;
                 }
+            } else if !preload_fp {
+                preload_fp = vector_ops::decode(word).is_some_and(|op| host_permits(op.required));
             }
         }
     }
     let base = (0..32)
         .max_by_key(|&rn| uses[rn])
         .filter(|&rn| uses[rn] != 0);
-    compile_loop(pc, source_words, linked, fast, base)
+    compile_loop(pc, source_words, linked, fast, base, preload_fp)
 }
 fn compile_loop(
     pc: u64,
@@ -102,6 +100,7 @@ fn compile_loop(
     linked: bool,
     fast: bool,
     base: Option<usize>,
+    preload_fp: bool,
 ) -> Translation {
     let mut a = Assembler::new();
     a.counted = !fast;
@@ -117,27 +116,18 @@ fn compile_loop(
     let mut sites = Vec::new();
     let mut terminated = false;
     let mut base_cache = BaseCache::default();
-    let mut preheader_bounds = None;
-    if let Some(base) = base {
-        let rn = read(&mut a, base as u8, true, 30);
-        a.extract(
-            reg(16),
-            reg(rn),
-            super::fastmem::ARENA_BITS,
-            56 - super::fastmem::ARENA_BITS,
-        );
-        preheader_bounds = Some(a.position());
-        a.emit(0);
-        a.extract(reg(16), reg(rn), 0, super::fastmem::ARENA_BITS);
-        a.add(reg(30), reg(27), reg(16));
-        base_cache = BaseCache {
-            base: Some(base),
-            arena_prefix: true,
-        };
+    // The FP helper uses BLR (x30). Run it before establishing an address
+    // proof, so an internal backedge can reuse both.
+    if preload_fp {
+        ensure_fp(&mut a);
     }
+    let preheader_bounds = base.map(|base| {
+        let rn = read(&mut a, base as u8, true, 16);
+        base_cache.translate(&mut a, rn, Some(base))
+    });
     let hot = a.position() * 4;
     let mut loop_entry = None;
-    let mut fp_loaded = false;
+    let mut fp_loaded = preload_fp;
     let mut successors = Vec::new();
     let mut translated = 0;
     let mut exclusive_end = None;
@@ -160,7 +150,10 @@ fn compile_loop(
             // The normal entry establishes x30 once. Only a self-backedge
             // whose emitted body still carries that exact base proof may skip
             // it; all incoming edges and fault resumes use the normal entry.
-            if base.is_some() && base_cache.base == base {
+            // An earlier exclusive side exit can have a different x30 proof.
+            if (base.is_some() || preload_fp)
+                && (base.is_none() || base_cache.base == base && !successors.contains(&pc))
+            {
                 loop_entry = Some(hot);
             }
             translated += 1;
@@ -190,54 +183,43 @@ fn compile_loop(
             }
             sites.push((word, memory.emit(&mut a, here, retired, &mut base_cache)));
         } else {
-            // These resident-only arithmetic forms cannot allocate x30 as a
-            // scratch. Keep its arena prefix, and the full address unless the
-            // instruction writes the cached guest base.
-            let operands: &[u32] = if word & 0x1f800000 == 0x11000000 {
-                &[0, 5]
-            } else if word & 0x1f200000 == 0x0b000000 || word & 0x1f000000 == 0x0a000000 {
-                &[0, 5, 16]
-            } else {
-                &[]
-            };
-            if operands.is_empty()
-                || operands
-                    .iter()
-                    .any(|&shift| (12..=18).contains(&((word >> shift) & 31)))
-            {
-                base_cache = BaseCache::default();
-            } else if base_cache.base == Some((word & 31) as usize) {
-                base_cache.base = None;
-            }
-            if let Some(op) = vector_ops::decode(word).filter(|op| host_permits(op.required)) {
-                if !fp_loaded {
-                    ensure_fp(&mut a);
-                    fp_loaded = true;
-                }
-                match op.form {
-                    vector_ops::Form::FromGpr { .. } => {
-                        // DUP's ignored high imm5 bits are normalized exactly
-                        // as in the prior v2 path before GPR field rewriting.
-                        let canonical = if word & 0xbfe0fc00 == 0x0e000c00 {
-                            let size = 1 << ((word >> 16) & 31).trailing_zeros();
-                            (word & !0x001f0000) | (size << 16)
-                        } else {
-                            word
-                        };
-                        rewrite(&mut a, canonical, &[source(5, false)]);
+            let effect =
+                if let Some(op) = vector_ops::decode(word).filter(|op| host_permits(op.required)) {
+                    if !fp_loaded {
+                        ensure_fp(&mut a);
+                        fp_loaded = true;
+                        base_cache = BaseCache::default();
                     }
-                    vector_ops::Form::ToGpr | vector_ops::Form::ToGprFlags => {
-                        rewrite(&mut a, word, &[dest(false)]);
+                    match op.form {
+                        vector_ops::Form::FromGpr { .. } => {
+                            // DUP's ignored high imm5 bits are normalized exactly
+                            // as in the prior v2 path before GPR field rewriting.
+                            let canonical = if word & 0xbfe0fc00 == 0x0e000c00 {
+                                let size = 1 << ((word >> 16) & 31).trailing_zeros();
+                                (word & !0x001f0000) | (size << 16)
+                            } else {
+                                word
+                            };
+                            rewrite(&mut a, canonical, &[source(5, false)])
+                        }
+                        vector_ops::Form::ToGpr | vector_ops::Form::ToGprFlags => {
+                            rewrite(&mut a, word, &[dest(false)])
+                        }
+                        _ => {
+                            a.emit(word);
+                            Clobber::NONE
+                        }
                     }
-                    _ => a.emit(word),
-                }
-            } else if system(&mut a, word, &mut fp_loaded) {
-                base_cache = BaseCache::default();
-            } else if !plain(&mut a, word, here) {
-                exit(&mut a, here, abi::BAIL, retired);
-                terminated = true;
-                break;
-            }
+                } else if let Some(effect) =
+                    system(&mut a, word, &mut fp_loaded).or_else(|| plain(&mut a, word, here))
+                {
+                    effect
+                } else {
+                    exit(&mut a, here, abi::BAIL, retired);
+                    terminated = true;
+                    break;
+                };
+            base_cache.apply(effect);
         }
         retired += 1;
         translated += 1;
@@ -252,11 +234,11 @@ fn compile_loop(
         successors.push(pc.wrapping_add(retired * 4));
     }
     if base.is_some() && loop_entry.is_none() {
-        return compile_loop(pc, source_words, linked, fast, None);
+        return compile_loop(pc, source_words, linked, fast, None, preload_fp);
     }
     let mut faults = Vec::new();
-    if let Some(bounds) = preheader_bounds {
-        a.patch_branch(bounds, a.position(), 0xb5000010, 19, 5);
+    if let Some((bounds, check)) = preheader_bounds {
+        a.patch_branch(bounds, a.position(), 0xb5000000 | check as u32, 19, 5);
         exit(&mut a, pc, abi::BAIL, 0);
     }
     for (word, site) in sites {
@@ -362,7 +344,7 @@ fn exclusive_window(words: &[u32], pc: u64) -> Option<usize> {
             || AtomicOp::decode(word)
                 .is_some_and(|op| !op.load_exclusive() && !op.store_exclusive())
             || word & 0xfffff0ff == 0xd503305f
-            || plain(&mut proof, word, here)
+            || plain(&mut proof, word, here).is_some()
         {
         } else {
             return None;
@@ -371,10 +353,62 @@ fn exclusive_window(words: &[u32], pc: u64) -> Option<usize> {
     Some(end)
 }
 
+// No implicit "preserved" result for new instruction families. Operand
+// rewriting knows both the architectural write and every scratch it took.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Clobber {
+    x30: bool,
+    written_guest: Option<usize>,
+}
+impl Clobber {
+    const NONE: Self = Self {
+        x30: false,
+        written_guest: None,
+    };
+    fn destination(rd: u32) -> Self {
+        Self {
+            x30: false,
+            written_guest: (rd != 31).then_some(rd as usize),
+        }
+    }
+}
+
 #[derive(Default)]
 struct BaseCache {
     base: Option<usize>,
     arena_prefix: bool,
+}
+
+impl BaseCache {
+    fn apply(&mut self, effect: Clobber) {
+        if effect.x30 {
+            *self = Self::default();
+        } else if self.base == effect.written_guest {
+            self.base = None;
+        }
+    }
+    // Check bits 34..55, ignoring only the guest top-byte tag. The address
+    // lives in x16 or a resident register and survives until writeback.
+    fn translate(&mut self, a: &mut Assembler, rn: u8, base: Option<usize>) -> (usize, u8) {
+        debug_assert_ne!(rn, 17);
+        debug_assert_ne!(rn, 30);
+        a.extract(
+            reg(17),
+            reg(rn),
+            super::fastmem::ARENA_BITS,
+            56 - super::fastmem::ARENA_BITS,
+        );
+        let bounds = a.position();
+        a.emit(0);
+        if !self.arena_prefix {
+            a.mov(reg(30), reg(27));
+        }
+        a.emit(0xb3400000 | ((super::fastmem::ARENA_BITS - 1) << 10) | ((rn as u32) << 5) | 30); // BFXIL x30,rn,#0,#34
+        self.arena_prefix = true;
+        self.base = base;
+        (bounds, 17)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -609,10 +643,10 @@ impl MemoryOp {
         } else {
             MAP[rt as usize].unwrap_or(17)
         };
+        let bounds = self.prepare_base(a, cache);
         if !self.vector && self.write && (12..=18).contains(&rt) {
             a.load(reg(17), reg(CTX), (rt as usize - 12) * 8);
         }
-        let bounds = self.prepare_base(a, cache);
         let instruction = a.position();
         a.emit((self.word & !1023) | (30 << 5) | host_rt as u32);
         if !self.vector && !self.write && rt as usize == self.rn && rt != 31 {
@@ -636,30 +670,8 @@ impl MemoryOp {
         if cache.base == Some(self.rn) {
             None
         } else {
-            let rn = read(a, self.rn as u8, true, 30);
-            a.extract(
-                reg(16),
-                reg(rn),
-                super::fastmem::ARENA_BITS,
-                56 - super::fastmem::ARENA_BITS,
-            );
-            let bounds = a.position();
-            a.emit(0);
-            if rn == 30 {
-                // A cold base was loaded into x30, replacing its arena prefix.
-                a.extract(reg(16), reg(rn), 0, super::fastmem::ARENA_BITS);
-                a.add(reg(30), reg(27), reg(16));
-            } else {
-                if !cache.arena_prefix {
-                    a.mov(reg(30), reg(27));
-                }
-                a.emit(
-                    0xb3400000 | ((super::fastmem::ARENA_BITS - 1) << 10) | ((rn as u32) << 5) | 30,
-                ); // BFXIL x30,rn,#0,#34
-            }
-            cache.base = Some(self.rn);
-            cache.arena_prefix = true;
-            Some((bounds, 16))
+            let rn = read(a, self.rn as u8, true, 16);
+            Some(cache.translate(a, rn, Some(self.rn)))
         }
     }
     fn emit_literal(
@@ -719,42 +731,31 @@ impl MemoryOp {
         retired: u64,
         cache: &mut BaseCache,
     ) -> MemorySite {
-        *cache = BaseCache::default();
-        let rn = read(a, self.rn as u8, true, 30);
-        if self.register {
-            let rm = read(a, ((self.word >> 16) & 31) as u8, false, 17);
-            let shift = if self.word & (1 << 12) != 0 {
-                self.scale()
-            } else {
-                0
-            };
-            a.emit(
-                0x8b200000
-                    | ((rm as u32) << 16)
-                    | (self.word & 0xe000)
-                    | (shift << 10)
-                    | ((rn as u32) << 5)
-                    | 16,
-            ); // ADD extended
+        let bounds = if self.post {
+            self.prepare_base(a, cache)
         } else {
-            a.mov(reg(16), reg(rn));
-            if !self.post {
-                self.adjust(a);
+            let rn = read(a, self.rn as u8, true, 16);
+            if self.register {
+                let rm = read(a, ((self.word >> 16) & 31) as u8, false, 17);
+                let shift = if self.word & (1 << 12) != 0 {
+                    self.scale()
+                } else {
+                    0
+                };
+                a.emit(
+                    0x8b200000
+                        | ((rm as u32) << 16)
+                        | (self.word & 0xe000)
+                        | (shift << 10)
+                        | ((rn as u32) << 5)
+                        | 16,
+                ); // ADD extended
+            } else {
+                self.adjust(a, rn, 16);
             }
-        }
-        // Validate the complete effective guest address before translating it.
-        // The final scalar access is at offset zero, so only its width can spill
-        // into the reserved guard. Keep the tagged guest address in x16 for WB.
-        a.extract(
-            reg(30),
-            reg(16),
-            super::fastmem::ARENA_BITS,
-            56 - super::fastmem::ARENA_BITS,
-        );
-        let bounds = a.position();
-        a.emit(0);
-        a.extract(reg(30), reg(16), 0, super::fastmem::ARENA_BITS);
-        a.add(reg(30), reg(27), reg(30));
+            // Pre-index writes the checked effective address back to Rn.
+            Some(cache.translate(a, 16, self.writeback.then_some(self.rn)))
+        };
         let rt = (self.word & 31) as u8;
         let host = if self.vector || rt == 31 {
             rt
@@ -769,36 +770,46 @@ impl MemoryOp {
         if !self.vector && !self.write && (12..=18).contains(&rt) {
             a.store(reg(17), reg(CTX), (rt as usize - 12) * 8);
         }
-        if self.writeback {
-            if self.post {
-                self.adjust(a);
-            }
-            if let Some(host) = MAP[self.rn] {
-                a.mov(reg(host), reg(16));
-            } else {
-                a.store(reg(16), reg(CTX), (self.rn - 12) * 8);
-            }
+        if self.post {
+            self.advance(a);
+            cache.base = None;
+        } else if self.writeback {
+            self.commit_base(a, 16);
         }
         MemorySite {
             instruction,
             instruction_count: 1,
             restore_atomic_frame: false,
             cross: None,
-            bounds: Some((bounds, 30)),
+            bounds,
             split: None,
             pc,
             retired,
         }
     }
-    fn adjust(self, a: &mut Assembler) {
+    fn commit_base(self, a: &mut Assembler, value: u8) {
+        if let Some(host) = MAP[self.rn] {
+            if value != host {
+                a.mov(reg(host), reg(value));
+            }
+        } else {
+            a.store(reg(value), reg(CTX), (self.rn - 12) * 8);
+        }
+    }
+    fn advance(self, a: &mut Assembler) {
+        let rn = read(a, self.rn as u8, true, 16);
+        self.adjust(a, rn, rn);
+        self.commit_base(a, rn);
+    }
+    fn adjust(self, a: &mut Assembler, rn: u8, rd: u8) {
         a.emit(
             (if self.offset < 0 {
                 0xd1000000
             } else {
                 0x91000000
             }) | ((self.offset.unsigned_abs() as u32) << 10)
-                | (16 << 5)
-                | 16,
+                | ((rn as u32) << 5)
+                | rd as u32,
         );
     }
     fn scale(self) -> u32 {
@@ -851,9 +862,6 @@ impl MemoryOp {
         retired: u64,
         cache: &mut BaseCache,
     ) -> MemorySite {
-        if self.writeback {
-            *cache = BaseCache::default();
-        }
         let bounds = self.prepare_base(a, cache);
         let split = (self.offset > 1).then(|| pair_boundary(a, 30, 0, self.offset as u32));
         let cross = if !self.write {
@@ -880,23 +888,16 @@ impl MemoryOp {
         let instruction = a.position();
         a.emit((self.word & !0x009f03e0) | (30 << 5)); // Native non-writeback structure transfer.
         if self.writeback {
-            let rn = read(a, self.rn as u8, true, 16);
-            a.mov(reg(16), reg(rn));
             let rm = ((self.word >> 16) & 31) as u8;
             if rm == 31 {
-                self.adjust(a);
+                self.advance(a);
             } else {
+                let rn = read(a, self.rn as u8, true, 16);
                 let rm = read(a, rm, false, 17);
-                a.add(reg(16), reg(16), reg(rm));
+                a.add(reg(rn), reg(rn), reg(rm));
+                self.commit_base(a, rn);
             }
-            if let Some(host) = MAP[self.rn] {
-                a.mov(reg(host), reg(16));
-            } else {
-                a.store(reg(16), reg(CTX), (self.rn - 12) * 8);
-            }
-        }
-        if self.writeback {
-            *cache = BaseCache::default();
+            cache.base = None;
         }
         MemorySite {
             instruction,
@@ -916,9 +917,6 @@ impl MemoryOp {
         retired: u64,
         cache: &mut BaseCache,
     ) -> MemorySite {
-        if self.writeback {
-            *cache = BaseCache::default();
-        }
         let bounds = self.prepare_base(a, cache);
         let offset = if self.post { 0 } else { self.offset };
         let width = (if self.vector {
@@ -973,18 +971,12 @@ impl MemoryOp {
             }
         }
         if self.writeback {
-            let rn = read(a, self.rn as u8, true, 30);
-            a.mov(reg(16), reg(rn));
-            self.adjust(a);
-            if let Some(host) = MAP[self.rn] {
-                a.mov(reg(host), reg(16));
-            } else {
-                a.store(reg(16), reg(CTX), (self.rn - 12) * 8);
-            }
-        }
-        if self.writeback {
-            *cache = BaseCache::default();
-        } else if !self.write && !self.vector && (self.rn == rt as usize || self.rn == rt2 as usize)
+            self.advance(a);
+            cache.base = None;
+        } else if !self.write
+            && !self.vector
+            && self.rn != 31
+            && (self.rn == rt as usize || self.rn == rt2 as usize)
         {
             cache.base = None;
         }
@@ -1147,7 +1139,7 @@ pub(super) fn read(a: &mut Assembler, guest: u8, sp: bool, scratch: u8) -> u8 {
     }
 }
 
-fn rewrite(a: &mut Assembler, word: u32, operands: &[Operand]) {
+fn rewrite(a: &mut Assembler, word: u32, operands: &[Operand]) -> Clobber {
     let mut physical = [None; 32];
     let mut used = 0;
     let mut result = word;
@@ -1161,6 +1153,7 @@ fn rewrite(a: &mut Assembler, word: u32, operands: &[Operand]) {
         }
     }
     let mut writeback = None;
+    let mut effect = Clobber::NONE;
     for operand in operands {
         let guest = ((word >> operand.shift) & 31) as usize;
         let host = if guest == 31 && !operand.sp {
@@ -1170,46 +1163,52 @@ fn rewrite(a: &mut Assembler, word: u32, operands: &[Operand]) {
         } else {
             // The destination may overwrite any source after the instruction
             // has consumed it. MADD with three cold inputs needs only 3 temps.
-            let host = physical[guest].unwrap_or(SCRATCH[used.min(2)]);
+            let host = physical[guest].unwrap_or(SCRATCH[0]);
             if operand.write {
                 writeback = Some((guest, host));
             }
             host
         };
+        effect.x30 |= host == 30;
+        if operand.write && (guest != 31 || operand.sp) {
+            debug_assert!(effect.written_guest.is_none());
+            effect.written_guest = Some(guest);
+        }
         result = (result & !(31 << operand.shift)) | ((host as u32) << operand.shift);
     }
     a.emit(result);
     if let Some((guest, host)) = writeback {
         a.store(reg(host), reg(CTX), (guest - 12) * 8);
     }
+    effect
 }
 
-pub(super) fn plain(a: &mut Assembler, word: u32, pc: u64) -> bool {
+fn plain(a: &mut Assembler, word: u32, pc: u64) -> Option<Clobber> {
     let sf = word >> 31;
-    if word & 0x1f000000 == 0x10000000 {
+    let effect = if word & 0x1f000000 == 0x10000000 {
         let imm = sign(((word >> 5) & 0x7ffff) << 2 | ((word >> 29) & 3), 21);
         let value = if sf == 0 {
             pc.wrapping_add(imm as u64)
         } else {
             (pc & !4095).wrapping_add((imm * 4096) as u64)
         };
-        constant_destination(a, (word & 31) as u8, value);
+        constant_destination(a, (word & 31) as u8, value)
     } else if word & 0x1f800000 == 0x12800000
         && (word >> 29) & 3 != 1
         && (sf != 0 || (word >> 21) & 3 < 2)
     {
         let mut d = dest(false);
         d.read = (word >> 29) & 3 == 3; // MOVK preserves other halfwords.
-        rewrite(a, word, &[d]);
+        rewrite(a, word, &[d])
     } else if word & 0x1f800000 == 0x11000000 {
         // Bit 23 is fixed zero: never forward UNALLOCATED or ADDG/SUBG here.
-        rewrite(a, word, &[dest(word & (1 << 29) == 0), source(5, true)]);
+        rewrite(a, word, &[dest(word & (1 << 29) == 0), source(5, true)])
     } else if word & 0x1f800000 == 0x12000000 && logical_valid(word) {
         rewrite(
             a,
             word,
             &[dest(word & 0x60000000 != 0x60000000), source(5, false)],
-        );
+        )
     } else if word & 0x1f800000 == 0x13000000
         && (word >> 29) & 3 != 3
         && (word >> 22) & 1 == sf
@@ -1217,17 +1216,17 @@ pub(super) fn plain(a: &mut Assembler, word: u32, pc: u64) -> bool {
     {
         let mut d = dest(false);
         d.read = (word >> 29) & 3 == 1; // BFM is read-modify-write.
-        rewrite(a, word, &[d, source(5, false)]);
+        rewrite(a, word, &[d, source(5, false)])
     } else if word & 0x3fe00410 == 0x3a400000 {
         // CCMP/CCMN have no GPR destination; low NZCV bits and immediate RHS
         // must never be interpreted as register fields.
         if word & (1 << 11) == 0 {
-            rewrite(a, word, &[source(5, false), source(16, false)]);
+            rewrite(a, word, &[source(5, false), source(16, false)])
         } else {
-            rewrite(a, word, &[source(5, false)]);
+            rewrite(a, word, &[source(5, false)])
         }
     } else if three_registers(word) {
-        rewrite(a, word, &[dest(false), source(5, false), source(16, false)]);
+        rewrite(a, word, &[dest(false), source(5, false), source(16, false)])
     } else if word & 0x1fe00000 == 0x0b200000 && (word >> 10) & 7 <= 4 {
         rewrite(
             a,
@@ -1237,12 +1236,12 @@ pub(super) fn plain(a: &mut Assembler, word: u32, pc: u64) -> bool {
                 source(5, true),
                 source(16, false),
             ],
-        );
+        )
     } else if word & 0x7fff0000 == 0x5ac00000
         && ((word >> 10) & 63 <= 5)
         && (sf != 0 || (word >> 10) & 63 != 3)
     {
-        rewrite(a, word, &[dest(false), source(5, false)]);
+        rewrite(a, word, &[dest(false), source(5, false)])
     } else if word & 0x7f000000 == 0x1b000000 {
         let op = (word >> 21) & 7;
         if op == 0 || sf != 0 && matches!(op, 1 | 5) {
@@ -1255,19 +1254,19 @@ pub(super) fn plain(a: &mut Assembler, word: u32, pc: u64) -> bool {
                     source(16, false),
                     source(10, false),
                 ],
-            );
+            )
         } else if sf != 0 && matches!(op, 2 | 6) && word & (1 << 15) == 0 {
             // High multiply ignores Ra. Canonicalize it before host execution.
             rewrite(
                 a,
                 word | (31 << 10),
                 &[dest(false), source(5, false), source(16, false)],
-            );
+            )
         } else {
-            return false;
+            return None;
         }
     } else if word & !31 == 0xd53b00e0 {
-        constant_destination(a, (word & 31) as u8, 4); // guest DCZID_EL0
+        constant_destination(a, (word & 31) as u8, 4) // guest DCZID_EL0
     } else if matches!(
         word & !31,
         0xd53bd040 | 0xd53bd0a0 | 0xd51bd040 | 0xd51bd0a0
@@ -1281,6 +1280,7 @@ pub(super) fn plain(a: &mut Assembler, word: u32, pc: u64) -> bool {
         if word & (1 << 21) == 0 {
             let source = read(a, guest, false, 16);
             a.store(reg(source), reg(CTX), offset);
+            Clobber::NONE
         } else {
             let target = if guest == 31 {
                 31
@@ -1291,6 +1291,7 @@ pub(super) fn plain(a: &mut Assembler, word: u32, pc: u64) -> bool {
             if (12..=18).contains(&guest) {
                 a.store(reg(target), reg(CTX), (guest as usize - 12) * 8);
             }
+            Clobber::destination(word & 31)
         }
     } else if word == 0xd503201f
         || word == 0xd503203f
@@ -1298,10 +1299,11 @@ pub(super) fn plain(a: &mut Assembler, word: u32, pc: u64) -> bool {
         || word == 0xd5033fdf
     {
         a.emit(word);
+        Clobber::NONE
     } else {
-        return false;
-    }
-    true
+        return None;
+    };
+    Some(effect)
 }
 
 fn three_registers(word: u32) -> bool {
@@ -1318,7 +1320,7 @@ fn three_registers(word: u32) -> bool {
             && super::features::host().hwcap & (1 << 7) != 0)
 }
 
-fn constant_destination(a: &mut Assembler, guest: u8, value: u64) {
+fn constant_destination(a: &mut Assembler, guest: u8, value: u64) -> Clobber {
     let host = if guest == 31 {
         31
     } else {
@@ -1328,6 +1330,7 @@ fn constant_destination(a: &mut Assembler, guest: u8, value: u64) {
     if (12..=18).contains(&guest) {
         a.store(reg(host), reg(CTX), (guest as usize - 12) * 8);
     }
+    Clobber::destination(guest as u32)
 }
 fn logical_valid(word: u32) -> bool {
     let n = (word >> 22) & 1;
@@ -1365,34 +1368,34 @@ fn destination(a: &mut Assembler, guest: u8, value: u8) {
         a.store(reg(value), reg(CTX), (guest as usize - 12) * 8);
     }
 }
-fn system(a: &mut Assembler, word: u32, fp_loaded: &mut bool) -> bool {
+fn system(a: &mut Assembler, word: u32, fp_loaded: &mut bool) -> Option<Clobber> {
     let host = super::features::host();
     if host.hwcap & (1 << 27) != 0 {
         if word == 0xd500401f {
             a.emit(word);
-            return true;
+            return Some(Clobber::NONE);
         }
         if word & 0xffe07c10 == 0xba000400 || word & 0xffffbc1f == 0x3a00080d {
-            rewrite(a, word, &[source(5, false)]);
-            return true;
+            return Some(rewrite(a, word, &[source(5, false)]));
         }
     }
     if host.hwcap2 & (1 << 7) != 0 && matches!(word, 0xd500403f | 0xd500405f) {
         a.emit(word);
-        return true;
+        return Some(Clobber::NONE);
     }
     if host.hwcap2 & (1 << 34) != 0 {
         if matches!(word & 0x7ffffc00, 0x5ac01800 | 0x5ac01c00 | 0x5ac02000) {
-            rewrite(a, word, &[dest(false), source(5, false)]);
-            return true;
+            return Some(rewrite(a, word, &[dest(false), source(5, false)]));
         }
         if word & 0x7fe0f000 == 0x1ac06000 {
-            rewrite(a, word, &[dest(false), source(5, false), source(16, false)]);
-            return true;
+            return Some(rewrite(
+                a,
+                word,
+                &[dest(false), source(5, false), source(16, false)],
+            ));
         }
         if word & 0x7ff00000 == 0x11c00000 {
-            rewrite(a, word, &[dest(false), source(5, false)]);
-            return true;
+            return Some(rewrite(a, word, &[dest(false), source(5, false)]));
         }
     }
 
@@ -1406,45 +1409,46 @@ fn system(a: &mut Assembler, word: u32, fp_loaded: &mut bool) -> bool {
         // Disabled guest PAC/BTI/GCS/profiling HINTs have existing NOP
         // semantics. Never execute guest host-control HINTs against our LR.
         a.emit(0xd503201f);
-        return true;
+        return Some(Clobber::NONE);
     }
     if system_ops::barrier(word) {
         if word == 0xd50330ff && super::features::host().hwcap & (1 << 29) == 0 {
-            return false;
+            return None;
         }
         a.emit(word);
-        return true;
+        return Some(Clobber::NONE);
     }
     if matches!(word & !31, 0xd53b4200 | 0xd51b4200) {
-        if word & (1 << 21) != 0 {
-            rewrite(a, word, &[dest(false)]);
+        return Some(if word & (1 << 21) != 0 {
+            rewrite(a, word, &[dest(false)])
         } else {
-            rewrite(a, word, &[source(0, false)]);
-        }
-        return true;
+            rewrite(a, word, &[source(0, false)])
+        });
     }
-    let Some(op) = system_ops::register(word) else {
-        return false;
-    };
+    let op = system_ops::register(word)?;
     // RNDR retains the reference implementation unless real host RNG exists.
     if matches!(op, Random) && super::features::host().hwcap2 & (1 << 16) == 0 {
-        return false;
+        return None;
     }
-    if system_ops::floating(op) && !*fp_loaded {
+    let load_fp = system_ops::floating(op) && !*fp_loaded;
+    if load_fp {
         ensure_fp(a);
         *fp_loaded = true;
     }
     let guest = (word & 31) as u8;
-    match op {
+    let mut effect = match op {
         Constant(value) => constant_destination(a, guest, value),
         Counter { synchronized } => {
             if synchronized {
                 a.emit(0xd5033fdf);
             }
-            rewrite(a, 0xd53be040 | u32::from(guest), &[dest(false)]);
+            rewrite(a, 0xd53be040 | u32::from(guest), &[dest(false)])
         }
         Random => rewrite(a, word, &[dest(false)]),
-        ClearExclusive => a.emit(word),
+        ClearExclusive => {
+            a.emit(word);
+            Clobber::NONE
+        }
         Read(R::Tls | R::Tls2 | R::Fpcr) => {
             let Read(register) = op else { unreachable!() };
             let offset = match register {
@@ -1454,6 +1458,7 @@ fn system(a: &mut Assembler, word: u32, fp_loaded: &mut bool) -> bool {
             };
             a.load(reg(16), reg(CTX), offset);
             destination(a, guest, 16);
+            Clobber::destination(guest as u32)
         }
         Write(R::Tls | R::Tls2) => {
             let Write(register) = op else { unreachable!() };
@@ -1467,6 +1472,7 @@ fn system(a: &mut Assembler, word: u32, fp_loaded: &mut bool) -> bool {
                     offset_of!(Context, tpidr2_el0)
                 },
             );
+            Clobber::NONE
         }
         Read(R::Fpsr) => {
             a.emit(0xd53b4430); // MRS x16,FPSR
@@ -1474,6 +1480,7 @@ fn system(a: &mut Assembler, word: u32, fp_loaded: &mut bool) -> bool {
             a.emit(0xaa110210); // ORR x16,x16,x17: retain modeled sticky bits.
             a.store(reg(16), reg(CTX), offset_of!(Context, fpsr));
             destination(a, guest, 16);
+            Clobber::destination(guest as u32)
         }
         Write(R::Fpcr | R::Fpsr) => {
             let Write(register) = op else { unreachable!() };
@@ -1491,14 +1498,98 @@ fn system(a: &mut Assembler, word: u32, fp_loaded: &mut bool) -> bool {
                 },
             );
             a.emit(if control { 0xd51b4410 } else { 0xd51b4430 });
+            Clobber::NONE
         }
-    }
-    true
+    };
+    effect.x30 |= load_fp;
+    Some(effect)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn base_proof_distinguishes_scratch_pressure_flags_sp_and_cold_destinations() {
+        let mut a = Assembler::new();
+        let mut cache = BaseCache::default();
+        let load = MemoryOp::decode(0xf9400185).unwrap(); // LDR x5,[x12]
+        assert!(load.emit(&mut a, 0, 0, &mut cache).bounds.is_some());
+        for word in [0x8b0e01b0, 0xfa4d118c, 0xf10023ff, 0xd51bd04c] {
+            // ADD x16,x13,x14 can recycle x16 after the two cold reads.
+            // CCMP and CMP have no GPR destination. MSR only reads x12.
+            cache.apply(plain(&mut a, word, 0).unwrap());
+            assert_eq!(cache.base, Some(12), "{word:08x}");
+        }
+        cache.apply(plain(&mut a, 0x9b0e3db0, 0).unwrap()); // three cold MADD inputs
+        assert!(!cache.arena_prefix);
+        assert!(load.emit(&mut a, 0, 0, &mut cache).bounds.is_some());
+        cache.apply(system(&mut a, 0xd53bd04c, &mut false).unwrap());
+        assert_eq!(cache.base, None); // MRS x12,TPIDR_EL0
+        assert!(cache.arena_prefix);
+        let sp = MemoryOp::decode(0xf94003e3).unwrap();
+        assert!(sp.emit(&mut a, 0, 0, &mut cache).bounds.is_some());
+        cache.apply(plain(&mut a, 0xf10023ff, 0).unwrap());
+        assert_eq!(cache.base, Some(31));
+        cache.apply(plain(&mut a, 0x910043ff, 0).unwrap());
+        assert_eq!(cache.base, None);
+        assert!(cache.arena_prefix);
+    }
+
+    #[test]
+    fn indexed_addresses_reuse_the_prefix_and_write_back_only_after_access() {
+        let mut a = Assembler::new();
+        let mut cache = BaseCache::default();
+        for (word, checked, base) in [
+            (0xf86d798e, true, None),     // LDR x14,[x12,x13,LSL #3]
+            (0xf8408d8e, true, Some(12)), // LDR x14,[x12,#8]!
+            (0xf800858e, false, None),    // STR x14,[x12],#8
+            (0xf9400183, true, Some(12)), // LDR x3,[x12]
+            (0xf840858e, false, None),    // LDR x14,[x12],#8
+        ] {
+            let before = a.position();
+            let op = MemoryOp::decode(word).unwrap();
+            let site = op.emit(&mut a, 0, 0, &mut cache);
+            assert_eq!(site.bounds.is_some(), checked, "{word:08x}");
+            assert_eq!(cache.base, base);
+            assert!(cache.arena_prefix);
+            if op.writeback {
+                // Cold Rn = x12. Only a successful access reaches STR x16,[x28].
+                let wb = a.words[before..]
+                    .iter()
+                    .position(|w| *w == 0xf9000390)
+                    .unwrap();
+                assert!(site.instruction < before + wb);
+            }
+        }
+        assert_eq!(a.words.iter().filter(|&&w| w == 0xaa1b03fe).count(), 1); // MOV x30,x27
+        assert_eq!(a.words.iter().filter(|&&w| w == 0xb340861e).count(), 3); // BFXIL x30,x16,#0,#34
+    }
+
+    #[test]
+    fn self_loops_preload_pair_address_and_vector_state_before_the_backedge() {
+        for (loop_body, fp) in [
+            ([0xad400420, 0x4e21d402, 0xad010422], true),
+            ([0xa9400c22, 0x91000442, 0xa9000c22], false),
+        ] {
+            let [load, add, store] = loop_body;
+            let words = [load, add, store, 0xf1000400, 0x54ffff81];
+            let block = compile_execution(0x1000, &words, true, true);
+            let hot = block.loop_entry.unwrap() / 4;
+            let first_pc = block.faults[0].instruction as usize / 4;
+            assert!(hot <= first_pc && first_pc > block.body / 4);
+            let preheader = &block.words[block.body / 4..hot];
+            assert_eq!(
+                preheader.iter().filter(|&&w| w == 0xd63f0200).count(),
+                usize::from(fp)
+            );
+            assert!(preheader.contains(&0xb340843e)); // BFXIL x30,x1,#0,#34
+            assert!(!block.words[hot..].contains(&0xd63f0200));
+            assert!(!block.words[hot..].contains(&0xb340843e));
+            assert!(compile_execution(0x1000, &words, true, false)
+                .loop_entry
+                .is_none());
+        }
+    }
     #[test]
     fn no_writeback_pairs_reuse_the_original_stack_base_proof() {
         let mut assembler = Assembler::new();
@@ -1586,7 +1677,7 @@ mod tests {
             0, 0xffffffff, 0xd4000002, 0xd4200000, 0x11800000, 0x9200fc00, 0x1ac0fc00,
         ] {
             let mut a = Assembler::new();
-            assert!(!plain(&mut a, word, 0x1000), "{word:08x}");
+            assert!(plain(&mut a, word, 0x1000).is_none(), "{word:08x}");
             assert!(a.words.is_empty());
         }
     }
@@ -1605,9 +1696,12 @@ mod tests {
             for imm in 0..4096 {
                 let word =
                     0x11000000 | ((control & 7) << 29) | ((control >> 3) << 22) | (imm << 10);
-                assert!(plain(&mut Assembler::new(), word, 0x1000));
+                assert!(plain(&mut Assembler::new(), word, 0x1000).is_some());
                 let mut a = Assembler::new();
-                assert!(!plain(&mut a, word | (1 << 23), 0x1000), "{word:08x}");
+                assert!(
+                    plain(&mut a, word | (1 << 23), 0x1000).is_none(),
+                    "{word:08x}"
+                );
                 assert!(a.words.is_empty());
             }
         }
@@ -1629,7 +1723,7 @@ mod tests {
                                 | (13 << 5)
                                 | 15;
                             let mut a = Assembler::new();
-                            let admitted = plain(&mut a, word, 0x1000);
+                            let admitted = plain(&mut a, word, 0x1000).is_some();
                             assert_eq!(
                                 admitted,
                                 op54 == 0

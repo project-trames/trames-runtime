@@ -1845,3 +1845,67 @@ fn switching_address_spaces_rechecks_both_pages_of_the_same_entry() {
         assert!(engine.stats.native_entries > 0);
     }
 }
+#[test]
+fn address_cache_tracks_real_writes_and_cold_sources_between_accesses() {
+    let mut s = initial();
+    s.sp = 0x2100;
+    s.registers[12] = 0xab00_0000_0000_2400;
+    s.registers[13] = 0x2500;
+    s.tpidr_el0 = 0x2600;
+    for change in [
+        0x8b0e01b0, // two cold sources and a distinct cold destination
+        0x9b0e3db0, // MADD takes all scratch registers
+        0xfa4d118c, // CCMP has no write even when NZCV encodes 12
+        0xaa0d03ec, // MOV x12,x13
+        0xd53bd04c, // MRS x12,TPIDR_EL0
+        0xd51bd04c, // MSR TPIDR_EL0,x12
+    ] {
+        compare_cooperative_data(
+            &[0xf9400185, change, 0xf900018f, 0xf9400183, 0xd4000001],
+            &s,
+        );
+    }
+    compare_cooperative_data(
+        &[0x9e6701a1, 0xf9400185, 0x9e66002c, 0xf900018f, 0xd4000001],
+        &s,
+    );
+    compare_cooperative_data(
+        &[0xf94003e3, 0xf10023ff, 0x910043ff, 0xf94003e3, 0xd4000001],
+        &s,
+    );
+}
+
+#[test]
+fn cached_post_index_preserves_tags_and_old_base_on_cross_page_abort() {
+    let mut s = initial();
+    for base in [0x2400, 0x2ff4, 0x2ffc] {
+        s.registers[12] = 0xab00_0000_0000_0000 | base;
+        s.registers[13] = 2;
+        for post in [0xf800858e, 0xf840858e] {
+            let words = [0x39400182, post, 0xf9400183, 0xd4000001];
+            compare_cooperative_data(&words, &s);
+            compare_with_data(&words, &s, 100, true);
+        }
+        compare_cooperative_data(
+            &[0xf8408d8e, 0xf800858e, 0xf86d798e, 0xf9400183, 0xd4000001],
+            &s,
+        );
+    }
+}
+
+#[test]
+fn cooperative_pair_and_simd_loops_preserve_state_across_faults_and_backedges() {
+    let mut s = initial();
+    s.registers[0] = 32;
+    s.registers[1] = 0xab00_0000_0000_2300;
+    for [load, add, store] in [
+        [0xad400420, 0x4e21d402, 0xad010422],
+        [0xa9400c22, 0x91000442, 0xa9000c22],
+    ] {
+        let engine =
+            compare_cooperative_data(&[load, add, store, 0xf1000400, 0x54ffff81, 0xd4000001], &s);
+        if NATIVE_COMPILED && trames_memory::host_mapping_granule() == 4096 {
+            assert_eq!(engine.stats.fallback_instructions, 0, "{:?}", engine.stats);
+        }
+    }
+}
