@@ -183,6 +183,7 @@ impl Completions {
 }
 
 pub struct Nic {
+    id: u8,
     rx: Queue,
     tx: Queue,
     kick: fn(u16),
@@ -222,6 +223,7 @@ impl Nic {
             signal: signal.clone(),
         });
         Some(Self {
+            id: 2,
             rx,
             tx,
             kick,
@@ -230,6 +232,12 @@ impl Nic {
             backlog: VecDeque::new(),
             events: Some(events),
         })
+    }
+    /// Use the board's node number for this endpoint. Fabric::attach_link
+    /// validates the ID before routing any traffic to the driver.
+    pub fn with_id(mut self, id: u8) -> Self {
+        self.id = id;
+        self
     }
     /// The board must not keep a detached link alive.
     pub fn completions(&self) -> alloc::sync::Weak<Completions> {
@@ -275,7 +283,7 @@ impl Nic {
 }
 impl ExternalLink for Nic {
     fn local_id(&self) -> u8 {
-        2
+        self.id
     }
     fn owns_gateway(&self) -> bool {
         true

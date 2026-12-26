@@ -76,12 +76,13 @@ mod tests {
         private: bool,
     }
     struct MemoryLink {
+        id: u8,
         state: Arc<parking_lot::Mutex<State>>,
         wait: Arc<LinkSignal>,
     }
     impl ExternalLink for MemoryLink {
         fn local_id(&self) -> u8 {
-            2
+            self.id
         }
         fn owns_gateway(&self) -> bool {
             self.state.lock().private
@@ -142,6 +143,7 @@ mod tests {
         fabric
             .attach_link(
                 Box::new(MemoryLink {
+                    id: 2,
                     state: state.clone(),
                     wait: wait.clone(),
                 }),
@@ -158,6 +160,7 @@ mod tests {
         assert_eq!(
             fabric.attach_link(
                 Box::new(MemoryLink {
+                    id: 2,
                     state: rejected.clone(),
                     wait: wait.clone()
                 }),
@@ -220,16 +223,18 @@ mod tests {
             ..Default::default()
         }));
         let f = Fabric::new().unwrap();
-        let net = crate::Network::virtual_network(&f, 2, NetworkMode::Full).unwrap();
+        let id = 37;
+        let net = crate::Network::virtual_network(&f, id, NetworkMode::Full).unwrap();
         f.attach_link(
             Box::new(MemoryLink {
+                id,
                 state: state.clone(),
                 wait: Arc::default(),
             }),
             false,
         )
         .unwrap();
-        let mut gateway = EthernetGateway::new(2, NetworkMode::Full).unwrap();
+        let mut gateway = EthernetGateway::new(id, NetworkMode::Full).unwrap();
         gateway.host_services().unwrap();
         gateway.enable_private_tcp_gso();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

@@ -238,6 +238,9 @@ fn private_gso_needs_both_an_offer_and_explicit_valid_tcp_metadata() {
         // SAFETY: the caller owns the complete grant until Nic drops.
         let mut nic =
             unsafe { Nic::new(grant.0, 0x200000, layout, Arc::default(), |_| {}) }.unwrap();
+        assert_eq!(nic.local_id(), 2);
+        nic = nic.with_id(37);
+        assert_eq!(nic.local_id(), 37);
         assert_eq!(nic.private_tcp_gso(), offer);
         assert_eq!(
             nic.tx.word(word + 2 - nic.tx.base).load(Acquire),
