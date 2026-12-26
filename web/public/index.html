@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN" data-flavor="FLAVOR_ID">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; worker-src blob:; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Trames · SHELL_NAME</title>
+<style>
+/* XTERM_CSS */
+/* APP_CSS */
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand">
+      <svg width="36" height="36" viewBox="0 0 40 40" aria-hidden="true">
+        <rect width="40" height="40" rx="11" fill="#30202a"/>
+        <path d="M6 14a6 6 0 0 1 6-6h16L16 20H6Z" fill="#ff8158"/>
+        <path d="M16 20 28 8a6 6 0 0 1 6 6v6H24v7a6 6 0 0 1-6 6h-2Z" fill="#f7b954"/>
+        <path d="M16 20 28 8h-9l-6 6 3 6v13h2a6 6 0 0 0 6-6V16l-5 5Z" fill="#c45242"/>
+        <path d="M11 12 22 23v9" stroke="#fff8f2" fill="none" stroke-width="3.6" stroke-linejoin="round"/>
+      </svg>
+      <h1>Trames</h1><span class="divider"></span><span class="label">Web Shell</span>
+    </div>
+    <nav>
+      <button id="storage" disabled><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></svg><span id="storage-label">临时存储</span></button>
+      <button id="help" aria-label="使用说明" title="使用说明"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.4 9a2.6 2.6 0 1 1 4 2.2Q12 12 12 13.5M12 17h.01"/></svg><span>使用说明</span></button>
+      <button id="reset" aria-label="重置会话" title="重置会话"><svg viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6"/></svg>重置会话</button>
+    </nav>
+  </header>
+  <section id="console" aria-label="SHELL_NAME 终端">
+    <div class="bar">
+      <strong><svg viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m9 0h7"/></svg>SHELL_NAME</strong>
+      <span class="arch">ARM64</span>
+      <div class="spacer"></div>
+      <span id="size"></span>
+      <button id="clear" title="清屏" aria-label="清屏"><svg viewBox="0 0 24 24"><path d="m4 14 9-10a2 2 0 0 1 3 0l4 4a2 2 0 0 1 0 3l-9 10H8l-4-4a2 2 0 0 1 0-3ZM8 10l7 7M10 21h11"/></svg></button>
+      <button id="expand" title="切换专注模式" aria-label="切换专注模式" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg></button>
+    </div>
+    <div id="screen"></div>
+    <div id="boot" aria-live="polite">
+      <div><strong id="boot-title">加载 Trames Runtime</strong><span id="boot-detail">WebAssembly</span>
+      <progress id="progress" max="100" value="1"></progress></div>
+    </div>
+    <div class="status">
+      <span id="light"></span><span id="state" role="status">正在启动</span>
+      <button id="timeline" title="查看启动记录" disabled>启动中</button>
+      <span class="spacer"></span>
+      <span class="metric">指令 <b id="steps">0</b></span>
+      <span class="metric">系统调用 <b id="calls">0</b></span>
+      <span class="engine">WebAssembly</span>
+    </div>
+  </section>
+  <div id="shortcuts">
+    <span>试一试</span>
+    <!-- EXAMPLES -->
+    <span class="spacer"></span>
+    <button id="interrupt" title="中断前台命令">Ctrl + C</button>
+  </div>
+  <footer id="note">仅在当前页面运行，刷新或重置后，文件和历史记录都会清空。</footer>
+</main>
+<dialog id="trace">
+  <form method="dialog"><h2>启动记录</h2><p>从 Worker 开始加载到 Shell 等待输入的实际耗时。</p><ol id="stages"></ol>
+  <div class="actions"><button autofocus>关闭</button></div></form>
+</dialog>
+<dialog id="store-confirm">
+  <form method="dialog"><h2 id="store-title"></h2><p id="store-info"></p>
+  <p>保存范围是 <code>/home/demo</code>，包括隐藏文件和命令历史。系统目录与 <code>/tmp</code> 始终临时。数据只留在当前浏览器和站点，清理站点数据也会删除它。</p>
+  <div class="actions"><button value="cancel" autofocus>取消</button><button id="store-action" value="apply"></button></div></form>
+</dialog>
+<dialog id="guide">
+  <form method="dialog">
+    <h2>使用说明</h2>
+    <p>这是 Trames 的浏览器本地体验版。WebAssembly 里的 AArch64 解释器执行 GUEST_DESCRIPTION，终端使用 xterm.js。</p>
+    <p>点击示例可把命令填入终端，按 Enter 执行。可以试试管道、重定向和 Shell 脚本。</p>
+    <pre>echo hello &gt; /tmp/message
+cat /tmp/message | tr a-z A-Z
+sh ~/demo.sh</pre>
+    <p>没有网络或宿主文件访问。主目录可选保存到当前浏览器的 IndexedDB。这里只实现了部分 Linux 系统调用，部分命令、信号和作业控制有限制。卡住时可以重置会话。</p>
+    <details><summary>版本与开源许可</summary><pre id="licenses"><!-- LICENSES --></pre></details>
+    <div class="actions"><button autofocus>知道了</button></div>
+  </form>
+</dialog>
+<dialog id="confirm">
+  <form method="dialog"><h2>重置会话？</h2><p id="reset-note">当前会话里的命令、文件和历史记录都会清空。</p>
+    <div class="actions"><button value="cancel" autofocus>取消</button><button value="reset">重置</button></div>
+  </form>
+</dialog>
+<script id="runtime" type="application/octet-stream"><!-- WASM --></script>
+<script id="guest" type="application/octet-stream"><!-- ELF --></script>
+<script id="worker" type="text/plain">/* WORKER */</script>
+<script>/* XTERM_JS */</script>
+<script>/* FIT_JS */</script>
+<script>/* APP_JS */</script>
+</body>
+</html>

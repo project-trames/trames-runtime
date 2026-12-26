@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{shifted, sign_extend, width_mask, Cpu, CpuFault, Flags};
+#[cfg(target_arch = "wasm32")]
+use crate::wasm as trames_memory;
 use trames_memory::CpuMemory;
 
 #[inline]

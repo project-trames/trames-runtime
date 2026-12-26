@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{sign_extend, Cpu, CpuFault};
+#[cfg(target_arch = "wasm32")]
+use crate::wasm as trames_memory;
 use std::sync::atomic::Ordering;
 use trames_memory::{CpuMemory, MemoryError};
 

@@ -10,6 +10,7 @@ pub struct Lookup {
     segment: u8,
 }
 impl Lookup {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn packed(self) -> u64 {
         self.destination as u64
             | ((self.table as u64) << 8)
@@ -19,6 +20,7 @@ impl Lookup {
             | ((self.segment as u64) << 40)
     }
     #[inline(always)]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn unpack(value: u64) -> Self {
         Self {
             destination: value as u8,

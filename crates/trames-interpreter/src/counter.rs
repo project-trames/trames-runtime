@@ -46,10 +46,18 @@ pub fn read() -> u64 {
         any(target_os = "linux", target_os = "android")
     )))]
     {
-        trames_shared::boottime::continuous().as_nanos() as u64
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            trames_shared::boottime::continuous().as_nanos() as u64
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::wasm::ticks()
+        }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn sample() -> Option<trames_engine::ClockSample> {
     Some(trames_engine::ClockSample {
         ticks: read(),

@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Pinned in rust-toolchain.toml: compiler-enforced, bounded-stack dispatch.
-#![feature(explicit_tail_calls, rust_preserve_none_cc)]
+#![cfg_attr(
+    not(target_arch = "wasm32"),
+    feature(explicit_tail_calls, rust_preserve_none_cc)
+)]
 #![allow(incomplete_features)]
 // Match memory/session for cross-worker View auto-trait validation.
 #![recursion_limit = "512"]
 //! AArch64 virtual CPU with a single bounded cached interpreter.
 use trames_execution::{Aarch64State, Registers};
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;
 use trames_memory::CpuMemory;
+#[cfg(target_arch = "wasm32")]
+use wasm as trames_memory;
+#[cfg(target_arch = "wasm32")]
+pub use wasm::CpuFault;
 /// Capabilities of the virtual CPU, independent of the host.
 macro_rules! linux_features {
     (hwcap: $first:ident = $first_bit:literal $(, $name:ident = $bit:literal)*;
@@ -28,11 +37,13 @@ linux_features! {
     hwcap2: flagm2 = 7, frint = 8, i8mm = 13, bf16 = 14, dgh = 15,
     rng = 16, cssc = 34, mops = 43
 }
+#[cfg(not(target_arch = "wasm32"))]
 mod cached;
 mod compatibility;
 pub mod control;
 pub mod counter;
 mod crypto;
+#[cfg(not(target_arch = "wasm32"))]
 mod data_tlb;
 mod extended;
 mod flags;
@@ -58,8 +69,10 @@ pub struct Flags {
     pub v: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use trames_engine::{CpuFault, DecodeStats, SliceOutcome};
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Host-worker execution resources. Sleeping guest tasks keep architectural
 /// state and counters, not a multi-megabyte decoded instruction working set.
 /// The existing memory/page identities validate reuse across task/mm changes.
@@ -98,8 +111,10 @@ impl Eq for RegisterFile {}
 
 #[derive(Default, Clone, Debug)]
 pub struct Cpu {
+    #[cfg(not(target_arch = "wasm32"))]
     execution: trames_engine::ExecutionOptions,
     native_calls: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     // Pointer-free reached-RET observation, under the decoder identity contract.
     return_cache: Option<(u64, (u64, u64, u64))>,
     vulkan_calls: bool,
@@ -114,6 +129,7 @@ pub struct Cpu {
     pub fpsr: u32,
     vectors: [u128; 32],
     exclusive: Reservation,
+    #[cfg(not(target_arch = "wasm32"))]
     decoded: cached::Cache,
     yield_current: bool,
     fault_retired: u64,
@@ -248,6 +264,7 @@ impl Cpu {
             || self.audio_calls && module == 0x0001_0008)
             .then(|| (module, self.x(17)))
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn decode_stats(&self) -> DecodeStats {
         self.decoded.stats
     }
@@ -534,6 +551,7 @@ impl Cpu {
     pub fn fault_retired(&self) -> u64 {
         self.fault_retired
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn slice_fault(&mut self, error: CpuFault, instructions: u64) -> SliceOutcome {
         self.fault_retired = instructions;
         SliceOutcome::Fault(error)
@@ -582,6 +600,10 @@ impl Cpu {
         };
         offset as i64 - std::mem::offset_of!(Self, registers) as i64
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Cpu {
     /// Cold configuration; selects existing static memory handlers at slice entry.
     pub fn set_interpreter_data_tlb(&mut self, enabled: bool) {
         self.execution.interpreter_data_tlb = enabled;
@@ -1297,12 +1319,14 @@ mod native_tests {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct HostNative<'a, H> {
     handler: &'a mut H,
     scope: &'a trames_compute::Scope,
 }
 // SAFETY: delegates the original effect contract, changing only this host
 // thread's FP environment for the synchronous callback; no guest authority.
+#[cfg(not(target_arch = "wasm32"))]
 unsafe impl<M, H: trames_engine::NativeHandler<M>> trames_engine::NativeHandler<M>
     for HostNative<'_, H>
 {
@@ -1322,6 +1346,7 @@ unsafe impl<M, H: trames_engine::NativeHandler<M>> trames_engine::NativeHandler<
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl trames_engine::Cpu for Cpu {
     fn inline_native_calls(&self) -> bool {
         self.execution.native_stub_fusion

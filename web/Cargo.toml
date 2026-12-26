@@ -1,0 +1,23 @@
+[package]
+name = "trames-web"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tar = { version = "=0.4.46", default-features = false }
+trames-kernel-files = { path = "../crates/trames-kernel-files" }
+trames-execution = { path = "../crates/trames-execution", features = ["elf-input"] }
+trames-interpreter = { path = "../crates/trames-interpreter" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -178,7 +178,14 @@ use arm as host;
 #[cfg(target_arch = "x86_64")]
 use x86 as host;
 
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[cfg(target_arch = "wasm32")]
+#[path = "wasm.rs"]
+mod host;
+#[cfg(not(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    target_arch = "wasm32"
+)))]
 compile_error!(
     "Trames runs ARM64 guests; native compute supports ARM64 devices and x86_64 test hosts"
 );

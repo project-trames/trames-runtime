@@ -3,6 +3,8 @@
 //! and branch landing checks are disabled by project policy, not delegated to
 //! host PAC keys. Branch, load and address arithmetic effects still execute.
 use super::{sign_extend, Cpu, CpuFault};
+#[cfg(target_arch = "wasm32")]
+use crate::wasm as trames_memory;
 use trames_memory::{CpuMemory, MemoryError};
 
 const POINTER: u64 = (1 << 48) - 1;

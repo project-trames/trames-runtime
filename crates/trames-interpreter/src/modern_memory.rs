@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Paired LSE atomics, functional LS64 transfers and bounded MOPS operations.
 use super::{Cpu, CpuFault};
+#[cfg(target_arch = "wasm32")]
+use crate::wasm as trames_memory;
 use trames_memory::{CpuMemory, MemoryError, PAGE_SIZE};
 
 const WORK_LIMIT: u64 = 64 * 1024;

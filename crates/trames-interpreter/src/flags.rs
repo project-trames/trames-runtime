@@ -27,6 +27,7 @@ pub(super) struct ConditionFlags {
 
 impl ConditionFlags {
     #[inline(always)]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn parts(self) -> (u32, u64, u64) {
         (
             self.kind as u32 | ((self.n as u32) << 8) | ((self.z as u32) << 9),
@@ -35,6 +36,7 @@ impl ConditionFlags {
         )
     }
     #[inline(always)]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn from_parts(kind: u32, left: u64, right: u64) -> Self {
         // SAFETY: these private tail arguments originate only from parts().
         let recipe = unsafe { std::mem::transmute::<u8, Kind>(kind as u8) };

@@ -38,7 +38,10 @@ impl Cpu {
         }
         if matches!(ins & 0xffffffe0, 0xd53b2400 | 0xd53b2420) {
             let mut bytes = [0; 8];
+            #[cfg(not(target_arch = "wasm32"))]
             let ok = trames_shared::entropy::fill(&mut bytes).is_ok();
+            #[cfg(target_arch = "wasm32")]
+            let ok = crate::wasm::random(&mut bytes);
             self.set_x(rd, if ok { u64::from_le_bytes(bytes) } else { 0 });
             self.set_nzcv(if ok { 0 } else { 4 });
             return true;
