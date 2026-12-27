@@ -40,6 +40,7 @@ const DRAIN: u64 = 6;
 const DISPLAY: u64 = 7;
 const VIDEO: u64 = 16;
 const AUDIO: u64 = 17;
+const DXG: u64 = 18;
 const CALL_PLAN: u64 = 9;
 const POLL_PLAN: u64 = 10;
 const BATCH: u64 = 11;

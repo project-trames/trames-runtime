@@ -57,6 +57,17 @@ struct Close {
     handle: u32,
 }
 #[repr(C)]
+struct Escape {
+    adapter: u32,
+    device: u32,
+    kind: u32,
+    flags: u32,
+    data: *mut c_void,
+    size: u32,
+    context: u32,
+}
+const _: () = assert!(std::mem::size_of::<Escape>() == 32);
+#[repr(C)]
 struct Query {
     handle: u32,
     kind: u32,
@@ -223,7 +234,22 @@ pub(super) fn backend() -> Option<Arc<dyn Backend>> {
     API.get_or_init(Api::load).as_ref()?;
     Some(Arc::new(Native))
 }
-struct NativeAdapter(u32, OnceLock<bool>, u64);
+struct NativeAdapter(u32, OnceLock<bool>, u64, nvidia::management::Clients);
+fn adapter_escape(handle: u32, data: &mut [u8]) -> Result<u32> {
+    let call = api().public.get(&Operation::Escape).ok_or(1u32)?;
+    let mut args = Escape {
+        adapter: handle,
+        device: 0,
+        context: 0,
+        flags: 0,
+        kind: 0,
+        data: data.as_mut_ptr().cast(),
+        size: data.len() as u32,
+    };
+    // SAFETY: management::Clients validated this inline adapter request and
+    // supplied the retained RM client. No nested CPU address is accepted.
+    status(unsafe { call(std::ptr::from_mut(&mut args).cast()) })
+}
 impl NativeAdapter {
     fn nvidia(&self) -> bool {
         *self.1.get_or_init(|| {
@@ -412,7 +438,15 @@ fn mapped_value(
 }
 impl Context for NativeContext {
     fn create_hw_queue(self: Arc<Self>, flags: u32, data: &mut [u8]) -> Result<HwQueueInfo> {
-        submission::create(self, flags, data)
+        submission::create(self, flags, data, None)
+    }
+    fn create_hw_queue_with_ring(
+        self: Arc<Self>,
+        flags: u32,
+        data: &mut [u8],
+        allocation: Arc<dyn Allocation>,
+    ) -> Result<HwQueueInfo> {
+        submission::create(self, flags, data, Some(allocation))
     }
     fn control(&self, operation: Operation, data: &mut [u8]) -> Result<u32> {
         if data.len() != 8
@@ -439,6 +473,46 @@ impl Drop for NativeContext {
     }
 }
 impl Device for NativeDevice {
+    fn escape(
+        &self,
+        adapter: &dyn Adapter,
+        context: Option<&dyn Context>,
+        data: &mut [u8],
+    ) -> Result<u32> {
+        let adapter = (adapter as &dyn Any)
+            .downcast_ref::<NativeAdapter>()
+            .ok_or(22u32)?;
+        if !std::ptr::eq(adapter, &*self._adapter) {
+            return Err(22);
+        }
+        let context = context
+            .map(|c| {
+                let native = (c as &dyn Any)
+                    .downcast_ref::<NativeContext>()
+                    .ok_or(22u32)?;
+                if !std::ptr::eq(self, &*native._device) {
+                    return Err(22u32);
+                }
+                Ok(native.handle)
+            })
+            .transpose()?;
+        if !adapter.nvidia() || !nvidia::escape(data, context.is_some()) {
+            return Err(1);
+        }
+        let call = api().public.get(&Operation::Escape).ok_or(1u32)?;
+        let mut args = Escape {
+            adapter: adapter.0,
+            device: self.handle,
+            kind: 0,
+            flags: 0,
+            data: data.as_mut_ptr().cast(),
+            size: data.len() as u32,
+            context: context.unwrap_or(0),
+        };
+        // SAFETY: the validated buffer is inline and retained for this call.
+        // Both KMT handles come from the same live device.
+        status(unsafe { call(std::ptr::from_mut(&mut args).cast()) })
+    }
     fn open_shared_sync(
         self: Arc<Self>,
         object: Arc<dyn SharedObject>,
@@ -627,10 +701,20 @@ impl Drop for NativeDevice {
 }
 impl Drop for NativeAdapter {
     fn drop(&mut self) {
+        self.3.close(|packet| {
+            let _ = adapter_escape(self.0, packet);
+        });
         let _ = unsafe { (api().close)(&mut Close { handle: self.0 }) };
     }
 }
 impl Adapter for NativeAdapter {
+    fn adapter_escape(&self, data: &mut [u8]) -> Result<u32> {
+        if !self.nvidia() {
+            return Err(1);
+        }
+        self.3
+            .request(data, |packet| adapter_escape(self.0, packet))
+    }
     fn control(&self, operation: Operation, data: &mut [u8]) -> Result<u32> {
         let at = match (operation, data.len()) {
             (Operation::QueryVideoMemoryInfo, 56)
@@ -685,9 +769,8 @@ impl Adapter for NativeAdapter {
     fn query(&self, kind: u32, data: &mut [u8]) -> Result<u32> {
         // Public, pointer-free SDK discovery structures. The Linux DXCore
         // thunk already converts its wchar_t fields to the 16-bit KMT ABI.
-        // The established vendor requests have zero or inline scalar inputs;
-        // the original driver still supplies every capability in its response.
-        let admitted = (kind == 0 && self.nvidia() && inline_nvidia_adapter_query(data))
+        // Only the explicit NVML prefix may remain in the NVIDIA output buffer.
+        let admitted = (kind == 0 && self.nvidia() && prepare_nvidia_capabilities(data))
             || matches!((kind, data.len()),
             (1, 524) | (3, 24) | (31, 28) | (4 | 52, 16) | (6 | 53, 12)
             | (8 | 54, 2080) | (12 | 13 | 15 | 30 | 55 | 56 | 57, 4)
@@ -713,6 +796,7 @@ fn own(info: Info) -> AdapterInfo {
             info.handle,
             OnceLock::new(),
             u64::from(info.low) | (u64::from(info.high) << 32),
+            Default::default(),
         )),
         luid: u64::from(info.low) | (u64::from(info.high) << 32),
         sources: info.sources,
@@ -988,6 +1072,9 @@ impl Backend for Native {
 fn status(value: i32) -> Result<u32> {
     if value >= 0 {
         return Ok(value as u32);
+    }
+    if std::env::var("TRAMES_DXG_TRACE").as_deref() == Ok("1") {
+        eprintln!("[dxg] KMT NTSTATUS={:#010x}", value as u32);
     }
     Err(match value as u32 {
         0xc0000035 => 17,

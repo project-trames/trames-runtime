@@ -20,6 +20,9 @@ mod console;
 mod disk;
 #[path = "display.rs"]
 mod display;
+#[cfg(target_arch = "x86_64")]
+#[path = "dxg.rs"]
+mod dxg;
 #[cfg(session_exit_bench)]
 #[path = "exit_bench.rs"]
 mod exit_bench;
@@ -1155,6 +1158,14 @@ extern "C" fn start_session() -> ! {
                 diagnostic(format_args!("{err}"));
                 finish(0xbad6)
             });
+            #[cfg(target_arch = "x86_64")]
+            if let Some(backend) = accelerator.as_ref().and_then(dxg::attach) {
+                session
+                    .linux
+                    .vfs
+                    .enable_dxg(backend)
+                    .unwrap_or_else(|_| finish(0xbad6));
+            }
             session.media.audio = audio;
             session.media.video = video;
             if let Some(device) = accelerator.filter(|_| vulkan) {

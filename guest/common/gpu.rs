@@ -67,6 +67,15 @@ impl Channel for Board {
         });
         Some((token, offset, memory))
     }
+    fn retain_pin(&self, token: u64, pin: trames_memory::PinnedBuffer) -> bool {
+        self.retained.edit(|all| {
+            let Some(original) = all.get(&token).cloned() else {
+                return false;
+            };
+            all.insert(token, original.retaining(pin.clone()));
+            true
+        })
+    }
     fn retire(&self, token: u64) {
         drop(self.retained.edit(|all| all.remove(&token)));
     }

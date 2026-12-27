@@ -3,8 +3,10 @@
 //! Structural pin work resumes only with original-mm custody, never by replaying
 //! allocation creation after a guest copy fault.
 use super::*;
+#[cfg(not(target_os = "none"))]
+use trames_platform::dxg::Sysmem;
 use trames_platform::dxg::{
-    AllocationCreate, AllocationInput, AllocationProperties, MemoryCall, StandardAllocation, Sysmem,
+    nvidia, AllocationCreate, AllocationInput, AllocationProperties, MemoryCall, StandardAllocation,
 };
 
 pub enum NativeProgress {
@@ -23,22 +25,6 @@ unsafe impl Sysmem for NativePin {
     }
     fn length(&self) -> usize {
         self.0.len()
-    }
-}
-#[cfg(target_os = "none")]
-struct NativePin(trames_memory::PinnedBuffer, usize);
-#[cfg(target_os = "none")]
-// SAFETY: pin_rw holds the writable pages and their charges across unmap.
-// Each access checks the requested range against that same retained pin.
-unsafe impl Sysmem for NativePin {
-    fn length(&self) -> usize {
-        self.1
-    }
-    fn read_into(&self, offset: usize, dst: &mut [u8]) -> trames_platform::dxg::Result<()> {
-        self.0.read_into(offset, dst).map_err(|_| 14)
-    }
-    fn write(&self, offset: usize, src: &[u8]) -> trames_platform::dxg::Result<()> {
-        self.0.write(offset, src).map_err(|_| 14)
     }
 }
 pub(super) struct CreateWork {
@@ -69,13 +55,13 @@ impl Control {
         for (input, (address, length)) in work.request.inputs.iter_mut().zip(&work.sysmem) {
             if *address != 0 && input.sysmem.is_none() {
                 #[cfg(not(target_os = "none"))]
-                let pin = memory.pin_native_rw(*address, *length).map(NativePin);
-                #[cfg(target_os = "none")]
                 let pin = memory
-                    .pin_rw(*address, *length)
-                    .map(|pin| NativePin(pin, *length));
+                    .pin_native_rw(*address, *length)
+                    .map(|p| Arc::new(NativePin(p)) as Arc<dyn Sysmem>);
+                #[cfg(target_os = "none")]
+                let pin = wire::pin(&*work.original, memory, *address, *length);
                 match pin {
-                    Ok(pin) => input.sysmem = Some(Arc::new(pin)),
+                    Ok(pin) => input.sysmem = Some(pin),
                     Err(trames_memory::MemoryError::Pending(fault)) => {
                         return Ok(NativeProgress::Page(fault))
                     }
@@ -310,21 +296,26 @@ pub(super) fn prepare(
         let mut private_outputs = Vec::with_capacity(count);
         for info in infos.chunks_exact(96) {
             let pointer = u64_at(info, 8);
+            let private = bytes(memory, u64_at(info, 16), u32_at(info, 24))?;
             let size = if pointer == 0 {
                 0
             } else {
-                let Some(spec) = &standard else {
+                if !pointer.is_multiple_of(PAGE_SIZE) {
+                    return Err(Errno(22));
+                }
+                let extent = if let Some(spec) = &standard {
+                    if spec.kind != 1 || flags & (1 << 5) == 0 {
+                        return Err(Errno(22));
+                    }
+                    spec.size
+                } else if nvidia::allocation_flags(flags) && count == 1 && parent.is_none() {
+                    nvidia::allocation_size(&private, true).ok_or(Errno(1))?
+                } else {
                     return Err(Errno(1));
                 };
-                if spec.kind != 1 {
-                    return Err(Errno(22));
-                }
-                if !pointer.is_multiple_of(PAGE_SIZE) || flags & (1 << 5) == 0 {
-                    return Err(Errno(22));
-                }
-                usize::try_from(spec.size).map_err(|_| Errno(22))?
+                pointer.checked_add(extent).ok_or(Errno(22))?;
+                usize::try_from(extent).map_err(|_| Errno(22))?
             };
-            let private = bytes(memory, u64_at(info, 16), u32_at(info, 24))?;
             if standard.is_some() && !private.is_empty() {
                 return Err(Errno(22));
             }
@@ -366,15 +357,19 @@ pub(super) fn prepare(
         if count > 1024 || (count == 0) == (resource_id == 0) {
             return Err(Errno(22));
         }
-        if u32_at(&args, 20) != 0 {
-            return Err(Errno(1));
-        }
+        let flags = u32_at(&args, 20);
         if resource_id != 0 {
-            resource(control, device_id, resource_id)?;
+            let original = resource(control, device_id, resource_id)?;
+            if flags != 0 && (flags != 3 || !original.synchronous_destroy()) {
+                return Err(Errno(1));
+            }
             file.remove_tree(control, resource_id, |o| {
                 matches!(o, Object::Resource { .. })
             })?;
         } else {
+            if flags != 0 {
+                return Err(Errno(1));
+            }
             let handles = read_u32s(memory, u64_at(&args, 8), count)?;
             let mut unique = alloc::collections::BTreeSet::new();
             for handle in &handles {

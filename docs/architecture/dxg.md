@@ -4,12 +4,45 @@ CUDA remains the responsibility of the unmodified NVIDIA Linux user-mode driver.
 The Runtime implements the Linux `/dev/dxg` ABI and owns its translation to native
 Windows D3DKMT. It does not implement CUDA APIs or replace the NVIDIA private
 protocol. The corresponding Windows vendor driver remains responsible for vendor
-commands. Discovery alone does not establish guest CUDA support.
+commands. The Windows acceptance probe compiles PTX, launches dependent kernels
+on the GPU, checks each downloaded value and releases the primary context.
+See [the Hosted and WHPX validation](../validation/windows-cuda-20261227.md).
 
 The Windows product can explicitly enable the native backend with
 `TRAMES_DXG_EXPERIMENTAL=1`. Other hosts return no native backend; ordinary
 sessions do not expose `/dev/dxg`. The pseudo device uses a namespace-local misc
-minor, not a claim that Linux assigns dxgkrnl a stable device number.
+minor. The experiment is for trusted applications in a dedicated environment.
+WDDM gives one GPU address space to the Windows process, even when several Linux
+processes run inside it. Do not assume GPU address isolation between them.
+
+## Hosted and WHPX Guest
+
+Both paths use the same process-scoped Linux ioctl implementation. Hosted
+retains native objects directly. In Guest, the resident kernel performs all
+Linux pointer access, handle resolution, copyout, cancellation and memory
+accounting. Only the enabled Windows monitor advertises the DXG endpoint on
+the existing per-vCPU GPU channel. It can run headless with Vulkan disabled.
+A version handshake precedes device registration. An inherited monitor flag
+cannot enable the endpoint by itself.
+
+One monitor capability table per VM holds the original native objects.
+Entries carry a type and a monotonically increasing ID. A request contains
+fixed-width scalar slots and captured inline bytes. No guest CPU address
+selects a host pointer. The table lock only covers lookup, insertion or
+removal. KMT calls and the final object drops run outside it. The guest
+holds the original capabilities through each request, including blocked
+GPU work and output faults. The Guest protocol currently covers discovery,
+device and context controls, the NVIDIA escapes and allocations below,
+paging and monitored fences, GPU VA reservation, mapping, release, residency,
+hardware queues, queue waits and ring submissions. Other Hosted variants
+remain outside this transport.
+
+A fence gets dedicated guest RAM frames. The monitor pins them and replaces
+their GPA mappings with the actual KMT page, using its native write protection.
+The binding restores those frames before releasing the original RAM grant
+and driver mapping. Failure to restore is fatal to that monitor. The existing
+GPU retirement interrupt releases RAM tokens after device use. There is no
+periodic fence copy or new coordinator thread.
 
 ## Implemented boundary
 
@@ -31,12 +64,13 @@ minor, not a claim that Linux assigns dxgkrnl a stable device number.
 | Video budget/reservation, clock calibration, heap flush | Native scalar adapter controls |
 | Execution/reset/page-fault device state, device error | Native scalar device controls; window-bearing selectors remain unsupported |
 | Four context scheduling priority controls | Native scalar context controls |
-| Allocation/resource creation and destruction | Typed graph; nonshared standard existing heap with retained real anonymous RW sysmem; zero destroy flags |
+| `0xc020470d` Escape | Typed NVIDIA adapter, device and context requests with recognized inline payloads |
+| Allocation/resource creation and destruction | Standard existing heaps and NVIDIA 1.4 buffers with retained anonymous sysmem or device memory |
 | Residency, priority, offer/reclaim, cache and allocation properties | Captured typed handles/arrays and native driver outputs |
 | Lock2 / Unlock2 | Existing-sysmem Lock2 returns its original guest VA; native Unlock2 |
-| HW queue creation/destruction and progress fence | Retained original context; actual native fence page; observed pointer-free NVIDIA 180-byte inline input |
+| HW queue creation/destruction and progress fence | Original context and live fence page. NVIDIA inline and translated GPFIFO queue descriptors |
 | Legacy/HW command submission and HW queue signal/wait | Typed captured handles and arrays; existing blocking pool; unknown vendor command metadata remains unsupported |
-| GPU VA reserve/map/update/free | Owned actual reservations; only complete reservations may be freed; existing blocking executor for potentially blocking native transactions |
+| GPU VA reserve/map/update/free | Owned reservations with whole-lease retirement on successful base free. Blocking transactions use the existing executor |
 | NT sharing and import | Real native NT capabilities behind Linux CLOEXEC descriptors; original monitored-fence CPU view; retained standard-heap pins and native private output |
 | dxg sync_file create/import/GPU wait | Shared monitored-fence origins; actual native events drive existing poll/epoll; imported source storage mode and full u64 values retained; GPU waits use existing blocking executor |
 
@@ -45,7 +79,7 @@ requests in the pinned Linux header, their native symbol/signature route, family
 implementation state and translation dependencies. All 58 outer records available
 for comparison in SDK 10.0.22621 have the same size; nine special-signature,
 Linux-only or newer records were not compared. Size equality does not establish
-field or lifetime equivalence. There are currently 61 requests with experimental
+field or lifetime equivalence. There are currently 62 requests with experimental
 admitted implementations; that count does not claim every union variant works.
 
 Public bring-up proceeds from this full inventory and dependency graph. Implement
@@ -56,13 +90,10 @@ Targeted driver observations remain useful for genuinely unknown private formats
 Native query kinds 1, 3, 4, 6, 8, 12, 13, 15, 18, 30, 31, 48, 49, 52–57,
 and 65–66 are admitted with their exact fixed SDK sizes (QUERYREGISTRY has a
 bounded inline variable output). Vendor-private query kind 0 admits only the
-observed 50,600-byte NVIDIA inputs: either all zero or DWORD 122305 at offset
-3368 with all other bytes zero. The original Linux libraries produced these
-exact inputs; independent native SDK queries succeeded for both. The DWORD's
-meaning is not inferred to be a protocol version. Unknown sizes, scalar values
-or nonzero members are rejected. The native physical-adapter vendor ID must be
-NVIDIA before either private format is admitted. Responses come from the live
-native driver.
+observed 50,600-byte NVIDIA output layout after checking the native physical
+adapter vendor ID. The Linux driver can supply uninitialized allocator bytes
+in this buffer. The native input is cleared except for the exact 20-byte NVML
+1.4 discovery prefix when supplied. Responses come from the live driver.
 
 CreateDevice translates only modern flags with equivalent SDK meanings. It
 returns the guest device handle at offset 12, as dxgkrnl does; Linux reserved
@@ -146,19 +177,38 @@ it to match. On adapters without 64-bit atomics, ordinary mapped fences can stor
 32-bit values; NoGPUAccess guarantees 64-bit packet-based fences. The actual
 native value is exposed without reconstruction or widening.
 
-## Remaining CUDA integration
+## NVIDIA CUDA on Windows
 
-WDDM 3.2 native fences, process queries,
-host virtualization sharing and vendor Escape remain pending (6 encoded
-requests). Command/HW-queue submission now has admitted experimental variants.
-Unknown vendor command packets still require their own translation, including
-NVIDIA's sentinel Commands=1 inline submission form. The inventory names their dependencies
-explicitly. Do not pass an arbitrary private payload to a native driver after
-replacing only its outer pointer: the payload may contain
-nested pointers, handles, or GPU-PV-specific state. Establish the real calls from
-unmodified Linux vendor libraries first, retain original vendor processing, and
-translate the ABI dependencies that are actually required. A generic KMT probe
-or native nvcuda.dll result is not acceptance of guest CUDA.
+The private formats in `dxg_nvidia.rs` cover a measured subset of driver
+610.88. Unknown layouts fail before the native effect. They need their own
+translation and hardware validation.
+
+* NVML uses adapter-only escapes. The adapter owns a set of private RM
+  clients. Linux receives a local ID for each root. Child creation, control
+  and release require the original parent and class. Probed GPU IDs scope
+  attachment and identification requests. The inline query subset covers
+  device identity and framebuffer totals. Power management and host process
+  enumeration remain unavailable. Closing the adapter releases surviving
+  roots while their native adapter is still valid.
+* Device and context escapes require a matching adapter, device and optional
+  context. Only recognized version 1.2 commands and inline data are accepted.
+  The unused header word is cleared.
+* A version 1.4 buffer has exactly one allocation. Both packed byte extents
+  must agree and be page aligned. The driver requests CreateResource with
+  or without AllowNotZeroed. Its private descriptor conveys the backing.
+  The separate standard-heap ExistingSysMem flag would change this contract.
+  Resource teardown is synchronous and retains CPU pins until completion.
+* A GPFIFO queue embeds an allocation handle. Resolve that exact object on
+  the context's device and validate the mapped GPU range for every entry.
+  The native handle is substituted for the call and the Linux value restored
+  before copyout. A submission with the sentinel command address and length
+  one refers to this queue. Its 536-byte private area declares a 280-byte
+  record. The unused tail is cleared and only the recognized record is
+  submitted. The inline slot wraps at 1024. The outer 64-bit progress fence
+  is passed unchanged. Replacing or freeing a mapping revokes its queue
+  binding even when the new allocation occupies exactly the same GPU VA.
+* QueryStatistics, EnumProcesses, ShareObjectWithHost and the two WDDM 3.2
+  native-fence requests remain pending.
 
 Shared CPU/GPU memory must use retained real mappings in the Runtime memory
 model. Guest VA, host VA, GPA and GPU VA are distinct. Fence values cannot be
@@ -166,24 +216,26 @@ made coherent by periodic copies, and host CPU addresses cannot be returned to a
 guest as if they were guest mappings. The pinned Linux dxgkrnl device has no fd
 mmap entry; some ioctls create and return mappings internally. That boundary
 uses the existing memory import and hardware retirement mechanisms for fence
-pages. Anonymous RW sysmem registration now uses pin_native_rw at the original
+pages. Anonymous RW sysmem registration uses `pin_native_rw` at the original
 quiescent mm boundary. Its first registration migrates private bytes once into
 retained file-backed canonical SharedPages, retiring relocatable private WHPX
 GPA bindings before reentry. Existing pins retain their exact SharedPage identity.
 Overlapping registrations reuse those pages and may build real contiguous file
 aliases; no ongoing copies or copyback participate in CPU/GPU coherence.
-File/shared providers still need their own truncation/pin contracts. General
-Lock2 mappings and unknown vendor allocation extents remain unsupported.
+Device registration also accepts the original linear, nontruncatable shared
+anonymous mapping before another address space can own it. Fork and ordinary
+access continue to see those shared bytes. Guest promotes eligible anonymous
+pages into a contiguous supervisor RAM offer. The monitor pins the exact
+offer in its GuestRam broker and passes the corresponding native view to
+KMT. Regular file providers, general Lock2 mappings and unknown vendor
+allocation extents remain unsupported.
 
-Only complete GPU VA reservations may be freed. Independent SDK tests on the
-acceptance machine reject interior frees, and a successful short prefix free
-does not leave a separately freeable suffix. The implementation does not infer
-split ownership from that success. Automatically mapped VA retains its actual
-allocation until the VA lease retires: native allocation destruction implicitly
-frees such VA, so an independent stale lease would risk freeing a reused address.
-Native WDDM GPU VA belongs to the Windows process; separate guest handle tables alone do not prove
-GPU address-space isolation between guest processes in that host process.
-
+GPU VA release must start at the reservation base. On the acceptance machine
+the SDK rejects interior frees and consumes the whole reservation on a
+successful short prefix free. The implementation retires the entire lease.
+Automatically mapped VA retains its allocation until the lease retires.
+Native allocation destruction implicitly frees such VA, so an independent
+stale lease would risk freeing a reused address.
 The ABI reference for this implementation is Microsoft's WSL2-Linux-Kernel
 `4ee82e228f384c4335f6b2048af72d6956f74c21`, `include/uapi/misc/d3dkmthk.h`
 and `drivers/hv/dxgkrnl/{ioctl.c,dxgvmbus.c}`, together with libdxg

@@ -46,6 +46,27 @@ static void prepare_grant(WHV_PARTITION_HANDLE vm, uint64_t *h, UINT64 start, UI
 #include "session_sample.h"
 #endif
 
+#if defined(SESSION_GPU) && defined(SESSION_DESKTOP)
+// These frames are pinned whole by the shared supervisor RAM broker. KMT
+// supplies the source pointer in the monitor. No address from a guest
+// command is ever interpreted as a host virtual address.
+typedef int (*dxg_map_fn)(size_t, void *, size_t, unsigned);
+extern int session_gpu_dxg(void *, dxg_map_fn);
+static int dxg_map(size_t at, void *source, size_t length, unsigned mode) {
+    size_t end = ram_bound();
+    if (!length || !source || ((at | (uintptr_t)source | length) & 4095) ||
+        at < ram_floor || at >= end || length > end - at ||
+        (at < LOW_RAM && length > LOW_RAM - at)) return 0;
+    UINT64 gpa = at < LOW_RAM ? at : at + HIGH_IPA - LOW_RAM;
+    WHV_MAP_GPA_RANGE_FLAGS flags = WHvMapGpaRangeFlagRead;
+    if (mode) flags |= WHvMapGpaRangeFlagWrite;
+    if (mode == 2) flags |= WHvMapGpaRangeFlagExecute;
+    HRESULT hr = WHvMapGpaRange(gpu_vm, source, gpa, length, flags);
+    if (FAILED(hr)) fprintf(stderr, "WHPX DXG mapping mode=%u failed %#lx\n", mode, (unsigned long)hr);
+    return SUCCEEDED(hr);
+}
+#endif
+
 static int prepare_interval(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 end) {
     if (start < LOW_RAM && start < end) {
         UINT64 stop = end < LOW_RAM ? end : LOW_RAM;
@@ -422,6 +443,9 @@ int main(int argc, char **argv) {
     if (session && !start_sampling(vm, count)) return 2;
 #endif
     if (session) ram_enable(ram, size, (uintptr_t)vm);
+#if defined(SESSION_GPU) && defined(SESSION_DESKTOP)
+    if (session && gpu_device && !session_gpu_dxg(gpu_device, dxg_map)) return 2;
+#endif
     struct stamp start = sample();
     for (UINT32 i = 1; i < count; ++i) {
         peers[i] = CreateThread(NULL, 0, execute, &cpus[i], 0, NULL);

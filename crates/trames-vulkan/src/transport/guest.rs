@@ -34,6 +34,9 @@ pub trait Channel: Send + Sync {
         None
     }
     fn retire(&self, _token: u64) {}
+    fn retain_pin(&self, _token: u64, _pin: trames_memory::PinnedBuffer) -> bool {
+        false
+    }
     fn capacity(&self) -> usize;
     fn exchange(&self, p: &mut Packet, input: &[u8], expected_out: usize) -> Result<Vec<u8>, i32>;
 }
@@ -65,6 +68,37 @@ impl Connector {
     }
     pub fn bind_display(&self, session: DisplaySession) -> bool {
         self.display.set(Arc::downgrade(&session)).is_ok()
+    }
+    pub fn dxg(
+        &self,
+        operation: u64,
+        id: u64,
+        args: &mut [u64; 16],
+        input: &[u8],
+        expected: usize,
+    ) -> Result<(u32, Vec<u8>), u32> {
+        let mut p = Packet::new(DXG, id, 0);
+        p.operation = operation;
+        p.args = *args;
+        p.input = input.len() as u64;
+        let bytes = self
+            .channel
+            .exchange(&mut p, input, expected)
+            .map_err(|_| 5u32)?;
+        if p.status != DONE {
+            return Err(5);
+        }
+        if (p.value as i64) < 0 {
+            return Err(u32::try_from((p.value as i64).unsigned_abs()).unwrap_or(5));
+        }
+        *args = p.args;
+        Ok((u32::try_from(p.value).map_err(|_| 5u32)?, bytes))
+    }
+    pub fn retain_dxg_pin(&self, token: u64, pin: trames_memory::PinnedBuffer) -> bool {
+        self.channel.retain_pin(token, pin)
+    }
+    pub fn offer_dxg(&self, len: usize) -> Option<(u64, u64, trames_memory::SharedMapping)> {
+        self.channel.offer(len, 4096)
     }
     pub fn video(
         &self,

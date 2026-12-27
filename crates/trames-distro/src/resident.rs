@@ -202,7 +202,7 @@ impl<'a> Foreground<'a> {
         })
     }
 
-    fn configure_devices(&self, command: &mut Command, video: bool) {
+    fn configure_devices(&self, command: &mut Command, video: bool, dxg: bool) {
         // In foreground mode stderr belongs to the command, including when
         // VA-API attaches a GPU device without a desktop.
         if !self.service {
@@ -210,6 +210,7 @@ impl<'a> Foreground<'a> {
         }
         // An inherited diagnostic setting must never grant a device.
         for name in [
+            "TRAMES_SESSION_DXG",
             "TRAMES_SESSION_VIDEO",
             "TRAMES_SESSION_GPU",
             "TRAMES_SESSION_DISPLAY",
@@ -227,6 +228,14 @@ impl<'a> Foreground<'a> {
                     "TRAMES_SESSION_VULKAN",
                     if desktop.vulkan { "1" } else { "0" },
                 );
+        }
+        if dxg {
+            command
+                .env("TRAMES_SESSION_GPU", "1")
+                .env("TRAMES_SESSION_DXG", "1");
+            if self.desktop.is_none() {
+                command.env("TRAMES_SESSION_VULKAN", "0");
+            }
         }
         if video {
             command
@@ -430,7 +439,9 @@ impl<'a> Foreground<'a> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        self.configure_devices(&mut command, video);
+        let dxg = cfg!(all(windows, target_arch = "x86_64"))
+            && std::env::var("TRAMES_DXG_EXPERIMENTAL").as_deref() == Ok("1");
+        self.configure_devices(&mut command, video, dxg);
         command.env_remove("TRAMES_SESSION_AUDIO");
         if audio != 0 {
             command
@@ -665,7 +676,7 @@ mod tests {
             .profile(&config, 4)
             .is_err());
         let mut command = Command::new("monitor");
-        desktop(false).configure_devices(&mut command, false);
+        desktop(false).configure_devices(&mut command, false, false);
         let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
         let value = |key: &str| vars[std::ffi::OsStr::new(key)].unwrap().to_str().unwrap();
         assert_eq!(value("TRAMES_SESSION_SCENE"), "private.gui");
@@ -673,17 +684,47 @@ mod tests {
         assert_eq!(value("TRAMES_SESSION_DISPLAY"), "1");
         assert_eq!(value("TRAMES_SESSION_GPU"), "1");
         drop(vars);
-        Foreground::service(&args)
-            .unwrap()
-            .configure_devices(&mut command, false);
-        assert_eq!(command.get_envs().count(), 5);
-        assert!(command.get_envs().all(|(_, v)| v.is_none()));
-        Foreground::service(&args)
-            .unwrap()
-            .configure_devices(&mut command, true);
+        let service = Foreground::service(&args).unwrap();
+        service.configure_devices(&mut command, false, true);
+        let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        let value = |key: &str| vars[std::ffi::OsStr::new(key)].and_then(|v| v.to_str());
+        assert_eq!(value("TRAMES_SESSION_DXG"), Some("1"));
+        assert_eq!(value("TRAMES_SESSION_GPU"), Some("1"));
+        assert_eq!(value("TRAMES_SESSION_VULKAN"), Some("0"));
+        assert_eq!(value("TRAMES_SESSION_DISPLAY"), None);
+        assert_eq!(value("TRAMES_SESSION_VIDEO"), None);
+        drop(vars);
+        desktop(true).configure_devices(&mut command, false, true);
+        let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        for key in [
+            "TRAMES_SESSION_VULKAN",
+            "TRAMES_SESSION_DXG",
+            "TRAMES_SESSION_DISPLAY",
+        ] {
+            assert_eq!(
+                vars[std::ffi::OsStr::new(key)].and_then(|v| v.to_str()),
+                Some("1")
+            );
+        }
+        drop(vars);
+        service.configure_devices(&mut command, false, false);
+        let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        for key in [
+            "TRAMES_SESSION_DXG",
+            "TRAMES_SESSION_GPU",
+            "TRAMES_SESSION_VULKAN",
+            "TRAMES_SESSION_VIDEO",
+            "TRAMES_SESSION_SCENE",
+            "TRAMES_SESSION_DISPLAY",
+        ] {
+            assert_eq!(vars[std::ffi::OsStr::new(key)], None);
+        }
+        drop(vars);
+        service.configure_devices(&mut command, true, false);
         let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
         let value = |key: &str| vars[std::ffi::OsStr::new(key)].and_then(|v| v.to_str());
         assert_eq!(value("TRAMES_SESSION_VIDEO"), Some("1"));
+        assert_eq!(value("TRAMES_SESSION_DXG"), None);
         assert_eq!(value("TRAMES_SESSION_GPU"), Some("1"));
         assert_eq!(value("TRAMES_SESSION_VULKAN"), Some("0"));
         assert_eq!(value("TRAMES_SESSION_DISPLAY"), None);
@@ -695,7 +736,7 @@ mod tests {
         let mut command = Command::new("monitor");
         Foreground::parse(&args)
             .unwrap()
-            .configure_devices(&mut command, true);
+            .configure_devices(&mut command, true, false);
         let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
         let value = |key: &str| vars[std::ffi::OsStr::new(key)].and_then(|v| v.to_str());
         assert_eq!(value("TRAMES_SESSION_GPU_STATS"), Some("0"));

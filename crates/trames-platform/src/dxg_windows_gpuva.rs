@@ -2,8 +2,29 @@
 //! Process-local GPU VA ownership. Per-reservation transactions protect native
 //! range reuse; no host CPU pointer is inferred from a GPU virtual address.
 use super::*;
-use allocations::NativeAllocation;
-type Ranges = BTreeMap<u64, u64>;
+use allocations::{NativeAllocation, RingMap};
+
+struct Ranges {
+    extents: BTreeMap<u64, u64>,
+    // An address alone cannot identify the underlying buffer after remap.
+    // Weak references give every map its own identity without a cycle.
+    rings: BTreeMap<u64, Weak<RingMap>>,
+}
+impl Ranges {
+    fn invalidate(&mut self, start: u64, bytes: u64) {
+        let end = start.saturating_add(bytes);
+        self.rings.retain(|&base, weak| {
+            weak.upgrade()
+                .is_some_and(|m| base >= end || base.saturating_add(m.bytes) <= start)
+        });
+    }
+
+    fn has_ring(&self, map: &Arc<RingMap>) -> bool {
+        self.rings
+            .get(&map.address)
+            .is_some_and(|slot| std::ptr::eq(slot.as_ptr(), Arc::as_ptr(map)))
+    }
+}
 struct NativeRange {
     adapter: Arc<NativeAdapter>,
     // Map-created VA is implicitly freed by native allocation destruction.
@@ -17,6 +38,7 @@ fn contains(ranges: &Ranges, address: u64, size: u64) -> bool {
     size != 0
         && address.checked_add(size).is_some_and(|end| {
             ranges
+                .extents
                 .range(..=address)
                 .next_back()
                 .is_some_and(|(&base, &length)| {
@@ -45,7 +67,7 @@ fn free(adapter: u32, base: u64, size: u64) -> Result<u32> {
 }
 impl Drop for NativeRange {
     fn drop(&mut self) {
-        for (&base, &size) in self.ranges.get_mut().unwrap().iter() {
+        for (&base, &size) in self.ranges.get_mut().unwrap().extents.iter() {
             if free(self.adapter.0, base, size).is_err() {
                 std::mem::forget(self.adapter.clone());
             }
@@ -61,7 +83,10 @@ fn new_range(
     Arc::new(NativeRange {
         adapter,
         _allocation: allocation,
-        ranges: Mutex::new(BTreeMap::from([(address, size)])),
+        ranges: Mutex::new(Ranges {
+            extents: BTreeMap::from([(address, size)]),
+            rings: BTreeMap::new(),
+        }),
         empty: std::sync::atomic::AtomicBool::new(false),
     })
 }
@@ -135,19 +160,20 @@ pub(super) fn execute(call: GpuCall) -> Result<GpuResult> {
             if !contains(&ranges, base, size) {
                 return Err(22);
             }
-            let (&start, &length) = ranges.range(..=base).next_back().unwrap();
-            // Admit complete reservations only. Independent SDK tests show
-            // interior frees fail, while a short free at the reservation base
-            // succeeds without leaving a separately freeable suffix. Assuming
-            // that success splits ownership could target reused native VA.
-            if base != start || size != length {
+            let (&start, &length) = ranges.extents.range(..=base).next_back().unwrap();
+            // KMT accepts a shorter free at the reservation base, e.g. the
+            // CUDA allocator's aligned usable prefix. Retire the whole lease
+            // after success. Never invent a separately freeable suffix.
+            if base != start || size > length {
                 return Err(1);
             }
             let status = free(adapter.0, base, size)?;
-            ranges.remove(&start);
-            range
-                .empty
-                .store(ranges.is_empty(), std::sync::atomic::Ordering::Relaxed);
+            ranges.invalidate(start, length);
+            ranges.extents.remove(&start);
+            range.empty.store(
+                ranges.extents.is_empty(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             Ok(GpuResult {
                 status,
                 address: 0,
@@ -236,17 +262,42 @@ pub(super) fn execute(call: GpuCall) -> Result<GpuResult> {
             let status = status(unsafe { function(data.as_mut_ptr().cast()) })?;
             let address = read64(data, 88);
             let fence = read64(data, 96);
-            drop(held);
-            let range = if let Some(range) = selected {
-                range
-            } else {
+            let range = selected.clone().unwrap_or_else(|| {
                 new_range(
                     queue._device._adapter.clone(),
                     address,
                     bytes,
                     args.allocation.clone(),
                 )
+            });
+            // Commit mapping identity before another queue operation can
+            // observe this reservation. A fresh lease has not escaped yet.
+            let mut state = if let Some(held) = held {
+                held
+            } else {
+                (&*range as &dyn Any)
+                    .downcast_ref::<NativeRange>()
+                    .unwrap()
+                    .ranges
+                    .lock()
+                    .unwrap()
             };
+            state.invalidate(address, bytes);
+            if let Some(ring) = allocation
+                .and_then(|a| a.resource.buffer.as_ref())
+                .and_then(|b| b.ring.as_ref())
+            {
+                *ring.lock().unwrap() = (args.offset_pages == 0).then(|| {
+                    let map = Arc::new(RingMap {
+                        range: Arc::downgrade(&range),
+                        address,
+                        bytes,
+                    });
+                    state.rings.insert(address, Arc::downgrade(&map));
+                    map
+                });
+            }
+            drop(state);
             Ok(GpuResult {
                 status,
                 address,
@@ -257,6 +308,21 @@ pub(super) fn execute(call: GpuCall) -> Result<GpuResult> {
         GpuCall::Update(args) => update(args, data),
     }
 }
+pub(super) fn with_ring<T>(
+    range: &Arc<dyn GpuRange>,
+    mapping: &Arc<RingMap>,
+    effect: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let range = (&**range as &dyn Any)
+        .downcast_ref::<NativeRange>()
+        .ok_or(22u32)?;
+    let state = range.ranges.lock().unwrap();
+    if !state.has_ring(mapping) || !contains(&state, mapping.address, mapping.bytes) {
+        return Err(22);
+    }
+    effect()
+}
+
 pub(super) fn with_range<T>(
     candidates: &[Arc<dyn GpuRange>],
     luid: u64,
@@ -319,7 +385,7 @@ fn update(args: GpuUpdate, data: &mut [u8]) -> Result<GpuResult> {
     ranges.dedup_by_key(|r| std::ptr::from_ref(*r) as usize);
     // Only reservations referenced by this transaction are locked. Revalidate
     // below after acquiring them; another worker may have freed a candidate.
-    let held: Vec<_> = ranges.iter().map(|r| r.ranges.lock().unwrap()).collect();
+    let mut held: Vec<_> = ranges.iter().map(|r| r.ranges.lock().unwrap()).collect();
     let owned = |base, size| held.iter().any(|r| contains(r, base, size));
     let mut operations = Vec::<[u64; 8]>::with_capacity(args.operations.len());
     for operation in &args.operations {
@@ -365,10 +431,71 @@ fn update(args: GpuUpdate, data: &mut [u8]) -> Result<GpuResult> {
     put64(data, 40, args.value);
     put32(data, 48, args.flags);
     let result = status(unsafe { function(data.as_mut_ptr().cast()) })?;
+    for op in &args.operations {
+        let at = if op.kind == 2 {
+            op.destination
+        } else {
+            op.base
+        };
+        if let Some(state) = held.iter_mut().find(|state| contains(state, at, op.size)) {
+            state.invalidate(at, op.size);
+        }
+    }
     Ok(GpuResult {
         status: result,
         address: 0,
         fence: args.value,
         range: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_an_overlapping_mapping_revokes_the_old_queue_identity() {
+        struct Lease;
+        impl GpuRange for Lease {
+            fn adapter_luid(&self) -> u64 {
+                7
+            }
+            fn contains(&self, _: u64, _: u64) -> bool {
+                true
+            }
+            fn empty(&self) -> bool {
+                false
+            }
+        }
+        let lease: Arc<dyn GpuRange> = Arc::new(Lease);
+        let map = |address| {
+            Arc::new(RingMap {
+                range: Arc::downgrade(&lease),
+                address,
+                bytes: 0x20000,
+            })
+        };
+        let first = map(0x20000);
+        let next = map(0x40000);
+        let mut state = Ranges {
+            extents: BTreeMap::from([(0, 0x100000)]),
+            rings: BTreeMap::from([
+                (first.address, Arc::downgrade(&first)),
+                (next.address, Arc::downgrade(&next)),
+            ]),
+        };
+        state.invalidate(0x10000, 0x10000);
+        assert!(state.has_ring(&first));
+        state.invalidate(0x3f000, 0x1000);
+        assert!(!state.has_ring(&first));
+        assert!(state.has_ring(&next));
+        let replacement = map(first.address);
+        state
+            .rings
+            .insert(first.address, Arc::downgrade(&replacement));
+        assert!(!state.has_ring(&first));
+        assert!(state.has_ring(&replacement));
+        state.invalidate(0, 0x100000);
+        assert!(state.rings.is_empty());
+    }
 }

@@ -80,7 +80,7 @@
       "native_symbol": "D3DKMTCreateAllocation2",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "translation_requirement": "Typed allocation/resource graph and retained original-mm pins. Standard existing heaps and validated NVIDIA 1.4 buffers use canonical CPU storage through native teardown. General Lock2 mappings remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -112,7 +112,7 @@
       "native_symbol": "D3DKMTReserveGpuVirtualAddress",
       "same_outer_size": true,
       "family": "gpu-address-space",
-      "translation_requirement": "Process-owned native GPU VA leases; complete-reservation free only; typed queue/allocation/context/fence references; captured operations on existing blocking executor; native DoNotWait/fence semantics preserved.",
+      "translation_requirement": "Process-owned GPU VA leases. Release at the reservation base retires the whole lease. Typed queue, allocation, context and fence references on the existing blocking executor preserve native DoNotWait and fence semantics.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -160,7 +160,7 @@
       "native_symbol": "D3DKMTMakeResident",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "translation_requirement": "Typed allocation/resource graph and retained original-mm pins. Standard existing heaps and validated NVIDIA 1.4 buffers use canonical CPU storage through native teardown. General Lock2 mappings remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -176,7 +176,7 @@
       "native_symbol": "D3DKMTMapGpuVirtualAddress",
       "same_outer_size": true,
       "family": "gpu-address-space",
-      "translation_requirement": "Process-owned native GPU VA leases; complete-reservation free only; typed queue/allocation/context/fence references; captured operations on existing blocking executor; native DoNotWait/fence semantics preserved.",
+      "translation_requirement": "Process-owned GPU VA leases. Release at the reservation base retires the whole lease. Typed queue, allocation, context and fence references on the existing blocking executor preserve native DoNotWait and fence semantics.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -192,8 +192,8 @@
       "native_symbol": "D3DKMTEscape",
       "same_outer_size": true,
       "family": "vendor-escape",
-      "translation_requirement": "Translate public outer adapter/device/context; opaque private nested addresses/handles require the actual vendor contract.",
-      "implementation": "pending"
+      "translation_requirement": "Resolve the adapter's own NVML client or the matching device and optional context. Only validated NVIDIA 1.2 inline escape selectors and bounded layouts are admitted.",
+      "implementation": "experimental-admitted-variants"
     },
     {
       "opcode": 14,
@@ -224,7 +224,7 @@
       "native_symbol": "D3DKMTSubmitCommand",
       "same_outer_size": true,
       "family": "submission-and-hwqueue",
-      "translation_requirement": "Retained typed context/HW queue/progress fence graph and native CPU mapping; original inline NVIDIA type-3 queue input admitted; captured submissions reuse existing blocking executor. Commands require owned GPU VA and empty vendor metadata; unknown/private sentinel-command and CPU-notification forms remain unsupported.",
+      "translation_requirement": "Retained context, HW queue, live progress fence and CPU mapping. NVIDIA inline and GPFIFO queues use translated allocation handles. Ring kicks require the original mapped range, a validated inline slot and the full outer fence. Unknown command metadata remains unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -288,7 +288,7 @@
       "native_symbol": "D3DKMTDestroyAllocation2",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "translation_requirement": "Typed allocation/resource graph and retained original-mm pins. Standard existing heaps and validated NVIDIA 1.4 buffers use canonical CPU storage through native teardown. General Lock2 mappings remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -352,7 +352,7 @@
       "native_symbol": "D3DKMTCreateHwQueue",
       "same_outer_size": true,
       "family": "submission-and-hwqueue",
-      "translation_requirement": "Retained typed context/HW queue/progress fence graph and native CPU mapping; original inline NVIDIA type-3 queue input admitted; captured submissions reuse existing blocking executor. Commands require owned GPU VA and empty vendor metadata; unknown/private sentinel-command and CPU-notification forms remain unsupported.",
+      "translation_requirement": "Retained context, HW queue, live progress fence and CPU mapping. NVIDIA inline and GPFIFO queues use translated allocation handles. Ring kicks require the original mapped range, a validated inline slot and the full outer fence. Unknown command metadata remains unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -384,7 +384,7 @@
       "native_symbol": "D3DKMTDestroyHwQueue",
       "same_outer_size": true,
       "family": "submission-and-hwqueue",
-      "translation_requirement": "Retained typed context/HW queue/progress fence graph and native CPU mapping; original inline NVIDIA type-3 queue input admitted; captured submissions reuse existing blocking executor. Commands require owned GPU VA and empty vendor metadata; unknown/private sentinel-command and CPU-notification forms remain unsupported.",
+      "translation_requirement": "Retained context, HW queue, live progress fence and CPU mapping. NVIDIA inline and GPFIFO queues use translated allocation handles. Ring kicks require the original mapped range, a validated inline slot and the full outer fence. Unknown command metadata remains unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -432,7 +432,7 @@
       "native_symbol": "D3DKMTEvict",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "translation_requirement": "Typed allocation/resource graph and retained original-mm pins. Standard existing heaps and validated NVIDIA 1.4 buffers use canonical CPU storage through native teardown. General Lock2 mappings remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -464,7 +464,7 @@
       "native_symbol": "D3DKMTFreeGpuVirtualAddress",
       "same_outer_size": true,
       "family": "gpu-address-space",
-      "translation_requirement": "Process-owned native GPU VA leases; complete-reservation free only; typed queue/allocation/context/fence references; captured operations on existing blocking executor; native DoNotWait/fence semantics preserved.",
+      "translation_requirement": "Process-owned GPU VA leases. Release at the reservation base retires the whole lease. Typed queue, allocation, context and fence references on the existing blocking executor preserve native DoNotWait and fence semantics.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -512,7 +512,7 @@
       "native_symbol": "D3DKMTInvalidateCache",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "translation_requirement": "Typed allocation/resource graph and retained original-mm pins. Standard existing heaps and validated NVIDIA 1.4 buffers use canonical CPU storage through native teardown. General Lock2 mappings remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -528,7 +528,7 @@
       "native_symbol": "D3DKMTLock2",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "translation_requirement": "Typed allocation/resource graph and retained original-mm pins. Standard existing heaps and validated NVIDIA 1.4 buffers use canonical CPU storage through native teardown. General Lock2 mappings remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -560,7 +560,7 @@
       "native_symbol": "D3DKMTOfferAllocations",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "translation_requirement": "Typed allocation/resource graph and retained original-mm pins. Standard existing heaps and validated NVIDIA 1.4 buffers use canonical CPU storage through native teardown. General Lock2 mappings remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -576,7 +576,7 @@
       "native_symbol": "D3DKMTQueryAllocationResidency",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "translation_requirement": "Typed allocation/resource graph and retained original-mm pins. Standard existing heaps and validated NVIDIA 1.4 buffers use canonical CPU storage through native teardown. General Lock2 mappings remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -592,7 +592,7 @@
       "native_symbol": "D3DKMTReclaimAllocations2",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "translation_requirement": "Typed allocation/resource graph and retained original-mm pins. Standard existing heaps and validated NVIDIA 1.4 buffers use canonical CPU storage through native teardown. General Lock2 mappings remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -608,7 +608,7 @@
       "native_symbol": "D3DKMTSetAllocationPriority",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "translation_requirement": "Typed allocation/resource graph and retained original-mm pins. Standard existing heaps and validated NVIDIA 1.4 buffers use canonical CPU storage through native teardown. General Lock2 mappings remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -704,7 +704,7 @@
       "native_symbol": "D3DKMTSubmitCommandToHwQueue",
       "same_outer_size": true,
       "family": "submission-and-hwqueue",
-      "translation_requirement": "Retained typed context/HW queue/progress fence graph and native CPU mapping; original inline NVIDIA type-3 queue input admitted; captured submissions reuse existing blocking executor. Commands require owned GPU VA and empty vendor metadata; unknown/private sentinel-command and CPU-notification forms remain unsupported.",
+      "translation_requirement": "Retained context, HW queue, live progress fence and CPU mapping. NVIDIA inline and GPFIFO queues use translated allocation handles. Ring kicks require the original mapped range, a validated inline slot and the full outer fence. Unknown command metadata remains unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -720,7 +720,7 @@
       "native_symbol": "D3DKMTSubmitSignalSyncObjectsToHwQueue",
       "same_outer_size": true,
       "family": "submission-and-hwqueue",
-      "translation_requirement": "Retained typed context/HW queue/progress fence graph and native CPU mapping; original inline NVIDIA type-3 queue input admitted; captured submissions reuse existing blocking executor. Commands require owned GPU VA and empty vendor metadata; unknown/private sentinel-command and CPU-notification forms remain unsupported.",
+      "translation_requirement": "Retained context, HW queue, live progress fence and CPU mapping. NVIDIA inline and GPFIFO queues use translated allocation handles. Ring kicks require the original mapped range, a validated inline slot and the full outer fence. Unknown command metadata remains unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -736,7 +736,7 @@
       "native_symbol": "D3DKMTSubmitWaitForSyncObjectsToHwQueue",
       "same_outer_size": true,
       "family": "submission-and-hwqueue",
-      "translation_requirement": "Retained typed context/HW queue/progress fence graph and native CPU mapping; original inline NVIDIA type-3 queue input admitted; captured submissions reuse existing blocking executor. Commands require owned GPU VA and empty vendor metadata; unknown/private sentinel-command and CPU-notification forms remain unsupported.",
+      "translation_requirement": "Retained context, HW queue, live progress fence and CPU mapping. NVIDIA inline and GPFIFO queues use translated allocation handles. Ring kicks require the original mapped range, a validated inline slot and the full outer fence. Unknown command metadata remains unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -752,7 +752,7 @@
       "native_symbol": "D3DKMTUnlock2",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "translation_requirement": "Typed allocation/resource graph and retained original-mm pins. Standard existing heaps and validated NVIDIA 1.4 buffers use canonical CPU storage through native teardown. General Lock2 mappings remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -768,7 +768,7 @@
       "native_symbol": "D3DKMTUpdateAllocationProperty",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "translation_requirement": "Typed allocation/resource graph and retained original-mm pins. Standard existing heaps and validated NVIDIA 1.4 buffers use canonical CPU storage through native teardown. General Lock2 mappings remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -784,7 +784,7 @@
       "native_symbol": "D3DKMTUpdateGpuVirtualAddress",
       "same_outer_size": true,
       "family": "gpu-address-space",
-      "translation_requirement": "Process-owned native GPU VA leases; complete-reservation free only; typed queue/allocation/context/fence references; captured operations on existing blocking executor; native DoNotWait/fence semantics preserved.",
+      "translation_requirement": "Process-owned GPU VA leases. Release at the reservation base retires the whole lease. Typed queue, allocation, context and fence references on the existing blocking executor preserve native DoNotWait and fence semantics.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -832,7 +832,7 @@
       "native_symbol": "D3DKMTGetAllocationPriority",
       "same_outer_size": true,
       "family": "allocation-memory",
-      "translation_requirement": "Typed allocation/resource graph; original-mm anonymous RW pins with real contiguous canonical file aliases; nonshared standard existing heap only for sysmem; vendor-private formats and general Lock2 mappings remain unsupported. Native status/output and retained lifetime required.",
+      "translation_requirement": "Typed allocation/resource graph and retained original-mm pins. Standard existing heaps and validated NVIDIA 1.4 buffers use canonical CPU storage through native teardown. General Lock2 mappings remain unsupported.",
       "implementation": "experimental-admitted-variants"
     },
     {
@@ -1078,5 +1078,5 @@
   ],
   "inventory_scope": "All encoded requests in the pinned Linux UAPI; presence is not a support claim.",
   "verification_scope": "Native SDK outer-size comparison is static evidence only. Runtime effects, memory coherence and vendor compatibility require native acceptance.",
-  "implemented_request_count": 61
+  "implemented_request_count": 62
 }

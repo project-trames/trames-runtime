@@ -8,6 +8,16 @@ pub(super) struct NativeResource {
     pub(super) device: Arc<NativeDevice>,
     pub(super) shared: Option<SharedBacking>,
     pub(super) origin: Option<Arc<dyn SharedObject>>,
+    pub(super) buffer: Option<Buffer>,
+}
+pub(super) struct Buffer {
+    pin: Option<Arc<dyn Sysmem>>,
+    pub(super) ring: Option<Mutex<Option<Arc<RingMap>>>>,
+}
+pub(super) struct RingMap {
+    pub(super) range: Weak<dyn GpuRange>,
+    pub(super) address: u64,
+    pub(super) bytes: u64,
 }
 pub(super) struct SharedBacking {
     pub(super) sizes: Vec<u64>,
@@ -16,7 +26,10 @@ pub(super) struct SharedBacking {
 impl Resource for NativeResource {
     // Shared standard heaps are immutable allocation sets in this admission.
     fn allows_append(&self) -> bool {
-        self.shared.is_none()
+        self.shared.is_none() && self.buffer.is_none()
+    }
+    fn synchronous_destroy(&self) -> bool {
+        self.buffer.is_some()
     }
 }
 pub(super) struct NativeAllocation {
@@ -27,7 +40,7 @@ pub(super) struct NativeAllocation {
 }
 impl Allocation for NativeAllocation {
     fn individually_destroyable(&self) -> bool {
-        self.resource.shared.is_none()
+        self.resource.allows_append()
     }
 }
 #[repr(C)]
@@ -39,7 +52,7 @@ struct Destroy {
     count: u32,
     flags: u32,
 }
-fn destroy(device: u32, resource: u32, handles: &[u32]) -> Result<u32> {
+fn destroy(device: u32, resource: u32, handles: &[u32], flags: u32) -> Result<u32> {
     let call = api()
         .public
         .get(&Operation::DestroyAllocation2)
@@ -53,16 +66,16 @@ fn destroy(device: u32, resource: u32, handles: &[u32]) -> Result<u32> {
             handles.as_ptr() as usize
         },
         count: handles.len() as u32,
-        flags: 0,
+        flags,
     };
     status(unsafe { call(std::ptr::from_mut(&mut args).cast()) })
 }
 impl Drop for NativeAllocation {
     fn drop(&mut self) {
-        if self.resource.shared.is_some() {
+        if !self.individually_destroyable() {
             return;
         }
-        if destroy(self.resource.device.handle, 0, &[self.handle]).is_err() {
+        if destroy(self.resource.device.handle, 0, &[self.handle], 0).is_err() {
             // Failed native retirement must never release memory still visible
             // to a device. Retain the original pin/device group in that case.
             std::mem::forget((self.resource.clone(), self.pin.clone()));
@@ -71,7 +84,13 @@ impl Drop for NativeAllocation {
 }
 impl Drop for NativeResource {
     fn drop(&mut self) {
-        if self.handle != 0 && destroy(self.device.handle, self.handle, &[]).is_err() {
+        // Preserve original RAM pins through the synchronous KMT resource
+        // destruction. Never assume that a retained buffer is already idle.
+        let flags = if self.buffer.is_some() { 2 } else { 0 };
+        if self.handle != 0 && destroy(self.device.handle, self.handle, &[], flags).is_err() {
+            if let Some(buffer) = self.buffer.take() {
+                std::mem::forget(buffer.pin);
+            }
             if let Some(state) = &mut self.shared {
                 std::mem::forget(std::mem::take(&mut state.pins));
             }
@@ -143,11 +162,34 @@ pub(super) fn create(
     }
     // Public outer translation is complete. Vendor-private nested authority
     // requires an admitted vendor schema, just as for context/query payloads.
-    if !input.private.is_empty() || input.inputs.iter().any(|i| !i.private.is_empty()) {
+    if !input.private.is_empty() {
         return Err(1);
     }
     let mut standard = [0u64; 3];
     let mut size = 0;
+    let mut buffer = None;
+    if input.inputs.iter().any(|i| !i.private.is_empty()) {
+        if input.inputs.len() != 1
+            || input.resource.is_some()
+            || input.standard.is_some()
+            || !nvidia::allocation_flags(input.flags)
+            || !input.runtime.is_empty()
+            || input.tracing != 0
+            || !device._adapter.nvidia()
+        {
+            return Err(1);
+        }
+        let original = &input.inputs[0];
+        if original.source != 0 || original.flags != 0 || original.priority != 0 {
+            return Err(1);
+        }
+        size = nvidia::allocation_size(&original.private, original.sysmem.is_some()).ok_or(1u32)?;
+        let ring = u32::from_le_bytes(original.private[20..24].try_into().unwrap()) == 0x40100;
+        buffer = Some(Buffer {
+            pin: original.sysmem.clone(),
+            ring: ring.then(Default::default),
+        });
+    }
     if let Some(spec) = &input.standard {
         // Linux's CROSSADAPTER=2 and Win32's INTERNALBACKINGSTORE=2 have
         // different contracts. Never forward their numeric equality as proof.
@@ -165,7 +207,7 @@ pub(super) fn create(
         size = spec.size;
         standard[0] = 1;
         standard[1] = spec.size;
-    } else if input.inputs.iter().any(|i| i.sysmem.is_some()) {
+    } else if buffer.is_none() && input.inputs.iter().any(|i| i.sysmem.is_some()) {
         // The private KMD contract supplies this extent; UAPI does not.
         return Err(1);
     }
@@ -184,7 +226,7 @@ pub(super) fn create(
     {
         return Err(22);
     }
-    if previous.as_ref().is_some_and(|r| r.shared.is_some()) {
+    if previous.as_ref().is_some_and(|r| !r.allows_append()) {
         return Err(1);
     }
     let mut infos: Vec<_> = input
@@ -232,6 +274,9 @@ pub(super) fn create(
         // Standard existing heaps require ExistingSysMem on this native entry.
         // The SDK's old "kernel only" comment is not a reason to remove it:
         // independent SDK calls accept it for private, section and file views.
+        // NVIDIA private buffers carry their own layout even when pSystemMem
+        // is supplied. Adding ExistingSysMem there changes the native contract
+        // and fails with STATUS_INVALID_PARAMETER for both RAM and section views.
         // Zeroed alone is output state, not input authority.
         flags: input.flags & !(1 << 14),
         tracing: input.tracing,
@@ -251,6 +296,7 @@ pub(super) fn create(
                     .collect(),
             }),
             origin: None,
+            buffer,
         })
     });
     let mut outputs = Vec::with_capacity(infos.len());

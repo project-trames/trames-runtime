@@ -147,21 +147,94 @@ impl Memory {
     /// Anonymous private heap/stack pages are supported first. Live file/shared
     /// backings need provider-specific pin/truncate semantics and return ENOTSUP.
     pub fn pin_rw(&mut self, address: u64, length: usize) -> Result<PinnedBuffer, MemoryError> {
-        self.pin_anonymous(address, length, true)
+        self.pin_anonymous(address, length, true, false)
     }
     /// Register only a requested anonymous read range at an existing quiescent
     /// mm boundary. Opening a proc file must not register speculative pages.
     pub fn pin_read(&mut self, address: u64, length: usize) -> Result<ReadBuffer, MemoryError> {
-        self.pin_anonymous(address, length, false).map(ReadBuffer)
+        self.pin_anonymous(address, length, false, false)
+            .map(ReadBuffer)
+    }
+    /// Promote previously unexported anonymous pages into one contiguous
+    /// supervisor allocation without replacing their SharedPage identities.
+    ///
+    /// # Safety
+    /// The supervisor offers fresh, initialized RAM disjoint from all current
+    /// mappings. It may publish that RAM to the GPU only after success.
+    #[cfg(any(test, target_os = "none"))]
+    pub unsafe fn pin_device_ram(
+        &mut self,
+        address: u64,
+        length: usize,
+        mapping: crate::SharedMapping,
+    ) -> Result<PinnedBuffer, MemoryError> {
+        if let Some(root) = self.owner.shared() {
+            // SAFETY: same quiescent memory root and fresh allocation.
+            return unsafe { root.borrow_mut().pin_device_ram(address, length, mapping) };
+        }
+        if !self.tasks_idle()
+            || !address.is_multiple_of(PAGE_SIZE)
+            || length == 0
+            || !length.is_multiple_of(PAGE_SIZE as usize)
+            || !mapping.writable()
+            || mapping.allocation_offset() != 0
+            || mapping.allocation_len() != length
+            || !mapping.pointer().addr().is_multiple_of(PAGE_SIZE as usize)
+        {
+            return Err(MemoryError::InvalidRange);
+        }
+        self.publish_joined()?;
+        let pin = self.pin_device_pages(address, length)?;
+        if pin
+            .parts
+            .iter()
+            .any(|(page, _, _)| !page.bytes.device_promotable())
+        {
+            return Err(MemoryError::BackingIo(95));
+        }
+        #[cfg(any(feature = "software-execution", test))]
+        self.retire_cpu_aliases();
+        for (i, (page, _, _)) in pin.parts.iter().enumerate() {
+            let target = mapping
+                .with_offset(i * PAGE_SIZE as usize)
+                .ok_or(MemoryError::InvalidRange)?;
+            // SAFETY: stopped original execution, no registered device
+            // aliases, and a fresh, disjoint destination for this page.
+            let placed = unsafe { page.bytes.promote_device_mapping(target.clone())? };
+            if placed.pointer() != target.pointer() {
+                return Err(MemoryError::BackingIo(95));
+            }
+            self.owner
+                .edits
+                .explicit
+                .insert(address + i as u64 * PAGE_SIZE);
+        }
+        self.owner.revision = self.owner.revision.wrapping_add(1);
+        self.owner.discard_projection();
+        #[cfg(any(feature = "software-execution", test))]
+        self.refresh_mapping_mmu(address, length as u64);
+        self.invalidate_translations();
+        Ok(pin)
+    }
+
+    pub(crate) fn pin_device_pages(
+        &mut self,
+        address: u64,
+        length: usize,
+    ) -> Result<PinnedBuffer, MemoryError> {
+        self.pin_anonymous(address, length, true, true)
     }
     fn pin_anonymous(
         &mut self,
         address: u64,
         length: usize,
         write: bool,
+        device: bool,
     ) -> Result<PinnedBuffer, MemoryError> {
         if let Some(shared) = self.owner.shared() {
-            return shared.borrow_mut().pin_anonymous(address, length, write);
+            return shared
+                .borrow_mut()
+                .pin_anonymous(address, length, write, device);
         }
         if length == 0 {
             return Err(MemoryError::InvalidRange);
@@ -180,7 +253,12 @@ impl Memory {
         while cursor < end {
             let frame = self.frame(cursor & !(PAGE_SIZE - 1)).unwrap();
             let page = self.owner.frames[frame].as_ref().unwrap();
-            if page.backing.is_some() && (write || !page.proc_anonymous()) {
+            let shared_device = device
+                && page
+                    .backing
+                    .as_ref()
+                    .is_some_and(|b| b.shared && b.object.device_anonymous());
+            if page.backing.is_some() && !shared_device && (write || !page.proc_anonymous()) {
                 return Err(MemoryError::BackingIo(95));
             }
             cursor = (cursor | (PAGE_SIZE - 1)) + 1;
@@ -193,7 +271,11 @@ impl Memory {
             let frame = self.frame(base).unwrap();
             // Reuse the interpreter's existing coherent page promotion. It
             // detaches pre-existing COW owners and preserves hardware aliases.
-            self.exclusive_read(cursor, &mut [0u8; 1])?;
+            let shared_device =
+                device && self.owner.frames[frame].as_ref().unwrap().backing.is_some();
+            if !shared_device {
+                self.exclusive_read(cursor, &mut [0u8; 1])?;
+            }
             let original = &mut *self.owner;
             let track = original.projected() || original.mm.tracking_mappings();
             let page = original.frames[frame].as_mut().unwrap();
@@ -220,8 +302,14 @@ impl Memory {
                 original.edits.explicit.insert(base);
             }
             original.revision = original.revision.wrapping_add(1);
-            let bytes = page.bytes.shared().expect("promoted private page");
-            let pin = PinnedPage::acquire(bytes, &page.charge)?;
+            let bytes = if shared_device {
+                // Pin the shmem owner's bytes, not the per-mapping COW slot.
+                page.shared_write_storage()
+                    .ok_or(MemoryError::BackingIo(95))?
+            } else {
+                page.bytes.shared().expect("promoted private page").clone()
+            };
+            let pin = PinnedPage::acquire(&bytes, &page.charge)?;
             let at = (cursor - base) as usize;
             let count = (end - cursor).min(PAGE_SIZE - at as u64) as usize;
             parts.push((pin, at, count));

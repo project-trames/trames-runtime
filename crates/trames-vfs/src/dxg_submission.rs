@@ -64,10 +64,16 @@ pub(super) fn prepare(
         };
         let pointer = u64_at(&input, 16);
         let mut bytes = private(memory, pointer, u32_at(&input, 8))?;
-        let info = original
-            .clone()
-            .create_hw_queue(u32_at(&input, 4), &mut bytes)
-            .map_err(Errno)?;
+        let flags = u32_at(&input, 4);
+        let info = if let Some((id, _, _)) = trames_platform::dxg::nvidia::queue_ring(&bytes) {
+            let ring = allocation(control, device, id)?;
+            original
+                .clone()
+                .create_hw_queue_with_ring(flags, &mut bytes, ring)
+        } else {
+            original.clone().create_hw_queue(flags, &mut bytes)
+        }
+        .map_err(Errno)?;
         let status = info.status;
         let first = file
             .next

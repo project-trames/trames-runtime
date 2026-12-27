@@ -276,6 +276,7 @@ pub(super) fn open_resource(
             pins: Vec::new(),
         }),
         origin: Some(object),
+        buffer: None,
     });
     // Only public standard heaps from this retained source are imported. Their
     // kernel-produced NVIDIA descriptor has this fixed version/extent; other

@@ -6,6 +6,12 @@ use super::*;
 struct NativeHwQueue {
     handle: u32,
     context: Arc<NativeContext>,
+    ring: Option<Ring>,
+}
+struct Ring {
+    _allocation: Arc<allocations::NativeAllocation>,
+    range: Arc<dyn GpuRange>,
+    mapping: Arc<allocations::RingMap>,
 }
 impl HwQueue for NativeHwQueue {}
 impl Drop for NativeHwQueue {
@@ -15,7 +21,7 @@ impl Drop for NativeHwQueue {
                 handle: self.handle,
             };
             if status(unsafe { call(std::ptr::from_mut(&mut args).cast()) }).is_err() {
-                std::mem::forget(self.context.clone());
+                std::mem::forget((self.context.clone(), self.ring.take()));
             }
         }
     }
@@ -24,13 +30,49 @@ pub(super) fn create(
     context: Arc<NativeContext>,
     flags: u32,
     private: &mut [u8],
+    allocation: Option<Arc<dyn Allocation>>,
 ) -> Result<HwQueueInfo> {
     if flags & !1 != 0 {
         return Err(1); // Other SDK flags are reserved in the pinned Linux ABI.
     }
-    if !private.is_empty()
-        && (!context._device._adapter.nvidia() || !inline_nvidia_hw_queue(private))
-    {
+    if !private.is_empty() && !context._device._adapter.nvidia() {
+        return Err(1);
+    }
+    let mut ring = None;
+    let mut original = 0;
+    if let Some(allocation) = allocation {
+        let (id, address, entries) = nvidia::queue_ring(private).ok_or(1u32)?;
+        let allocation = (allocation as Arc<dyn Any + Send + Sync>)
+            .downcast::<allocations::NativeAllocation>()
+            .map_err(|_| 22u32)?;
+        if !Arc::ptr_eq(&context._device, &allocation.resource.device) {
+            return Err(22);
+        }
+        let length = u64::from(entries) * 8;
+        let mapping = {
+            let state = allocation
+                .resource
+                .buffer
+                .as_ref()
+                .and_then(|b| b.ring.as_ref())
+                .ok_or(22u32)?
+                .lock()
+                .unwrap();
+            let mapping = state.as_ref().ok_or(22u32)?;
+            if mapping.address != address || mapping.bytes < length {
+                return Err(22);
+            }
+            mapping.clone()
+        };
+        let range = mapping.range.upgrade().ok_or(22u32)?;
+        original = id;
+        put32(private, 36, allocation.handle);
+        ring = Some(Ring {
+            _allocation: allocation,
+            range,
+            mapping,
+        });
+    } else if !private.is_empty() && !inline_nvidia_hw_queue(private) {
         return Err(1);
     }
     let function = api().public.get(&Operation::CreateHwQueue).ok_or(1u32)?;
@@ -43,13 +85,21 @@ pub(super) fn create(
     if !private.is_empty() {
         put64(data, 16, private.as_mut_ptr() as u64);
     }
-    let value = status(unsafe { function(data.as_mut_ptr().cast()) })?;
+    let mut create = || status(unsafe { function(data.as_mut_ptr().cast()) });
+    let value = if let Some(ring) = &ring {
+        let value = gpuva::with_ring(&ring.range, &ring.mapping, create);
+        put32(private, 36, original);
+        value?
+    } else {
+        create()?
+    };
     // SDK hHwContext accepts the actual HwQueueSupported virtual context on
     // this path. Independent native SDK tests verify creation and GPU fences;
     // no guessed conversion to D3DKMTCreateHwContext or new context is needed.
     let queue = Arc::new(NativeHwQueue {
         handle: u32::from_le_bytes(data[24..28].try_into().unwrap()),
         context,
+        ring,
     });
     let memory = mapped_value(
         u64::from_le_bytes(data[32..40].try_into().unwrap()) as usize,
@@ -88,16 +138,19 @@ pub(super) fn execute(call: Submission) -> Result<GpuResult> {
 fn hw_queue(queue: &dyn HwQueue) -> Result<&NativeHwQueue> {
     (queue as &dyn Any).downcast_ref().ok_or(22)
 }
-fn command(args: Command) -> Result<u32> {
+fn command(mut args: Command) -> Result<u32> {
     // Unknown vendor submission metadata can contain native object identifiers
     // or addresses. It needs its own schema; an outer-pointer rewrite is not it.
-    if !args.private.is_empty() || args.present != 0 || args.flags & !1 != 0 {
+    if args.present != 0 || args.flags & !1 != 0 {
         return Err(1);
     }
     let mut buffer = [0u64; 48];
     let data = unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), 384) };
     let (operation, device) = match &args.target {
         CommandTarget::Contexts(contexts) => {
+            if !args.private.is_empty() {
+                return Err(1);
+            }
             if contexts.is_empty()
                 || contexts.len() > 64
                 || args.primaries.len() > 16
@@ -134,6 +187,28 @@ fn command(args: Command) -> Result<u32> {
             put64(data, 16, args.address);
             put32(data, 24, args.length);
             put32(data, 40, args.primaries.len() as u32);
+            if !args.private.is_empty() {
+                // WSL CUDA submits a ring kick. The sentinel is never a
+                // GPU address. Validate the retained, mapped GPFIFO instead.
+                let ring = queue.ring.as_ref().ok_or(1u32)?;
+                if args.address != 0xdeadbeef
+                    || args.length != 1
+                    || !args.primaries.is_empty()
+                    || !nvidia::submission(&mut args.private, args.fence)
+                    || !args.ranges.iter().any(|r| Arc::ptr_eq(r, &ring.range))
+                {
+                    return Err(1);
+                }
+                put32(data, 28, args.private.len() as u32);
+                put64(data, 32, args.private.as_mut_ptr() as u64);
+                let function = api()
+                    .public
+                    .get(&Operation::SubmitCommandToHwQueue)
+                    .ok_or(1u32)?;
+                return gpuva::with_ring(&ring.range, &ring.mapping, || {
+                    status(unsafe { function(data.as_mut_ptr().cast()) })
+                });
+            }
             (Operation::SubmitCommandToHwQueue, &queue.context._device)
         }
     };

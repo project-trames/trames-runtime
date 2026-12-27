@@ -1640,3 +1640,106 @@ fn queued_gpu_transaction_keeps_original_adapter_and_fd_and_cleans_cancelled_res
         assert_eq!(released.load(Relaxed), 1);
     }
 }
+
+#[test]
+fn resident_device_lane_preserves_status_and_scopes_retained_handles() {
+    use trames_platform::dxg::{Result as KmtResult, Sysmem};
+    struct Board {
+        server: wire::Server,
+        releases: AtomicUsize,
+    }
+    struct Aperture;
+    impl wire::Aperture for Aperture {
+        fn pin(&self, _: u64, _: u64, _: usize) -> KmtResult<Arc<dyn Sysmem>> {
+            Err(1)
+        }
+        fn bind(
+            &self,
+            token: u64,
+            offset: u64,
+            mapping: &dyn MappedMemory,
+        ) -> KmtResult<Box<dyn Send + Sync>> {
+            assert_eq!(
+                (token, offset, mapping.offset(), mapping.writable()),
+                (17, 4096, 8, false)
+            );
+            Err(12)
+        }
+    }
+    // SAFETY: this loopback test offers only fresh, retained whole pages.
+    // Its test aperture always rejects binding before native publication.
+    unsafe impl wire::Link for Board {
+        fn call(
+            &self,
+            op: u64,
+            id: u64,
+            a: &mut [u64; 16],
+            data: &[u8],
+            _: usize,
+        ) -> KmtResult<(u32, Vec<u8>)> {
+            let mut out = Vec::new();
+            let status = self.server.request(op, id, a, data, &mut out) as i64;
+            if status < 0 {
+                Err((-status) as u32)
+            } else {
+                Ok((status as u32, out))
+            }
+        }
+        fn offer(&self, len: usize) -> Option<(u64, u64, SharedMapping)> {
+            let mut page = Box::new(FencePage([0; 512]));
+            assert_eq!(len, 4096);
+            // SAFETY: the owned aligned page stays live through the mapping.
+            let mapping =
+                unsafe { SharedMapping::from_allocation(page.0.as_mut_ptr().cast(), len, page) };
+            Some((17, 4096, mapping))
+        }
+        fn retire(&self, token: u64) {
+            assert_eq!(token, 17);
+            self.releases.fetch_add(1, Relaxed);
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let board = Arc::new(Board {
+        server: wire::Server::new(Arc::new(MockBackend(count.clone())), Arc::new(Aperture)),
+        releases: AtomicUsize::new(0),
+    });
+    let remote = wire::connect(board.clone()).unwrap();
+    let info = remote.enumerate(0).unwrap().pop().unwrap();
+    assert_eq!((info.luid, info.sources), (96816, 1));
+    let mut query = [0u8; 4];
+    assert_eq!(info.adapter.query(13, &mut query), Ok(0));
+    assert_eq!(u32::from_le_bytes(query), 795);
+    assert_eq!(info.adapter.feature_enabled(36), Ok((0x103, 0xf0001)));
+    let (status, device) = info.adapter.create_device(0).unwrap();
+    assert_eq!(status, 0x103);
+    let mut data = [0; 16];
+    let (status, context) = device
+        .clone()
+        .create_context(
+            ContextArgs {
+                node: 0,
+                affinity: 1,
+                flags: 0x14,
+                hint: 5,
+            },
+            &mut data,
+        )
+        .unwrap();
+    assert_eq!(status, 0x103);
+    assert_eq!(data, [0xa7; 16]);
+    assert!(matches!(device.clone().create_paging_queue(0, 0), Err(12)));
+    let mut original = *b"original";
+    assert!(matches!(
+        context.clone().create_hw_queue(1, &mut original),
+        Err(12)
+    ));
+    assert_eq!(board.releases.load(Relaxed), 2);
+    drop(device);
+    assert_eq!(count.load(Relaxed), 1);
+    drop(context);
+    assert_eq!(count.load(Relaxed), 0);
+    let reopened = remote.open(0xaa55).unwrap();
+    assert_eq!(reopened.luid, 0xaa55);
+    drop(reopened);
+    assert_eq!(count.load(Relaxed), 0);
+}

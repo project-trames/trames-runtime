@@ -335,7 +335,9 @@ struct Submission {
     _charge: crate::budget::Charge,
     run: std::sync::Once,
 }
+pub type DxgRequest = dyn Fn(u64, u64, &mut [u64; 16], &[u8], &mut Vec<u8>) -> u64 + Send + Sync;
 pub struct Service {
+    pub dxg: Option<Arc<DxgRequest>>,
     pub audio: trames_audio::bridge::Bridge,
     pub video: Option<trames_video::bridge::Bridge>,
     pub queue_kick: Option<extern "C" fn()>,
@@ -361,6 +363,7 @@ impl Service {
         Self {
             budget,
             graphics: true,
+            dxg: None,
             audio: Default::default(),
             video: None,
             queue_kick: None,
@@ -529,6 +532,13 @@ impl Service {
     }
     fn dispatch(&self, p: &mut Packet, payload: Cow<'_, [u8]>, out: &mut Vec<u8>) {
         let input = payload.as_ref();
+        if p.action == DXG {
+            let value = self.dxg.as_ref().map_or((-19i64) as u64, |request| {
+                request(p.operation, p.context, &mut p.args, input, out)
+            });
+            p.finish(value);
+            return;
+        }
         if p.action == AUDIO {
             let token = p.context;
             let value = self

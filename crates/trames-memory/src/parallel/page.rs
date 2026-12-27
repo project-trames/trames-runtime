@@ -575,9 +575,9 @@ impl MutablePage {
             .filter(|m| m.file_descriptor().is_some())
             .map(|m| (**m).clone())
     }
-    #[cfg(any(unix, windows))]
-    pub(crate) fn file_promotable(&self) -> bool {
+    pub(crate) fn device_promotable(&self) -> bool {
         let _regions = self.lock_regions(u64::MAX);
+        #[cfg(any(unix, windows))]
         if self.file_mapping().is_some() {
             return true;
         }
@@ -589,16 +589,16 @@ impl MutablePage {
             _ => false,
         }
     }
-    /// First promotion to an aliasable physical file. The caller owns the
+    /// First promotion to aliasable device storage. The caller owns the
     /// quiescent original mm and supplies a fresh disjoint initialized RW page.
     /// Existing pins keep this SharedPage identity; future hardware exports use
     /// the new canonical bytes. External or already exported GPU bytes never move.
-    #[cfg(any(unix, windows))]
-    pub(crate) unsafe fn promote_file_mapping(
+    pub(crate) unsafe fn promote_device_mapping(
         self: &alloc::sync::Arc<Self>,
         mapping: crate::SharedMapping,
     ) -> Result<crate::SharedMapping, crate::MemoryError> {
         let regions = self.lock_regions(u64::MAX);
+        #[cfg(any(unix, windows))]
         if let Some(original) = self.file_mapping() {
             return Ok(original);
         }

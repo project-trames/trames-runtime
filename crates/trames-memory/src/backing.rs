@@ -240,6 +240,12 @@ pub enum WriteTracking {
 /// Implementations synchronize their own metadata and physical byte owners;
 /// Send + Sync does not authorize concurrent structural changes to a Memory.
 pub trait PageBacking: Send + Sync {
+    /// The linear, non-truncatable shared-anonymous mapping may promote
+    /// its original page to a device alias at a joined mm checkpoint.
+    /// Files and provider-owned pages have different retirement rules.
+    fn device_anonymous(&self) -> bool {
+        false
+    }
     /// Cold pressure cleanup only: the provider already discarded canonical
     /// clean bytes under its original layout admission. Private COW is separate.
     fn reclaimed(&self, _group: &MemoryCgroup) -> bool {
@@ -2235,6 +2241,18 @@ impl PageSource for RetainedPageSource {
     }
 }
 impl PageBacking for AnonymousPage {
+    fn device_anonymous(&self) -> bool {
+        self.may_write
+            && matches!(self.extent, Extent::Linear(_))
+            && self.owners.0.inspect(|owners| {
+                owners
+                    .iter()
+                    .filter(|v| v.strong_count() != 0)
+                    .take(2)
+                    .count()
+                    <= 1
+            })
+    }
     fn fixed_storage(&self) -> bool {
         true
     }

@@ -41,9 +41,9 @@ impl Memory {
             return Err(MemoryError::InvalidRange);
         }
         self.publish_joined()?;
-        let pin = self.pin_rw(address, length)?;
+        let pin = self.pin_device_pages(address, length)?;
         let pages: Vec<_> = pin.native_pages().collect();
-        if pages.iter().any(|page| !page.file_promotable()) {
+        if pages.iter().any(|page| !page.device_promotable()) {
             return Err(MemoryError::BackingIo(95));
         }
         // Retire existing software CPU aliases before any canonical bytes move.
@@ -81,7 +81,7 @@ impl Memory {
                     .ok_or(MemoryError::InvalidRange)?;
                 // SAFETY: original execution is stopped; each target is a fresh
                 // disjoint page. Old pins retain the original SharedPage object.
-                mappings.push(unsafe { page.promote_file_mapping(target)? });
+                mappings.push(unsafe { page.promote_device_mapping(target)? });
             }
         }
         let first = mappings[0].pointer() as usize;
@@ -217,6 +217,56 @@ mod tests {
             b"retained"
         );
         assert_eq!(memory.read_array::<8>(0x1ffe).unwrap(), *b"new!!!!!");
+    }
+
+    #[test]
+    fn dxg_shared_anonymous_alias_survives_fork_and_address_reuse() {
+        let mut memory = Memory::default();
+        memory
+            .map_shared_anonymous(0x1000, 2 * PAGE_SIZE, Permissions::RW, false)
+            .unwrap();
+        memory.write(0x1ffe, b"cuda").unwrap();
+        assert!(memory.pin_rw(0x1000, 4096).is_err());
+        let native = memory.pin_native_rw(0x1000, 8192).unwrap();
+        let mut child = memory.clone();
+        let at = native.pointer().wrapping_add(4094);
+        // SAFETY: the native pin retains these four contiguous bytes. All
+        // CPU access is ordered before or after this simulated device store.
+        unsafe { core::ptr::copy_nonoverlapping(b"gpu!".as_ptr(), at, 4) };
+        assert_eq!(memory.read_array::<4>(0x1ffe).unwrap(), *b"gpu!");
+        assert_eq!(child.read_array::<4>(0x1ffe).unwrap(), *b"gpu!");
+        memory.unmap(0x1000, 2 * PAGE_SIZE).unwrap();
+        memory.map(0x1000, 2 * PAGE_SIZE, Permissions::RW).unwrap();
+        child.write(0x1ffe, b"cpu!").unwrap();
+        assert_eq!(memory.read_array::<4>(0x1ffe).unwrap(), [0; 4]);
+        // SAFETY: child store completed and the original alias is retained.
+        assert_eq!(unsafe { core::slice::from_raw_parts(at, 4) }, b"cpu!");
+    }
+
+    #[test]
+    fn dxg_resident_offer_becomes_the_original_shared_cpu_storage() {
+        let mut memory = Memory::default();
+        memory
+            .map_shared_anonymous(0x1000, 2 * PAGE_SIZE, Permissions::RW, false)
+            .unwrap();
+        memory.write(0x1ffe, b"abcd").unwrap();
+        #[repr(align(4096))]
+        struct Pages([u8; 8192]);
+        let mut pages = Box::new(Pages([0; 8192]));
+        // SAFETY: the retained allocation is aligned, initialized and exclusive.
+        let mapping = unsafe { SharedMapping::from_allocation(pages.0.as_mut_ptr(), 8192, pages) };
+        // SAFETY: newly allocated disjoint whole pages at a joined boundary.
+        let pin = unsafe { memory.pin_device_ram(0x1000, 8192, mapping.clone()) }.unwrap();
+        assert_eq!(pin.read(4094, 4).unwrap(), b"abcd");
+        memory.write(0x1ffe, b"live").unwrap();
+        // SAFETY: the shared mapping remains retained, no concurrent writes.
+        assert_eq!(
+            unsafe { core::slice::from_raw_parts(mapping.pointer().add(4094), 4) },
+            b"live"
+        );
+        let child = memory.clone();
+        pin.write(4094, b"back").unwrap();
+        assert_eq!(child.read_array::<4>(0x1ffe).unwrap(), *b"back");
     }
 
     #[test]

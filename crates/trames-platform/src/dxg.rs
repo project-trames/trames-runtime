@@ -9,6 +9,10 @@ pub mod abi;
 pub type Result<T> = core::result::Result<T, u32>;
 
 pub trait Adapter: Any + Send + Sync {
+    /// Device-less management calls use only this adapter's vendor session.
+    fn adapter_escape(&self, _data: &mut [u8]) -> Result<u32> {
+        Err(1)
+    }
     /// Pointer-free public controls. Native identifiers are restored before return.
     fn control(&self, _operation: abi::Operation, _data: &mut [u8]) -> Result<u32> {
         Err(1)
@@ -25,6 +29,15 @@ pub trait Adapter: Any + Send + Sync {
 }
 /// Retained native device lifetime; numeric host handles stay in the backend.
 pub trait Device: Any + Send + Sync {
+    /// Only typed, pointer-free private requests, on the original adapter.
+    fn escape(
+        &self,
+        _adapter: &dyn Adapter,
+        _context: Option<&dyn Context>,
+        _data: &mut [u8],
+    ) -> Result<u32> {
+        Err(1)
+    }
     fn open_shared_sync(
         self: Arc<Self>,
         _object: Arc<dyn SharedObject>,
@@ -68,6 +81,14 @@ pub trait Device: Any + Send + Sync {
     }
 }
 pub trait Context: Any + Send + Sync {
+    fn create_hw_queue_with_ring(
+        self: Arc<Self>,
+        _flags: u32,
+        _data: &mut [u8],
+        _allocation: Arc<dyn Allocation>,
+    ) -> Result<HwQueueInfo> {
+        Err(1)
+    }
     fn create_hw_queue(self: Arc<Self>, _flags: u32, _data: &mut [u8]) -> Result<HwQueueInfo> {
         Err(1)
     }
@@ -85,6 +106,11 @@ pub struct HwQueueInfo {
     pub gpu_address: u64,
 }
 pub trait Resource: Any + Send + Sync {
+    /// True for resource-owned buffers whose final native release already
+    /// performs synchronous destruction of the sole allocation.
+    fn synchronous_destroy(&self) -> bool {
+        false
+    }
     fn allows_append(&self) -> bool {
         true
     }
@@ -133,7 +159,7 @@ pub struct OpenedResource {
 /// object lifetime. Hosted exposes a stable contiguous alias governed by the
 /// native API's synchronization. A resident provider uses bounded pin access
 /// and must never interpret a guest address as a host pointer.
-pub unsafe trait Sysmem: Send + Sync {
+pub unsafe trait Sysmem: Any + Send + Sync {
     #[cfg(not(target_os = "none"))]
     fn pointer(&self) -> *mut u8;
     #[cfg(target_os = "none")]
@@ -392,20 +418,27 @@ pub trait Backend: Send + Sync {
     fn open(&self, luid: u64) -> Result<AdapterInfo>;
 }
 
-// Captured from the unmodified NVIDIA WSL driver in the installed package.
-// Both observed adapter-capability inputs are zero-initialized, optionally with
-// one scalar set. Independent native KMT probes accept both exact inputs. No
-// embedded guest address or handle is admitted by this narrow initial boundary.
-#[cfg(any(windows, test))]
-fn inline_nvidia_adapter_query(data: &[u8]) -> bool {
-    data.len() == 50_600
-        && matches!(
-            u32::from_le_bytes(data[3_368..3_372].try_into().unwrap()),
-            0 | 122_305
-        )
-        && data[..3_368].iter().all(|byte| *byte == 0)
-        && data[3_372..].iter().all(|byte| *byte == 0)
+/// NVIDIA 610.88 CUDA can supply uninitialized allocator contents for
+/// capability discovery. Preserve only NVML's explicit versioned prefix.
+pub fn prepare_nvidia_capabilities(data: &mut [u8]) -> bool {
+    if data.len() != 50_600 {
+        return false;
+    }
+    let prefix = [0x4e564441u32, 0x10004, 50_600, 0x4e562a2a, 1];
+    if prefix
+        .iter()
+        .zip(data[..20].chunks_exact(4))
+        .all(|(v, b)| v.to_le_bytes() == b)
+    {
+        data[20..].fill(0);
+    } else {
+        data.fill(0);
+    }
+    true
 }
+
+#[path = "dxg_nvidia.rs"]
+pub mod nvidia;
 
 // The installed libnvdxgdmal's 0x3cc0 constructor zeroes this complete object,
 // initializes an inline header, and calls 0x36f0 for the three name/path arrays
@@ -443,7 +476,11 @@ fn inline_nvidia_context(data: &[u8]) -> bool {
         && data[1320..3136].iter().all(|b| *b == 0)
         && data[3140..3144].iter().all(|b| *b == 0)
         && data[3144..3168].iter().all(|b| *b == 0xff)
-        && data[3168..3192].iter().all(|b| *b == 0)
+        && data[3168..3188].iter().all(|b| *b == 0)
+        && matches!(
+            u32::from_le_bytes(data[3188..3192].try_into().unwrap()),
+            0 | 1
+        )
         && matches!(
             u32::from_le_bytes(data[3192..3196].try_into().unwrap()),
             0 | 1
@@ -482,20 +519,26 @@ mod tests {
         assert!(!inline_nvidia_context(&[]));
     }
     #[test]
-    fn private_adapter_query_does_not_admit_embedded_guest_addresses_or_unknown_inputs() {
-        let mut query = vec![0; 50_600];
-        assert!(inline_nvidia_adapter_query(&query));
-        query[3_368..3_372].copy_from_slice(&122_305u32.to_le_bytes());
-        assert!(inline_nvidia_adapter_query(&query));
-        for offset in [0, 8, 3_360, 3_372, 50_592] {
-            let mut injected = query.clone();
-            injected[offset..offset + 8].copy_from_slice(&0x7fff_1234_0000u64.to_le_bytes());
-            assert!(!inline_nvidia_adapter_query(&injected));
+    fn private_capabilities_discard_the_entire_uninitialized_input() {
+        for byte in [0, 0xa6, 0xff] {
+            let mut query = vec![byte; 50_600];
+            query[1_928..1_932].copy_from_slice(&0x1daa1u32.to_le_bytes());
+            assert!(prepare_nvidia_capabilities(&mut query));
+            assert!(query.iter().all(|b| *b == 0));
         }
-        query[3_368] ^= 1;
-        assert!(!inline_nvidia_adapter_query(&query));
-        assert!(!inline_nvidia_adapter_query(&[]));
-        assert!(!inline_nvidia_adapter_query(&vec![0; 50_608]));
+        let mut query = vec![0xa6; 50_600];
+        for (i, v) in [0x4e564441u32, 0x10004, 50_600, 0x4e562a2a, 1]
+            .into_iter()
+            .enumerate()
+        {
+            query[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let header = query[..20].to_vec();
+        assert!(prepare_nvidia_capabilities(&mut query));
+        assert_eq!(query[..20], header);
+        assert!(query[20..].iter().all(|b| *b == 0));
+        assert!(!prepare_nvidia_capabilities(&mut []));
+        assert!(!prepare_nvidia_capabilities(&mut vec![0; 50_608]));
     }
 }
 

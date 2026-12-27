@@ -28,6 +28,9 @@ mod sharing;
 mod submission;
 #[path = "dxg_sync_file.rs"]
 mod sync_interop;
+#[cfg(any(test, target_os = "none", all(windows, target_arch = "x86_64")))]
+#[path = "dxg_wire.rs"]
+pub mod wire;
 pub use allocations::NativeProgress;
 
 #[cfg(target_os = "none")]
@@ -1042,6 +1045,43 @@ impl File {
                     matches!(object, Object::Context { .. })
                 })?;
                 Ok(0)
+            }
+            value if value == Operation::Escape as u32 => {
+                let args = memory.read_array::<32>(address).map_err(|_| Errno(14))?;
+                if u32_at(&args, 8) != 0 || u32_at(&args, 12) != 0 {
+                    return Err(Errno(1));
+                }
+                let size = u32_at(&args, 24) as usize;
+                if size == 0 || size > 128 * 1024 {
+                    return Err(Errno(22));
+                }
+                let pointer = u64_at(&args, 16);
+                let mut data = vec![0; size];
+                memory.read(pointer, &mut data).map_err(|_| Errno(14))?;
+                let adapter = self.adapter(u32_at(&args, 0))?;
+                if u32_at(&args, 4) == 0 && u32_at(&args, 28) == 0 {
+                    let status = adapter.adapter.adapter_escape(&mut data).map_err(Errno)?;
+                    output.push(pointer, data);
+                    return Ok(u64::from(status));
+                }
+                let Object::Device(device) = control.object(u32_at(&args, 4))? else {
+                    return Err(Errno(22));
+                };
+                let context = match u32_at(&args, 28) {
+                    0 => None,
+                    id => match control.object(id)? {
+                        Object::Context {
+                            device: owner,
+                            native,
+                        } if owner == u32_at(&args, 4) => Some(native),
+                        _ => return Err(Errno(22)),
+                    },
+                };
+                let status = device
+                    .escape(&*adapter.adapter, context.as_deref(), &mut data)
+                    .map_err(Errno)?;
+                output.push(pointer, data);
+                Ok(u64::from(status))
             }
             QUERY => {
                 let args = memory.read_array::<24>(address).map_err(|_| Errno(14))?;
