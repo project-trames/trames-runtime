@@ -1,7 +1,9 @@
 //! IP interface driven by packets, endpoint operations and protocol deadlines.
 mod forwarder;
 mod fragment;
+mod queues;
 pub use fragment::fragment_ip;
+pub use queues::{FragmentQueue, QueueMap};
 mod virtual_tcp;
 pub use forwarder::{Decision, Flow, Forwarder};
 pub use virtual_tcp::{VirtualTcp, VirtualTransfer};
@@ -92,6 +94,7 @@ pub struct Context {
     pub(crate) sack: bool,
     pub(crate) mtu: usize,
     seq: u32,
+    next_id: u16,
     pub(crate) counters: TransportCounters,
     addresses: Vec<IpCidr>,
     pub(crate) udp_ready: Vec<u64>,
@@ -100,6 +103,12 @@ pub struct Context {
     filled: Vec<SocketAddr>,
 }
 impl Context {
+    // Reserve a consecutive run for packets that will be segmented later.
+    pub(crate) fn ipv4_id(&mut self, count: usize) -> u16 {
+        let first = self.next_id;
+        self.next_id = first.wrapping_add(count as u16);
+        first
+    }
     pub(crate) fn initial_sequence(&mut self, local: SocketAddr, peer: SocketAddr) -> u32 {
         self.seq = self.seq.wrapping_add(65537);
         (crate::socket::affinity(local, peer, self.config.random_seed) as u32)
@@ -153,7 +162,8 @@ pub struct Interface {
     any_ip: bool,
     retry: Option<Output>,
     fragments: Option<fragment::Transmit>,
-    // Only needed if the link withdraws GSO with an outstanding packet.
+    // The interface retains the ordered suffix after a partial turn.
+    ingress: Option<(alloc::vec::IntoIter<Vec<u8>>, PacketMeta)>,
     segments: Option<(alloc::vec::IntoIter<Vec<u8>>, PacketMeta)>,
     reassembly: fragment::Reassembly,
     serial: u32,
@@ -168,6 +178,7 @@ impl Interface {
                 sack: true,
                 mtu: 1500,
                 seq: 0,
+                next_id: serial as u16,
                 now,
                 config,
                 counters: TransportCounters::default(),
@@ -181,6 +192,7 @@ impl Interface {
             retry: None,
             fragments: None,
             segments: None,
+            ingress: None,
             serial,
             reassembly: fragment::Reassembly::default(),
             more: false,
@@ -244,7 +256,11 @@ impl Interface {
     }
     pub fn poll_at(&mut self, now: Instant, sockets: &mut SocketSet<'_>) -> Option<Instant> {
         sockets.reconcile(now);
-        if self.more || self.retry.is_some() || self.fragments.is_some() || self.segments.is_some()
+        if self.more
+            || self.retry.is_some()
+            || self.fragments.is_some()
+            || self.segments.is_some()
+            || self.ingress.is_some()
         {
             return Some(now);
         }
@@ -283,12 +299,25 @@ impl Interface {
         meta: PacketMeta,
         mtu: usize,
     ) {
-        if meta.tcp_segment_size == 0 && packet.len() > mtu && !device.fragments_at_egress() {
+        if meta.udp_segment_size != 0 {
+            if crate::device::udp::accepts(device, &packet, meta.udp_segment_size) {
+                self.retry = Some((packet, meta));
+            } else {
+                self.split_udp(packet, meta);
+            }
+        } else if meta.tcp_segment_size == 0 && packet.len() > mtu && !device.fragments_at_egress()
+        {
             self.serial = self.serial.wrapping_add(1);
             self.fragments = fragment::Transmit::new(packet, meta, mtu, self.serial);
         } else {
             self.retry = Some((packet, meta));
         }
+    }
+    fn split_udp(&mut self, packet: Vec<u8>, mut meta: PacketMeta) {
+        let size = core::mem::take(&mut meta.udp_segment_size);
+        self.segments = crate::device::segment_udp(&packet, size)
+            .ok()
+            .map(|parts| (parts.into_iter(), meta));
     }
     fn exchange(
         &mut self,
@@ -316,6 +345,13 @@ impl Interface {
             self.segments = crate::device::segment_tcp(&p, mss)
                 .ok()
                 .map(|parts| (parts.into_iter(), meta));
+        }
+        if let Some((p, meta)) = &self.retry
+            && meta.udp_segment_size != 0
+            && !crate::device::udp::accepts(device, p, meta.udp_segment_size)
+        {
+            let (p, meta) = self.retry.take().unwrap();
+            self.split_udp(p, meta);
         }
         // Alternate eligible egress with ingress. A perpetual receive
         // stream must not starve ACKs, retransmissions or another writer.
@@ -348,15 +384,22 @@ impl Interface {
                 self.queue_output(device, packet, meta, device.mtu());
                 continue;
             }
+            let from_device = self.ingress.is_none();
             let incoming = if self.prefer_output && sockets.deadline().is_some_and(|at| at <= now) {
                 None
+            } else if let Some((parts, meta)) = &mut self.ingress {
+                let next = parts.next().map(|packet| (packet, *meta));
+                if parts.len() == 0 {
+                    self.ingress = None;
+                }
+                next
             } else {
                 device.receive()
             };
             self.prefer_output = incoming.is_some();
             let mut mtu = device.mtu();
             let output = if let Some((p, meta)) = incoming {
-                progress.received += 1;
+                progress.received += usize::from(from_device);
                 let result = self.input(sockets, p, meta, &mut forwarder);
                 progress.udp_pressure = self.cx.udp_pressure;
                 result
@@ -365,8 +408,15 @@ impl Interface {
                     Socket::Tcp(s) => s.output(&mut self.cx, device),
                     Socket::Udp(u) => {
                         let output = u.output(&mut self.cx, &mut mtu, device.fragments_at_egress());
-                        if output.as_ref().is_some_and(|(p, _)| p[0] >> 4 == 4) {
-                            self.cx.counters.udp_out += 1;
+                        if let Some((packet, meta)) = &output
+                            && packet[0] >> 4 == 4
+                        {
+                            let size = usize::from(meta.udp_segment_size);
+                            self.cx.counters.udp_out += if size == 0 {
+                                1
+                            } else {
+                                (packet.len() - 28).div_ceil(size) as u64
+                            };
                         }
                         output
                     }
@@ -405,6 +455,11 @@ impl Interface {
         if !p.valid_checksum() || (!self.any_ip && !self.cx.local(p.header.destination)) {
             return None;
         }
+        if (meta.tcp_segment_size != 0 || meta.udp_segment_size != 0)
+            && self.unpack(sockets, &bytes, p, meta)?
+        {
+            return None;
+        }
         if p.fragment.is_some() {
             (bytes, meta) =
                 self.reassembly
@@ -419,7 +474,16 @@ impl Interface {
         let raw = self.raw_input(sockets, &bytes, p.header, meta);
         match p.header.protocol {
             ip::TCP => self.tcp_input(sockets, p, meta, forwarder),
-            ip::UDP => self.udp_input(sockets, p, meta, raw, forwarder),
+            ip::UDP => {
+                let start = p.prefix.len();
+                self.udp_input(
+                    sockets,
+                    (p.header, start..start + p.payload.len(), bytes),
+                    meta,
+                    raw,
+                    forwarder,
+                )
+            }
             ip::ICMP if p.header.source.is_ipv4() => self.icmp_input(sockets, p, meta),
             ip::ICMPV6 if p.header.source.is_ipv6() => self.icmp_input(sockets, p, meta),
             _ => None,

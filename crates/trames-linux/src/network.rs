@@ -956,6 +956,68 @@ mod tests {
         assert!(v.direct_tcp_fd(fd).is_none());
     }
     #[test]
+    fn guest_udp_offload_uses_linux_control_widths_and_preserves_peeks() {
+        let mut linux = Linux::new(0x10000);
+        let fabric = trames_net::Fabric::new().unwrap();
+        linux
+            .vfs
+            .configure_virtual_network(&fabric, 2, NetworkMode::Full)
+            .unwrap();
+        let fd = linux.vfs.socket(2, 2 | trames_vfs::O_NONBLOCK, 0).unwrap();
+        let socket = linux.vfs.socket_fd(fd).unwrap();
+        let local = "127.0.0.1:35201".parse().unwrap();
+        socket.bind(local).unwrap();
+        socket.connect(local).unwrap();
+        let fd = fd as u64;
+        let mut m = Memory::default();
+        m.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        for (option, value) in [(103, 5u32), (104, 1)] {
+            m.write(0x1100, &value.to_le_bytes()).unwrap();
+            linux
+                .network_syscall(208, [fd, 17, option, 0x1100, 4, 0], &mut m)
+                .unwrap();
+            m.write(0x1110, &4u32.to_le_bytes()).unwrap();
+            linux
+                .network_syscall(209, [fd, 17, option, 0x1120, 0x1110, 0], &mut m)
+                .unwrap();
+            assert_eq!(u32_at(&m, 0x1120), Ok(value));
+        }
+        for (offset, value) in [(16, 0x1200u64), (24, 1), (32, 0x1400), (40, 24)] {
+            m.write(0x1000 + offset, &value.to_le_bytes()).unwrap();
+        }
+        m.write(0x1200, &0x1300u64.to_le_bytes()).unwrap();
+        m.write(0x1208, &11u64.to_le_bytes()).unwrap();
+        m.write(0x1300, b"abcdefghijk").unwrap();
+        let mut control = Vec::new();
+        push_control(&mut control, 17, 103, &4u16.to_le_bytes());
+        m.write(0x1400, &control).unwrap();
+        let args = [fd, 0x1000, 0, 0, 0, 0];
+        m.write(0x1400, &20u64.to_le_bytes()).unwrap();
+        assert_eq!(linux.network_syscall(211, args, &mut m), Err(Errno(22)));
+        m.write(0x1400, &18u64.to_le_bytes()).unwrap();
+        assert_eq!(linux.network_syscall(211, args, &mut m), Ok(11));
+        for (flags, capacity) in [(2, 16u64), (0, 24)] {
+            m.write(0x1028, &capacity.to_le_bytes()).unwrap();
+            m.write(0x1300, &[0; 11]).unwrap();
+            assert_eq!(
+                linux.network_syscall(212, [fd, 0x1000, flags, 0, 0, 0], &mut m),
+                Ok(11)
+            );
+            assert_eq!(&m.read_array::<11>(0x1300).unwrap(), b"abcdefghijk");
+            assert_eq!(m.read_u64(0x1028).unwrap(), capacity);
+            assert_eq!(
+                u32_at(&m, 0x1030).unwrap() & 8,
+                if flags == 2 { 8 } else { 0 }
+            );
+        }
+        assert_eq!(m.read_u64(0x1400).unwrap(), 20);
+        assert_eq!(u32_at(&m, 0x1408), Ok(17));
+        assert_eq!(u32_at(&m, 0x140c), Ok(104));
+        assert_eq!(u32_at(&m, 0x1410), Ok(4));
+        assert_eq!(socket.get_option(17, 103), Ok(5));
+        assert_eq!(linux.network_syscall(212, args, &mut m), Err(Errno(11)));
+    }
+    #[test]
     fn guest_pacing_rate_uses_the_callers_option_width() {
         let mut v = trames_vfs::Vfs::default();
         v.configure_network(NetworkMode::Loopback).unwrap();

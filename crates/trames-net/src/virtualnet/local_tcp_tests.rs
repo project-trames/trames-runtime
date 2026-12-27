@@ -275,3 +275,43 @@ fn statistics_reclaim_concurrent_streams_without_losing_wakes_or_bytes() {
     assert!(stats.tcp_aggregates > 0);
     assert!(stats.tcp_payload_bytes <= 4 * 64 * 8193);
 }
+
+#[test]
+fn paired_reads_reopen_a_full_window_without_unrelated_fabric_ticks() {
+    let f = Fabric::new().unwrap();
+    let a = Network::virtual_network(&f, 2, NetworkMode::Outbound).unwrap();
+    let b = Network::virtual_network(&f, 3, NetworkMode::Outbound).unwrap();
+    for addr in ["10.0.0.3:44201", "[fd00::3]:44201"] {
+        let (tx, rx) = connect(&a, &b, addr);
+        rx.set_option(1, 8, 4096).unwrap();
+        tx.set_option(1, 7, 65536).unwrap();
+        let data = (0..524309).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let mut sent = 0;
+        let mut read = 0;
+        let mut blocked = false;
+        while read < data.len() {
+            while sent < data.len() {
+                match tx.send(&data[sent..], 0, None) {
+                    Ok(0) => panic!("no progress"),
+                    Ok(n) => sent += n,
+                    Err(NetError(11)) => {
+                        blocked = true;
+                        break;
+                    }
+                    Err(e) => panic!("send failed {e:?}"),
+                }
+            }
+            let peek = rx.recv(37, MSG_PEEK).unwrap();
+            assert_eq!(peek.data, data[read..read + peek.length]);
+            let next = rx.recv(733, 0).unwrap();
+            assert!(!next.data.is_empty());
+            assert_eq!(next.data, data[read..read + next.length]);
+            read += next.length;
+        }
+        assert!(blocked);
+        assert_eq!(read, sent);
+        assert!(matches!(rx.recv(1, 0), Err(NetError(11))));
+        tx.shutdown(1).unwrap();
+        assert_eq!(rx.recv(1, 0).unwrap().length, 0);
+    }
+}

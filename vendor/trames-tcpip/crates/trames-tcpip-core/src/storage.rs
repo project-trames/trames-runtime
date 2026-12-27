@@ -76,13 +76,41 @@ impl<M> PacketQueue<M> {
         bytes: &[u8],
         allow_oversized: bool,
     ) -> Result<()> {
-        if !(self.admits(bytes.len())
-            || allow_oversized && self.items.is_empty() && self.records > 0 && self.limit > 0)
-        {
-            return Err(Error::Exhausted);
-        }
+        self.check_datagram(bytes.len(), allow_oversized)?;
         self.items.push_back((meta, bytes.to_vec(), 0));
         self.bytes += bytes.len();
+        Ok(())
+    }
+    fn check_datagram(&self, size: usize, allow_oversized: bool) -> Result<()> {
+        if self.admits(size)
+            || allow_oversized && self.items.is_empty() && self.records > 0 && self.limit > 0
+        {
+            Ok(())
+        } else {
+            Err(Error::Exhausted)
+        }
+    }
+    pub(crate) fn push_packet(
+        &mut self,
+        meta: M,
+        mut packet: Vec<u8>,
+        range: core::ops::Range<usize>,
+        allow_oversized: bool,
+    ) -> Result<()> {
+        let n = range.len();
+        self.check_datagram(n, allow_oversized)?;
+        // Reuse the wire allocation for an ordinary IP datagram. Avoid
+        // retaining excessive link padding or unused device capacity.
+        if packet.capacity().saturating_sub(n) > 128 {
+            packet = packet[range].to_vec();
+        } else {
+            // Compact on the ingress writer. The eventual reader can move
+            // the record out without taking write ownership of the data.
+            packet.copy_within(range, 0);
+            packet.truncate(n);
+        }
+        self.items.push_back((meta, packet, 0));
+        self.bytes += n;
         Ok(())
     }
     pub fn peek(&self) -> Result<(&M, &[u8])> {

@@ -543,6 +543,35 @@ fn loopback_aliases_share_a_prefix_route_and_restore_ipv6_after_growth() {
 }
 
 #[test]
+fn udp_segmentation_precedes_multicast_and_raw_observers() {
+    let net = Network::managed_uplink(NetworkMode::Full).unwrap();
+    let udp = net.socket(2, 2, 0).unwrap();
+    let raw = net.socket(2, 3, 17).unwrap();
+    udp.bind("0.0.0.0:43211".parse().unwrap()).unwrap();
+    udp.set_option(17, 104, 1).unwrap();
+    udp.set_option_bytes(0, 35, &[239, 7, 8, 9, 127, 0, 0, 1])
+        .unwrap();
+    let tx = net.socket(2, 2, 0).unwrap();
+    tx.set_option_bytes(0, 32, &[127, 0, 0, 1]).unwrap();
+    tx.set_option(17, 103, 96).unwrap();
+    let data = (0..313).map(|i| i as u8).collect::<Vec<_>>();
+    for target in ["239.7.8.9:43211", "127.0.0.1:43211"] {
+        assert_eq!(
+            tx.send(&data, 0, Some(target.parse().unwrap())),
+            Ok(data.len())
+        );
+        for part in data.chunks(96) {
+            let record = udp.recv(512, 0).unwrap();
+            assert!(record.ip.udp_gro.is_none());
+            assert_eq!(record.data, part);
+            let wire = raw.recv(512, 0).unwrap().data;
+            assert!(crate::virtualnet::packet::valid_transport(&wire));
+            assert_eq!(&wire[28..], part);
+        }
+    }
+}
+
+#[test]
 fn raw_udp_shares_unicast_and_multicast_packets_with_datagram_receivers() {
     let network = Network::managed_uplink(NetworkMode::Full).unwrap();
     let raw = network.socket(2, 3, 17).unwrap();

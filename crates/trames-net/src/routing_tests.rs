@@ -816,6 +816,14 @@ fn ipv6_multicast_delivers_fragments_on_the_selected_guest_link() {
     assert_eq!(packet.data, data);
     assert_eq!(packet.packet_info.unwrap().interface, 2);
     assert_eq!(packet.ip.fields.hop_limit, Some(7));
+    tx.set_option(17, 103, 1200).unwrap();
+    assert_eq!(tx.send(&data, 0, Some(dest)), Ok(data.len()));
+    for part in data.chunks(1200) {
+        let packet = remote.recv(data.len(), 0).unwrap();
+        assert_eq!(packet.data, part);
+        assert_eq!(packet.ip.fields.hop_limit, Some(7));
+    }
+    tx.set_option(17, 103, 0).unwrap();
     assert!(matches!(local.recv(1, 0), Err(NetError(11))));
     assert_eq!(
         remote.set_option_bytes(41, 20, &request(2)),

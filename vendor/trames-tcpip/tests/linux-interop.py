@@ -74,7 +74,24 @@ def concurrent_streams():
     print(f"8 waves of {width} concurrent IPv4/IPv6 TCP streams passed", flush=True)
 
 
-def exercise(servers, run_concurrent):
+def udp_segmentation(family, peer):
+    # Linux GSO crosses an ordinary TUN as independent datagrams. In the
+    # other direction ask the echo endpoint to segment a fragmented request.
+    data = bytes(i % 251 for i in range(3605))
+    for port in [4200, 4202]:
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(3)
+            sock.connect((peer, port))
+            controls = [(17, 103, struct.pack("=H", 1200))] if port == 4200 else []
+            if sock.sendmsg([data], controls) != len(data):
+                raise AssertionError(("short UDP send", peer, port))
+            for start in range(0, len(data), 1200):
+                if sock.recv(65535) != data[start:start + 1200]:
+                    raise AssertionError(("UDP segment", peer, port, start))
+    print(f"{peer} Linux and Rust UDP segmentation, 1200/1200/1200/5 passed", flush=True)
+
+
+def exercise(servers, run_concurrent, offload):
     for family, _, peer in PAIRS:
         server = servers[family]
         conn, address = server.accept()
@@ -106,6 +123,8 @@ def exercise(servers, run_concurrent):
                 raise AssertionError("unbound UDP destination accepted")
             except ConnectionRefusedError:
                 pass
+        if offload:
+            udp_segmentation(family, peer)
         print(f"{peer} active and passive TCP, half-close, reset, UDP, ICMP passed", flush=True)
     if run_concurrent:
         concurrent_streams()
@@ -148,6 +167,8 @@ def mark_congestion(p):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("example")
+    parser.add_argument("--offload", action="store_true",
+                        help="exercise UDP_SEGMENT in both directions over ordinary TUN")
     parser.add_argument("--loss", action="store_true",
                         help="discard two adjacent TCP payloads per family")
     parser.add_argument("--concurrent", action="store_true",
@@ -182,7 +203,7 @@ def main():
             child.close()
             try:
                 with concurrent.futures.ThreadPoolExecutor(1) as workers:
-                    run = workers.submit(exercise, servers, args.concurrent)
+                    run = workers.submit(exercise, servers, args.concurrent, args.offload)
                     end = time.monotonic() + 40
                     queue = deque()
                     parent.setblocking(False)

@@ -40,8 +40,12 @@ struct Link {
     rx: VecDeque<(Vec<u8>, PacketMeta)>,
     tx: VecDeque<(Vec<u8>, PacketMeta)>,
     credit: usize,
+    gso: usize,
 }
 impl Device for Link {
+    fn udp_gso_max_size(&self, _: SocketAddr, _: SocketAddr) -> usize {
+        self.gso
+    }
     fn mtu(&self) -> usize {
         1280
     }
@@ -491,3 +495,6 @@ fn ipv6_extensions_before_and_after_fragment_reassemble_in_wire_order() {
         assert_eq!(rx.poll_at(NOW, &mut sockets), None);
     }
 }
+
+#[path = "datagrams/offload.rs"]
+mod offload;

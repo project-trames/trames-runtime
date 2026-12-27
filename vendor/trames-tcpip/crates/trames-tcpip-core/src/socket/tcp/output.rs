@@ -454,6 +454,9 @@ impl Socket {
             }
         }
         let mut ip = ip::IpHeader::new(local.ip(), peer.ip(), ip::TCP);
+        if !TYPED && local.is_ipv4() {
+            ip.id = cx.ipv4_id(segments);
+        }
         ip.hop_limit = self.hops;
         ip.traffic_class = self.class[usize::from(local.is_ipv6())];
         self.ecn.output(&mut flags, &mut ip.traffic_class, new_data);

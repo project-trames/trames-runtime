@@ -14,6 +14,7 @@ pub enum SendError {
     BufferFull,
     NoAddress,
     TooLarge,
+    InvalidSegment,
 }
 pub trait ErrorReceiver: core::fmt::Debug + Send + Sync {
     /// A queued DF datagram no longer fits at transmit time.
@@ -76,6 +77,7 @@ pub struct Socket {
     order: u64,
     specific: bool,
     allow_oversized_receive: bool,
+    gro: bool,
     device: u32,
     group: Option<u64>,
     learned_mtu: Option<(IpAddr, usize, Instant)>,
@@ -94,6 +96,7 @@ impl Socket {
             order: 0,
             specific: true,
             allow_oversized_receive: false,
+            gro: false,
             device: 0,
             group: None,
             learned_mtu: None,
@@ -142,6 +145,18 @@ impl Socket {
     }
     pub fn set_hop_limit(&mut self, hops: Option<u8>) {
         self.hops = hops.unwrap_or(64);
+    }
+    /// Accept validated UDP aggregates as one receive record. The
+    /// segment size is returned in UdpMetadata::meta.udp_segment_size.
+    /// Filters continue to see one datagram at a time.
+    pub fn set_gro(&mut self, enabled: bool) {
+        self.gro = enabled;
+    }
+    pub fn gro(&self) -> bool {
+        self.gro
+    }
+    pub(crate) fn accepts_gro(&self) -> bool {
+        self.gro && self.filter.is_none()
     }
     pub fn can_recv(&self) -> bool {
         !self.rx.is_empty()
@@ -215,7 +230,44 @@ impl Socket {
         bytes: &[u8],
         meta: impl Into<UdpMetadata>,
     ) -> core::result::Result<(), SendError> {
-        let mut meta = meta.into();
+        self.enqueue(bytes, meta.into(), 0)
+    }
+    /// Queue a group atomically. The driver may segment it or the interface
+    /// will emit ordinary datagrams. Size zero selects an ordinary send.
+    pub fn send_segmented_at(
+        &mut self,
+        bytes: &[u8],
+        meta: impl Into<UdpMetadata>,
+        segment_size: u16,
+        now: Instant,
+        link_mtu: usize,
+    ) -> core::result::Result<(), SendError> {
+        let meta = meta.into();
+        let ip = meta.endpoint.ip();
+        if segment_size == 0 {
+            return self.send_slice_at(bytes, meta, now, link_mtu);
+        }
+        let n = usize::from(segment_size);
+        let overhead = if ip.is_ipv4() { 28 } else { 48 };
+        if bytes.len().min(n) + overhead > self.path_mtu(ip, now).unwrap_or(link_mtu).min(link_mtu)
+        {
+            return Err(SendError::TooLarge);
+        }
+        if meta.meta.omit_udp_checksum || bytes.len() > n * crate::device::UDP_MAX_SEGMENTS {
+            return Err(SendError::InvalidSegment);
+        }
+        self.enqueue(bytes, meta, if bytes.len() > n { segment_size } else { 0 })
+    }
+    fn enqueue(
+        &mut self,
+        bytes: &[u8],
+        mut meta: UdpMetadata,
+        segment_size: u16,
+    ) -> core::result::Result<(), SendError> {
+        // Received metadata can be reused for a reply. Only the explicit
+        // segmented send API can request a new offload.
+        meta.meta.tcp_segment_size = 0;
+        meta.meta.udp_segment_size = segment_size;
         let target = meta.endpoint;
         if self.local.port == 0
             || target.port() == 0
@@ -320,6 +372,26 @@ impl Socket {
         )?;
         Ok(true)
     }
+    pub(crate) fn deliver_packet(
+        &mut self,
+        metadata: UdpMetadata,
+        packet: Vec<u8>,
+        payload: core::ops::Range<usize>,
+    ) -> Result<bool> {
+        // Filters see the complete wire UDP header before truncation.
+        if self.filter.is_some() {
+            return self.deliver(
+                metadata.endpoint,
+                SocketAddr::new(metadata.local_address.unwrap(), metadata.local_port),
+                metadata.meta,
+                &packet[payload.start - 8..payload.end],
+                metadata.received_ns,
+            );
+        }
+        self.rx
+            .push_packet(metadata, packet, payload, self.allow_oversized_receive)?;
+        Ok(true)
+    }
     pub(crate) fn receive_pressure(&self, n: usize) -> bool {
         self.rx.under_pressure(n)
     }
@@ -338,8 +410,13 @@ impl Socket {
             if let Some(limit) = self.path_mtu(dst, cx.now) {
                 *mtu = (*mtu).min(limit);
             }
-            let size = packet.len() - start + if dst.is_ipv4() { 28 } else { 48 };
-            if m.meta.dont_fragment && size > *mtu {
+            let segment = usize::from(m.meta.udp_segment_size);
+            let size = if segment == 0 {
+                packet.len() - start
+            } else {
+                segment
+            } + if dst.is_ipv4() { 28 } else { 48 };
+            if (m.meta.dont_fragment || segment != 0) && size > *mtu {
                 if self
                     .errors
                     .as_ref()
@@ -361,6 +438,18 @@ impl Socket {
         h.dont_fragment = src.is_ipv4() && m.meta.dont_fragment;
         let n = h.size();
         let payload = packet.len() - start;
+        // Validate a pre-populated transmit queue as well.
+        let size = usize::from(m.meta.udp_segment_size);
+        if size != 0
+            && (payload <= size
+                || payload > size * crate::device::UDP_MAX_SEGMENTS
+                || m.meta.omit_udp_checksum)
+        {
+            return None;
+        }
+        if src.is_ipv4() {
+            h.id = cx.ipv4_id(if size == 0 { 1 } else { payload.div_ceil(size) });
+        }
         if start != n + 8 {
             // PacketQueue may be populated before it is given to Socket::new.
             debug_assert_eq!(start, 0);
@@ -372,8 +461,6 @@ impl Socket {
         if !m.meta.omit_udp_checksum || !src.is_ipv4() {
             wire::transport::fill_checksum(src, dst, ip::UDP, &mut packet[n..]).ok()?;
         }
-        // Only TCP output may tag an aggregate. Applications can reuse
-        // received metadata, including on a pre-populated transmit queue.
         let mut meta = m.meta;
         meta.tcp_segment_size = 0;
         Some((packet, meta))

@@ -731,7 +731,9 @@ impl Socket {
         address: Option<SocketAddr>,
         control: crate::DatagramControl,
     ) -> Result<usize> {
-        if control.fields != [crate::IpFields::default(); 2] {
+        if control.fields != [crate::IpFields::default(); 2]
+            || control.udp_segment.is_some_and(|size| size != 0)
+        {
             return Err(NetError(95));
         }
         if let Some(info) = control.packet_info {
@@ -837,11 +839,59 @@ impl Socket {
         }
         result
     }
+    fn read_stream(&self, data: &mut [u8], flags: u32) -> Result<usize> {
+        self.before_io()?;
+        if matches!(self.native.state.connection(), Connection::Failed(_)) {
+            return if self.native.state.blocking_failed() {
+                Err(NetError(107))
+            } else {
+                Ok(0)
+            };
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        self.native.read_tcp(data, flags)
+    }
+    fn accept_stream_input(&self, data: &[u8], flags: u32) -> Result<()> {
+        let peer = self.peer_addr().ok();
+        if let Some(address) = peer {
+            if self.policy_check(true, address, data, 24).is_err() {
+                let _ = self.shutdown(2);
+                return Err(NetError(13));
+            }
+        }
+        if flags & MSG_PEEK == 0 && !data.is_empty() {
+            self.network
+                .account(peer.map(|a| a.ip()), data.len(), false);
+        }
+        Ok(())
+    }
+    /// Receive into the gateway's uncommitted TCP reservation. Account
+    /// and authorize the bytes before the transport can publish them.
+    pub(crate) fn receive_gateway(&self, data: &mut [u8]) -> Result<usize> {
+        if self.kind != 1 || data.is_empty() || data.len() > MAX_TRANSFER {
+            return Err(NetError(22));
+        }
+        if self.dns_peer.get() || self.dns_receive_errors.get() || !self.dns.borrow().is_empty() {
+            let received = self.recv(data.len(), 0)?;
+            data[..received.data.len()].copy_from_slice(&received.data);
+            return Ok(received.data.len());
+        }
+        let n = self.read_stream(data, 0)?;
+        let bytes = data.get(..n).ok_or(NetError(5))?;
+        self.accept_stream_input(bytes, 0)?;
+        Ok(n)
+    }
     pub fn recv(&self, count: usize, flags: u32) -> Result<Received> {
         // Host descriptors must stay nonblocking. MessageProgress retains
         // WAITALL across reads, whereas one datagram is always one result.
         let flags = flags & !(MSG_NOSIGNAL | trames_kernel_net::MSG_WAITALL);
         let mut received = self.recv_inner(count, flags)?;
+        if self.kind == 1 && received.address.is_none() {
+            self.accept_stream_input(&received.data, flags)?;
+            return Ok(received);
+        }
         let mut allowed = false;
         for attempt in 0..16 {
             let Some(peer) = received.address.or_else(|| self.peer_addr().ok()) else {
@@ -954,47 +1004,13 @@ impl Socket {
         if !self.native.error_queue() && self.dns_receive_errors.get() {
             return Err(NetError(92));
         }
-        if self.kind == 1 {
-            self.before_io()?;
-            if matches!(self.native.state.connection(), Connection::Failed(_)) {
-                if self.native.state.blocking_failed() {
-                    return Err(NetError(107));
-                }
-                return Ok(Received {
-                    stream_minimum: 0,
-                    packet_address: None,
-                    netlink_address: None,
-                    credentials: None,
-                    ip: Default::default(),
-                    packet_info: None,
-                    data: Vec::new(),
-                    address: None,
-                    length: 0,
-                    truncated: false,
-                });
-            }
-            if count == 0 {
-                return Ok(Received {
-                    stream_minimum: 0,
-                    packet_address: None,
-                    netlink_address: None,
-                    credentials: None,
-                    ip: Default::default(),
-                    packet_info: None,
-                    data: Vec::new(),
-                    address: None,
-                    length: 0,
-                    truncated: false,
-                });
-            }
-        }
         // Receive a complete UDP datagram into one bounded scratch buffer, even
         // for a zero-sized guest buffer. This preserves MSG_TRUNC and datagrams.
         let mut data = vec![0; if self.kind != 1 { 65536 } else { count }];
         let mut packet_info = None;
         let mut original_destination = None;
         let (length, address) = if self.kind == 1 {
-            (self.native.read_tcp(&mut data, flags)?, None)
+            (self.read_stream(&mut data, flags)?, None)
         } else {
             let controls = self.receive_controls.get();
             let destination_port = if controls & 2 != 0 {

@@ -1053,6 +1053,8 @@ impl Socket {
             receive_low_water: state.receive_low_water,
             oob_inline: state.oob_inline,
             no_check: state.no_check,
+            udp_gro: false,
+            udp_segment: 0,
             timestamp_option: state.timestamp_option,
             last_packet_ns: None,
             keepalive: state.keepalive,
@@ -1441,7 +1443,7 @@ impl Socket {
             && flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) == 0
             && bytes.len() <= MAX_TRANSFER
         {
-            if let Some(result) = self.local_io(|s, _| {
+            if let Some(result) = self.local_io(false, |s, _| {
                 let count = s.send_slice(bytes).map_err(|_| NetError(32))?;
                 if count == 0 && !bytes.is_empty() {
                     Err(NetError(11))
@@ -1451,6 +1453,9 @@ impl Socket {
             }) {
                 return result;
             }
+        }
+        if control.udp_segment.is_some() && self.kind != 2 {
+            return Err(NetError(95));
         }
         let info = control.packet_info;
         if self.kind == 1 && self.network.0.managed_uplink {
@@ -1499,15 +1504,39 @@ impl Socket {
             } else {
                 initial.ipv6_pmtu
             };
+            let segment = control.udp_segment.unwrap_or(initial.udp_segment);
+            if segment != 0 {
+                if bytes.len() > if a.is_ipv4() { 65507 } else { 65527 } {
+                    return Err(NetError(90));
+                }
+                if initial.no_check && a.is_ipv4()
+                    || bytes.len()
+                        > usize::from(segment) * trames_tcpip_core::device::UDP_MAX_SEGMENTS
+                {
+                    return Err(NetError(22));
+                }
+            }
             drop(initial);
             if self.udp_group(a.ip()) {
+                let control = crate::DatagramControl {
+                    udp_segment: Some(segment),
+                    ..control
+                };
                 return self.send_group(a, bytes, control);
             }
             if a.port() == 0 {
                 return Err(NetError(22));
             }
             let mtu = self.path_mtu(a.ip())?;
-            let ip_size = bytes.len() + if a.is_ipv4() { 28 } else { 48 };
+            let payload = if segment == 0 {
+                bytes.len()
+            } else {
+                bytes.len().min(usize::from(segment))
+            };
+            let ip_size = payload + if a.is_ipv4() { 28 } else { 48 };
+            if segment != 0 && ip_size > mtu as usize {
+                return Err(self.udp_too_big(a, mtu));
+            }
             if a.is_ipv4() {
                 if policy.enforce_mtu() && ip_size > mtu.min(65535) as usize {
                     return Err(self.udp_too_big(a, mtu));
@@ -1576,7 +1605,8 @@ impl Socket {
                 .get::<udp::Socket>(h)
                 .path_mtu(a.ip(), now)
                 .filter(|&limit| {
-                    ip_size > limit && matches!(policy, PmtuPolicy::Want | PmtuPolicy::Do)
+                    ip_size > limit
+                        && (segment != 0 || matches!(policy, PmtuPolicy::Want | PmtuPolicy::Do))
                 })
             {
                 drop(state);
@@ -1584,41 +1614,40 @@ impl Socket {
                 return Err(self.udp_too_big(a, limit as u32));
             }
             n.dirty = true;
-            let sent = n
-                .sockets
-                .get_mut::<udp::Socket>(h)
-                .send_slice(
-                    bytes,
-                    trames_tcpip_core::socket::udp::UdpMetadata {
-                        endpoint: a,
-                        received_ns: 0,
-                        local_port: 0,
-                        local_address: info
-                            .filter(|i| !i.address.is_unspecified())
-                            .map(|i| i.address)
-                            .or_else(|| selected.filter(|_| group_bound)),
-                        meta: {
-                            let family = usize::from(a.is_ipv6());
-                            let defaults = state.udp_options[family].fields;
-                            let fields = control.fields[family];
-                            trames_tcpip_core::device::PacketMeta {
-                                mark: self.mark.get(),
-                                traffic_class: fields
-                                    .traffic_class
-                                    .or(defaults.traffic_class)
-                                    .unwrap_or(0),
-                                dont_fragment: policy.udp_df() && ip_size <= mtu as usize,
-                                omit_udp_checksum: state.no_check && a.is_ipv4(),
-                                hop_limit: fields.hop_limit.or(defaults.hop_limit),
-                                ..Default::default()
-                            }
-                        },
-                    },
-                )
-                .map_err(|e| match e {
-                    udp::SendError::BufferFull => NetError(11),
-                    _ => NetError(99),
-                });
+            let message = trames_tcpip_core::socket::udp::UdpMetadata {
+                endpoint: a,
+                received_ns: 0,
+                local_port: 0,
+                local_address: info
+                    .filter(|i| !i.address.is_unspecified())
+                    .map(|i| i.address)
+                    .or_else(|| selected.filter(|_| group_bound)),
+                meta: {
+                    let family = usize::from(a.is_ipv6());
+                    let defaults = state.udp_options[family].fields;
+                    let fields = control.fields[family];
+                    trames_tcpip_core::device::PacketMeta {
+                        mark: self.mark.get(),
+                        traffic_class: fields.traffic_class.or(defaults.traffic_class).unwrap_or(0),
+                        dont_fragment: policy.udp_df() && ip_size <= mtu as usize,
+                        omit_udp_checksum: state.no_check && a.is_ipv4(),
+                        hop_limit: fields.hop_limit.or(defaults.hop_limit),
+                        ..Default::default()
+                    }
+                },
+            };
+            let socket = n.sockets.get_mut::<udp::Socket>(h);
+            let sent = if segment == 0 {
+                socket.send_slice(bytes, message)
+            } else {
+                socket.send_segmented_at(bytes, message, segment, now, mtu as usize)
+            }
+            .map_err(|e| match e {
+                udp::SendError::BufferFull => NetError(11),
+                udp::SendError::NoAddress => NetError(99),
+                udp::SendError::TooLarge => NetError(90),
+                udp::SendError::InvalidSegment => NetError(22),
+            });
             drop(state);
             // A full queue can still own pending IP fragments. Advance that
             // original resource before returning EAGAIN, as on successful IO.
@@ -1731,9 +1760,9 @@ impl Socket {
             return self.recv_raw(count, flags);
         }
         if self.kind == 1 && flags & MSG_OOB == 0 {
-            if let Some(result) =
-                self.local_io(|s, options| options.receive(s, count, flags, wait_all))
-            {
+            if let Some(result) = self.local_io(true, |s, options| {
+                options.receive(s, count, flags, wait_all)
+            }) {
                 return result;
             }
         }
@@ -1853,6 +1882,8 @@ impl Socket {
                     let mapped = !ipv6 && self.family == 10 && state.udp_options[1].receive_info;
                     let stamp = meta.received_ns;
                     let mut headers = crate::ReceivedIp {
+                        udp_gro: (meta.meta.udp_segment_size != 0)
+                            .then_some(meta.meta.udp_segment_size),
                         error: None,
                         tcp_inq: None,
                         timestamp: (state.timestamp_option != 0)
@@ -2254,6 +2285,19 @@ impl Socket {
                 state.timestamp_option = if value == 0 { 0 } else { name };
             }
             (1, 10) => state.oob_inline = value != 0,
+            (17, 103) if self.kind == 2 => {
+                state.udp_segment = u16::try_from(value).map_err(|_| NetError(22))?;
+                return Ok(());
+            }
+            (17, 104) if self.kind == 2 => {
+                let enabled = value != 0;
+                let node = i.nodes.get_mut(&self.network.0.key).ok_or(NetError(100))?;
+                for &h in &state.handles {
+                    node.sockets.get_mut::<udp::Socket>(h).set_gro(enabled);
+                }
+                state.udp_gro = enabled;
+                return Ok(());
+            }
             (1, 11) if matches!(self.kind, 1 | 2) => state.no_check = value != 0,
             (1, 16) => return Err(NetError(95)),
             (1, 18) if matches!(self.kind, 1 | 2) => {
@@ -2739,6 +2783,8 @@ impl Socket {
             (1, 29 | 35 | 63 | 64) if matches!(self.kind, 1..=4) => {
                 Ok(i32::from(state.timestamp_option == name))
             }
+            (17, 103) if self.kind == 2 => Ok(i32::from(state.udp_segment)),
+            (17, 104) if self.kind == 2 => Ok(i32::from(state.udp_gro)),
             (1, 11) if matches!(self.kind, 1 | 2) => Ok(i32::from(state.no_check)),
             (1, 16) => Err(NetError(95)),
             (1, 10) => Ok(i32::from(state.oob_inline)),

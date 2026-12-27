@@ -795,3 +795,97 @@ mod congestion;
 
 #[path = "streams/impairment.rs"]
 mod impairment;
+
+#[test]
+fn tcp_gro_is_reversible_and_stops_on_gaps_push_and_ack_changes() {
+    use trames_tcpip_core::{
+        device::{coalesce, segment_tcp},
+        wire::{ip, transport},
+    };
+    for v6 in [false, true] {
+        let (mut a, mut b) = connected(v6, 256 * 1024);
+        let data: Vec<_> = (0..10241).map(|i| (i % 251) as u8).collect();
+        a.socket().set_nagle_enabled(false);
+        a.socket().send_slice(&data).unwrap();
+        a.poll(7);
+        let original = a.link.tx.clone();
+        let n = original.len();
+        assert!(n > 4);
+        for boundary in 0..4 {
+            let mut queue = original.clone();
+            match boundary {
+                0 => {
+                    queue.remove(1);
+                }
+                1 => *queue[1].0.last_mut().unwrap() ^= 1,
+                _ => {
+                    let bytes = &mut queue[0].0;
+                    let ip = IpPacket::parse(bytes).unwrap().header;
+                    let p = &mut bytes[ip.size()..];
+                    if boundary == 2 {
+                        p[13] |= transport::PSH;
+                    } else {
+                        p[11] ^= 1;
+                    }
+                    transport::fill_checksum(ip.source, ip.destination, ip::TCP, p).unwrap();
+                }
+            }
+            let first = queue[0].clone();
+            coalesce(&mut queue);
+            assert_eq!(queue[0], first);
+        }
+        assert_eq!(coalesce(&mut a.link.tx), n - 1);
+        let (bytes, meta) = a.link.tx.pop_front().unwrap();
+        let parts = segment_tcp(&bytes, meta.tcp_segment_size).unwrap();
+        assert!(parts.iter().eq(original.iter().map(|p| &p.0)));
+        b.link.rx.push_back((bytes, meta));
+        let before = b.iface.transport_counters().in_segs;
+        b.poll(8);
+        assert_eq!(b.iface.transport_counters().in_segs - before, n as u64);
+        let mut received = vec![0; data.len()];
+        assert_eq!(b.socket().recv_slice(&mut received), Ok(data.len()));
+        assert_eq!(received, data);
+    }
+}
+
+#[test]
+fn direct_send_commits_only_the_bytes_returned_by_the_callback() {
+    use trames_tcpip_core::wire::Error;
+    for v6 in [false, true] {
+        let (mut a, mut b) = connected(v6, 8192);
+        assert_eq!(
+            a.socket().send_with(0, |_| panic!("no room")),
+            Err::<(), _>(Error::Exhausted)
+        );
+        a.socket().send_slice(b"before").unwrap();
+        assert_eq!(
+            a.socket().send_with(32, |out| {
+                out.fill(9);
+                (0, "again")
+            }),
+            Ok("again")
+        );
+        assert_eq!(
+            a.socket().send_with(12, |out| (out.len() + 1, ())),
+            Err(Error::Invalid)
+        );
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: trames_tcpip_core::wire::Result<()> =
+                a.socket().send_with(50, |_| panic!("abort write"));
+        }));
+        assert!(result.is_err());
+        assert_eq!(a.socket().send_queue(), 6);
+        a.socket()
+            .send_with(80, |buf| {
+                buf[..5].copy_from_slice(b"after");
+                (5, ())
+            })
+            .unwrap();
+        assert_eq!(a.socket().send_queue(), 11);
+        a.send(&mut b, 7);
+        b.poll(8);
+        let mut data = [0; 11];
+        assert_eq!(b.socket().recv_slice(&mut data), Ok(11));
+        assert_eq!(&data, b"beforeafter");
+    }
+}

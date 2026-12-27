@@ -17,6 +17,8 @@ pub struct IpFields {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DatagramControl {
+    /// UDP_SEGMENT. A zero override disables the socket default for this write.
+    pub udp_segment: Option<u16>,
     pub packet_info: Option<PacketInfo>,
     /// IPv4 and IPv6 overrides, selected after resolving the wire destination.
     pub fields: [IpFields; 2],
@@ -34,6 +36,8 @@ pub struct ExtendedError {
 pub struct ReceivedIp {
     pub error: Option<Box<ExtendedError>>,
     pub tcp_inq: Option<i32>,
+    /// Original datagram payload size for a UDP_GRO aggregate.
+    pub udp_gro: Option<u16>,
     /// Linux SCM type and wall-clock packet arrival time in nanoseconds.
     pub timestamp: Option<(u32, u64)>,
     pub fields: IpFields,
@@ -46,7 +50,7 @@ pub struct ReceivedIp {
 
 /// Maximum padded size of the records below. A dual-stack IPv4 packet
 /// can supply both packet-info records. The maximum is tested as a group.
-pub const MAX_IP_CONTROL: usize = 32 + 24 + 64 + 32 + 24 + 24 + 24 + 32 + 40 + 48;
+pub const MAX_IP_CONTROL: usize = 32 + 24 + 64 + 32 + 24 + 24 + 24 + 32 + 40 + 48 + 24;
 
 /// Project credentials in the receiving namespace before encoding.
 /// The caller owns the scratch space and performs one guest-memory write.
@@ -129,6 +133,9 @@ impl ReceiveControl<'_> {
         if let Some(dst) = ip.original_destination {
             let (level, kind) = if dst.is_ipv4() { (0, 20) } else { (41, 74) };
             out.push(level, kind, address_bytes(dst, &mut [0; 28]));
+        }
+        if let Some(size) = ip.udp_gro {
+            out.push(17, 104, &i32::from(size).to_le_bytes());
         }
         (out.used, out.truncated)
     }
@@ -267,6 +274,7 @@ mod tests {
                 reporter: Some(Ipv6Addr::LOCALHOST.into()),
             })),
             tcp_inq: Some(257),
+            udp_gro: Some(1200),
             timestamp: Some((64, 1_234_567_890)),
             fields: IpFields {
                 hop_limit: Some(8),
@@ -297,6 +305,7 @@ mod tests {
             (0, 8, 28),
             (41, 50, 36),
             (41, 74, 44),
+            (17, 104, 20),
         ];
         let mut full = [0xff; MAX_IP_CONTROL + 16];
         assert_eq!(input.encode(&mut full), (MAX_IP_CONTROL, false));
@@ -319,6 +328,10 @@ mod tests {
         assert_eq!(&full[240..252], &[12, 0, 0, 0, 127, 0, 0, 1, 192, 0, 2, 1]);
         assert_eq!(&full[282..292], &[255, 255, 192, 0, 2, 1, 12, 0, 0, 0]);
         assert_eq!(&full[312..340], &crate::encode_address(dst));
+        assert_eq!(
+            &full[MAX_IP_CONTROL - 8..MAX_IP_CONTROL - 4],
+            &1200u32.to_le_bytes()
+        );
         for cap in 0..=full.len() {
             let mut actual = [0xbb; MAX_IP_CONTROL + 16];
             let mut expected = Vec::new();

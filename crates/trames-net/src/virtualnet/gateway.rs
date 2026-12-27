@@ -778,19 +778,25 @@ impl Gateway {
                 {
                     flow.io_attempts += 1;
                 }
-                match flow.native.recv(count, 0) {
-                    Ok(r) => {
-                        if r.data.is_empty() {
-                            flow.native_eof = true;
-                            t.close();
-                        } else {
-                            let n = t.send_slice(&r.data).unwrap_or(0);
-                            debug_assert_eq!(n, r.data.len());
-                            if at_mark && n != 0 {
-                                t.mark_last_sent_urgent();
-                            }
-                            flow.last = Instant::now();
+                // The reservation is invisible to TCP on a would-block
+                // return, EOF, or rejected host input. Do not advance the
+                // send sequence until an ordinary protocol turn.
+                let received = t
+                    .send_with(count, |out| {
+                        let result = flow.native.receive_gateway(out);
+                        (result.as_ref().copied().unwrap_or(0), result)
+                    })
+                    .unwrap_or(Err(NetError(11)));
+                match received {
+                    Ok(0) => {
+                        flow.native_eof = true;
+                        t.close();
+                    }
+                    Ok(_) => {
+                        if at_mark {
+                            t.mark_last_sent_urgent();
                         }
+                        flow.last = Instant::now();
                     }
                     Err(NetError(11)) => flow.ready &= !1,
                     Err(_) => {

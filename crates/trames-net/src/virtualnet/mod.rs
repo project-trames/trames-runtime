@@ -385,6 +385,8 @@ struct State {
     receive_low_water: i32,
     oob_inline: bool,
     no_check: bool,
+    udp_segment: u16,
+    udp_gro: bool,
     timestamp_option: u32,
     last_packet_ns: Option<u64>,
     keepalive: bool,
@@ -640,6 +642,7 @@ impl State {
     ) -> Result<()> {
         socket.set_receive_filter(self.receive_filter.clone());
         socket.set_ingress_device(self.device.unwrap_or(0));
+        socket.set_gro(self.udp_gro);
         socket.set_allow_oversized_receive(true);
         socket.observe_errors(self.udp_errors.as_ref().unwrap().clone());
         socket.set_bind_priority(self.udp_bind_order, specific);
@@ -1298,6 +1301,10 @@ impl Inner {
                     if node.packet_endpoint() {
                         continue;
                     }
+                    // Policy, taps and packet accounting have already run.
+                    // Only batch if the transport owner accepts GRO.
+                    node.iface
+                        .coalesce(now, &mut node.sockets, &mut node.port.rx);
                     let progress = node.iface.poll(now, &mut node.port, &mut node.sockets);
                     self.udp_pressure |= progress.udp_pressure;
                     node.next_poll = node.iface.poll_at(now, &mut node.sockets);
@@ -1428,10 +1435,10 @@ impl Inner {
                         self.stats.dropped += 1;
                         continue;
                     }
-                    let Some((complete, _, reassembled_mark, _)) = rx.rx.pop_front() else {
+                    let Some((complete, reassembled_meta)) = rx.rx.pop_front() else {
                         continue;
                     };
-                    mark = reassembled_mark;
+                    mark = reassembled_meta.mark;
                     p = complete;
                     let Some(complete_header) = packet::header(&p) else {
                         continue;
@@ -2271,6 +2278,8 @@ impl Network {
                 receive_low_water: 1,
                 oob_inline: false,
                 no_check: false,
+                udp_segment: 0,
+                udp_gro: false,
                 timestamp_option: 0,
                 last_packet_ns: None,
                 keepalive: false,
@@ -2769,6 +2778,68 @@ mod shared_lifetime_tests {
         }
         let ping = net.socket(2, 2, 1).unwrap();
         assert_eq!(ping.readable_bytes(), Err(NetError(25)));
+    }
+
+    #[test]
+    fn udp_offload_default_override_gro_and_short_tail() {
+        let fabric = Fabric::new().unwrap();
+        let net = crate::Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+        for (family, address) in [(2, "127.0.0.1:34117"), (10, "[::1]:34117")] {
+            let address = address.parse().unwrap();
+            let tx = net.socket(family, 2, 0).unwrap();
+            let rx = net.socket(family, 2, 0).unwrap();
+            assert_eq!(rx.get_option(17, 104), Ok(0));
+            if family == 10 {
+                rx.set_option(17, 104, 1).unwrap();
+            }
+            rx.bind(address).unwrap();
+            tx.connect(address).unwrap();
+            assert_eq!(tx.get_option(17, 103), Ok(0));
+            tx.set_option(17, 103, 1000).unwrap();
+            assert_eq!(tx.set_option(17, 103, -1), Err(NetError(22)));
+            assert_eq!(tx.set_option(17, 103, 65536), Err(NetError(22)));
+            assert_eq!(tx.get_option(17, 103), Ok(1000));
+            let data = (0..3501).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+            for enable in [family == 10, family != 10] {
+                rx.set_option(17, 104, i32::from(enable)).unwrap();
+                assert_eq!(rx.get_option(17, 104), Ok(i32::from(enable)));
+                assert_eq!(tx.send(&data, 0, None), Ok(data.len()));
+                if enable {
+                    for flags in [MSG_PEEK, 0] {
+                        let r = rx.recv(4096, flags).unwrap();
+                        assert_eq!(r.ip.udp_gro, Some(1000));
+                        assert_eq!(r.data, data);
+                    }
+                } else {
+                    for d in data.chunks(1000) {
+                        let r = rx.recv(4096, 0).unwrap();
+                        assert!(r.ip.udp_gro.is_none());
+                        assert_eq!(r.data, d);
+                    }
+                }
+                assert!(matches!(rx.recv(4096, 0), Err(NetError(11))));
+            }
+            rx.set_option(17, 104, 1).unwrap();
+            for size in [0, 701] {
+                let m = crate::DatagramControl {
+                    udp_segment: Some(size),
+                    ..Default::default()
+                };
+                assert_eq!(tx.send_datagram(&data, 0, None, m), Ok(data.len()));
+                let r = rx.recv(4096, 0).unwrap();
+                assert_eq!(r.ip.udp_gro, (size != 0).then_some(size));
+                assert_eq!(r.data, data);
+            }
+            assert_eq!(tx.get_option(17, 103), Ok(1000));
+            tx.set_option(17, 103, 1).unwrap();
+            assert_eq!(tx.send(&data, 0, None), Err(NetError(22)));
+            if family == 2 {
+                tx.set_option(1, 11, 1).unwrap();
+                assert_eq!(tx.send(&[1; 2], 0, None), Err(NetError(22)));
+                tx.set_option(1, 11, 0).unwrap();
+            }
+            assert!(matches!(rx.recv(4096, 0), Err(NetError(11))));
+        }
     }
 
     #[test]

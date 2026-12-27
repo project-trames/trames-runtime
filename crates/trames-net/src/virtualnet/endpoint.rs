@@ -219,7 +219,7 @@ impl EthernetGateway {
         if !input.receive_packet(data.to_vec()) {
             return false;
         }
-        let Some((ip, _, _, _)) = input.rx.pop_front() else {
+        let Some((ip, _)) = input.rx.pop_front() else {
             return true;
         };
         let Some(header) = packet::header(&ip) else {
@@ -262,8 +262,8 @@ impl EthernetGateway {
             let node = inner.nodes.get_mut(&self.network.0.key).unwrap();
             core::mem::take(&mut node.port.rx)
         };
-        for (ip, _, _, mss) in packets {
-            if mss != 0 && self.private_gso {
+        for (ip, meta) in packets {
+            if meta.tcp_segment_size != 0 && self.private_gso {
                 let protocol = if ip[0] >> 4 == 4 { 0x0800 } else { 0x86dd };
                 out.push(Frame::build(ROUTER, self.mac, protocol, &ip));
                 continue;

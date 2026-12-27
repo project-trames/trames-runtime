@@ -1,0 +1,182 @@
+//! Merge only *consecutive* packets whose original headers are recoverable.
+//! All constituent checksums are verified before any bytes are modified.
+use super::{Packet, UDP_MAX_SEGMENTS};
+use crate::wire::{
+    ip::{IpHeader, IpPacket, TCP, UDP},
+    transport::{self, ACK, PSH, Tcp, Udp},
+};
+use alloc::collections::VecDeque;
+
+struct Segment<'a> {
+    ip: IpHeader,
+    header: &'a [u8],
+    data: usize,
+    seq: u32,
+    push: bool,
+}
+
+impl<'a> Segment<'a> {
+    fn parse(
+        (bytes, meta): &'a Packet,
+        accept: impl FnOnce(IpHeader, u16, u16, u32) -> bool,
+    ) -> Option<Self> {
+        if meta.tcp_segment_size != 0 || meta.udp_segment_size != 0 || meta.omit_udp_checksum {
+            return None;
+        }
+        let p = IpPacket::parse(bytes).ok()?;
+        let ip = p.header;
+        if p.fragment.is_some()
+            || ip.source.is_ipv4() && p.prefix[6] & 128 != 0
+            || ip.size() != p.prefix.len()
+            || bytes.len() != ip.size() + p.payload.len()
+            || !p.valid_checksum()
+        {
+            return None;
+        }
+        let &[a, b, c, d, ..] = p.payload else {
+            return None;
+        };
+        if !accept(
+            ip,
+            u16::from_be_bytes([a, b]),
+            u16::from_be_bytes([c, d]),
+            meta.ingress_index,
+        ) {
+            return None;
+        }
+        let (data, seq, push) = match ip.protocol {
+            TCP => {
+                let t = Tcp::parse(p.payload).ok()?;
+                if !t.has(ACK)
+                    || t.flags & !(ACK | PSH) != 0
+                    || t.urgent != 0
+                    || p.payload[12] & 15 != 0
+                {
+                    return None;
+                }
+                (t.payload.len(), t.seq, t.has(PSH))
+            }
+            UDP => {
+                let u = Udp::parse(p.payload).ok()?;
+                if p.payload.len() != 8 + u.payload.len() || p.payload[6..8] == [0, 0] {
+                    return None;
+                }
+                (u.payload.len(), 0, false)
+            }
+            _ => return None,
+        };
+        if data == 0
+            || !transport::valid_checksum(ip.source, ip.destination, ip.protocol, p.payload)
+        {
+            return None;
+        }
+        Some(Self {
+            ip,
+            header: &p.payload[..p.payload.len() - data],
+            data,
+            seq,
+            push,
+        })
+    }
+    fn follows(&self, first: &Segment<'_>, count: usize) -> bool {
+        let mut ip = first.ip;
+        if ip.source.is_ipv4() {
+            ip.id = ip.id.wrapping_add(count as u16);
+        }
+        if self.ip != ip || self.data > first.data || self.header[..4] != first.header[..4] {
+            return false;
+        }
+        ip.protocol == UDP
+            || (self.seq == first.seq.wrapping_add((count * first.data) as u32)
+                && self.header[8..13] == first.header[8..13]
+                && self.header[14..16] == first.header[14..16]
+                && self.header[18..] == first.header[18..])
+    }
+}
+
+fn run(
+    packets: &VecDeque<Packet>,
+    available: usize,
+    accept: &impl Fn(IpHeader, u16, u16, u32) -> bool,
+) -> Option<(IpHeader, usize, usize, usize, bool)> {
+    let first = Segment::parse(&packets[0], accept)?;
+    if first.push {
+        return None;
+    }
+    let limit = if first.ip.protocol == UDP {
+        UDP_MAX_SEGMENTS
+    } else {
+        64
+    };
+    let mut count = 1;
+    let mut bytes = packets[0].0.len();
+    let mut push = false;
+    for packet in packets.iter().take(available.min(limit)).skip(1) {
+        if packet.1 != packets[0].1 {
+            break;
+        }
+        let Some(next) = Segment::parse(packet, |_, _, _, _| true) else {
+            break;
+        };
+        if !next.follows(&first, count) || bytes + next.data > 65535 {
+            break;
+        }
+        bytes += next.data;
+        count += 1;
+        push = next.push;
+        if push || next.data != first.data {
+            break;
+        }
+    }
+    (count > 1).then_some((first.ip, count, first.data, bytes, push))
+}
+
+/// Coalesce ordinary wire packets in place. Returns the number of queue
+/// entries saved. The receiver can still restore every original packet.
+/// A gap, short tail, push flag, header change, tag or invalid packet ends
+/// a run. The original relative order is retained even for mixed flows.
+pub fn coalesce(packets: &mut VecDeque<Packet>) -> usize {
+    coalesce_if(packets, |_, _, _, _| true)
+}
+
+pub(crate) fn coalesce_if(
+    packets: &mut VecDeque<Packet>,
+    accept: impl Fn(IpHeader, u16, u16, u32) -> bool,
+) -> usize {
+    let initial = packets.len();
+    let mut remaining = initial;
+    while remaining != 0 {
+        let group = if remaining > 1 {
+            run(packets, remaining, &accept)
+        } else {
+            None
+        };
+        let (mut bytes, mut meta) = packets.pop_front().unwrap();
+        remaining -= 1;
+        if let Some((ip, count, size, total, push)) = group {
+            let offset = bytes.len() - size;
+            bytes.reserve_exact(total - bytes.len());
+            for _ in 1..count {
+                let (next, _) = packets.pop_front().unwrap();
+                bytes.extend_from_slice(&next[offset..]);
+            }
+            remaining -= count - 1;
+            let len = total - ip.size();
+            ip.emit(&mut bytes, len).expect("bounded IP aggregate");
+            let payload = &mut bytes[ip.size()..];
+            if ip.protocol == UDP {
+                payload[4..6].copy_from_slice(&(len as u16).to_be_bytes());
+                meta.udp_segment_size = size as u16;
+            } else {
+                if push {
+                    payload[13] |= PSH;
+                }
+                meta.tcp_segment_size = size as u16;
+            }
+            transport::fill_checksum(ip.source, ip.destination, ip.protocol, payload)
+                .expect("validated transport header");
+        }
+        packets.push_back((bytes, meta));
+    }
+    initial - packets.len()
+}

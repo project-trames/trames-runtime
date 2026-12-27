@@ -1,5 +1,14 @@
 //! Layer-three packet I/O. No blocking or implicit worker threads.
 use alloc::{collections::VecDeque, vec::Vec};
+mod batch;
+pub(crate) mod gro;
+pub use batch::Batch;
+pub use gro::coalesce;
+pub(crate) mod udp;
+pub use udp::{UDP_MAX_SEGMENTS, segment_udp};
+
+/// One owned IP packet and its link metadata.
+pub type Packet = (Vec<u8>, PacketMeta);
 
 /// Ingress identity is independent of the socket's packet mark.
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
@@ -14,6 +23,9 @@ pub struct PacketMeta {
     /// The IP and transport checksums still cover the complete packet.
     /// This never authorizes skipping validation of received bytes.
     pub tcp_segment_size: u16,
+    /// Payload size of each UDP datagram except the last, or zero.
+    /// Mutually exclusive with TCP segmentation. Always checksummed.
+    pub udp_segment_size: u16,
 }
 
 /// A device transfers ownership of datagrams. A failed transmit must return
@@ -37,7 +49,16 @@ pub trait Device {
     ) -> usize {
         0
     }
-    fn receive(&mut self) -> Option<(Vec<u8>, PacketMeta)>;
+    /// Largest checksummed UDP aggregate this route can deliver. A zero
+    /// grant causes software segmentation before the first driver call.
+    fn udp_gso_max_size(
+        &self,
+        _local: core::net::SocketAddr,
+        _remote: core::net::SocketAddr,
+    ) -> usize {
+        0
+    }
+    fn receive(&mut self) -> Option<Packet>;
     fn transmit(&mut self, bytes: Vec<u8>, meta: PacketMeta) -> Result<(), Vec<u8>>;
 }
 
@@ -67,6 +88,17 @@ impl Device for Loopback {
     }
 }
 
+pub(crate) fn valid_tcp_shape(t: &crate::wire::transport::Tcp<'_>, segment_size: u16) -> bool {
+    use crate::wire::transport::{ACK, PSH};
+    let mss = usize::from(segment_size);
+    mss != 0
+        && t.payload.len() > mss
+        && t.payload.len() <= 64 * mss
+        && t.has(ACK)
+        && t.flags & !(ACK | PSH) == 0
+        && t.urgent == 0
+}
+
 /// Materialize a locally emitted TCP aggregate before handing it to a packet
 /// observer or a device that lost its offload capability. Only the data format
 /// emitted by this stack is accepted. Preserve TCP options byte for byte.
@@ -75,7 +107,7 @@ pub fn segment_tcp(packet: &[u8], segment_size: u16) -> crate::wire::Result<Vec<
     use crate::wire::{
         Error,
         ip::{IpPacket, TCP},
-        transport::{self, ACK, PSH, Tcp},
+        transport::{self, PSH, Tcp},
     };
     let p = IpPacket::parse(packet)?;
     let mut h = p.header;
@@ -90,13 +122,7 @@ pub fn segment_tcp(packet: &[u8], segment_size: u16) -> crate::wire::Result<Vec<
     }
     let t = Tcp::parse(p.payload)?;
     let mss = usize::from(segment_size);
-    if mss == 0
-        || t.payload.len() <= mss
-        || t.payload.len() > 64 * mss
-        || !t.has(ACK)
-        || t.flags & !(ACK | PSH) != 0
-        || t.urgent != 0
-    {
+    if !valid_tcp_shape(&t, segment_size) {
         return Err(Error::Invalid);
     }
     let header = &p.payload[..p.payload.len() - t.payload.len()];

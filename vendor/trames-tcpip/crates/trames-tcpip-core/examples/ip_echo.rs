@@ -54,7 +54,7 @@ fn main() {
         }
         fn udp(&mut self, flow: Flow, _: Udp<'_>) -> Decision<udp::Socket> {
             let buffer = || PacketQueue::new(4, 262144);
-            if flow.destination.port() == 4200 {
+            if matches!(flow.destination.port(), 4200 | 4202) {
                 Decision::accept(udp::Socket::new(buffer(), buffer()))
             } else {
                 Decision::Reject
@@ -112,7 +112,12 @@ fn main() {
                 }
                 Socket::Udp(s) => {
                     while let Ok((p, m)) = s.recv() {
-                        s.send_slice(&p, m.endpoint).unwrap();
+                        if m.local_port == 4202 {
+                            s.send_segmented_at(&p, m.endpoint, 1200, clock(), link.mtu())
+                                .unwrap();
+                        } else {
+                            s.send_slice(&p, m.endpoint).unwrap();
+                        }
                     }
                 }
                 _ => unreachable!(),

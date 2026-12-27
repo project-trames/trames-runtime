@@ -40,6 +40,8 @@ pub fn packet_control(
         let kind = reader.int(offset + 12)?;
         let data = offset + 16;
         match (level, kind, length) {
+            (17, 103, 18) => control.udp_segment = Some(u16::from_le_bytes(reader.at(data)?)),
+            (17, _, _) => return Err(NetError(22)),
             (0, 8, 28) | (41, 50, 36) => {
                 if control.packet_info.is_some() {
                     return Err(NetError(22));
@@ -168,6 +170,16 @@ mod tests {
             out.copy_from_slice(&bytes[start..start + out.len()]);
             Ok(())
         })
+    }
+    #[test]
+    fn udp_segment_requires_u16_and_last_override_wins() {
+        let mut input = record(17, 103, &1200u16.to_le_bytes());
+        assert_eq!(parse(&input).unwrap().unwrap().udp_segment, Some(1200));
+        input.resize(24, 0);
+        input.extend(record(17, 103, &0u16.to_le_bytes()));
+        assert_eq!(parse(&input).unwrap().unwrap().udp_segment, Some(0));
+        assert_eq!(parse(&record(17, 103, &[0; 4])), Err(NetError(22)));
+        assert_eq!(parse(&record(17, 104, &[0; 2])), Err(NetError(22)));
     }
     #[test]
     fn packet_info_order_and_duplicate_stop_before_the_second_payload() {

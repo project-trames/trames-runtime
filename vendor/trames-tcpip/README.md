@@ -41,6 +41,17 @@
 
 ---
 
+## Batch I/O and flow ownership
+
+Use [`device::Batch`](crates/trames-tcpip-core/src/device/batch.rs) to hand a bounded prefix of an input queue to the interface. A successful poll puts output in the transmit ring. Submit its two slices in order, then call `complete(n)` only for the prefix the backend accepted. Keep the queue across short writes. Use `transmit_batch` for an ownership transfer to another device.
+
+- `udp::Socket::send_segmented_at` charges one queue entry. It checks the segment payload plus headers against the route MTU and requires a checksum. The group contains at most 128 datagrams, with a possibly shorter tail. A zero size is an ordinary send. By default, the interface emits individual wire packets. A private device opting into `udp_gso_max_size` must preserve the segment tag and use `segment_udp` before wire output or observation.
+- `Interface::coalesce` merges compatible consecutive TCP data and opted-in UDP datagrams on ingress. All original checksums are verified. Gaps, changed options, packet marks, different interfaces and short final segments end a run. The interface rechecks the actual receiver at delivery. A UDP socket with `set_gro(true)` gets the original segment size in `UdpMetadata::meta.udp_segment_size`. Filters and raw observers see individual packets.
+- [`QueueMap`](crates/trames-tcpip-core/src/iface/queues.rs) selects an execution queue for both directions and quoted ICMP errors. Keep one interface, socket set and listener per owner. Pick the owner for an active open before connecting. Steer fragments by ID to a budgeted `FragmentQueue`, then dispatch the reassembled IP packet to the returned flow owner. Drive `expire` on its reported deadline. Keep the queue count and seed fixed while flows are live. The library does not schedule workers or transfer sockets between queues.
+- `tcp::Socket::send_with` hands a writable span of the retransmission queue to a nonblocking reader. The callback commits a prefix. Returning zero rolls back the reservation. This also works with a short read at a ring boundary.
+
+The runnable [UDP queue example](crates/trames-tcpip-core/examples/udp_queues.rs) compares three in-memory paths and verifies all bytes. Run `cargo run --release --example udp_queues -- 4 2048` to use four owners with 2,048 groups each. Each group carries 32 full 1,200-byte payloads and a 17-byte tail. The software path segments before the driver and reassembles with GRO. The private path preserves the aggregate across transfer. The timer includes worker startup and verification.
+
 ## Loss recovery, congestion and scheduling
 
 The sender maintains a transmission history per outstanding byte range. Selective ACKs drive [RACK-TLP](https://www.rfc-editor.org/rfc/rfc8985) and duplicate reports adapt the reordering allowance. One tail probe can send fresh data within the advertised window or retransmit the last segment. The normal retransmission timeout remains armed. [PRR](https://www.rfc-editor.org/rfc/rfc9937) accounts for newly delivered bytes and charges repairs and new data to the same allowance. Reno and CUBIC use [HyStart++](https://www.rfc-editor.org/rfc/rfc9406) during initial slow start.
@@ -80,7 +91,7 @@ Add `trames-tcpip-core` (which re-exports `trames_tcpip_wire` as `trames_tcpip_c
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.3"
+trames-tcpip-core = "0.4"
 ```
 
 ### Driving an Interface
@@ -233,7 +244,7 @@ The Linux interop suite requires Python 3.9+, `iproute2`, `/dev/net/tun`, and un
 ```sh
 cargo build --locked --release --example ip_echo
 unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo
-unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo --loss --concurrent --pmtu
+unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo --loss --concurrent --pmtu --offload
 unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo --loss --blackhole --ecn
 ```
 
@@ -255,7 +266,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.3.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.4.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

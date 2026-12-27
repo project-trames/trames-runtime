@@ -373,13 +373,15 @@ impl Socket {
     /// Never hold the pair while acquiring fabric or publishing callbacks.
     pub(super) fn local_io<T>(
         &self,
+        receive: bool,
         op: impl FnOnce(&mut tcp::Socket, TcpRead) -> Result<T>,
     ) -> Option<Result<T>> {
         let end = self.local_tcp.get()?;
         let fabric = &self.network.0.fabric.0;
         let pair = &end.pair;
         let mut held = pair.active.borrow_mut_control();
-        if held.is_none() {
+        let active = held.is_some();
+        if !active {
             drop(held);
             let mut registry = fabric.borrow_registry();
             held = pair.active.borrow_mut_control();
@@ -402,17 +404,29 @@ impl Socket {
                 .as_millis()
                 .min(u64::MAX as u128) as u64,
         );
-        if exchange.scheduled.is_some_and(|at| at <= now) {
+        let due = exchange.scheduled.is_some_and(|at| at <= now);
+        if due {
             exchange.progress(now, time);
-        }
-        if !exchange.eligible() {
-            // A timeout, window probe or partial receive can require wire
-            // processing. The ordinary call will first restore both sockets.
-            exchange.scheduled = Some(now);
-            return None;
+            // valid() already checked both endpoints under the pair borrow.
+            // Only timer progress could have changed them before this IO.
+            if !exchange.eligible() {
+                exchange.scheduled = Some(now);
+                return None;
+            }
         }
         let side = &mut exchange.halves[end.side];
         let result = op(&mut side.socket, side.read);
+        // A local read consumes receive bytes only. The peer's deadline
+        // cannot move before a transmission. Check the reader's actual
+        // deadline (including autotuning and window reopening), keeping
+        // the already published pair timer when no earlier work is due.
+        // Activation and timed progress may also owe readiness edges.
+        if receive && active && !due {
+            let at = side.link.deadline(now, &mut side.socket);
+            if at.is_none_or(|d| exchange.scheduled.is_some_and(|prior| prior <= d)) {
+                return Some(result);
+            }
+        }
         if result.is_ok() {
             exchange.progress(now, time);
         }

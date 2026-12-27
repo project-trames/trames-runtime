@@ -7,10 +7,10 @@
 //! # Overview
 //!
 //! - [`device`]: Layer-3 [`device::Device`] trait, packet metadata, retry
-//!   backpressure, and [`device::segment_tcp`] for GSO fallback.
+//!   backpressure, [`device::Batch`], [`device::coalesce`] and TCP/UDP segmentation.
 //! - [`iface`]: Event-driven [`iface::Interface`], generational
 //!   [`iface::SocketSet`], [`iface::Forwarder`] flow admission, and opt-in
-//!   [`iface::VirtualTcp`] private links.
+//!   [`iface::VirtualTcp`] private links. [`iface::QueueMap`] steers flows.
 //! - [`socket`]: TCP (SACK, timestamps, window scaling, Reno/CUBIC, validated
 //!   `TIME_WAIT` reuse), UDP, ICMP, and raw IP sockets.
 //! - [`storage`]: Bounded byte/record queues and ring buffers.

@@ -346,7 +346,15 @@ impl Socket {
             return Err(NetError(90));
         }
         let policy = self.state.borrow().ipv4_pmtu;
-        if !v6 && self.kind == 2 && policy.enforce_mtu() && bytes.len() + 28 > dev.mtu as usize {
+        let size = control.udp_segment.unwrap_or(0);
+        let payload = if size == 0 {
+            bytes.len()
+        } else {
+            bytes.len().min(usize::from(size))
+        };
+        if (size != 0 || !v6 && self.kind == 2 && policy.enforce_mtu())
+            && payload + if v6 { 48 } else { 28 } > dev.mtu as usize
+        {
             return Err(self.udp_too_big(dest, dev.mtu));
         }
         self.ensure_bound()?;
@@ -416,7 +424,7 @@ impl Socket {
             packet[8] = ttl;
             if self.kind == 2 {
                 packet[6] = (packet[6] & !0x40)
-                    | if policy.udp_df() && bytes.len() + 28 <= dev.mtu as usize {
+                    | if policy.udp_df() && payload + 28 <= dev.mtu as usize {
                         0x40
                     } else {
                         0
@@ -424,53 +432,63 @@ impl Socket {
             }
             trames_tcpip_core::wire::ip::fill_v4_checksum(&mut packet).expect("local IPv4 header");
         }
-        let mut mark = self.mark.get();
-        if !view.graph.read().unwrap().udp_group_hooks(
-            view.namespace,
-            dev.index,
-            None,
-            &mut packet,
-            &mut mark,
-        ) {
-            return Ok(bytes.len());
-        }
-        if loopback {
-            let mut local = packet.clone();
-            let packet_type = if multicast {
-                PacketType::Multicast
-            } else {
-                PacketType::Broadcast
-            };
-            fabric.group_input(
-                self.network.0.key,
-                view,
-                dev.index,
-                packet_type,
-                &mut local,
-                mark,
-            );
-        }
-        let interface_local = matches!(dest.ip(), IpAddr::V6(a) if a.octets()[1] & 0x0f == 1);
-        if dev.index != 1 && ttl != 0 && !interface_local {
-            let mac = match dest.ip() {
-                IpAddr::V4(ip) if multicast => {
-                    let [_, b, c, d] = ip.octets();
-                    [1, 0, 94, b & 127, c, d]
-                }
-                IpAddr::V4(_) => [255; 6],
-                IpAddr::V6(ip) => {
-                    let b = ip.octets();
-                    [0x33, 0x33, b[12], b[13], b[14], b[15]]
-                }
-            };
-            let actions = view.graph.read().unwrap().ethernet_datagrams(
+        // Split before multicast fan-out. Taps, group filters and every
+        // local receiver apply their own per-datagram policy.
+        let parts = if size != 0 && bytes.len() > usize::from(size) {
+            Some(trames_tcpip_core::device::segment_udp(&packet, size).map_err(|_| NetError(22))?)
+        } else {
+            None
+        };
+        let single = parts.is_none().then_some(packet);
+        for mut packet in single.into_iter().chain(parts.into_iter().flatten()) {
+            let mut mark = self.mark.get();
+            if !view.graph.read().unwrap().udp_group_hooks(
                 view.namespace,
                 dev.index,
-                mac,
-                packet,
-                mark,
-            );
-            fabric.queue_frames(view, actions);
+                None,
+                &mut packet,
+                &mut mark,
+            ) {
+                continue;
+            }
+            if loopback {
+                let mut local = packet.clone();
+                let packet_type = if multicast {
+                    PacketType::Multicast
+                } else {
+                    PacketType::Broadcast
+                };
+                fabric.group_input(
+                    self.network.0.key,
+                    view,
+                    dev.index,
+                    packet_type,
+                    &mut local,
+                    mark,
+                );
+            }
+            let interface_local = matches!(dest.ip(), IpAddr::V6(a) if a.octets()[1] & 0x0f == 1);
+            if dev.index != 1 && ttl != 0 && !interface_local {
+                let mac = match dest.ip() {
+                    IpAddr::V4(ip) if multicast => {
+                        let [_, b, c, d] = ip.octets();
+                        [1, 0, 94, b & 127, c, d]
+                    }
+                    IpAddr::V4(_) => [255; 6],
+                    IpAddr::V6(ip) => {
+                        let b = ip.octets();
+                        [0x33, 0x33, b[12], b[13], b[14], b[15]]
+                    }
+                };
+                let actions = view.graph.read().unwrap().ethernet_datagrams(
+                    view.namespace,
+                    dev.index,
+                    mac,
+                    packet,
+                    mark,
+                );
+                fabric.queue_frames(view, actions);
+            }
         }
         fabric.tick();
         Ok(bytes.len())

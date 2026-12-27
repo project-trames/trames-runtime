@@ -571,6 +571,101 @@ fn row(case: Case, ctx: &Arc<Context>, sample: usize, seconds: f64, iterations: 
     }
 }
 
+// One real host TCP stream into a virtual socket. Keep this opt-in so
+// existing comparisons of physical and Unix links retain their case set.
+// Warm the congestion window, transfer a fixed byte count, verify the
+// contents including a short last read, and require a clean half-close.
+fn gateway_download(sample: usize, seconds: f64) {
+    use std::net::Shutdown;
+    const CHUNK: usize = 65536;
+    const WARM: usize = 8 * CHUNK;
+    let blocks = (seconds * 4096.).ceil() as usize;
+    let total = blocks * CHUNK + 17;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let f = Fabric::new().unwrap();
+    f.map_host_ip("198.18.0.1".parse().unwrap(), "127.0.0.1".parse().unwrap())
+        .unwrap();
+    let net = Network::virtual_network(&f, 2, NetworkMode::Outbound).unwrap();
+    let client = net.socket(2, 1, 0).unwrap();
+    client.set_option(1, 8, 262144).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let wait = |events| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "gateway stalled");
+        trames_net::wait(&[(client.clone(), events)], left).unwrap();
+    };
+    let address = format!("198.18.0.1:{port}").parse().unwrap();
+    match client.connect(address) {
+        Ok(()) => {}
+        Err(NetError(115)) => {
+            while !client.connect_complete().unwrap() {
+                wait(4);
+            }
+        }
+        other => panic!("gateway connect: {other:?}"),
+    }
+    let mut host = listener.accept().unwrap().0;
+    host.set_write_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let chunk = (0..CHUNK).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+    let receive = |size: usize| {
+        let mut offset = 0;
+        let mut calls = 0;
+        loop {
+            match client.recv(CHUNK.min(size - offset), 0) {
+                Ok(r) => {
+                    assert!(!r.data.is_empty());
+                    let pos = offset % CHUNK;
+                    let n = (CHUNK - pos).min(r.data.len());
+                    assert_eq!(&r.data[..n], &chunk[pos..pos + n]);
+                    assert_eq!(&r.data[n..], &chunk[..r.data.len() - n]);
+                    offset += r.data.len();
+                    calls += 1;
+                    if offset == size {
+                        return calls;
+                    }
+                }
+                Err(NetError(11)) => wait(1),
+                Err(e) => panic!("gateway read: {e:?}"),
+            }
+        }
+    };
+    let (begin, ready) = std::sync::mpsc::sync_channel(0);
+    let (elapsed, calls) = std::thread::scope(|scope| {
+        let chunk = &chunk;
+        let sender = scope.spawn(move || {
+            for _ in 0..WARM / CHUNK {
+                host.write_all(chunk).unwrap();
+            }
+            ready.recv_timeout(Duration::from_secs(60)).unwrap();
+            for _ in 0..blocks {
+                host.write_all(chunk).unwrap();
+            }
+            host.write_all(&chunk[..17]).unwrap();
+            host.shutdown(Shutdown::Write).unwrap();
+        });
+        receive(WARM);
+        let start = Instant::now();
+        begin.send(()).unwrap();
+        let calls = receive(total);
+        let elapsed = start.elapsed().as_secs_f64();
+        sender.join().unwrap();
+        (elapsed, calls)
+    });
+    loop {
+        match client.recv(1, 0) {
+            Err(NetError(11)) => wait(1),
+            Ok(r) if r.data.is_empty() => break,
+            other => panic!("expected EOF, got {:?}", other.map(|r| r.data.len())),
+        }
+    }
+    let sent = blocks + 1;
+    println!(
+        "gateway_nat,tcp,download,{CHUNK},1,{sample},{elapsed:.6},{total},{total},{sent},{calls},0,0,ok"
+    );
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--wire-child") {
@@ -684,6 +779,11 @@ fn main() {
                     );
                 }
             }
+        }
+    }
+    if filter == "gateway_nat:tcp:download:1" {
+        for sample in 0..samples {
+            gateway_download(sample, seconds);
         }
     }
     if filter.is_empty() || filter == "gateway_nat:tcp:bulk:256" {

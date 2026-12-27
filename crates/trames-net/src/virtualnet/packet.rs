@@ -40,7 +40,7 @@ pub(super) struct Outgoing {
 }
 #[derive(Default)]
 pub(crate) struct Port {
-    pub rx: VecDeque<(Vec<u8>, u32, u32, u16)>,
+    pub rx: VecDeque<trames_tcpip_core::device::Packet>,
     pub(super) tx: VecDeque<Outgoing>,
     pub(super) offload: Option<super::gso::Device>,
     // Benchmark-only propagation, absent from production builds. The caller
@@ -48,7 +48,7 @@ pub(crate) struct Port {
     #[cfg(test)]
     pub(super) propagation: Duration,
     #[cfg(test)]
-    delayed: VecDeque<(Instant, Vec<u8>, u32, u32)>,
+    delayed: VecDeque<(Instant, trames_tcpip_core::device::Packet)>,
     next_raw_id: u16,
     pub(super) fragments: Reassembly,
     pub(super) ip_settings: Option<Arc<crate::IpSettings>>,
@@ -112,7 +112,14 @@ impl Port {
         if self.rx.len() >= QUEUE {
             return false;
         }
-        self.rx.push_back((p, ingress, 0, mss));
+        self.rx.push_back((
+            p,
+            PacketMeta {
+                ingress_index: ingress,
+                tcp_segment_size: mss,
+                ..Default::default()
+            },
+        ));
         true
     }
     pub fn receive_packet(&mut self, p: Vec<u8>) -> bool {
@@ -150,7 +157,14 @@ impl Port {
                 }
             }
         };
-        self.rx.push_back((packet.0, ingress, packet.1, 0));
+        self.rx.push_back((
+            packet.0,
+            PacketMeta {
+                ingress_index: ingress,
+                mark: packet.1,
+                ..Default::default()
+            },
+        ));
         true
     }
 }
@@ -173,33 +187,15 @@ impl Device for Port {
         #[cfg(test)]
         if !self.propagation.is_zero() {
             let now = Instant::now();
-            while let Some((packet, index, mark, _)) = self.rx.pop_front() {
-                self.delayed
-                    .push_back((now + self.propagation, packet, index, mark));
+            while let Some(packet) = self.rx.pop_front() {
+                self.delayed.push_back((now + self.propagation, packet));
             }
             if self.delayed.front().is_none_or(|(due, ..)| *due > now) {
                 return None;
             }
-            let (_, packet, ingress_index, mark) = self.delayed.pop_front()?;
-            return Some((
-                packet,
-                PacketMeta {
-                    ingress_index,
-                    mark,
-                    ..Default::default()
-                },
-            ));
+            return self.delayed.pop_front().map(|(_, packet)| packet);
         }
-        let (p, ingress_index, mark, tcp_segment_size) = self.rx.pop_front()?;
-        Some((
-            p,
-            PacketMeta {
-                ingress_index,
-                tcp_segment_size,
-                mark,
-                ..Default::default()
-            },
-        ))
+        self.rx.pop_front()
     }
     fn transmit(&mut self, mut p: Vec<u8>, meta: PacketMeta) -> core::result::Result<(), Vec<u8>> {
         if self.tx.len() >= QUEUE {
@@ -473,8 +469,8 @@ mod tests {
         atomic[42..44].fill(0);
         atomic[48..].fill(0x5a);
         assert!(port.receive_marked(atomic, 5, 33, Some(start)));
-        let (packet, ingress, mark, _) = port.rx.pop_front().unwrap();
-        assert_eq!((ingress, mark), (5, 33));
+        let (packet, meta) = port.rx.pop_front().unwrap();
+        assert_eq!((meta.ingress_index, meta.mark), (5, 33));
         assert_eq!(packet[6], 17);
         assert_eq!(packet.len(), frames[0].len() - 8);
         assert!(packet[40..].iter().all(|b| *b == 0x5a));
@@ -482,7 +478,17 @@ mod tests {
         for part in &frames[1..] {
             assert!(port.receive_marked(part.clone(), 5, 42, Some(start)));
         }
-        assert_eq!(port.rx.pop_front().unwrap(), (original, 5, 17, 0));
+        assert_eq!(
+            port.rx.pop_front().unwrap(),
+            (
+                original,
+                PacketMeta {
+                    ingress_index: 5,
+                    mark: 17,
+                    ..Default::default()
+                }
+            )
+        );
         assert_eq!(port.fragments.deadline(), None);
     }
 
@@ -509,7 +515,7 @@ mod tests {
             for part in &frames[1..] {
                 assert!(port.receive_marked(part.clone(), 4, 33, Some(first)));
             }
-            assert_eq!(port.rx.pop_front().unwrap().2, 12);
+            assert_eq!(port.rx.pop_front().unwrap().1.mark, 12);
             port.fragments.assert_accounting();
             assert!(port.fragments.deadline().is_none());
         }

@@ -7,6 +7,94 @@ fn valid_source(ip: IpAddr) -> bool {
 }
 
 impl Interface {
+    /// Coalesce only traffic that the current receiver can consume as a
+    /// batch. Use this after packet-level routing and observation. A changed
+    /// socket binding or filter is checked again during poll.
+    pub fn coalesce(
+        &self,
+        now: Instant,
+        sockets: &mut SocketSet<'_>,
+        packets: &mut alloc::collections::VecDeque<crate::device::Packet>,
+    ) -> usize {
+        if packets.len() < 2 {
+            return 0;
+        }
+        sockets.reconcile(now);
+        crate::device::gro::coalesce_if(packets, |h, src, dst, index| {
+            self.can_coalesce(sockets, h, src, dst, index)
+        })
+    }
+    fn can_coalesce(
+        &self,
+        sockets: &SocketSet<'_>,
+        h: IpHeader,
+        src: u16,
+        dst: u16,
+        index: u32,
+    ) -> bool {
+        let local = SocketAddr::new(h.destination, dst);
+        let peer = SocketAddr::new(h.source, src);
+        if sockets
+            .candidates(Key::Raw(h.source.is_ipv6(), h.protocol))
+            .next()
+            .is_some()
+        {
+            return false;
+        }
+        match h.protocol {
+            ip::UDP => self
+                .udp_owner(sockets, local, peer, index)
+                .is_some_and(|id| sockets.get::<udp::Socket>(id).accepts_gro()),
+            ip::TCP => sockets.stream(local, peer, index).is_some_and(|id| {
+                sockets
+                    .get::<crate::socket::tcp::Socket>(id)
+                    .can_aggregate()
+            }),
+            _ => false,
+        }
+    }
+    // Re-evaluate eligibility at the receiver. A raw socket, a per-packet
+    // filter, an unbound port or a regular UDP socket sees individual
+    // packets even if the transmitting device supported offload.
+    pub(super) fn unpack(
+        &mut self,
+        sockets: &SocketSet<'_>,
+        bytes: &[u8],
+        p: IpPacket<'_>,
+        mut meta: PacketMeta,
+    ) -> Option<bool> {
+        use crate::device;
+        let h = p.header;
+        if p.fragment.is_some()
+            || p.prefix.len() != h.size()
+            || p.prefix.len() + p.payload.len() != bytes.len()
+            || meta.udp_segment_size != 0 && meta.tcp_segment_size != 0
+        {
+            return None;
+        }
+        let parts = match h.protocol {
+            ip::UDP if device::udp::valid_shape(p, bytes.len(), meta.udp_segment_size) => {
+                let u = transport::Udp::parse(p.payload).ok()?;
+                if self.can_coalesce(sockets, h, u.src_port, u.dst_port, meta.ingress_index) {
+                    return Some(false);
+                }
+                device::segment_udp(bytes, core::mem::take(&mut meta.udp_segment_size)).ok()?
+            }
+            ip::TCP if meta.tcp_segment_size != 0 => {
+                let t = transport::Tcp::parse(p.payload).ok()?;
+                if !device::valid_tcp_shape(&t, meta.tcp_segment_size) {
+                    return None;
+                }
+                if self.can_coalesce(sockets, h, t.src_port, t.dst_port, meta.ingress_index) {
+                    return Some(false);
+                }
+                device::segment_tcp(bytes, core::mem::take(&mut meta.tcp_segment_size)).ok()?
+            }
+            _ => return None,
+        };
+        self.ingress = Some((parts.into_iter(), meta));
+        Some(true)
+    }
     pub(super) fn raw_input(
         &mut self,
         sockets: &mut SocketSet<'_>,
@@ -56,20 +144,21 @@ impl Interface {
     pub(super) fn udp_input(
         &mut self,
         sockets: &mut SocketSet<'_>,
-        p: IpPacket<'_>,
+        packet: (IpHeader, core::ops::Range<usize>, Vec<u8>),
         meta: PacketMeta,
         raw: bool,
         forwarder: &mut Option<&mut dyn Forwarder>,
     ) -> Option<Output> {
-        let h = p.header;
+        let (h, range, packet) = packet;
+        let payload = &packet[range.clone()];
         let v4 = h.source.is_ipv4();
-        if !transport::valid_checksum(h.source, h.destination, ip::UDP, p.payload) {
+        if !transport::valid_checksum(h.source, h.destination, ip::UDP, payload) {
             if v4 {
                 self.cx.counters.udp_invalid += 1;
             }
             return None;
         }
-        let message = transport::Udp::parse(p.payload).ok()?;
+        let message = transport::Udp::parse(payload).ok()?;
         if message.dst_port == 0 {
             return None;
         }
@@ -78,18 +167,21 @@ impl Interface {
         if let Some(handle) = self.udp_owner(sockets, local, peer, meta.ingress_index) {
             let socket = sockets.udp_receiver(handle);
             let empty = !socket.can_recv();
-            match socket.deliver(
-                peer,
-                local,
+            let n = message.payload.len();
+            let data = range.start + 8..range.start + 8 + n;
+            let metadata = udp::UdpMetadata {
+                endpoint: peer,
+                local_address: Some(local.ip()),
+                local_port: local.port(),
                 meta,
-                p.payload,
-                (self.cx.config.receive_clock)(),
-            ) {
+                received_ns: (self.cx.config.receive_clock)(),
+            };
+            match socket.deliver_packet(metadata, packet, data) {
                 Ok(true) => {
                     if empty && let Some(token) = socket.reader {
                         self.cx.udp_ready.push(token);
                     }
-                    self.cx.udp_pressure |= socket.receive_pressure(message.payload.len());
+                    self.cx.udp_pressure |= socket.receive_pressure(n);
                 }
                 Err(_) if v4 => self.cx.counters.udp_rcvbuf_errors += 1,
                 _ => {}
@@ -120,7 +212,7 @@ impl Interface {
                         peer,
                         local,
                         meta,
-                        p.payload,
+                        payload,
                         (self.cx.config.receive_clock)(),
                     ) {
                         Ok(true) => {
@@ -144,16 +236,13 @@ impl Interface {
             return None;
         }
         let n = if v4 { 548 } else { 1232 };
-        let mut body = Vec::with_capacity(n.min(p.prefix.len() + p.payload.len()));
-        body.extend_from_slice(&p.prefix[..n.min(p.prefix.len())]);
-        body.extend_from_slice(&p.payload[..(n - body.len()).min(p.payload.len())]);
         self.icmp_reply(
             h,
             icmp::Message {
                 kind: if v4 { 3 } else { 1 },
                 code: if v4 { 3 } else { 4 },
                 parameter: [0; 4],
-                data: &body,
+                data: &packet[..n.min(range.end)],
             },
         )
     }
