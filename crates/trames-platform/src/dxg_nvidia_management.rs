@@ -16,6 +16,14 @@ const DEVICE: u32 = 0x80;
 const SUBDEVICE: u32 = 0x2080;
 const USER_SHARED_DATA: u32 = 0xde;
 const BINAPI: u32 = 0x2081;
+const INFOROM: u32 = 0x90e7;
+const GET_CLASSES: u32 = 0x800292;
+const GET_HEADS: u32 = 0x730102;
+const GET_OUTPUTS: u32 = 0x730107;
+const GET_THERM_CHANNELS: u32 = 0x2080852a;
+const GET_FANS: u32 = 0x2080852e;
+const GET_CLOCK_EVENTS: u32 = 0x2080a080;
+const GET_POWER_CHANNELS: u32 = 0x2080a612;
 
 #[derive(Default)]
 pub(crate) struct Clients(Mutex<Registry>);
@@ -24,21 +32,49 @@ struct Registry {
     next: u32,
     live: BTreeMap<u32, Arc<Mutex<Client>>>,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Object {
     owner: u32,
     class: u32,
-    thermal_mask: u32,
+    fan_mask: u32,
+    channel_mask: u32,
+    clock_event_mask: u32,
+    power_mask: u32,
     display_heads: u32,
+    output_mask: u32,
+    has_inforom: bool,
 }
 impl Object {
     fn new(owner: u32, class: u32) -> Self {
         Self {
             owner,
             class,
-            thermal_mask: 0,
-            display_heads: 0,
+            ..Self::default()
         }
+    }
+
+    // Discovery belongs to the queried RM object. A failed refresh, including
+    // a vendor error inside a successful KMT call, invalidates the old result.
+    fn refreshed(mut self, cmd: u32, body: &[u8], ok: bool) -> Option<Self> {
+        let discovered = |at| if ok { word(body, at) } else { 0 };
+        match cmd {
+            GET_HEADS => self.display_heads = discovered(8),
+            GET_OUTPUTS => self.output_mask = discovered(4),
+            GET_FANS => self.fan_mask = discovered(4),
+            GET_THERM_CHANNELS => self.channel_mask = discovered(4),
+            GET_CLOCK_EVENTS => self.clock_event_mask = discovered(4),
+            GET_POWER_CHANNELS => self.power_mask = discovered(8),
+            GET_CLASSES => {
+                let n = discovered(0) as usize;
+                self.has_inforom = n <= (body.len() - 4) / 4
+                    && body[4..]
+                        .chunks_exact(4)
+                        .take(n)
+                        .any(|v| word(v, 0) == INFOROM);
+            }
+            _ => return None,
+        }
+        Some(self)
     }
 }
 struct Client {
@@ -132,7 +168,13 @@ impl Clients {
                             | (DEVICE, DISPLAY, 0)
                             | (SUBDEVICE, USER_SHARED_DATA, 8)
                             | (SUBDEVICE, BINAPI, 4)
+                            | (SUBDEVICE, INFOROM, 0)
                     )
+                    || (word(data, 60) == INFOROM
+                        && !client
+                            .objects
+                            .get(&object.owner)
+                            .is_some_and(|gpu| gpu.has_inforom))
                 {
                     return Err(1);
                 }
@@ -167,14 +209,10 @@ impl Clients {
         put(data, 48, id);
         put(data, 52, parent);
         put(data, 56, key);
-        // A failed refresh must not leave old selectors authorized.
-        if op == CONTROL && matches!(key, 0x730102 | 0x2080852e) {
-            let object = client.objects.get_mut(&parent).unwrap();
+        if op == CONTROL {
             let ok = result.is_ok() && succeeded(data, 64);
-            if key == 0x730102 {
-                object.display_heads = if ok { word(data, 76) } else { 0 };
-            } else {
-                object.thermal_mask = if ok { word(data, 72) } else { 0 };
+            if let Some(updated) = object.refreshed(key, &data[68..], ok) {
+                client.objects.insert(parent, updated);
             }
         }
         let result = result?;
@@ -263,7 +301,9 @@ impl Client {
             (ROOT, 0x214, 384) => zero(body),
             // PCI info, drain-state query, attach/wait and ID info. The
             // optional nested name pointer and all output fields start zero.
-            (ROOT, 0x21b | 0x279, 12) | (ROOT, 0x289 | 0x290, 4) | (ROOT, 0x202, 40) => {
+            // GPUACCT_GET_ACCOUNTING_STATE (0xb02) requires pid == 0.
+            // Neither process lists nor per-process records are exposed.
+            (ROOT, 0x21b | 0x279 | 0xb02, 12) | (ROOT, 0x289 | 0x290, 4) | (ROOT, 0x202, 40) => {
                 self.gpus.contains(&word(body, 0)) && zero(&body[4..])
             }
             (ROOT, 0x215, 132) => {
@@ -274,9 +314,16 @@ impl Client {
             }
             (DEVICE, 0x800289, 8)
             | (DEVICE, 0x80028e, 1)
+            | (DEVICE, GET_CLASSES, 804)
             | (DEVICE, 0x800294, 4)
+            // InfoROM can report only its most recent BBX flush time.
+            | (INFOROM, 0x90e70113, 16)
             | (BINAPI, 0x20810108, 992) => zero(body),
-            (DISPLAY, 0x730102, 12) => zero(body),
+            (DISPLAY, GET_HEADS | GET_OUTPUTS, 12) => zero(body),
+            (DISPLAY, 0x730108, 16) => {
+                let mask = word(body, 8);
+                zero(&body[..8]) && mask != 0 && mask & !object.output_mask == 0 && zero(&body[12..])
+            }
             // GET_ACTIVE uses a zero-based head index. NVML walks past
             // the first head when that output is inactive.
             (DISPLAY, 0x73010c, 16) => {
@@ -289,6 +336,15 @@ impl Client {
                 matches!(&body[..3], b"OBD" | b"PWR" | b"CFG" | b"EEN" | b"PBL") && zero(&body[3..])
             }
             (SUBDEVICE, 0x20800157, 0) | (SUBDEVICE, 0x20801357, 4) => zero(body),
+            // GET_INFO_V2: the driver's two-word board identifier or a
+            // single GPU_LOCAL_EGM_CAPABILITY selector, never EGM addresses.
+            (SUBDEVICE, 0x20800102, 580) => {
+                match (word(body, 0), word(body, 4)) {
+                    (1, 0x3a) => zero(&body[8..]),
+                    (2, 0x23) => word(body, 8) == 0 && word(body, 12) == 0x24 && zero(&body[16..]),
+                    _ => false,
+                }
+            }
             (SUBDEVICE, 0x20800406, 264) => word(body, 0) == 0x501 && zero(&body[4..]),
             (SUBDEVICE, 0x2080014a, 268) => {
                 word(body, 0) == 0 && matches!(word(body, 4), 0 | 2) && zero(&body[8..])
@@ -297,11 +353,71 @@ impl Client {
             // Only fixed inline layouts and specific counter selectors. No
             // mappings of USER_SHARED_DATA and no setters or process queries.
             (SUBDEVICE, 0x20800110, 68)
-            | (SUBDEVICE, 0x20800131 | 0x20802068, 4)
+            | (SUBDEVICE, 0x2080013f, 136)
+            | (SUBDEVICE, 0x20800156 | 0x208001a4, 16)
+            | (SUBDEVICE, 0x208001a3, 56)
+            | (SUBDEVICE, 0x20803083, 39)
+            | (SUBDEVICE, 0x20803601, 72)
+            | (SUBDEVICE, 0x20800131 | 0x208001b2 | 0x20802068, 4)
+            // Aggregate encoder and frame-capture statistics only.
+            | (SUBDEVICE, 0x2080016d | 0x2080017b, 12)
+            // ECC counters, repair status and the inline retired VRAM list.
+            | (SUBDEVICE, 0x20803400, 96)
+            | (SUBDEVICE, 0x20803401, 40)
+            | (SUBDEVICE, 0x20803404, 2)
+            | (SUBDEVICE, 0x20801322, 2056)
+            // NVML queries these even on hardware without the feature.
+            // Preserve the RM result (including NV_ERR_NOT_SUPPORTED).
+            | (SUBDEVICE, 0x2080012f, 1664)
+            | (SUBDEVICE, 0x20809038, 4)
+            | (SUBDEVICE, 0x2080a63c, 28)
+            | (SUBDEVICE, 0x2080a0f2, 96)
+            | (SUBDEVICE, 0x20801830, 4)
+            // Remapped rows (8-byte header + 512 inline entries) and histogram.
+            | (SUBDEVICE, 0x20801344, 6152)
+            | (SUBDEVICE, 0x20801347, 20)
+            // Supported clock tables and clock event metadata.
+            | (SUBDEVICE, 0x2080a0a7, 17676)
+            | (SUBDEVICE, 0x2080a0a4, 67396)
+            | (SUBDEVICE, 0x2080a06e | 0x2080a014, 12)
+            | (SUBDEVICE, 0x20809019, 12336)
+            | (SUBDEVICE, 0x2080901a, 2052)
+            | (SUBDEVICE, 0x208090b0, 1056)
+            | (SUBDEVICE, GET_CLOCK_EVENTS, 52)
             | (SUBDEVICE, 0x20809009, 8)
-            | (SUBDEVICE, 0x2080852e, 1432)
+            // Thermal channels, limits and cooling policy tables.
+            | (SUBDEVICE, GET_THERM_CHANNELS, 1784)
+            | (SUBDEVICE, 0x20808536, 25552)
+            | (SUBDEVICE, 0x2080853a, 15352)
+            | (SUBDEVICE, 0x20808542, 504)
+            | (SUBDEVICE, GET_FANS, 1432)
+            | (SUBDEVICE, 0x2080a60b, 1928)
             | (SUBDEVICE, 0x2080a618, 20000)
-            | (SUBDEVICE, 0x2080a612, 54352) => zero(body),
+            | (SUBDEVICE, GET_POWER_CHANNELS, 54352) => zero(body),
+            // Only the replay and RX/TX counter sets used by NVML.
+            (SUBDEVICE, 0x20801813, 76) => matches!(word(body, 0), 2 | 4) && zero(&body[4..]),
+            (SUBDEVICE, 0x20801819, 32) => matches!(word(body, 0), 1 | 2) && zero(&body[4..]),
+            (SUBDEVICE, 0x20801829, 12) => word(body, 0) == 1 && zero(&body[4..]),
+            (SUBDEVICE, 0x20802087, 12) => matches!(word(body, 0), 1..=4) && zero(&body[4..]),
+            // GPUMON utilization samples V2 embeds a ring after its 16-byte
+            // header. V1 takes a pointer and must never be forwarded here.
+            (SUBDEVICE, 0x20802096, 55888) => {
+                word(body, 0) == 2
+                    && word(body, 4) as usize == body.len() - 16
+                    && zero(&body[8..])
+            }
+            (SUBDEVICE, 0x20809040, 4808) => word(body, 0) == 3 && zero(&body[4..]),
+            (SUBDEVICE, 0x2080a079, 83972) => {
+                word(body, 0) == 1 && word(body, 4) == 0x2a && zero(&body[8..])
+            }
+            (SUBDEVICE, 0x20808546, 24) => {
+                // NVML reuses the previous result while walking limit IDs.
+                if !(9..=0x15).contains(&word(body, 0)) {
+                    return false;
+                }
+                body[4..].fill(0);
+                true
+            }
             (SUBDEVICE, 0x20809064, 520) => {
                 word(body, 0) == 0
                     && word(body, 4) == 1
@@ -315,16 +431,12 @@ impl Client {
                     && word(body, 20) == 16
                     && zero(&body[24..])
             }
-            (SUBDEVICE, 0x2080852f, 844) => {
-                // The loader leaves the inline sensor result array
-                // uninitialized. Preserve only the discovered input mask.
-                let mask = word(body, 4);
-                if mask == 0 || mask & !object.thermal_mask != 0 {
-                    return false;
-                }
-                body.fill(0);
-                put(body, 4, mask);
-                true
+            (SUBDEVICE, 0x2080852f, 844) => masked_output(body, 4, object.fan_mask),
+            (SUBDEVICE, 0x2080852c, 1440) => masked_output(body, 8, object.channel_mask),
+            (SUBDEVICE, 0x2080a081, 1872) => masked_output(body, 12, object.clock_event_mask),
+            (SUBDEVICE, 0x2080a613, 79936) => masked_output(body, 4, object.power_mask),
+            (SUBDEVICE, 0x2080a61a, 13840) => {
+                zero(&body[..16]) && word(body, 16) == 4 && zero(&body[20..])
             }
             (SUBDEVICE, 0x2080a637, 96024) => {
                 zero(&body[..20]) && word(body, 20) == 1 && zero(&body[24..])
@@ -334,6 +446,18 @@ impl Client {
             _ => false,
         }
     }
+}
+
+// Only the discovered mask is input. NVML may leave stale result data
+// elsewhere in this inline buffer. The driver returns the complete array.
+fn masked_output(body: &mut [u8], at: usize, available: u32) -> bool {
+    let mask = word(body, at);
+    if mask == 0 || mask & !available != 0 {
+        return false;
+    }
+    body.fill(0);
+    put(body, at, mask);
+    true
 }
 
 #[cfg(test)]
@@ -454,6 +578,128 @@ mod tests {
     }
 
     #[test]
+    fn inforom_reads_require_the_parent_devices_advertised_class() {
+        let clients = Clients::default();
+        let id = open(&clients, 0xc1000002);
+        let create = |parent, key, class, size| {
+            packet(72 + size as usize, ALLOC, &[id, parent, key, class, size])
+        };
+        for dev in [10, 20] {
+            clients
+                .request(&mut create(id, dev, DEVICE, 56), success)
+                .unwrap();
+            clients
+                .request(&mut create(dev, dev + 1, SUBDEVICE, 4), success)
+                .unwrap();
+        }
+        let discover = |count| {
+            let mut list = packet(872, CONTROL, &[id, 10, GET_CLASSES, 804]);
+            clients
+                .request(&mut list, |p| {
+                    put(p, 68, count);
+                    put(p, 76, INFOROM);
+                    success(p)
+                })
+                .unwrap();
+        };
+        let rejected = |parent| {
+            let mut child = create(parent, 12, INFOROM, 0);
+            assert_eq!(clients.request(&mut child, |_| unreachable!()), Err(1));
+        };
+        rejected(11);
+        for count in [1, 201, u32::MAX] {
+            discover(count);
+            rejected(11);
+        }
+        discover(2);
+        rejected(10);
+        rejected(21);
+        clients
+            .request(&mut create(11, 12, INFOROM, 0), success)
+            .unwrap();
+        let read = |key| packet(84, CONTROL, &[id, key, 0x90e70113, 16]);
+        assert_eq!(clients.request(&mut read(11), |_| unreachable!()), Err(1));
+        let mut query = read(12);
+        clients
+            .request(&mut query, |p| {
+                // Preserve the actual vendor status, e.g. an unavailable flush time.
+                put(p, 64, 0x56);
+                success(p)
+            })
+            .unwrap();
+        assert_eq!(word(&query, 64), 0x56);
+        clients
+            .request(&mut packet(64, FREE, &[id, 10, 11]), success)
+            .unwrap();
+        assert_eq!(clients.request(&mut read(12), |_| unreachable!()), Err(22));
+    }
+
+    #[test]
+    fn sensor_and_clock_masks_are_per_object_and_expire_when_refresh_fails() {
+        let clients = Clients::default();
+        let id = open(&clients, 0xc1000003);
+        clients
+            .request(&mut packet(128, ALLOC, &[id, id, 10, DEVICE, 56]), success)
+            .unwrap();
+        for key in [11, 12] {
+            clients
+                .request(
+                    &mut packet(76, ALLOC, &[id, 10, key, SUBDEVICE, 4]),
+                    success,
+                )
+                .unwrap();
+        }
+        for (kind, size, discovered_at, query, len, offset) in [
+            (GET_THERM_CHANNELS, 1784, 4, 0x2080852c, 1440, 8),
+            (GET_CLOCK_EVENTS, 52, 4, 0x2080a081, 1872, 12),
+            (GET_POWER_CHANNELS, 54352, 8, 0x2080a613, 79936, 4),
+            (GET_FANS, 1432, 4, 0x2080852f, 844, 4),
+        ] {
+            let discover = || packet(68 + size as usize, CONTROL, &[id, 11, kind, size]);
+            let data = |key, mask| {
+                let mut p = packet(68 + len as usize, CONTROL, &[id, key, query, len]);
+                p[68..].fill(0xcd);
+                put(&mut p, 68 + offset, mask);
+                p
+            };
+            let denied = |key, mask| {
+                assert_eq!(
+                    clients.request(&mut data(key, mask), |_| unreachable!()),
+                    Err(1)
+                )
+            };
+            denied(11, 1);
+            clients
+                .request(&mut discover(), |p| {
+                    put(p, 68 + discovered_at, 5);
+                    success(p)
+                })
+                .unwrap();
+            denied(12, 1);
+            denied(11, 0);
+            denied(11, 3);
+            let mut payload = data(11, 4);
+            clients
+                .request(&mut payload, |p| {
+                    assert_eq!(word(p, 68 + offset), 4);
+                    assert!(zero(&p[68..68 + offset]) && zero(&p[72 + offset..]));
+                    p[68..].fill(0xad);
+                    success(p)
+                })
+                .unwrap();
+            assert!(payload[68..].iter().all(|v| *v == 0xad));
+            clients
+                .request(&mut discover(), |p| {
+                    put(p, 68 + discovered_at, u32::MAX);
+                    put(p, 64, 0x56);
+                    success(p)
+                })
+                .unwrap();
+            denied(11, 4);
+        }
+    }
+
+    #[test]
     fn display_queries_use_only_the_current_objects_discovered_heads() {
         let clients = Clients::default();
         let id = open(&clients, 0xc1001000);
@@ -490,6 +736,25 @@ mod tests {
         }
         assert_eq!(clients.request(&mut discover(), |_| Err(5)), Err(5));
         rejected(active(display, 0));
+        let outputs = || packet(80, CONTROL, &[id, display, GET_OUTPUTS, 12]);
+        let connected = |key, mask| packet(84, CONTROL, &[id, key, 0x730108, 16, 0, 0, 0, mask]);
+        rejected(connected(display, 0x100));
+        clients
+            .request(&mut outputs(), |p| {
+                put(p, 72, 0x7f00);
+                success(p)
+            })
+            .unwrap();
+        clients
+            .request(&mut connected(display, 0x100), success)
+            .unwrap();
+        rejected(connected(display + 1, 0x100));
+        rejected(connected(display, 0x8100));
+        let mut forced = connected(display, 0x7f00);
+        put(&mut forced, 72, 1);
+        rejected(forced);
+        assert_eq!(clients.request(&mut outputs(), |_| Err(5)), Err(5));
+        rejected(connected(display, 0x100));
     }
 
     #[test]
@@ -503,6 +768,49 @@ mod tests {
         let device = Object::new(1, DEVICE);
         for (cmd, size, selectors) in [
             (0x20800131, 4, &[][..]),
+            (0x20800102, 580, &[(0, 1), (4, 0x3a)]),
+            (0x20800102, 580, &[(0, 2), (4, 0x23), (12, 0x24)]),
+            (0x2080013f, 136, &[]),
+            (0x20800156, 16, &[]),
+            (0x208001a4, 16, &[]),
+            (0x208001a3, 56, &[]),
+            (0x20803083, 39, &[]),
+            (0x20803601, 72, &[]),
+            (0x2080016d, 12, &[]),
+            (0x2080017b, 12, &[]),
+            (0x20803400, 96, &[]),
+            (0x20803401, 40, &[]),
+            (0x20803404, 2, &[]),
+            (0x2080012f, 1664, &[]),
+            (0x20809038, 4, &[]),
+            (0x2080a63c, 28, &[]),
+            (0x2080a0f2, 96, &[]),
+            (0x20801830, 4, &[]),
+            (0x20801322, 2056, &[]),
+            (0x20801813, 76, &[(0, 2)]),
+            (0x20801819, 32, &[(0, 1)]),
+            (0x20801829, 12, &[(0, 1)]),
+            (0x20802087, 12, &[(0, 4)]),
+            (0x20802096, 55888, &[(0, 2), (4, 55872)]),
+            (0x20809040, 4808, &[(0, 3)]),
+            (0x2080a0a4, 67396, &[]),
+            (0x2080a60b, 1928, &[]),
+            (0x2080a61a, 13840, &[(16, 4)]),
+            (0x208001b2, 4, &[]),
+            (0x20801344, 6152, &[]),
+            (0x20801347, 20, &[]),
+            (0x2080a0a7, 17676, &[]),
+            (0x2080a06e, 12, &[]),
+            (0x2080a014, 12, &[]),
+            (0x20809019, 12336, &[]),
+            (0x2080901a, 2052, &[]),
+            (0x208090b0, 1056, &[]),
+            (GET_CLOCK_EVENTS, 52, &[]),
+            (0x2080a079, 83972, &[(0, 1), (4, 0x2a)]),
+            (GET_THERM_CHANNELS, 1784, &[]),
+            (0x20808536, 25552, &[]),
+            (0x2080853a, 15352, &[]),
+            (0x20808542, 504, &[]),
             (0x20802068, 4, &[]),
             (0x20809009, 8, &[]),
             (0x2080852e, 1432, &[]),
@@ -530,10 +838,32 @@ mod tests {
             body[size - 1] = 1;
             assert!(!client.control(subdevice, cmd, &mut body));
         }
+        // Similar selectors for clearing counters, changing state, returning
+        // process details or ECC injection must never reach the host.
+        for (cmd, size) in [
+            (0x20801814, 76),
+            (0x20801820, 32),
+            (0x2080016e, 12),
+            (0x2080017c, 12),
+            (0x20800130, 4),
+            (0x20803403, 40),
+        ] {
+            assert!(!client.control(subdevice, cmd, &mut vec![0; size]));
+        }
+        for id in [8, 9, 0x15, 0x16, u32::MAX] {
+            let mut limit = [0x5a; 24];
+            put(&mut limit, 0, id);
+            let accepted = client.control(subdevice, 0x20808546, &mut limit);
+            assert_eq!(accepted, matches!(id, 9 | 0x15));
+            if accepted {
+                assert_eq!(word(&limit, 0), id);
+                assert!(zero(&limit[4..]));
+            }
+        }
         let mut fan = [0xab; 844];
         put(&mut fan, 4, 3);
         assert!(!client.control(subdevice, 0x2080852f, &mut fan));
-        subdevice.thermal_mask = 3;
+        subdevice.fan_mask = 3;
         assert!(client.control(subdevice, 0x2080852f, &mut fan));
         assert!(zero(&fan[..4]) && zero(&fan[8..]));
         assert_eq!(word(&fan, 4), 3);
@@ -575,5 +905,10 @@ mod tests {
             })
             .unwrap();
         assert!(zero(&valid[84..92]));
+        let account = |pid| packet(80, CONTROL, &[id, id, 0xb02, 12, 0, 0x100, pid]);
+        clients.request(&mut account(0), success).unwrap();
+        assert_eq!(clients.request(&mut account(9), |_| unreachable!()), Err(1));
+        let mut list = packet(68 + 16012, CONTROL, &[id, id, 0xb04, 16012, 0, 0x100]);
+        assert_eq!(clients.request(&mut list, |_| unreachable!()), Err(1));
     }
 }

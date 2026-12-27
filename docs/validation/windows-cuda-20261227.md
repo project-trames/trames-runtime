@@ -29,6 +29,9 @@ Trames kernels. PyTorch used a separate offline installation with CUDA 12.8.
 | Restart without either opt-in | No device or added paths | Same |
 | NVML model, driver and total memory | RTX 4070 SUPER, 610.88, 12282 MiB | Same |
 | `nvidia-smi -L` and read-only telemetry | Listed, 32 fields returned | Same |
+| `nvidia-smi -q -x` device fields compared with Docker | 123 available, 94 N/A | Same |
+| Supported memory clocks and graphics clocks | 5 groups, 790 entries | Same |
+| `nvidia-smi -q -d UTILIZATION,CLOCK` history | 8 sample groups | Same |
 | CUDA Runtime 12.9 and VMM probe | 11 of 11 | 11 of 11 |
 | PyTorch 2.7.0+cu128 with cuDNN 9.7.1 | 11 CPU reference checks | Same |
 | PTX JIT, copies, launches, fences and teardown | PASS | PASS |
@@ -69,6 +72,26 @@ a duplicate, then shut down. All five vectors had 1024 finite components
 and unit norm within 1e-5. The largest absolute component difference against
 the same batch served by Docker on this machine was zero. The duplicate
 vectors matched. No production listener or traffic was moved.
+
+Each resident service then handled ten batches of five inputs and two
+batches of 32, for 114 normalized vectors per kernel. A separate offline
+Docker container used the same image, a read-only mount of the model
+volume and the same synthetic inputs. Its ten small batches and all
+small batches on Trames matched the five-input reference exactly. Across
+26 Docker batches of 32, the largest same-position component difference
+was 0.000555796 and the minimum cosine similarity was 0.99999665845.
+Comparing each kernel against those Docker batches produced the same
+bounds. Every large-batch vector occurred exactly in at least one Docker
+batch for the same input, allowing repeated inputs at different positions.
+Large batches are not bitwise reproducible at a fixed position.
+
+The XML comparison grouped repeated leaves by their path below the GPU,
+excluding the process and accounting lists. All 217 paths matched Docker
+in availability, including features the board reports as unavailable.
+Temperature, consumption and load can change between samples. The full
+ordered clock table, including every repeated frequency, matched exactly.
+The accounting mode is visible. The separate `accounted_processes` request
+remains blocked.
 
 ## Scope
 

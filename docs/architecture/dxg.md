@@ -199,20 +199,30 @@ translation and hardware validation.
 * NVML uses adapter-only escapes. The adapter owns a set of private RM
   clients. Linux receives a local ID for each root. Child creation, control
   and release require the original parent and class. Probed GPU IDs scope
-  attachment and identification requests. Display, shared-data and binary
-  API child objects admit only the observed parent classes and sizes. A
-  free also retires the subtree. The fixed inline controls cover identity,
-  framebuffer usage, utilization, fan speed, power, performance state and
-  clocks. Fan status accepts only the sensor mask discovered for that
-  subdevice. The remaining result array is cleared before the call.
+  attachment and identification requests. Freeing a parent retires its
+  subtree. An InfoROM object requires a subdevice whose parent advertised
+  its class in the [device class list](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/ctrl/ctrl0080/ctrl0080gpu.h).
+  It admits only the [last BBX flush time](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/ctrl/ctrl90e7/ctrl90e7bbx.h).
+  The driver can return an unavailable reading even when KMT succeeded.
+  Fixed inline queries cover identity, framebuffer usage, row remapping,
+  PCIe, clocks, thermal limits, power and aggregate media statistics.
+  The [utilization history query](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080perf.h)
+  uses the V2 inline ring. Its pointer-based predecessor remains disabled.
+  Fan, thermal, clock event and power masks are scoped to the owning
+  subdevice. Only selected bits from the matching discovery response may
+  reach the driver. Unused result storage is cleared before submission.
+  Failed discovery calls invalidate earlier masks.
   NVML may visit more than one output when the first is inactive. Each
   GET_ACTIVE index must be below the head count returned by GET_NUM_HEADS
-  on that display object.
+  on that display object. GET_CONNECT_STATE uses only outputs reported by
+  GET_SUPPORTED on that same object, with default flags.
   The public [adapter performance](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_adapter_perfdata)
   and [GPU version](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_gpuversion)
   queries take a physical adapter index and return temperature and firmware
-  information. No host process enumeration or power and clock setters are
-  exposed. Closing the adapter releases surviving roots while their native
+  information. The [accounting mode query](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/ctrl/ctrl0000/ctrl0000gpuacct.h)
+  requires a probed GPU and a zero PID. Host process enumeration, individual
+  session records, ECC injection, counter resets and power or clock setters
+  remain disabled. Closing the adapter releases surviving roots while their native
   adapter is still valid.
   NVML builds its table in userspace from multiple requests. For each
   admitted inline query the driver fills the complete buffer. Guest
