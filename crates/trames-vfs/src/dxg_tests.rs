@@ -199,6 +199,21 @@ impl Context for MockContext {
     }
 }
 impl Device for MockDevice {
+    fn create_synchronization(
+        self: Arc<Self>,
+        args: SyncArgs,
+    ) -> trames_platform::dxg::Result<SyncInfo> {
+        struct TestFence;
+        impl Synchronization for TestFence {}
+        assert_eq!(args.kind, 5);
+        Ok(SyncInfo {
+            status: 0,
+            object: Arc::new(TestFence),
+            memory: None,
+            gpu_address: 0,
+            shared: false,
+        })
+    }
     fn open_shared_sync(
         self: Arc<Self>,
         object: Arc<dyn trames_platform::dxg::SharedObject>,
@@ -419,6 +434,16 @@ fn paging_fence_mapping_uses_guest_va_and_keeps_bytes_until_original_mm_cleanup(
     }
 }
 impl trames_platform::dxg::Adapter for Mock {
+    fn adapter_escape(&self, bytes: &mut [u8]) -> trames_platform::dxg::Result<u32> {
+        if bytes.len() != 68 + 96_024 {
+            return Err(1);
+        }
+        assert_eq!(&bytes[56..60], &0x2080a637u32.to_le_bytes());
+        for (i, value) in bytes[68..].iter_mut().enumerate() {
+            *value = (i ^ (i >> 8)) as u8;
+        }
+        Ok(0x103)
+    }
     fn create_device(
         self: Arc<Self>,
         flags: u32,
@@ -592,9 +617,33 @@ impl Backend for MockBackend {
                 Err(trames_shared::io::ErrorKind::Unsupported.into())
             }
         }
-        assert_eq!(call.operation, Operation::SignalSynchronizationObject2);
-        assert_eq!(call.flags, 2);
-        assert!(call.context.is_some());
+        if call.operation == Operation::SignalSynchronizationObject2 {
+            assert_eq!(call.flags, 2);
+            assert!(call.context.is_some());
+        } else {
+            use Operation::*;
+            assert_eq!(call.objects.len(), 2);
+            assert_eq!(call.values, [u64::MAX, 0x1_0000_0001]);
+            let cpu = matches!(
+                call.operation,
+                WaitForSynchronizationObjectFromCpu | SignalSynchronizationObjectFromCpu
+            );
+            assert_eq!(call.device.is_some(), cpu);
+            assert_eq!(call.context.is_some(), !cpu);
+            if call.operation != WaitForSynchronizationObjectFromCpu {
+                assert!(matches!(
+                    call.operation,
+                    SignalSynchronizationObjectFromCpu
+                        | WaitForSynchronizationObjectFromGpu
+                        | SignalSynchronizationObjectFromGpu
+                ));
+                return Ok(trames_platform::dxg::SyncResult {
+                    status: 0x103,
+                    completion: None,
+                    notifications: Vec::new(),
+                });
+            }
+        }
         Ok(trames_platform::dxg::SyncResult {
             status: 0,
             completion: Some(Arc::new(Ready)),
@@ -1647,9 +1696,37 @@ fn resident_device_lane_preserves_status_and_scopes_retained_handles() {
     struct Board {
         server: wire::Server,
         releases: AtomicUsize,
+        next: AtomicUsize,
+        routes: [Arc<Route>; 2],
     }
-    struct Aperture;
+    #[derive(Default)]
+    struct Route {
+        ready: core::sync::atomic::AtomicBool,
+    }
+    impl Completion for Route {
+        fn ready(&self) -> KmtResult<bool> {
+            Ok(self.ready.load(Relaxed))
+        }
+        fn descriptor(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
+            Err(trames_shared::io::ErrorKind::Unsupported.into())
+        }
+    }
+    struct Aperture([Arc<Route>; 2]);
     impl wire::Aperture for Aperture {
+        fn watch(
+            &self,
+            token: u64,
+            completion: Arc<dyn Completion>,
+        ) -> KmtResult<Arc<dyn Send + Sync>> {
+            assert!(completion.ready()?);
+            let route = &self.0[(token - 47) as usize];
+            // Deliver the first interrupt before the syscall subscribes.
+            // Cancel the second registration before delivering its wake.
+            if token == 47 {
+                route.ready.store(true, Relaxed);
+            }
+            Ok(Arc::new((route.clone(), completion)))
+        }
         fn pin(&self, _: u64, _: u64, _: usize) -> KmtResult<Arc<dyn Sysmem>> {
             Err(1)
         }
@@ -1685,6 +1762,10 @@ fn resident_device_lane_preserves_status_and_scopes_retained_handles() {
                 Ok((status as u32, out))
             }
         }
+        fn completion_route(&self) -> KmtResult<(u64, Arc<dyn Completion>)> {
+            let i = self.next.fetch_add(1, Relaxed);
+            Ok((47 + i as u64, self.routes.get(i).ok_or(75u32)?.clone()))
+        }
         fn offer(&self, len: usize) -> Option<(u64, u64, SharedMapping)> {
             let mut page = Box::new(FencePage([0; 512]));
             assert_eq!(len, 4096);
@@ -1699,9 +1780,15 @@ fn resident_device_lane_preserves_status_and_scopes_retained_handles() {
         }
     }
     let count = Arc::new(AtomicUsize::new(0));
+    let routes = [Arc::new(Route::default()), Arc::new(Route::default())];
     let board = Arc::new(Board {
-        server: wire::Server::new(Arc::new(MockBackend(count.clone())), Arc::new(Aperture)),
+        server: wire::Server::new(
+            Arc::new(MockBackend(count.clone())),
+            Arc::new(Aperture(routes.clone())),
+        ),
         releases: AtomicUsize::new(0),
+        next: AtomicUsize::new(0),
+        routes: routes.clone(),
     });
     let remote = wire::connect(board.clone()).unwrap();
     let info = remote.enumerate(0).unwrap().pop().unwrap();
@@ -1710,6 +1797,16 @@ fn resident_device_lane_preserves_status_and_scopes_retained_handles() {
     assert_eq!(info.adapter.query(13, &mut query), Ok(0));
     assert_eq!(u32::from_le_bytes(query), 795);
     assert_eq!(info.adapter.feature_enabled(36), Ok((0x103, 0xf0001)));
+    // The adapter consumes a single inline telemetry request. Every
+    // output byte, including the tail beyond 64 KiB, returns unchanged.
+    let mut packet = vec![0; 68 + 96_024];
+    packet[56..60].copy_from_slice(&0x2080a637u32.to_le_bytes());
+    assert_eq!(info.adapter.adapter_escape(&mut packet), Ok(0x103));
+    assert_eq!(&packet[56..60], &0x2080a637u32.to_le_bytes());
+    assert!(packet[68..]
+        .iter()
+        .enumerate()
+        .all(|(i, &value)| value == (i ^ (i >> 8)) as u8));
     let (status, device) = info.adapter.create_device(0).unwrap();
     assert_eq!(status, 0x103);
     let mut data = [0; 16];
@@ -1734,6 +1831,69 @@ fn resident_device_lane_preserves_status_and_scopes_retained_handles() {
         Err(12)
     ));
     assert_eq!(board.releases.load(Relaxed), 2);
+    let create = || {
+        device
+            .clone()
+            .create_synchronization(SyncArgs {
+                kind: 5,
+                flags: 0,
+                initial: 0,
+                maximum: 0,
+                affinity: 0,
+                adapter: None,
+                target: 0,
+                time: 0,
+            })
+            .unwrap()
+            .object
+    };
+    let first = create();
+    let second = create();
+    let sync = |operation| {
+        use Operation::*;
+        let cpu = matches!(
+            operation,
+            WaitForSynchronizationObjectFromCpu | SignalSynchronizationObjectFromCpu
+        );
+        SyncCall {
+            operation,
+            device: cpu.then(|| device.clone()),
+            context: (!cpu).then(|| context.clone()),
+            contexts: Vec::new(),
+            objects: vec![first.clone(), second.clone()],
+            values: vec![u64::MAX, 0x1_0000_0001],
+            value: 0,
+            flags: 0,
+        }
+    };
+    for op in [
+        Operation::SignalSynchronizationObjectFromCpu,
+        Operation::WaitForSynchronizationObjectFromGpu,
+        Operation::SignalSynchronizationObjectFromGpu,
+    ] {
+        let result = remote.synchronize(sync(op)).unwrap();
+        assert_eq!(result.status, 0x103);
+        assert!(result.completion.is_none());
+    }
+    for (route, ready) in routes.iter().zip([true, false]) {
+        let before = Arc::strong_count(route);
+        let result = remote
+            .synchronize(sync(Operation::WaitForSynchronizationObjectFromCpu))
+            .unwrap();
+        let completion = result.completion.unwrap();
+        assert_eq!(completion.ready(), Ok(ready));
+        assert_eq!(Arc::strong_count(route), before + 2);
+        drop(completion);
+        assert_eq!(Arc::strong_count(route), before);
+    }
+    let mut bad = sync(Operation::SignalSynchronizationObjectFromCpu);
+    struct ForeignFence;
+    impl Synchronization for ForeignFence {}
+    bad.objects[0] = Arc::new(ForeignFence);
+    assert!(matches!(remote.synchronize(bad), Err(22)));
+    let mut bad = sync(Operation::WaitForSynchronizationObjectFromCpu);
+    bad.values.pop();
+    assert!(matches!(remote.synchronize(bad), Err(22)));
     drop(device);
     assert_eq!(count.load(Relaxed), 1);
     drop(context);

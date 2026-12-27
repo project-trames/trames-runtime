@@ -155,66 +155,117 @@ impl Memory {
         self.pin_anonymous(address, length, false, false)
             .map(ReadBuffer)
     }
-    /// Promote previously unexported anonymous pages into one contiguous
-    /// supervisor allocation without replacing their SharedPage identities.
+    /// Pin one contiguous run of resident RAM. Re-registering an intact
+    /// allocation (including an aligned subrange) needs no new pages. A
+    /// changed range may rehome private pages after the last pin retires.
     ///
     /// # Safety
-    /// The supervisor offers fresh, initialized RAM disjoint from all current
-    /// mappings. It may publish that RAM to the GPU only after success.
+    /// The allocator must supply fresh, initialized RAM disjoint from all
+    /// current mappings. Publish only the returned subrange, keep its pin
+    /// through device retirement and exclude overlapping active offers.
     #[cfg(any(test, target_os = "none"))]
     pub unsafe fn pin_device_ram(
         &mut self,
         address: u64,
         length: usize,
-        mapping: crate::SharedMapping,
-    ) -> Result<PinnedBuffer, MemoryError> {
+        allocate: impl FnOnce() -> Option<crate::SharedMapping>,
+    ) -> Result<(PinnedBuffer, crate::SharedMapping), MemoryError> {
         if let Some(root) = self.owner.shared() {
-            // SAFETY: same quiescent memory root and fresh allocation.
-            return unsafe { root.borrow_mut().pin_device_ram(address, length, mapping) };
+            // SAFETY: same quiescent memory root and allocator.
+            return unsafe { root.borrow_mut().pin_device_ram(address, length, allocate) };
         }
         if !self.tasks_idle()
             || !address.is_multiple_of(PAGE_SIZE)
             || length == 0
             || !length.is_multiple_of(PAGE_SIZE as usize)
-            || !mapping.writable()
+        {
+            return Err(MemoryError::InvalidRange);
+        }
+        self.publish_joined()?;
+        let mut pin = self.pin_device_pages(address, length)?;
+        if let Some(first) = pin.parts[0].0.bytes.device_ram() {
+            let contiguous = pin.parts.iter().enumerate().all(|(i, (p, _, _))| {
+                p.bytes.device_ram().is_some_and(|m| {
+                    Arc::ptr_eq(&first.pages, &m.pages)
+                        && first.offset.checked_add(i * PAGE_SIZE as usize) == Some(m.offset)
+                })
+            });
+            if contiguous {
+                let current = first.clone();
+                return Ok((pin, current));
+            }
+        }
+
+        // Preflight the entire run. A live registration (including a
+        // kernel I/O pin) or shared provider must keep its original bytes.
+        for (i, (p, _, _)) in pin.parts.iter().enumerate() {
+            if p.bytes.device_ram().is_some() {
+                let frame = self.frame(address + i as u64 * PAGE_SIZE).unwrap();
+                let slot = self.owner.frames[frame].as_ref().unwrap();
+                if slot.backing.is_some()
+                    || p.bytes.pins.load(Ordering::Relaxed) != 1
+                    || !slot
+                        .bytes
+                        .shared()
+                        .is_some_and(|b| Arc::ptr_eq(b, &p.bytes))
+                {
+                    return Err(MemoryError::BackingIo(95));
+                }
+            } else if !p.bytes.device_promotable() {
+                return Err(MemoryError::BackingIo(95));
+            }
+        }
+        let mut mapping = allocate().ok_or(MemoryError::BackingIo(12))?;
+        if !mapping.writable()
             || mapping.allocation_offset() != 0
             || mapping.allocation_len() != length
             || !mapping.pointer().addr().is_multiple_of(PAGE_SIZE as usize)
         {
             return Err(MemoryError::InvalidRange);
         }
-        self.publish_joined()?;
-        let pin = self.pin_device_pages(address, length)?;
-        if pin
-            .parts
-            .iter()
-            .any(|(page, _, _)| !page.bytes.device_promotable())
-        {
-            return Err(MemoryError::BackingIo(95));
-        }
+        mapping.device_ram = true;
         #[cfg(any(feature = "software-execution", test))]
         self.retire_cpu_aliases();
-        for (i, (page, _, _)) in pin.parts.iter().enumerate() {
+        for (i, (page, _, _)) in pin.parts.iter_mut().enumerate() {
+            let base = address + i as u64 * PAGE_SIZE;
             let target = mapping
                 .with_offset(i * PAGE_SIZE as usize)
                 .ok_or(MemoryError::InvalidRange)?;
-            // SAFETY: stopped original execution, no registered device
-            // aliases, and a fresh, disjoint destination for this page.
-            let placed = unsafe { page.bytes.promote_device_mapping(target.clone())? };
-            if placed.pointer() != target.pointer() {
-                return Err(MemoryError::BackingIo(95));
+            if page.bytes.device_ram().is_some() {
+                // Private COW has already been resolved. Never retarget a
+                // published resource: the old hardware entry may hold its
+                // owner until the mapping journal is applied before reentry.
+                let frame = self.frame(base).unwrap();
+                let slot = self.owner.frames[frame].as_mut().unwrap();
+                let next = target.shared_page();
+                let replacement = PinnedPage::acquire(&next, &slot.charge)?;
+                page.bytes.with_read(0, PAGE_SIZE as usize, |bytes| {
+                    // SAFETY: fresh unpublished, disjoint destination.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            target.pointer(),
+                            bytes.len(),
+                        );
+                    }
+                });
+                slot.bytes = Arc::new(PageBytes::Concurrent(next));
+                *page = replacement;
+            } else {
+                // SAFETY: stopped original execution and a fresh destination.
+                let placed = unsafe { page.bytes.promote_device_mapping(target.clone())? };
+                if placed.pointer() != target.pointer() {
+                    return Err(MemoryError::BackingIo(95));
+                }
             }
-            self.owner
-                .edits
-                .explicit
-                .insert(address + i as u64 * PAGE_SIZE);
+            self.owner.edits.explicit.insert(base);
         }
         self.owner.revision = self.owner.revision.wrapping_add(1);
         self.owner.discard_projection();
         #[cfg(any(feature = "software-execution", test))]
         self.refresh_mapping_mmu(address, length as u64);
         self.invalidate_translations();
-        Ok(pin)
+        Ok((pin, mapping))
     }
 
     pub(crate) fn pin_device_pages(

@@ -485,6 +485,8 @@ impl MutablePage {
                 #[cfg(any(unix, windows))]
                 file_alias: self.resource.get().and_then(|m| m.file_alias.clone()),
                 external_revision: self.external_revision.clone(),
+                #[cfg(any(test, target_os = "none"))]
+                device_ram: self.resource.get().is_some_and(|m| m.device_ram),
                 base: *base,
                 length: *length,
                 offset: pointer - base,
@@ -574,6 +576,10 @@ impl MutablePage {
             .get()
             .filter(|m| m.file_descriptor().is_some())
             .map(|m| (**m).clone())
+    }
+    #[cfg(any(test, target_os = "none"))]
+    pub(crate) fn device_ram(&self) -> Option<&crate::SharedMapping> {
+        self.resource.get().filter(|m| m.device_ram).map(|m| &**m)
     }
     pub(crate) fn device_promotable(&self) -> bool {
         let _regions = self.lock_regions(u64::MAX);

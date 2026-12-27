@@ -1407,6 +1407,9 @@ use trames_memory::{HardwareStorage, MemoryError, SharedMapping};
 struct Frame([u8; 4096]);
 const PAGE: Layout = Layout::new::<Frame>();
 pub(super) struct Page(NonNull<u8>);
+// Only original, private user exports may be rehomed for a device pin.
+// Table pages, shared providers and imported device pages stay fixed.
+struct UserPage(Page, core::sync::atomic::AtomicBool);
 struct Block(NonNull<u8>);
 const BLOCK_LAYOUT: Layout = match Layout::from_size_align(1 << 21, 1 << 21) {
     Ok(layout) => layout,
@@ -1433,6 +1436,9 @@ unsafe impl HardwareStorage for Block {
     fn end_host_access(&self) {}
 }
 unsafe impl trames_memory::HardwareRange for Block {
+    fn relocatable_subpages(&self) -> bool {
+        true
+    }
     fn len(&self) -> usize {
         BLOCK_LAYOUT.size()
     }
@@ -1491,7 +1497,7 @@ impl Page {
     }
     pub(super) fn export(data: Option<&[u8]>) -> Result<Arc<dyn HardwareStorage>, MemoryError> {
         let Some(bytes) = data else {
-            return Ok(Arc::new(Self::new()?));
+            return Ok(Arc::new(UserPage(Self::new()?, false.into())));
         };
         if bytes.len() != PAGE.size() {
             return Err(MemoryError::InvalidRange);
@@ -1504,8 +1510,32 @@ impl Page {
                 .copy_from_nonoverlapping(bytes.as_ptr(), PAGE.size());
             Self(ptr)
         };
-        Ok(Arc::new(page))
+        Ok(Arc::new(UserPage(page, false.into())))
     }
+}
+
+// SAFETY: private exports obey Page's original-mm lifetime. Relocation
+// requires stopped execution and exclusive byte access. Old PTEs retain
+// this allocation until the joined mapping journal withdraws them before
+// reentry. A subsequent fault imports the new canonical RAM instead.
+unsafe impl HardwareStorage for UserPage {
+    fn pointer(&self) -> *mut u8 {
+        self.0.pointer()
+    }
+    fn physical_address(&self) -> u64 {
+        self.0.physical_address()
+    }
+    fn is_live(&self) -> bool {
+        !self.1.load(Relaxed)
+    }
+    fn relocatable(&self) -> bool {
+        self.is_live()
+    }
+    unsafe fn retire_for_relocation(&self) -> bool {
+        !self.1.swap(true, Relaxed)
+    }
+    fn begin_host_access(&self) {}
+    fn end_host_access(&self) {}
 }
 impl Drop for Page {
     fn drop(&mut self) {

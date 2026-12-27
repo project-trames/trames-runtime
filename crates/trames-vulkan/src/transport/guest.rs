@@ -34,8 +34,18 @@ pub trait Channel: Send + Sync {
         None
     }
     fn retire(&self, _token: u64) {}
-    fn retain_pin(&self, _token: u64, _pin: trames_memory::PinnedBuffer) -> bool {
-        false
+    /// Reserve fresh unpublished RAM. A registration that still owns an
+    /// intact allocation skips this step and only obtains a new token.
+    fn allocate_dxg(&self, _len: usize) -> Option<trames_memory::SharedMapping> {
+        None
+    }
+    fn retain_pin(
+        &self,
+        _memory: trames_memory::SharedMapping,
+        _len: usize,
+        _pin: trames_memory::PinnedBuffer,
+    ) -> Option<(u64, u64)> {
+        None
     }
     fn capacity(&self) -> usize;
     fn exchange(&self, p: &mut Packet, input: &[u8], expected_out: usize) -> Result<Vec<u8>, i32>;
@@ -94,8 +104,16 @@ impl Connector {
         *args = p.args;
         Ok((u32::try_from(p.value).map_err(|_| 5u32)?, bytes))
     }
-    pub fn retain_dxg_pin(&self, token: u64, pin: trames_memory::PinnedBuffer) -> bool {
-        self.channel.retain_pin(token, pin)
+    pub fn allocate_dxg(&self, len: usize) -> Option<trames_memory::SharedMapping> {
+        self.channel.allocate_dxg(len)
+    }
+    pub fn retain_dxg_pin(
+        &self,
+        memory: trames_memory::SharedMapping,
+        len: usize,
+        pin: trames_memory::PinnedBuffer,
+    ) -> Option<(u64, u64)> {
+        self.channel.retain_pin(memory, len, pin)
     }
     pub fn offer_dxg(&self, len: usize) -> Option<(u64, u64, trames_memory::SharedMapping)> {
         self.channel.offer(len, 4096)

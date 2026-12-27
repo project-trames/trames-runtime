@@ -8,10 +8,14 @@ commands. The Windows acceptance probe compiles PTX, launches dependent kernels
 on the GPU, checks each downloaded value and releases the primary context.
 See [the Hosted and WHPX validation](../validation/windows-cuda-20261227.md).
 
-The Windows product can explicitly enable the native backend with
-`TRAMES_DXG_EXPERIMENTAL=1`. Other hosts return no native backend; ordinary
-sessions do not expose `/dev/dxg`. The pseudo device uses a namespace-local misc
-minor. The experiment is for trusted applications in a dedicated environment.
+The Windows product accepts `--cuda` on `env run`, `env start` and
+`env restart`. The launch grant also appends `/usr/lib/wsl/lib` to Linux
+`PATH` and `LD_LIBRARY_PATH`, preserving existing graphics paths. The
+legacy Windows process setting `TRAMES_DXG_EXPERIMENTAL=1` still works.
+Neither mechanism changes the saved profile. A Linux environment variable
+cannot grant a device to a running session. Other hosts have no native
+backend. The pseudo device uses a namespace-local misc minor. The experiment
+is for trusted applications in a dedicated environment.
 WDDM gives one GPU address space to the Windows process, even when several Linux
 processes run inside it. Do not assume GPU address isolation between them.
 
@@ -34,8 +38,17 @@ holds the original capabilities through each request, including blocked
 GPU work and output faults. The Guest protocol currently covers discovery,
 device and context controls, the NVIDIA escapes and allocations below,
 paging and monitored fences, GPU VA reservation, mapping, release, residency,
-hardware queues, queue waits and ring submissions. Other Hosted variants
-remain outside this transport.
+hardware queues, queue waits and ring submissions. Guest can also signal
+and wait on monitored fences from the CPU and GPU. Each entry pairs a
+retained object ID with its 64-bit fence value. The original Linux
+implementation resolves any eventfd locally.
+
+For a CPU wait, the Guest reserves a completion route before sending the
+request. The monitor arms a one-shot Windows thread pool wait on the native
+event. Its callback posts the route token through the existing GPU interrupt.
+An early signal remains visible to the subscriber. Cancellation releases
+the registration outside the capability table lock, disarms the wait and
+drains callbacks before closing its handle. No vCPU needs to poll the fence.
 
 A fence gets dedicated guest RAM frames. The monitor pins them and replaces
 their GPA mappings with the actual KMT page, using its native write protection.
@@ -186,10 +199,26 @@ translation and hardware validation.
 * NVML uses adapter-only escapes. The adapter owns a set of private RM
   clients. Linux receives a local ID for each root. Child creation, control
   and release require the original parent and class. Probed GPU IDs scope
-  attachment and identification requests. The inline query subset covers
-  device identity and framebuffer totals. Power management and host process
-  enumeration remain unavailable. Closing the adapter releases surviving
-  roots while their native adapter is still valid.
+  attachment and identification requests. Display, shared-data and binary
+  API child objects admit only the observed parent classes and sizes. A
+  free also retires the subtree. The fixed inline controls cover identity,
+  framebuffer usage, utilization, fan speed, power, performance state and
+  clocks. Fan status accepts only the sensor mask discovered for that
+  subdevice. The remaining result array is cleared before the call.
+  NVML may visit more than one output when the first is inactive. Each
+  GET_ACTIVE index must be below the head count returned by GET_NUM_HEADS
+  on that display object.
+  The public [adapter performance](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_adapter_perfdata)
+  and [GPU version](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_gpuversion)
+  queries take a physical adapter index and return temperature and firmware
+  information. No host process enumeration or power and clock setters are
+  exposed. Closing the adapter releases surviving roots while their native
+  adapter is still valid.
+  NVML builds its table in userspace from multiple requests. For each
+  admitted inline query the driver fills the complete buffer. Guest
+  copies the full length back after local handle translation and any
+  required pointer clearing. A new counter in an existing result layout
+  needs no separate transport operation.
 * Device and context escapes require a matching adapter, device and optional
   context. Only recognized version 1.2 commands and inline data are accepted.
   The unused header word is cleared.
@@ -224,11 +253,23 @@ Overlapping registrations reuse those pages and may build real contiguous file
 aliases; no ongoing copies or copyback participate in CPU/GPU coherence.
 Device registration also accepts the original linear, nontruncatable shared
 anonymous mapping before another address space can own it. Fork and ordinary
-access continue to see those shared bytes. Guest promotes eligible anonymous
-pages into a contiguous supervisor RAM offer. The monitor pins the exact
-offer in its GuestRam broker and passes the corresponding native view to
-KMT. Regular file providers, general Lock2 mappings and unknown vendor
-allocation extents remain unsupported.
+access continue to see those shared bytes.
+
+Guest promotes eligible anonymous pages into a contiguous supervisor RAM
+offer. Private pages split out of an anonymous hardware extent retain the
+original subpage gate until stale translation owners retire. The mapping
+journal revokes their old translations before reentry. Untouched neighbors
+keep their original storage. Guest uses the same private-page retirement
+rule for individually allocated user RAM. Supervisor tables and imported
+device pages cannot be migrated this way.
+
+An intact registration or a consecutive subrange reuses the original RAM
+with a fresh device token. For a changed range, the joined mm may move
+previously registered private bytes only after all older pins have retired
+and COW has been resolved. It never rebinds a shared provider. The monitor
+checks overlapping active intervals and pins the exact offer in its GuestRam
+broker before giving KMT the native view. Regular file providers, general
+Lock2 mappings and unknown vendor allocation extents remain unsupported.
 
 GPU VA release must start at the reservation base. On the acceptance machine
 the SDK rejects interior frees and consumes the whole reservation on a

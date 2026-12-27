@@ -6,7 +6,9 @@ use core::any::Any;
 /// monitor only after the original RAM mapping has been restored.
 ///
 /// # Safety
-/// Offered storage must be exclusive, whole, page-aligned physical RAM.
+/// Fresh offers and allocations must be exclusive page-aligned physical
+/// RAM. A retained registration must keep the exact pinned subrange alive
+/// and the monitor must exclude simultaneous overlapping device grants.
 /// On an ambiguous transport failure the lane retains the offered RAM.
 pub unsafe trait Link: Send + Sync {
     fn call(
@@ -19,8 +21,20 @@ pub unsafe trait Link: Send + Sync {
     ) -> Result<(u32, Vec<u8>)>;
     fn offer(&self, len: usize) -> Option<(u64, u64, SharedMapping)>;
     #[cfg(target_os = "none")]
-    fn retain_pin(&self, token: u64, pin: trames_memory::PinnedBuffer) -> bool;
+    fn allocate_ram(&self, len: usize) -> Option<SharedMapping>;
+    #[cfg(target_os = "none")]
+    fn retain_pin(
+        &self,
+        memory: SharedMapping,
+        len: usize,
+        pin: trames_memory::PinnedBuffer,
+    ) -> Option<(u64, u64)>;
     fn retire(&self, token: u64);
+    /// Reserve a unique interrupt route *before* submitting a CPU wait.
+    /// The returned source must latch completion even before subscribe().
+    fn completion_route(&self) -> Result<(u64, Arc<dyn Completion>)> {
+        Err(1)
+    }
 }
 
 pub fn connect(link: Arc<dyn Link>) -> Option<Arc<dyn Backend>> {
@@ -153,7 +167,89 @@ impl Remote {
             .collect())
     }
 }
+struct PendingSync {
+    route: Arc<dyn Completion>,
+    _registration: Capability,
+}
+impl Completion for PendingSync {
+    fn ready(&self) -> Result<bool> {
+        self.route.ready()
+    }
+    #[cfg(target_os = "none")]
+    fn subscribe(&self, wake: Arc<dyn Fn() + Send + Sync>) -> alloc::boxed::Box<dyn Send + Sync> {
+        self.route.subscribe(wake)
+    }
+    #[cfg(not(target_os = "none"))]
+    fn descriptor(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
+        self.route.descriptor()
+    }
+}
+
 impl Backend for Remote {
+    fn synchronize(&self, call: SyncCall) -> Result<SyncResult> {
+        let id = match call.operation {
+            Operation::WaitForSynchronizationObjectFromCpu
+            | Operation::SignalSynchronizationObjectFromCpu => {
+                self.id(call.device.as_deref().ok_or(22u32)?)?
+            }
+            Operation::WaitForSynchronizationObjectFromGpu
+            | Operation::SignalSynchronizationObjectFromGpu => {
+                self.id(call.context.as_deref().ok_or(22u32)?)?
+            }
+            _ => return Err(1),
+        };
+        if !call.contexts.is_empty()
+            || call.objects.is_empty()
+            || call.objects.len() > 131_072
+            || call.objects.len() != call.values.len()
+            || call.value != 0
+        {
+            return Err(22);
+        }
+        let mut data = Vec::with_capacity(16 * call.objects.len());
+        for (object, value) in call.objects.iter().zip(&call.values) {
+            let fence = (&**object as &dyn Any)
+                .downcast_ref::<Fence>()
+                .ok_or(22u32)?;
+            if !fence.monitored() {
+                return Err(1);
+            }
+            data.extend_from_slice(&self.id(&fence.0)?.to_le_bytes());
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut a = [0; 16];
+        a[0] = call.operation as u64;
+        a[1] = call.flags.into();
+        let route = if call.operation == Operation::WaitForSynchronizationObjectFromCpu {
+            let (token, source) = self.0.completion_route()?;
+            a[2] = token;
+            Some(source)
+        } else {
+            None
+        };
+        let (status, _) = self.0.call(FENCE_SYNC, id, &mut a, &data, 0)?;
+        // The accepted completion owns the native wait until the original
+        // syscall or eventfd subscriber is finished, including cancellation.
+        let completion = if let Some(route) = route {
+            if a[0] == 0 {
+                return Err(5);
+            }
+            Some(Arc::new(PendingSync {
+                route,
+                _registration: Capability {
+                    link: self.0.clone(),
+                    id: a[0],
+                },
+            }) as Arc<dyn Completion>)
+        } else {
+            None
+        };
+        Ok(SyncResult {
+            status,
+            completion,
+            notifications: Vec::new(),
+        })
+    }
     fn gpu(&self, call: GpuCall) -> Result<GpuResult> {
         self.transaction(call)
     }
@@ -608,20 +704,14 @@ pub(crate) fn pin(
     let cap = (device as &dyn Any)
         .downcast_ref::<Capability>()
         .ok_or(MemoryError::BackingIo(95))?;
-    let (token, at, ram) = cap.link.offer(len).ok_or(MemoryError::BackingIo(12))?;
-    // SAFETY: the lane reserves fresh whole pages, still private to the
-    // stopped original mm. No monitor access precedes the ALLOCATE request.
-    let pin = match unsafe { memory.pin_device_ram(address, len, ram) } {
-        Ok(pin) => pin,
-        Err(error) => {
-            cap.link.retire(token);
-            return Err(error);
-        }
-    };
-    if !cap.link.retain_pin(token, pin.clone()) {
-        cap.link.retire(token);
-        return Err(MemoryError::BackingIo(5));
-    }
+    // SAFETY: only the lane's fresh whole pages may be promoted. An
+    // existing run is offered again at its exact offset with a new token.
+    // The monitor checks active intervals before publishing any allocation.
+    let (pin, ram) = unsafe { memory.pin_device_ram(address, len, || cap.link.allocate_ram(len))? };
+    let (token, at) = cap
+        .link
+        .retain_pin(ram, len, pin.clone())
+        .ok_or(MemoryError::BackingIo(12))?;
     Ok(Arc::new(Offer {
         link: cap.link.clone(),
         pin,

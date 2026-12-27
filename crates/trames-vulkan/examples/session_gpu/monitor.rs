@@ -203,6 +203,11 @@ pub unsafe extern "C" fn session_gpu_submit(
     }
 }
 impl Monitor {
+    #[cfg(windows)]
+    pub(super) fn interrupts(&self) -> Arc<dyn Events> {
+        self.irq.clone()
+    }
+
     /// Called before starting vCPUs. RAM remains mapped until close revokes
     /// the last in-flight read. The embedding owns presentation and input.
     pub(super) unsafe fn attach(

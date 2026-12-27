@@ -106,6 +106,10 @@ pub struct SharedMapping {
     pub(crate) length: usize,
     pub(crate) offset: usize,
     pub(crate) writable: bool,
+    // Set only on RAM supplied by pin_device_ram. An imported device
+    // aperture, fence or file must never be offered back as ordinary RAM.
+    #[cfg(any(test, target_os = "none"))]
+    pub(crate) device_ram: bool,
     pub(crate) _owner: alloc::sync::Arc<dyn Send + Sync>,
 }
 impl SharedMapping {
@@ -153,6 +157,8 @@ impl SharedMapping {
             length,
             offset: 0,
             writable,
+            #[cfg(any(test, target_os = "none"))]
+            device_ram: false,
             _owner: alloc::sync::Arc::new(owner),
         }
     }
@@ -389,6 +395,11 @@ pub unsafe trait HardwareStorage: Send + Sync {
 /// Residency queries inspect host metadata only, never guest byte references.
 pub unsafe trait HardwareRange: HardwareStorage {
     fn len(&self) -> usize;
+    /// A detached private subpage can retain a nested host gate until
+    /// its last hardware reference retires without stalling other pages.
+    fn relocatable_subpages(&self) -> bool {
+        false
+    }
     /// Borrow one aligned guest page. Providers may revoke only that page;
     /// the default retains the complete-range exclusion contract. Overlapping
     /// page and complete-range borrows must stay excluded until both end.

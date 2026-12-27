@@ -30,6 +30,7 @@ const RESIDENT: u64 = 17;
 const QUEUE: u64 = 18;
 const COMMAND: u64 = 19;
 const WAIT: u64 = 20;
+const FENCE_SYNC: u64 = 21;
 
 #[cfg(any(test, target_os = "none"))]
 #[path = "dxg_wire_guest.rs"]

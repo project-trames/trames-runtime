@@ -7,6 +7,11 @@ use std::sync::Mutex;
 /// host address. Dropping a binding restores the original RAM before unpinning.
 pub trait Aperture: Send + Sync {
     fn pin(&self, token: u64, offset: u64, len: usize) -> Result<Arc<dyn Sysmem>>;
+    /// Post the registered interrupt token once the native event fires.
+    /// Dropping the returned owner cancels and drains the registration.
+    fn watch(&self, _token: u64, _source: Arc<dyn Completion>) -> Result<Arc<dyn Send + Sync>> {
+        Err(1)
+    }
     fn bind(
         &self,
         token: u64,
@@ -32,6 +37,7 @@ enum Entry {
     Allocation(Arc<dyn Allocation>),
     Resource { _owner: Arc<dyn Resource> },
     HwQueue(Arc<dyn HwQueue>),
+    Wait { _registration: Arc<dyn Send + Sync> },
 }
 #[derive(Default)]
 struct Table {
@@ -119,6 +125,69 @@ impl Server {
             }
         }
     }
+    fn fence_sync(&self, id: u64, a: &mut Args, data: &[u8]) -> Result<u32> {
+        use Operation::*;
+        let operation = Operation::decode(u32::try_from(a[0]).map_err(|_| 22u32)?).ok_or(22u32)?;
+        let flags = u32::try_from(a[1]).map_err(|_| 22u32)?;
+        let token = a[2];
+        let cpu_wait = operation == WaitForSynchronizationObjectFromCpu;
+        if (token != 0) != cpu_wait
+            || data.is_empty()
+            || !data.len().is_multiple_of(16)
+            || data.len() > 131_072 * 16
+        {
+            return Err(22);
+        }
+        let (device, context) = match operation {
+            WaitForSynchronizationObjectFromCpu | SignalSynchronizationObjectFromCpu => {
+                (Some(self.device(id)?), None)
+            }
+            WaitForSynchronizationObjectFromGpu | SignalSynchronizationObjectFromGpu
+                if flags == 0 =>
+            {
+                let Entry::Context(ctx) = self.get(id)? else {
+                    return Err(22);
+                };
+                (None, Some(ctx))
+            }
+            _ => return Err(1),
+        };
+        let mut objects = Vec::with_capacity(data.len() / 16);
+        let mut values = Vec::with_capacity(data.len() / 16);
+        for pair in data.chunks_exact(16) {
+            let handle = u64::from_le_bytes(pair[..8].try_into().unwrap());
+            let Entry::Fence(fence) = self.get(handle)? else {
+                return Err(22);
+            };
+            if !fence.monitored() {
+                return Err(1);
+            }
+            objects.push(fence);
+            values.push(u64::from_le_bytes(pair[8..].try_into().unwrap()));
+        }
+        let result = self.native.synchronize(SyncCall {
+            operation,
+            device,
+            context,
+            contexts: Vec::new(),
+            objects,
+            values,
+            value: 0,
+            flags,
+        })?;
+        if result.completion.is_some() != cpu_wait || !result.notifications.is_empty() {
+            return Err(5);
+        }
+        a.fill(0);
+        if let Some(completion) = result.completion {
+            let registration = self.aperture.watch(token, completion)?;
+            a[0] = self.insert(Entry::Wait {
+                _registration: registration,
+            });
+        }
+        Ok(result.status)
+    }
+
     fn dispatch(
         &self,
         op: u64,
@@ -132,6 +201,9 @@ impl Server {
             RESERVE | MAP | FREE | ALLOCATE | RESIDENT | QUEUE | COMMAND | WAIT
         ) {
             return self.gpu(op, id, a, data, out);
+        }
+        if op == FENCE_SYNC {
+            return self.fence_sync(id, a, data);
         }
         if matches!(op, QUERY | CONTEXT | ESCAPE | CONTROL) {
             if data.len() > 128 * 1024 {

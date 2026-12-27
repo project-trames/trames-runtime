@@ -707,6 +707,17 @@ impl Drop for NativeAdapter {
         let _ = unsafe { (api().close)(&mut Close { handle: self.0 }) };
     }
 }
+// D3DKMT_ADAPTER_PERFDATA and D3DKMT_GPUVERSION have one input field,
+// PhysicalAdapterIndex. Clear all remaining bytes, including ABI padding
+// and the two inline UTF-16 arrays, before passing either query to KMT.
+fn prepare_adapter_readings(kind: u32, data: &mut [u8]) -> bool {
+    if !matches!((kind, data.len()), (62, 64) | (64, 132)) {
+        return false;
+    }
+    data[4..].fill(0);
+    true
+}
+
 impl Adapter for NativeAdapter {
     fn adapter_escape(&self, data: &mut [u8]) -> Result<u32> {
         if !self.nvidia() {
@@ -771,6 +782,7 @@ impl Adapter for NativeAdapter {
         // thunk already converts its wchar_t fields to the 16-bit KMT ABI.
         // Only the explicit NVML prefix may remain in the NVIDIA output buffer.
         let admitted = (kind == 0 && self.nvidia() && prepare_nvidia_capabilities(data))
+            || prepare_adapter_readings(kind, data)
             || matches!((kind, data.len()),
             (1, 524) | (3, 24) | (31, 28) | (4 | 52, 16) | (6 | 53, 12)
             | (8 | 54, 2080) | (12 | 13 | 15 | 30 | 55 | 56 | 57, 4)
@@ -1096,6 +1108,21 @@ fn status(value: i32) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adapter_readings_keep_only_physical_index_and_require_exact_sdk_layouts() {
+        for (kind, size) in [(62, 64), (64, 132)] {
+            let mut bytes = vec![0xaa; size + 1];
+            bytes[..4].copy_from_slice(&3u32.to_le_bytes());
+            assert!(!prepare_adapter_readings(kind, &mut bytes));
+            assert!(!prepare_adapter_readings(kind, &mut bytes[..size - 1]));
+            assert!(!prepare_adapter_readings(63, &mut bytes[..size]));
+            assert!(prepare_adapter_readings(kind, &mut bytes[..size]));
+            assert_eq!(bytes[..4], 3u32.to_le_bytes());
+            assert!(bytes[4..size].iter().all(|b| *b == 0));
+            assert_eq!(bytes[size], 0xaa);
+        }
+    }
 
     #[test]
     #[ignore = "requires an installed NVIDIA WDDM driver on native Windows"]

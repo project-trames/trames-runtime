@@ -15,8 +15,35 @@ use grants::Network;
 
 pub const USAGE: &str = "env run NAME --kernel guest (--offline|--outbound|--host [--publish tcp|udp,HOST:PORT,GUEST_PORT]...) [--shares] [--pty] [--cpus N] [--memory-mib N] -- /absolute/command [ARG...] or env start|restart NAME --kernel guest (--offline|--outbound|--host [--publish tcp|udp,HOST:PORT,GUEST_PORT]...) [--shares] [--cpus N] [--memory-mib N]";
 
+/// Legacy opt-in for the Windows x64 backend. Never read monitor flags
+/// or a Linux application's environment when deciding whether to grant DXG.
+pub fn cuda_requested() -> bool {
+    cfg!(all(windows, target_arch = "x86_64"))
+        && std::env::var("TRAMES_DXG_EXPERIMENTAL").as_deref() == Ok("1")
+}
+
+/// Add the installed Linux driver and tools only to a CUDA-enabled launch.
+/// Existing Vulkan, video and application directories keep their precedence.
+pub fn add_cuda_environment(env: &mut Vec<String>) {
+    const DRIVER: &str = "/usr/lib/wsl/lib";
+    for prefix in ["PATH=", "LD_LIBRARY_PATH="] {
+        if let Some(entry) = env.iter_mut().find(|v| v.starts_with(prefix)) {
+            let value = &entry[prefix.len()..];
+            if !value.split(':').any(|dir| dir == DRIVER) {
+                if !value.is_empty() && !value.ends_with(':') {
+                    entry.push(':');
+                }
+                entry.push_str(DRIVER);
+            }
+        } else {
+            env.push(format!("{prefix}{DRIVER}"));
+        }
+    }
+}
+
 pub struct Foreground<'a> {
     service: bool,
+    cuda: bool,
     network: Network,
     ports: Vec<crate::environment::Publish>,
     shares: bool,
@@ -66,6 +93,13 @@ impl<'a> Foreground<'a> {
         self
     }
 
+    /// A native product can opt in for one launch without changing the
+    /// environment of the product process or a saved deployment.
+    pub fn with_cuda(mut self, requested: bool) -> Self {
+        self.cuda |= cfg!(all(windows, target_arch = "x86_64")) && requested;
+        self
+    }
+
     pub fn parse(args: &'a [String]) -> Result<Self> {
         Self::options(args, false)
     }
@@ -73,6 +107,7 @@ impl<'a> Foreground<'a> {
         Self::options(args, true)
     }
     fn options(mut args: &'a [String], service: bool) -> Result<Self> {
+        let cuda = cuda_requested();
         let mut cpus = None;
         let mut memory = None;
         let mut network = None;
@@ -117,6 +152,7 @@ impl<'a> Foreground<'a> {
                 [] if service && network.is_some() && cpus != Some(0) && memory != Some(0) => {
                     return Ok(Self {
                         service,
+                        cuda,
                         network: network.ok_or(USAGE)?,
                         ports,
                         shares,
@@ -138,6 +174,7 @@ impl<'a> Foreground<'a> {
                     }
                     return Ok(Self {
                         service,
+                        cuda,
                         network: network.ok_or(USAGE)?,
                         ports,
                         shares,
@@ -439,9 +476,7 @@ impl<'a> Foreground<'a> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        let dxg = cfg!(all(windows, target_arch = "x86_64"))
-            && std::env::var("TRAMES_DXG_EXPERIMENTAL").as_deref() == Ok("1");
-        self.configure_devices(&mut command, video, dxg);
+        self.configure_devices(&mut command, video, self.cuda && !android);
         command.env_remove("TRAMES_SESSION_AUDIO");
         if audio != 0 {
             command
@@ -566,6 +601,9 @@ impl<'a> Foreground<'a> {
         if video {
             crate::add_vaapi_environment(&mut env);
         }
+        if self.cuda && init != Init::Android {
+            add_cuda_environment(&mut env);
+        }
         for n in [login.uid, login.gid, threads.unwrap_or(0)] {
             buf.extend(u64::from(n).to_le_bytes());
         }
@@ -620,6 +658,50 @@ mod tests {
 
     fn strings(s: &[&str]) -> Vec<String> {
         s.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn cuda_paths_preserve_graphics_and_follow_the_launch_grant() {
+        let mut paths = vec![
+            "PATH=/bin:/usr/bin".into(),
+            format!("LD_LIBRARY_PATH={}", crate::ZINK_LIBRARY_PATH),
+        ];
+        crate::add_vaapi_environment(&mut paths);
+        add_cuda_environment(&mut paths);
+        add_cuda_environment(&mut paths);
+        assert_eq!(paths[0], "PATH=/bin:/usr/bin:/usr/lib/wsl/lib");
+        assert_eq!(
+            paths[1],
+            format!(
+                "LD_LIBRARY_PATH={}:/usr/local/lib/dri:/usr/lib/wsl/lib",
+                crate::ZINK_LIBRARY_PATH
+            )
+        );
+        let mut empty = vec!["LD_LIBRARY_PATH=".into()];
+        add_cuda_environment(&mut empty);
+        assert_eq!(
+            empty,
+            ["LD_LIBRARY_PATH=/usr/lib/wsl/lib", "PATH=/usr/lib/wsl/lib"]
+        );
+
+        let login = Manifest::new("debian").resolve_login(&mut Vfs::default());
+        let args = strings(&["--offline"]);
+        let mut service = Foreground::service(&args).unwrap();
+        for (grant, init, present) in [
+            (false, Init::Shell, false),
+            (true, Init::Shell, true),
+            (true, Init::Android, false),
+        ] {
+            service.cuda = grant;
+            let data = service.record(init, &[], &login, None, &[], false).unwrap();
+            let path = b"/usr/lib/wsl/lib";
+            assert_eq!(
+                data.windows(path.len())
+                    .filter(|item| *item == path)
+                    .count(),
+                if present { 2 } else { 0 }
+            );
+        }
     }
 
     #[test]

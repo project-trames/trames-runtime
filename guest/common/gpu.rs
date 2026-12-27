@@ -40,9 +40,7 @@ impl Board {
         }
         Some(offset)
     }
-}
-impl Channel for Board {
-    fn offer(&self, len: usize, alignment: usize) -> Option<(u64, u64, SharedMapping)> {
+    fn allocate(&self, len: usize, alignment: usize) -> Option<SharedMapping> {
         if len == 0 || alignment < 4096 || !len.is_multiple_of(alignment) || len > self.capacity() {
             return None;
         }
@@ -54,27 +52,44 @@ impl Channel for Board {
             return None;
         }
         let owner = Pages(base as usize, layout);
-        let offset = Self::dma_offset(base, len)?;
+        Self::dma_offset(base, len)?;
+        // SAFETY: the owner retains this page-aligned physical interval.
+        Some(unsafe { SharedMapping::from_allocation(base, len, owner) })
+    }
+    fn retain(&self, memory: SharedMapping, len: usize) -> Option<(u64, u64)> {
+        if !len.is_multiple_of(4096)
+            || !memory.pointer().addr().is_multiple_of(4096)
+            || memory.allocation_offset().checked_add(len)? > memory.allocation_len()
+        {
+            return None;
+        }
+        let offset = Self::dma_offset(memory.pointer(), len)?;
         let token = self
             .next
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .ok()?;
-        // SAFETY: stable page-aligned storage with independent device and
-        // mm references. A release message removes only the device reference.
-        let memory = unsafe { SharedMapping::from_allocation(base, len, owner) };
         self.retained.edit(|all| {
             all.insert(token, memory.clone());
         });
+        Some((token, offset))
+    }
+}
+impl Channel for Board {
+    fn offer(&self, len: usize, alignment: usize) -> Option<(u64, u64, SharedMapping)> {
+        let memory = self.allocate(len, alignment)?;
+        let (token, offset) = self.retain(memory.clone(), len)?;
         Some((token, offset, memory))
     }
-    fn retain_pin(&self, token: u64, pin: trames_memory::PinnedBuffer) -> bool {
-        self.retained.edit(|all| {
-            let Some(original) = all.get(&token).cloned() else {
-                return false;
-            };
-            all.insert(token, original.retaining(pin.clone()));
-            true
-        })
+    fn allocate_dxg(&self, len: usize) -> Option<SharedMapping> {
+        self.allocate(len, 4096)
+    }
+    fn retain_pin(
+        &self,
+        memory: SharedMapping,
+        len: usize,
+        pin: trames_memory::PinnedBuffer,
+    ) -> Option<(u64, u64)> {
+        self.retain(memory.retaining(pin), len)
     }
     fn retire(&self, token: u64) {
         drop(self.retained.edit(|all| all.remove(&token)));

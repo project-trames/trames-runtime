@@ -1186,6 +1186,7 @@ impl Store {
         let storage = Arc::new(RangePage {
             range: r.storage.clone(),
             offset,
+            retired: false.into(),
         });
         Resident::new(Mutable {
             owner: Owner::Private(Arc::new(SharedPage::from_hardware(storage))).into(),
@@ -1376,6 +1377,7 @@ impl Store {
         let storage = crate::fork::try_arc(RangePage {
             range: r.storage,
             offset,
+            retired: false.into(),
         })?;
         let bytes = crate::fork::try_arc(SharedPage::from_hardware(storage))?;
         Resident::try_new(Mutable {
@@ -1732,6 +1734,14 @@ impl Drop for Preparation<'_> {
 struct RangePage {
     range: Arc<dyn crate::HardwareRange>,
     offset: usize,
+    retired: core::sync::atomic::AtomicBool,
+}
+impl Drop for RangePage {
+    fn drop(&mut self) {
+        if *self.retired.get_mut() {
+            self.range.end_host_page(self.offset);
+        }
+    }
 }
 // SAFETY: a checked, retained subpage of the canonical complete range. Its
 // original hardware gate excludes actors before exposing any Rust byte borrow.
@@ -1748,7 +1758,22 @@ unsafe impl crate::HardwareStorage for RangePage {
         self.range.physical_address() + self.offset as u64
     }
     fn is_live(&self) -> bool {
-        self.range.is_live()
+        !self.retired.load(Ordering::Relaxed) && self.range.is_live()
+    }
+    fn relocatable(&self) -> bool {
+        self.range.relocatable_subpages() && self.is_live()
+    }
+    unsafe fn retire_for_relocation(&self) -> bool {
+        if !self.relocatable() {
+            return false;
+        }
+        // The sparse descriptor has been split and COW resolved at the
+        // joined mm boundary. Keep this page revoked after the byte guard
+        // ends, until even the old translation owners have retired. Other
+        // pages in the original native extent remain live.
+        self.range.begin_host_page(self.offset);
+        self.retired.store(true, Ordering::Relaxed);
+        true
     }
     fn begin_host_access(&self) {
         self.range.begin_host_page(self.offset);
@@ -4256,6 +4281,9 @@ mod native_tests {
         fn end_host_access(&self) {}
     }
     unsafe impl HardwareRange for Native {
+        fn relocatable_subpages(&self) -> bool {
+            true
+        }
         fn len(&self) -> usize {
             self.length
         }
@@ -5186,6 +5214,39 @@ mod native_tests {
         assert_eq!(group.current(), 0);
         assert_eq!(other.current(), 0);
     }
+    #[test]
+    fn dxg_registration_splits_anonymous_hardware_extent_without_moving_neighbors() {
+        let (mut m, mut r) = fastmem_setup(ADDRESS_LIMIT as usize);
+        let native = Native::new();
+        let v = m.parallel_view(&mut r).unwrap();
+        // SAFETY: no concurrent execution. Initialize the original native RAM.
+        unsafe {
+            v.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || Ok(native.clone()))
+                .unwrap()
+                .unwrap();
+            native.pointer().add(3 * PAGE_SIZE as usize - 1).write(45);
+            native.pointer().add(3 * PAGE_SIZE as usize).write(79);
+        }
+        native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
+        drop(v);
+        m.publish_joined().unwrap();
+        let pin = m.pin_native_rw(0x203000, PAGE_SIZE as usize).unwrap();
+        // SAFETY: CPU and device have joined and both owners are retained.
+        unsafe {
+            assert_eq!(pin.pointer().read_volatile(), 79);
+            pin.pointer().write_volatile(81);
+            native.pointer().add(3 * PAGE_SIZE as usize - 1).write(46);
+        }
+        assert_eq!(m.read_array::<2>(0x202fff).unwrap(), [46, 81]);
+        drop(pin);
+        let v = m.parallel_view(&mut r).unwrap();
+        assert_eq!(v.read_array::<2>(0x202fff).unwrap(), [46, 81]);
+    }
+
     #[test]
     fn native_ranges_share_late_bytes_and_never_charge_unreached_addresses() {
         let (mut m, mut r) = fastmem_setup(ADDRESS_LIMIT as usize);

@@ -11,8 +11,11 @@ const ALLOC: u32 = 0x0500002a;
 const CONTROL: u32 = 0x0500002b;
 const FREE: u32 = 0x0500000c;
 const ROOT: u32 = 0x41;
+const DISPLAY: u32 = 0x73;
 const DEVICE: u32 = 0x80;
 const SUBDEVICE: u32 = 0x2080;
+const USER_SHARED_DATA: u32 = 0xde;
+const BINAPI: u32 = 0x2081;
 
 #[derive(Default)]
 pub(crate) struct Clients(Mutex<Registry>);
@@ -21,10 +24,27 @@ struct Registry {
     next: u32,
     live: BTreeMap<u32, Arc<Mutex<Client>>>,
 }
+#[derive(Clone, Copy)]
+struct Object {
+    owner: u32,
+    class: u32,
+    thermal_mask: u32,
+    display_heads: u32,
+}
+impl Object {
+    fn new(owner: u32, class: u32) -> Self {
+        Self {
+            owner,
+            class,
+            thermal_mask: 0,
+            display_heads: 0,
+        }
+    }
+}
 struct Client {
     native: u32,
-    // Client-chosen object handle -> (parent, class).
-    objects: BTreeMap<u32, (u32, u32)>,
+    // Child handles and discovered sensors are local to one RM client.
+    objects: BTreeMap<u32, Object>,
     gpus: Vec<u32>,
 }
 
@@ -82,7 +102,7 @@ impl Clients {
                     token,
                     Arc::new(Mutex::new(Client {
                         native,
-                        objects: BTreeMap::from([(token, (token, ROOT))]),
+                        objects: BTreeMap::from([(token, Object::new(token, ROOT))]),
                         gpus: Vec::new(),
                     })),
                 );
@@ -94,7 +114,7 @@ impl Clients {
 
         let client = self.0.lock().unwrap().live.get(&id).cloned().ok_or(22u32)?;
         let mut client = client.lock().unwrap();
-        let &(_, class) = client.objects.get(&parent).ok_or(22u32)?;
+        let &object = client.objects.get(&parent).ok_or(22u32)?;
         let native = client.native;
         match op {
             ALLOC if data.len() >= 72 => {
@@ -106,8 +126,12 @@ impl Clients {
                     || key == 0
                     || client.objects.contains_key(&key)
                     || !matches!(
-                        (class, word(data, 60), size),
-                        (ROOT, DEVICE, 56) | (DEVICE, SUBDEVICE, 4)
+                        (object.class, word(data, 60), size),
+                        (ROOT, DEVICE, 56)
+                            | (DEVICE, SUBDEVICE, 4)
+                            | (DEVICE, DISPLAY, 0)
+                            | (SUBDEVICE, USER_SHARED_DATA, 8)
+                            | (SUBDEVICE, BINAPI, 4)
                     )
                 {
                     return Err(1);
@@ -117,7 +141,7 @@ impl Clients {
                 if !client
                     .objects
                     .get(&key)
-                    .is_some_and(|(owner, _)| *owner == parent)
+                    .is_some_and(|child| child.owner == parent)
                 {
                     return Err(22);
                 }
@@ -126,7 +150,7 @@ impl Clients {
                 if data.len() >= 68
                     && word(data, 64) == 0
                     && data.len() == 68 + word(data, 60) as usize
-                    && client.control(class, key, &data[68..]) => {}
+                    && client.control(object, key, &mut data[68..]) => {}
             _ => return Err(1),
         }
 
@@ -143,19 +167,29 @@ impl Clients {
         put(data, 48, id);
         put(data, 52, parent);
         put(data, 56, key);
+        // A failed refresh must not leave old selectors authorized.
+        if op == CONTROL && matches!(key, 0x730102 | 0x2080852e) {
+            let object = client.objects.get_mut(&parent).unwrap();
+            let ok = result.is_ok() && succeeded(data, 64);
+            if key == 0x730102 {
+                object.display_heads = if ok { word(data, 76) } else { 0 };
+            } else {
+                object.thermal_mask = if ok { word(data, 72) } else { 0 };
+            }
+        }
         let result = result?;
         match op {
             ALLOC if succeeded(data, 68) => {
-                client.objects.insert(key, (parent, word(data, 60)));
+                client
+                    .objects
+                    .insert(key, Object::new(parent, word(data, 60)));
             }
             FREE if succeeded(data, 60) => {
                 if key == id {
                     client.objects.clear();
                     self.0.lock().unwrap().live.remove(&id);
                 } else {
-                    client
-                        .objects
-                        .retain(|&child, (owner, _)| child != key && *owner != key);
+                    client.remove_tree(key);
                 }
             }
             CONTROL if key == 0x214 && succeeded(data, 64) => {
@@ -199,8 +233,33 @@ impl Clients {
 }
 
 impl Client {
-    fn control(&self, class: u32, cmd: u32, body: &[u8]) -> bool {
-        match (class, cmd, body.len()) {
+    fn remove_tree(&mut self, key: u32) {
+        // An RM free also destroys nested descendants. Walk the intact
+        // parent links before removing any name. ALLOC only admits a tree
+        // of root -> device -> subdevice -> leaf.
+        let dead: Vec<_> = self
+            .objects
+            .keys()
+            .copied()
+            .filter(|&child| {
+                let mut current = child;
+                while current != key {
+                    let owner = self.objects[&current].owner;
+                    if owner == current {
+                        return false;
+                    }
+                    current = owner;
+                }
+                true
+            })
+            .collect();
+        for id in dead {
+            self.objects.remove(&id);
+        }
+    }
+
+    fn control(&self, object: Object, cmd: u32, body: &mut [u8]) -> bool {
+        match (object.class, cmd, body.len()) {
             (ROOT, 0x214, 384) => zero(body),
             // PCI info, drain-state query, attach/wait and ID info. The
             // optional nested name pointer and all output fields start zero.
@@ -213,12 +272,65 @@ impl Client {
             (ROOT, 0x216, 128) => {
                 word(body, 0) == 0xffff && word(body, 4) == u32::MAX && zero(&body[8..])
             }
-            (DEVICE, 0x800289, 8) => zero(body),
+            (DEVICE, 0x800289, 8)
+            | (DEVICE, 0x80028e, 1)
+            | (DEVICE, 0x800294, 4)
+            | (BINAPI, 0x20810108, 992) => zero(body),
+            (DISPLAY, 0x730102, 12) => zero(body),
+            // GET_ACTIVE uses a zero-based head index. NVML walks past
+            // the first head when that output is inactive.
+            (DISPLAY, 0x73010c, 16) => {
+                word(body, 0) == 0
+                    && word(body, 4) < object.display_heads
+                    && word(body, 8) == 1
+                    && zero(&body[12..])
+            }
+            (SUBDEVICE, 0x2080014b, 5) => {
+                matches!(&body[..3], b"OBD" | b"PWR" | b"CFG" | b"EEN" | b"PBL") && zero(&body[3..])
+            }
+            (SUBDEVICE, 0x20800157, 0) | (SUBDEVICE, 0x20801357, 4) => zero(body),
             (SUBDEVICE, 0x20800406, 264) => word(body, 0) == 0x501 && zero(&body[4..]),
             (SUBDEVICE, 0x2080014a, 268) => {
                 word(body, 0) == 0 && matches!(word(body, 4), 0 | 2) && zero(&body[8..])
             }
-            (SUBDEVICE, 0x20800110, 68) => zero(body),
+            // Read-only NVML telemetry as issued by the Linux 610.88 library.
+            // Only fixed inline layouts and specific counter selectors. No
+            // mappings of USER_SHARED_DATA and no setters or process queries.
+            (SUBDEVICE, 0x20800110, 68)
+            | (SUBDEVICE, 0x20800131 | 0x20802068, 4)
+            | (SUBDEVICE, 0x20809009, 8)
+            | (SUBDEVICE, 0x2080852e, 1432)
+            | (SUBDEVICE, 0x2080a618, 20000)
+            | (SUBDEVICE, 0x2080a612, 54352) => zero(body),
+            (SUBDEVICE, 0x20809064, 520) => {
+                word(body, 0) == 0
+                    && word(body, 4) == 1
+                    && matches!(word(body, 8), 1 | 4 | 8)
+                    && zero(&body[12..])
+            }
+            (SUBDEVICE, 0x2080a097, 1168) => {
+                word(body, 0) == 2
+                    && word(body, 4) == 1
+                    && zero(&body[8..20])
+                    && word(body, 20) == 16
+                    && zero(&body[24..])
+            }
+            (SUBDEVICE, 0x2080852f, 844) => {
+                // The loader leaves the inline sensor result array
+                // uninitialized. Preserve only the discovered input mask.
+                let mask = word(body, 4);
+                if mask == 0 || mask & !object.thermal_mask != 0 {
+                    return false;
+                }
+                body.fill(0);
+                put(body, 4, mask);
+                true
+            }
+            (SUBDEVICE, 0x2080a637, 96024) => {
+                zero(&body[..20]) && word(body, 20) == 1 && zero(&body[24..])
+            }
+            (SUBDEVICE, 0x2080a61d, 12) => word(body, 0) == 0xfe01 && zero(&body[4..]),
+            (SUBDEVICE, 0x2080a61f, 8) => word(body, 0) == 1 && zero(&body[4..]),
             _ => false,
         }
     }
@@ -292,6 +404,141 @@ mod tests {
         let mut freed = Vec::new();
         clients.close(|bytes| freed.push(word(bytes, 56)));
         assert_eq!(freed, [0xc1002222]);
+    }
+
+    #[test]
+    fn telemetry_is_scoped_to_the_subdevice_and_removed_with_its_ancestors() {
+        let clients = Clients::default();
+        let id = open(&clients, 0xc1001212);
+        let device = 10;
+        let sub = 11;
+        let leaf = 12;
+        let shared = 13;
+        let allocate = |parent, key, class, size| {
+            packet(72 + size as usize, ALLOC, &[id, parent, key, class, size])
+        };
+        for (parent, key, class, size) in [
+            (id, device, DEVICE, 56),
+            (device, sub, SUBDEVICE, 4),
+            (sub, leaf, BINAPI, 4),
+            (sub, shared, USER_SHARED_DATA, 8),
+        ] {
+            clients
+                .request(&mut allocate(parent, key, class, size), success)
+                .unwrap();
+        }
+        let mut wrong = allocate(device, 20, BINAPI, 4);
+        assert_eq!(clients.request(&mut wrong, |_| unreachable!()), Err(1));
+        let mut bad = allocate(sub, 20, USER_SHARED_DATA, 8);
+        put(&mut bad, 76, 1);
+        assert_eq!(clients.request(&mut bad, |_| unreachable!()), Err(1));
+        let query = |object| packet(1060, CONTROL, &[id, object, 0x20810108, 992]);
+        for other in [id, device, sub, shared] {
+            assert_eq!(
+                clients.request(&mut query(other), |_| unreachable!()),
+                Err(1)
+            );
+        }
+        clients.request(&mut query(leaf), success).unwrap();
+        let mut free = packet(64, FREE, &[id, id, device]);
+        clients.request(&mut free, success).unwrap();
+        for old in [device, sub, leaf, shared] {
+            assert_eq!(
+                clients.request(&mut query(old), |_| unreachable!()),
+                Err(22)
+            );
+        }
+        clients
+            .request(&mut allocate(id, leaf, DEVICE, 56), success)
+            .unwrap();
+    }
+
+    #[test]
+    fn display_queries_use_only_the_current_objects_discovered_heads() {
+        let clients = Clients::default();
+        let id = open(&clients, 0xc1001000);
+        let device = 8;
+        let display = 9;
+        let mut gpu = packet(128, ALLOC, &[id, id, device, DEVICE, 56]);
+        clients.request(&mut gpu, success).unwrap();
+        for key in [display, display + 1] {
+            let mut child = packet(72, ALLOC, &[id, device, key, DISPLAY, 0]);
+            clients.request(&mut child, success).unwrap();
+        }
+        let discover = || packet(80, CONTROL, &[id, display, 0x730102, 12]);
+        let active = |key, head| packet(84, CONTROL, &[id, key, 0x73010c, 16, 0, 0, head, 1]);
+        let rejected = |mut query: Vec<u8>| {
+            assert_eq!(clients.request(&mut query, |_| unreachable!()), Err(1));
+        };
+        rejected(active(display, 0));
+        clients
+            .request(&mut discover(), |bytes| {
+                put(bytes, 76, 4);
+                success(bytes)
+            })
+            .unwrap();
+        for i in 0..4 {
+            clients.request(&mut active(display, i), success).unwrap();
+        }
+        rejected(active(display, 4));
+        rejected(active(display, u32::MAX));
+        rejected(active(display + 1, 0));
+        for at in [68, 76, 80] {
+            let mut query = active(display, 1);
+            put(&mut query, at, 7);
+            rejected(query);
+        }
+        assert_eq!(clients.request(&mut discover(), |_| Err(5)), Err(5));
+        rejected(active(display, 0));
+    }
+
+    #[test]
+    fn telemetry_validates_inline_queries_and_rebuilds_fan_output_storage() {
+        let client = Client {
+            native: 1,
+            objects: BTreeMap::new(),
+            gpus: vec![],
+        };
+        let mut subdevice = Object::new(2, SUBDEVICE);
+        let device = Object::new(1, DEVICE);
+        for (cmd, size, selectors) in [
+            (0x20800131, 4, &[][..]),
+            (0x20802068, 4, &[]),
+            (0x20809009, 8, &[]),
+            (0x2080852e, 1432, &[]),
+            (0x2080a618, 20000, &[]),
+            (0x2080a612, 54352, &[]),
+            (0x20809064, 520, &[(4, 1), (8, 4)]),
+            (0x2080a097, 1168, &[(0, 2), (4, 1), (20, 16)]),
+            (0x2080a637, 96024, &[(20, 1)]),
+            (0x2080a61d, 12, &[(0, 0xfe01)]),
+            (0x2080a61f, 8, &[(0, 1)]),
+        ] {
+            let mut body = vec![0; size];
+            for &(at, value) in selectors {
+                put(&mut body, at, value);
+            }
+            assert!(client.control(subdevice, cmd, &mut body));
+            assert!(!client.control(device, cmd, &mut body));
+            assert!(!client.control(subdevice, cmd, &mut body[..size - 1]));
+            assert!(!client.control(subdevice, 0x7000208, &mut body));
+            for &(at, value) in selectors {
+                put(&mut body, at, u32::MAX);
+                assert!(!client.control(subdevice, cmd, &mut body));
+                put(&mut body, at, value);
+            }
+            body[size - 1] = 1;
+            assert!(!client.control(subdevice, cmd, &mut body));
+        }
+        let mut fan = [0xab; 844];
+        put(&mut fan, 4, 3);
+        assert!(!client.control(subdevice, 0x2080852f, &mut fan));
+        subdevice.thermal_mask = 3;
+        assert!(client.control(subdevice, 0x2080852f, &mut fan));
+        assert!(zero(&fan[..4]) && zero(&fan[8..]));
+        assert_eq!(word(&fan, 4), 3);
+        put(&mut fan, 4, 4);
+        assert!(!client.control(subdevice, 0x2080852f, &mut fan));
     }
 
     #[test]

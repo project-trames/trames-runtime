@@ -256,7 +256,8 @@ mod tests {
         // SAFETY: the retained allocation is aligned, initialized and exclusive.
         let mapping = unsafe { SharedMapping::from_allocation(pages.0.as_mut_ptr(), 8192, pages) };
         // SAFETY: newly allocated disjoint whole pages at a joined boundary.
-        let pin = unsafe { memory.pin_device_ram(0x1000, 8192, mapping.clone()) }.unwrap();
+        let (pin, _) =
+            unsafe { memory.pin_device_ram(0x1000, 8192, || Some(mapping.clone())) }.unwrap();
         assert_eq!(pin.read(4094, 4).unwrap(), b"abcd");
         memory.write(0x1ffe, b"live").unwrap();
         // SAFETY: the shared mapping remains retained, no concurrent writes.
@@ -267,6 +268,71 @@ mod tests {
         let child = memory.clone();
         pin.write(4094, b"back").unwrap();
         assert_eq!(child.read_array::<4>(0x1ffe).unwrap(), *b"back");
+        drop(pin);
+        // A second live shared-mm owner still blocks a new registration.
+        assert!(matches!(
+            unsafe { memory.pin_device_ram(0x2000, 4096, || None) },
+            Err(MemoryError::BackingIo(95))
+        ));
+        drop(child);
+        let (_, sub) =
+            unsafe { memory.pin_device_ram(0x2000, 4096, || panic!("reallocated")) }.unwrap();
+        assert_eq!(sub.pointer(), mapping.pointer().wrapping_add(4096));
+        assert!(unsafe { memory.pin_device_ram(0x1000, 8192, || None) }.is_ok());
+        memory.map(0x3000, PAGE_SIZE, Permissions::RW).unwrap();
+        assert!(matches!(
+            unsafe { memory.pin_device_ram(0x2000, 8192, || panic!("shared relocation")) },
+            Err(MemoryError::BackingIo(95))
+        ));
+    }
+
+    #[test]
+    fn dxg_resident_reregistration_reuses_ram_and_only_moves_idle_private_bytes() {
+        #[repr(align(4096))]
+        struct Pages<const N: usize>([u8; N]);
+        fn fresh<const N: usize>() -> Option<SharedMapping> {
+            let mut pages = Box::new(Pages([0; N]));
+            // SAFETY: the retained allocation is aligned, initialized and exclusive.
+            Some(unsafe { SharedMapping::from_allocation(pages.0.as_mut_ptr(), N, pages) })
+        }
+        let mut memory = Memory::default();
+        // Resident registration runs on hardware. Once the last pin is
+        // dropped a software CPU is free to regroup bytes in its arena.
+        memory.prepare_hardware().unwrap();
+        memory.map(0x1000, 5 * PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write(0x2ffe, b"data").unwrap();
+        memory.write(0x4fff, &[0x42, 0x43]).unwrap();
+        // SAFETY: joined original and fresh disjoint whole pages each time.
+        let (pin, original) =
+            unsafe { memory.pin_device_ram(0x2000, 8192, fresh::<8192>) }.unwrap();
+        assert_eq!(pin.read(4094, 4).unwrap(), b"data");
+        assert!(matches!(
+            unsafe { memory.pin_device_ram(0x1000, 16384, fresh::<16384>) },
+            Err(MemoryError::BackingIo(95))
+        ));
+        drop(pin);
+        let (sub, subset) =
+            unsafe { memory.pin_device_ram(0x3000, 4096, || panic!("reallocated")) }.unwrap();
+        assert_eq!(subset.pointer(), original.pointer().wrapping_add(4096));
+        sub.write(0, b"ne").unwrap();
+        drop(sub);
+        let guard = memory.pin_rw(0x2123, 1).unwrap();
+        assert!(matches!(
+            unsafe { memory.pin_device_ram(0x1000, 16384, fresh::<16384>) },
+            Err(MemoryError::BackingIo(95))
+        ));
+        drop(guard);
+        let (expanded, new) =
+            unsafe { memory.pin_device_ram(0x1000, 16384, fresh::<16384>) }.unwrap();
+        assert_ne!(new.pointer(), original.pointer());
+        assert_eq!(expanded.read(8190, 4).unwrap(), b"dane");
+        expanded.write(8190, b"live").unwrap();
+        assert_eq!(memory.read_array::<4>(0x2ffe).unwrap(), *b"live");
+        assert_eq!(memory.read_array::<2>(0x4fff).unwrap(), [0x42, 0x43]);
+        drop(expanded);
+        let (_, exact) =
+            unsafe { memory.pin_device_ram(0x1000, 16384, || panic!("reallocated")) }.unwrap();
+        assert_eq!(exact.pointer(), new.pointer());
     }
 
     #[test]
