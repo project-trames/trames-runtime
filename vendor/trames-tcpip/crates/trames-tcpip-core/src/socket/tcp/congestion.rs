@@ -15,6 +15,7 @@ pub(super) struct Path {
     pub cwnd: usize,
     pub mss: usize,
     threshold: usize,
+    startup: super::hystart::HyStart,
     growth: usize,
     peak: usize,
     epoch: Option<Instant>,
@@ -33,6 +34,7 @@ impl Default for Path {
             cwnd: 14600,
             mss: 1460,
             threshold: usize::MAX,
+            startup: Default::default(),
             growth: 0,
             peak: 0,
             epoch: None,
@@ -64,12 +66,16 @@ impl Path {
             self.epoch = None;
             self.peak = 0;
             self.growth = 0;
+            self.startup = Default::default();
             self.mode = mode;
         }
     }
     pub fn start(&mut self, mss: usize) {
         self.mss = mss.max(1);
         self.cwnd = (10 * self.mss).min((2 * self.mss).max(14600));
+    }
+    pub fn slow_start(&self) -> bool {
+        self.cwnd < self.threshold
     }
     pub fn window(&self) -> usize {
         if self.mode == CongestionControl::None {
@@ -96,6 +102,14 @@ impl Path {
             self.sample = Some((end, now));
         }
     }
+    pub fn startup_sample(&mut self, ack: u32, next: u32, rtt: Option<u64>) {
+        if self.mode != CongestionControl::None
+            && self.threshold == usize::MAX
+            && self.startup.observe(ack, next, rtt)
+        {
+            self.threshold = self.cwnd;
+        }
+    }
     pub fn ack(&mut self, ack: u32, bytes: usize, now: Instant) {
         self.backoff = 0;
         if let Some((end, start)) = self.sample
@@ -115,7 +129,7 @@ impl Path {
             return;
         }
         if self.cwnd < self.threshold {
-            self.cwnd += bytes.min(2 * self.mss);
+            self.cwnd = (self.cwnd + self.startup.growth(bytes.min(8 * self.mss))).min(1 << 30);
             return;
         }
         let mut increase = self.mss;
@@ -145,6 +159,7 @@ impl Path {
         if self.mode == CongestionControl::None {
             return;
         }
+        self.startup = Default::default();
         self.peak = self.cwnd;
         let reduced = if self.mode == CongestionControl::Reno {
             flight / 2

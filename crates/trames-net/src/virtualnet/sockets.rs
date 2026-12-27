@@ -892,7 +892,7 @@ impl Socket {
                         .map_err(|_| NetError(22))?;
                 }
             } else if pending < backlog {
-                let mut slot = state.new_tcp_socket(self.mark.get());
+                let mut slot = state.new_tcp_socket(self.mark.get(), n.port.ip_settings.as_deref());
                 slot.listen_queued(ep, backlog).map_err(|_| NetError(22))?;
                 state.add_listener_slot(slot, &mut n.sockets, &mut n.tcp_waiters);
             }
@@ -950,7 +950,7 @@ impl Socket {
             n.growing_listeners.push(Arc::downgrade(&self.meta));
         }
         for a in addresses {
-            let mut socket = state.new_tcp_socket(self.mark.get());
+            let mut socket = state.new_tcp_socket(self.mark.get(), n.port.ip_settings.as_deref());
             socket.listen_queued(a, backlog).map_err(|_| NetError(22))?;
             state.add_listener_slot(socket, &mut n.sockets, &mut n.tcp_waiters);
         }
@@ -1007,7 +1007,8 @@ impl Socket {
             slot.is_listening()
         });
         if !has_idle && occupied < state.backlog {
-            let mut replacement = state.new_tcp_socket(self.mark.get());
+            let mut replacement =
+                state.new_tcp_socket(self.mark.get(), n.port.ip_settings.as_deref());
             replacement
                 .listen_queued(SocketAddr::new(listen_address, local.port()), state.backlog)
                 .map_err(|_| NetError(22))?;
@@ -1045,6 +1046,8 @@ impl Socket {
             defer_accept_secs: state.defer_accept_secs,
             user_timeout_ms: state.user_timeout_ms,
             window_clamp: state.window_clamp,
+            max_pacing_rate: state.max_pacing_rate,
+            buffer_locked: state.buffer_locked,
             linger_closing: false,
             receive_inq: state.receive_inq,
             receive_low_water: state.receive_low_water,
@@ -1252,7 +1255,7 @@ impl Socket {
             return Err(NetError(99));
         }
         n.opening.try_reserve(1).map_err(|_| NetError(12))?;
-        let mut s = state.new_tcp_socket(self.mark.get());
+        let mut s = state.new_tcp_socket(self.mark.get(), n.port.ip_settings.as_deref());
         s.connect(n.iface.context(), a, bound)
             .map_err(|_| NetError(22))?;
         if let PortSlot::Recycle(index, sequence) = slot {
@@ -2076,7 +2079,41 @@ impl Socket {
         }
         Ok((ready & events) | (ready & 24))
     }
+    fn set_pacing_rate(&self, rate: u64) -> Result<()> {
+        if self.kind != 1 {
+            return Err(NetError(92));
+        }
+        let mut inner = self.network.0.fabric.0.borrow_mut();
+        let mut state = self.state.borrow_mut();
+        let n = inner
+            .nodes
+            .get_mut(&self.network.0.key)
+            .ok_or(NetError(100))?;
+        state.max_pacing_rate = rate;
+        for &h in &state.handles {
+            n.sockets
+                .get_mut::<tcp::Socket>(h)
+                .set_max_pacing_rate(pacing_limit(rate));
+        }
+        n.dirty = true;
+        drop(state);
+        inner.tick();
+        Ok(())
+    }
+    pub fn max_pacing_rate(&self) -> Result<u64> {
+        if self.kind != 1 {
+            return Err(NetError(92));
+        }
+        Ok(self.state.borrow().max_pacing_rate)
+    }
     pub fn set_option(&self, level: u32, name: u32, value: i32) -> Result<()> {
+        if (level, name) == (1, 47) {
+            return self.set_pacing_rate(if value == -1 {
+                u64::MAX
+            } else {
+                u64::from(value as u32)
+            });
+        }
         if (level, name) == (255, 1) && self.family == 2 && self.kind == 4 {
             return self.set_option_bytes(level, name, &value.to_le_bytes());
         }
@@ -2279,6 +2316,7 @@ impl Socket {
                     let bytes = crate::socket_buffer_size(name, value);
                     let mut writable = None;
                     let receive = matches!(name, 8 | 33);
+                    state.buffer_locked[usize::from(receive)] = true;
                     if receive {
                         state.receive_buffer = bytes;
                         if let Some(errors) = &state.udp_errors {
@@ -2515,7 +2553,8 @@ impl Socket {
         let mut out = [0; 104];
         out[0] = state_code;
         if let Some(socket) = socket {
-            out[5] = u8::from(socket.sack_negotiated()) << 1
+            out[5] = u8::from(socket.ecn_negotiated()) << 3
+                | u8::from(socket.sack_negotiated()) << 1
                 | u8::from(
                     socket.remote_endpoint().is_some()
                         && socket.state() != tcp::State::SynSent
@@ -2570,6 +2609,19 @@ impl Socket {
                 }
             }
             return Ok(0);
+        }
+        if (level, name) == (1, 47) {
+            return Ok(self.max_pacing_rate()?.min(u64::from(u32::MAX)) as i32);
+        }
+        if self.kind == 1 && level == 1 && matches!(name, 7 | 8) {
+            let fabric = self.network.0.fabric.0.borrow();
+            let state = self.state.borrow();
+            if state.connection == Connection::Connected {
+                let node = fabric.nodes.get(&self.network.0.key).ok_or(NetError(100))?;
+                if let Some(&h) = state.handles.first() {
+                    return Ok(node.sockets.get::<tcp::Socket>(h).buffer_limit(name == 8) as i32);
+                }
+            }
         }
         if self.kind == 1 && level == 6 && matches!(name, 2 | 12) {
             let fabric = self.network.0.fabric.0.borrow();
@@ -2921,6 +2973,9 @@ impl Socket {
     }
 
     pub fn set_option_bytes(&self, level: u32, name: u32, value: &[u8]) -> Result<()> {
+        if (level, name) == (1, 47) && value.len() >= 8 {
+            return self.set_pacing_rate(u64::from_le_bytes(value[..8].try_into().unwrap()));
+        }
         if (level, name) == (255, 1) && self.family == 2 && self.kind == 4 {
             if self.protocol != 1 {
                 return Err(NetError(95));

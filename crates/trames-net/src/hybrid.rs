@@ -595,7 +595,7 @@ impl Socket {
             && ((level == 6 && matches!(name, 2 | 3 | 7..=10 | 12 | 13 | 18 | 36))
                 || matches!(
                     (level, name),
-                    (0, 10 | 11 | 32..=36 | 49) | (41, 17..=21 | 25 | 29) | (1, 32 | 33)
+                    (0, 10 | 11 | 32..=36 | 49) | (41, 17..=21 | 25 | 29) | (1, 32 | 33 | 47)
                 ))
         {
             return Err(NetError(92));
@@ -687,6 +687,13 @@ impl Socket {
             self.guest()?.icmp6_filter()
         } else {
             self.native()?.icmp6_filter()
+        }
+    }
+    pub fn max_pacing_rate(&self) -> Result<u64> {
+        if self.path.get() == Path::Guest {
+            self.guest()?.max_pacing_rate()
+        } else {
+            Err(NetError(92))
         }
     }
     pub fn tcp_info(&self) -> Result<[u8; 104]> {

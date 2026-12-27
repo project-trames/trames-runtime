@@ -545,6 +545,27 @@ mod tests {
         assert_eq!(v.readlink_at(250, b""), Err(Errno(9)));
     }
     #[test]
+    fn proc_tcp_policy_is_writable_and_resets_in_a_new_namespace() {
+        let mut v = Vfs::default();
+        v.configure_network(NetworkMode::Loopback).unwrap();
+        v.unshare_net().unwrap();
+        snapshot(&mut v);
+        let ecn = b"/proc/sys/net/ipv4/tcp_ecn";
+        let mtu = b"/proc/sys/net/ipv4/tcp_mtu_probing";
+        assert_eq!(read(&mut v, ecn), b"2\n");
+        assert_eq!(read(&mut v, mtu), b"1\n");
+        for p in [ecn.as_slice(), mtu.as_slice()] {
+            let fd = v.open_at(AT_FDCWD, p, 2, 0).unwrap();
+            assert_eq!(v.write(fd, b"3\n"), Err(Errno(22)));
+            assert_eq!(v.write(fd, b"0\n"), Ok(2));
+            assert_eq!(read(&mut v, p), b"0\n");
+        }
+        v.unshare_net().unwrap();
+        snapshot(&mut v);
+        assert_eq!(read(&mut v, ecn), b"2\n");
+        assert_eq!(read(&mut v, mtu), b"1\n");
+    }
+    #[test]
     fn proc_port_sysctls_match_new_linux_namespaces_and_share_updates() {
         let mut v = Vfs::default();
         v.configure_network(NetworkMode::Loopback).unwrap();
@@ -2461,7 +2482,7 @@ impl Vfs {
             b"/proc/sys/vm/overcommit_memory" => return Ok(regular(b"1\n".to_vec())),
             b"/proc/sys/net/bridge/bridge-nf-call-iptables"|b"/proc/sys/net/bridge/bridge-nf-call-ip6tables"|b"/proc/sys/net/ipv4/ip_forward"|b"/proc/sys/net/ipv4/conf/all/forwarding"|b"/proc/sys/net/ipv6/conf/all/forwarding"=>return Ok(Some((file(Vec::new()),0o100644))),
             b"/proc/sys/net/bridge"|b"/proc/sys/net/ipv4/conf"|b"/proc/sys/net/ipv4/conf/all"|b"/proc/sys/net/ipv6"|b"/proc/sys/net/ipv6/conf"|b"/proc/sys/net/ipv6/conf/all"=>return Ok(directory()),
-            b"/proc/sys/net/ipv4/ip_local_port_range" | b"/proc/sys/net/ipv4/tcp_sack" if network.has_guest_transport() => return Ok(Some((file(Vec::new()),0o100644))),
+            b"/proc/sys/net/ipv4/ip_local_port_range" | b"/proc/sys/net/ipv4/tcp_sack" | b"/proc/sys/net/ipv4/tcp_ecn" | b"/proc/sys/net/ipv4/tcp_mtu_probing" if network.has_guest_transport() => return Ok(Some((file(Vec::new()),0o100644))),
             b"/proc/sys/net/core/somaxconn" | b"/proc/sys/net/ipv4/tcp_recovery" | b"/proc/sys/net/ipv6/auto_flowlabels"
             | b"/proc/sys/net/ipv6/bindv6only" | b"/proc/sys/net/ipv6/ip6frag_time"
             | b"/proc/sys/net/ipv6/ip_nonlocal_bind" => return Ok(Some((file(Vec::new()),0o100644))),
@@ -3398,6 +3419,8 @@ impl Vfs {
 
         if path == b"/proc/sys/net/ipv4" && self.network.has_guest_transport() {
             names.push(b"tcp_sack".to_vec());
+            names.push(b"tcp_ecn".to_vec());
+            names.push(b"tcp_mtu_probing".to_vec());
         }
         if self.pseudo.borrow().video_device.load(Ordering::Relaxed) {
             match path {

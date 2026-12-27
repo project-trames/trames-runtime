@@ -1,6 +1,6 @@
 use super::*;
 
-fn after(a: u32, b: u32) -> bool {
+pub(super) fn after(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
 }
 
@@ -25,6 +25,7 @@ impl Socket {
             self.ts_peer = None;
             self.learned_mtu = None;
             self.soft_error = None;
+            self.ecn.enabled = false;
             self.rx.credit = 0;
             let mode = self.path.mode;
             self.path = Path::default();
@@ -33,6 +34,7 @@ impl Socket {
             self.failure = Some(reason);
             self.state = State::Closed;
             self.tx.data = VecDeque::new();
+            self.tx.scoreboard = sack::Scoreboard::default();
             self.tx.flight = 0;
             self.tx.fin = false;
             self.handshake_until = None;
@@ -42,6 +44,7 @@ impl Socket {
     }
     fn handshake_options(&mut self, cx: &Context, t: Tcp<'_>) {
         self.rx.start(t.seq);
+        self.ecn.negotiate(t);
         self.sack &= t.options.sack_permitted;
         self.scale_enabled = t.options.scale.is_some();
         self.rx.shift = if self.scale_enabled {
@@ -72,6 +75,8 @@ impl Socket {
         self.tx.resend = false;
         self.last_rx = cx.now;
         self.path.ack(self.tx.una, 0, cx.now);
+        self.tx.tail.sampled = self.path.srtt != 0;
+        self.start_search(cx);
         if self.queued {
             self.complete = true;
             if self.defer != 0 {
@@ -134,56 +139,31 @@ impl Socket {
         if !self.tx.outstanding() && self.tx.blocked.is_none() {
             self.tx.stall = None;
         }
+        let mut dsack = None;
         if let Some(&(left, right)) = t.options.sack.first()
             && left != right
             && self.sack
         {
             if !after(right, t.ack) {
                 cx.counters.dsack_recv += 1;
+                dsack = Some(right);
             } else if t.options.sack[1..]
                 .iter()
                 .any(|&(lo, hi)| lo != hi && !after(lo, left) && !after(right, hi))
             {
                 cx.counters.dsack_ofo_recv += 1;
+                dsack = Some(right);
             }
         }
-        let flight = self.tx.flight.saturating_sub(n);
-        if self.sack && flight > 0 {
-            self.tx.scoreboard.update(n, t.ack, flight, &t.options.sack);
+        if n > 0 && self.search.confirm(t.ack, cx.now, self.path.srtt) {
+            self.update_mtu(cx);
         }
-        let (hole, _, proven) = self.tx.scoreboard.hole(flight, self.send_mss());
-        let evidence = self.sack && proven && hole < self.tx.window;
+        let recovering = self.recovery_ack(cx.now, t, old, dsack);
+        let marked = self.congestion_echo(t);
         if n == 0 {
-            if t.payload.is_empty() && !t.has(SYN | FIN) && flight != 0 && self.tx.window == old {
-                self.tx.dup = self.tx.dup.saturating_add(1);
-            }
-            if self.tx.recovery.is_none() && (self.tx.dup == 3 || evidence) {
-                self.tx.recovery = Some(self.tx.next());
-                self.path.loss(flight, false);
-                self.tx.resend = true;
-            } else if self.tx.recovery.is_some() && evidence {
-                self.tx.resend = true;
-            }
             return;
         }
         self.soft_error = None;
-        self.tx.dup = 0;
-        if let Some(end) = self.tx.recovery {
-            // A partial ACK advances the oldest missing range. A selective
-            // repair already in flight must not be sent again here.
-            self.tx.resend = after(end, t.ack) && (self.tx.scoreboard.repaired == 0 || evidence);
-            if !after(end, t.ack) {
-                self.tx.recovery = None;
-                self.tx.scoreboard.clear();
-            }
-        } else if evidence {
-            self.tx.recovery = Some(self.tx.next());
-            self.path.loss(flight, false);
-            self.tx.resend = true;
-        }
-        if flight == 0 {
-            self.tx.scoreboard.clear();
-        }
         if self.tx.urgent.is_some_and(|mark| !after(mark, t.ack)) {
             self.tx.urgent = None;
         }
@@ -193,8 +173,10 @@ impl Socket {
         self.tx.una = t.ack;
         let bytes = n.min(self.tx.flight);
         self.tx.flight -= bytes;
+        self.path
+            .ack(t.ack, if recovering || marked { 0 } else { bytes }, cx.now);
+        self.tune_send();
         self.tx.data.drain(..bytes);
-        self.path.ack(t.ack, bytes, cx.now);
         if n > bytes {
             self.tx.fin = false;
             match self.state {
@@ -206,6 +188,7 @@ impl Socket {
         }
         self.tx.stall = self.tx.outstanding().then_some(cx.now);
         self.tx.rto = self.tx.outstanding().then(|| cx.now + self.path.rto());
+        self.schedule_tail(cx.now);
     }
     pub(crate) fn input(
         &mut self,
@@ -214,6 +197,7 @@ impl Socket {
         peer: SocketAddr,
         mut t: Tcp<'_>,
         wire: &[u8],
+        class: u8,
     ) {
         if let Some(filter) = &self.filter {
             let keep = filter.keep(wire);
@@ -227,10 +211,17 @@ impl Socket {
             }
         }
         let was = self.readiness();
-        self.process(cx, local, peer, t);
+        self.process(cx, local, peer, t, class);
         self.check_ready(was, cx);
     }
-    fn process(&mut self, cx: &mut Context, local: SocketAddr, peer: SocketAddr, mut t: Tcp<'_>) {
+    fn process(
+        &mut self,
+        cx: &mut Context,
+        local: SocketAddr,
+        peer: SocketAddr,
+        mut t: Tcp<'_>,
+        class: u8,
+    ) {
         // RFC 7323, section 5. A missing negotiated timestamp is silently
         // discarded. An old segment needs an ACK, but cannot advance either
         // side of the stream, refresh liveness or complete a passive open.
@@ -370,6 +361,7 @@ impl Socket {
         }
         self.last_rx = cx.now;
         self.live.clear_probes();
+        self.receive_ecn(t, class);
         self.acknowledge(cx, t);
         if matches!(self.state, State::TimeWait | State::Closed) {
             return;

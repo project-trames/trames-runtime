@@ -1,0 +1,228 @@
+use super::*;
+use trames_tcpip_core::{
+    socket::tcp::EcnMode,
+    wire::transport::{CWR, ECE},
+};
+
+fn ecn_pair(v6: bool, mode: EcnMode) -> (Side, Side) {
+    let (mut a, mut b) = pair(v6, 65536);
+    a.socket().set_ecn(EcnMode::Active);
+    b.socket().set_ecn(mode);
+    a.socket().set_traffic_class(v6, 0xbb);
+    a.send(&mut b, 0);
+    assert_eq!(segment(&b.link.rx[0]).flags, SYN | ECE | CWR);
+    assert_eq!(class(&b.link.rx[0]), 0xb8);
+    b.send(&mut a, 1);
+    let accepted = mode != EcnMode::Disabled;
+    assert_eq!(
+        segment(&a.link.rx[0]).flags,
+        SYN | ACK | if accepted { ECE } else { 0 }
+    );
+    a.send(&mut b, 2);
+    assert_eq!(segment(&b.link.rx[0]).flags, ACK);
+    b.poll(3);
+    b.socket().leave_accept_queue();
+    assert_eq!(a.socket().ecn_negotiated(), accepted);
+    assert_eq!(b.socket().ecn_negotiated(), accepted);
+    (a, b)
+}
+fn class(packet: &Frame) -> u8 {
+    IpPacket::parse(&packet.0).unwrap().header.traffic_class
+}
+fn mark_ce(packet: &mut Frame) {
+    let ip = IpPacket::parse(&packet.0).unwrap();
+    let (mut h, n) = (ip.header, ip.payload.len());
+    h.traffic_class |= 3;
+    h.emit(&mut packet.0, n).unwrap();
+}
+
+#[test]
+fn classic_ecn_preserves_dscp_reduces_once_and_signals_on_fresh_data() {
+    for v6 in [false, true] {
+        let (mut a, mut b) = ecn_pair(v6, EcnMode::Passive);
+        let m = a.socket().send_mss();
+        let old = a.socket().transport_info()[4];
+        a.socket().send_slice(&vec![1; 2 * m]).unwrap();
+        a.send(&mut b, 10);
+        assert_eq!(b.link.rx.len(), 2);
+        for frame in &mut b.link.rx {
+            assert_eq!(class(frame), 0xba);
+            mark_ce(frame);
+        }
+        b.send(&mut a, 11);
+        assert_eq!(a.link.rx.len(), 2);
+        for frame in &a.link.rx {
+            assert!(segment(frame).has(ECE));
+            assert_eq!(class(frame) & 3, 0);
+        }
+        a.poll(12);
+        assert_eq!(a.socket().transport_info()[4], old * 7 / 10);
+        a.link.gso = 65535;
+        a.socket().send_slice(&vec![2; 2 * m]).unwrap();
+        a.send(&mut b, 13);
+        assert!(segment(&b.link.rx[0]).has(CWR));
+        assert_eq!(b.link.rx[0].1.tcp_segment_size, 0);
+        assert!(!segment(&b.link.rx[1]).has(CWR));
+        b.send(&mut a, 14);
+        assert!(!a.link.rx.is_empty());
+        assert!(!segment(&a.link.rx[0]).has(ECE));
+        a.poll(15);
+        assert_eq!(a.deadline(15), None);
+    }
+}
+
+#[test]
+fn ecn_fallback_and_retransmissions_are_not_ect() {
+    for v6 in [false, true] {
+        for mode in [EcnMode::Disabled, EcnMode::Passive] {
+            let (mut a, _b) = ecn_pair(v6, mode);
+            a.socket().send_slice(b"a").unwrap();
+            a.poll(10);
+            assert_eq!(
+                class(&a.link.tx[0]),
+                if mode == EcnMode::Disabled {
+                    0xb8
+                } else {
+                    0xba
+                }
+            );
+            let at = a.deadline(10).unwrap();
+            a.poll(at);
+            assert_eq!(class(&a.link.tx[1]), 0xb8);
+        }
+        let (mut a, _b) = pair(v6, 4096);
+        a.socket().set_ecn(EcnMode::Active);
+        a.poll(0);
+        a.poll(1000);
+        assert_eq!(segment(&a.link.tx[1]).flags, SYN);
+    }
+}
+
+#[test]
+fn pacing_delays_payload_only_and_leaves_no_idle_timer() {
+    let (mut a, mut b) = connected(false, 65536);
+    let m = a.socket().send_mss();
+    a.link.gso = 65535;
+    a.socket().set_max_pacing_rate(Some(m as u64 * 100));
+    a.socket().send_slice(&vec![4; m * 3]).unwrap();
+    a.send(&mut b, 10);
+    assert_eq!(b.link.rx.len(), 1);
+    assert_eq!(segment(&b.link.rx[0]).payload.len(), m);
+    assert_eq!(a.deadline(10), Some(20));
+    a.socket().set_quick_ack(true);
+    b.socket().send_slice(b"hi").unwrap();
+    b.send(&mut a, 11);
+    a.send(&mut b, 12);
+    assert_eq!(b.link.rx.len(), 1);
+    assert!(segment(&b.link.rx[0]).payload.is_empty());
+    assert_eq!(a.deadline(12), Some(20));
+    b.poll(13);
+    for t in [20, 30] {
+        b.socket().set_quick_ack(true);
+        a.send(&mut b, t);
+        assert_eq!(b.link.rx.len(), 1);
+        b.send(&mut a, t + 1);
+        a.poll(t + 2);
+    }
+    assert_eq!(a.socket().send_queue(), 0);
+    assert_eq!(a.deadline(32), None);
+    a.socket().set_pacing(true);
+    assert_eq!(a.socket().pacing_rate(), Some(m as u64 * 100));
+    a.socket().set_max_pacing_rate(None);
+    assert!(a.socket().pacing_rate().unwrap() > m as u64 * 100);
+}
+
+#[test]
+fn fractional_pacing_debt_limits_gso_per_tick() {
+    let (mut a, _b) = connected(true, 65536);
+    let m = a.socket().send_mss();
+    a.link.gso = 65535;
+    a.socket().set_max_pacing_rate(Some(m as u64 * 2500));
+    a.socket().send_slice(&vec![0; 10 * m]).unwrap();
+    for (i, n) in [3, 2, 3, 2].into_iter().enumerate() {
+        a.poll(10 + i as u64);
+        assert_eq!(a.link.tx.len(), i + 1);
+        assert_eq!(segment(&a.link.tx[i]).payload.len(), n * m);
+    }
+}
+
+#[test]
+fn queue_growth_needs_consumption_and_respects_explicit_buffer_locks() {
+    let (mut a, mut b) = pair(false, 4096);
+    a.socket().resize_owned_buffer(false, 4096);
+    a.socket().set_nagle_enabled(false);
+    a.socket().set_buffer_autotune(false, Some(16384));
+    b.socket().set_buffer_autotune(true, Some(262144));
+    a.send(&mut b, 0);
+    b.send(&mut a, 1);
+    assert!(segment(&a.link.rx[0]).options.scale.unwrap() >= 2);
+    a.send(&mut b, 2);
+    b.poll(3);
+    b.socket().leave_accept_queue();
+    a.socket().send_slice(&vec![42; 4096]).unwrap();
+    a.send(&mut b, 4);
+    b.send(&mut a, 5);
+    a.poll(6);
+    assert_eq!(a.socket().buffer_limit(false), 16384);
+    assert_eq!(b.socket().buffer_limit(true), 4096);
+    b.socket().discard_received(4096).unwrap();
+    b.send(&mut a, 7);
+    assert_eq!(b.socket().buffer_limit(true), 8192);
+    a.poll(8);
+    a.socket().resize_owned_buffer(false, 4096);
+    b.socket().set_owned_buffer_budget(true, 4096);
+    a.socket().send_slice(&vec![42; 4096]).unwrap();
+    a.send(&mut b, 9);
+    b.send(&mut a, 10);
+    a.poll(11);
+    b.socket().discard_received(4096).unwrap();
+    b.poll(12);
+    assert_eq!(a.socket().buffer_limit(false), 4096);
+    assert_eq!(b.socket().buffer_limit(true), 4096);
+}
+
+#[test]
+fn a_scaled_autotune_ceiling_cannot_strand_the_last_bytes_of_an_advertised_window() {
+    for gso in [0, 65535] {
+        let (mut a, mut b) = pair(false, 65536);
+        for e in [&mut a, &mut b] {
+            e.socket().set_buffer_autotune(true, Some(4 * 1024 * 1024));
+            e.socket().set_timestamps(true);
+            e.socket().set_quick_ack(true);
+        }
+        a.socket().resize_owned_buffer(false, 65536);
+        a.socket().set_buffer_autotune(false, Some(4 * 1024 * 1024));
+        a.socket().set_nagle_enabled(false);
+        a.link.gso = gso;
+        a.send(&mut b, 0);
+        b.send(&mut a, 1);
+        a.send(&mut b, 2);
+        b.send(&mut a, 3);
+        b.socket().leave_accept_queue();
+        a.socket().send_slice(&vec![42; 65536]).unwrap();
+        for i in 0..30 {
+            a.send(&mut b, 10 + i * 2);
+            b.send(&mut a, 11 + i * 2);
+        }
+        assert_eq!(
+            b.socket().recv_queue(),
+            65536,
+            "gso={gso} sender info={:?} receiver info={:?}",
+            a.socket().transport_info(),
+            b.socket().transport_info()
+        );
+        assert!(
+            a.socket().buffer_limit(false) > 65536,
+            "gso={gso}, sender={:?}",
+            a.socket().transport_info()
+        );
+        a.socket().send_slice(b"end").unwrap();
+        a.send(&mut b, 81);
+        assert!(b.link.rx.is_empty());
+        b.socket().discard_received(65536).unwrap();
+        b.send(&mut a, 82);
+        a.send(&mut b, 83);
+        b.poll(84);
+        assert_eq!(b.socket().peek(3).unwrap(), b"end");
+    }
+}

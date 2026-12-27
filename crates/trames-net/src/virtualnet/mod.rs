@@ -378,6 +378,8 @@ struct State {
     defer_accept_secs: u32,
     user_timeout_ms: u32,
     window_clamp: u32,
+    max_pacing_rate: u64,
+    buffer_locked: [bool; 2],
     linger_closing: bool,
     receive_inq: bool,
     receive_low_water: i32,
@@ -471,6 +473,7 @@ fn tcp_socket_with_buffers(receive: usize, send: usize) -> tcp::Socket {
         configure_tcp_buffer(&mut s, false, send);
     }
     s.set_timestamps(true);
+    s.set_ecn(tcp::EcnMode::Passive);
     s.set_ack_delay(Some(trames_tcpip_core::time::Duration::from_millis(10)));
     s.set_handshake_timeout(trames_tcpip_core::time::Duration::from_secs(60));
     s
@@ -572,8 +575,23 @@ impl State {
             probes: self.keep_count as u8,
         })
     }
-    fn new_tcp_socket(&self, mark: u32) -> tcp::Socket {
+    fn new_tcp_socket(&self, mark: u32, settings: Option<&crate::IpSettings>) -> tcp::Socket {
         let mut socket = tcp_socket_with_buffers(self.receive_buffer, self.send_buffer);
+        if let Some(settings) = settings {
+            for knob in [
+                crate::IpSysctl::TcpEcn,
+                crate::IpSysctl::TcpMtuProbing,
+                crate::IpSysctl::TcpRecovery,
+            ] {
+                tcp_policy(&mut socket, knob, settings.get(knob));
+            }
+        }
+        for receive in [false, true] {
+            if !self.buffer_locked[usize::from(receive)] {
+                socket.set_buffer_autotune(receive, Some(trames_kernel_net::SOCKET_BUFFER_MAX));
+            }
+        }
+        socket.set_max_pacing_rate(pacing_limit(self.max_pacing_rate));
         socket.set_mark(mark);
         socket.set_receive_filter(self.receive_filter.clone());
         socket.set_ipv4_dont_fragment(self.ipv4_pmtu.tcp_df());
@@ -637,6 +655,28 @@ impl State {
 impl SocketMeta {
     fn reuse_port_group(&self) -> u64 {
         (u64::from(self.family) << 32) | u64::from(self.uid.get())
+    }
+}
+fn pacing_limit(rate: u64) -> Option<u64> {
+    (rate != u64::MAX && rate != 0).then_some(rate)
+}
+fn tcp_policy(socket: &mut tcp::Socket, knob: crate::IpSysctl, value: i32) {
+    match knob {
+        crate::IpSysctl::TcpEcn => socket.set_ecn(match value {
+            0 => tcp::EcnMode::Disabled,
+            1 => tcp::EcnMode::Active,
+            _ => tcp::EcnMode::Passive,
+        }),
+        crate::IpSysctl::TcpMtuProbing => socket.set_mtu_discovery(match value {
+            0 => tcp::MtuDiscovery::Disabled,
+            1 => tcp::MtuDiscovery::OnLoss,
+            _ => tcp::MtuDiscovery::Always,
+        }),
+        crate::IpSysctl::TcpRecovery => socket.set_rack_options(tcp::RackOptions {
+            static_window: value & 2 != 0,
+            time_only: value & 4 != 0,
+        }),
+        _ => {}
     }
 }
 fn configure_tcp_buffer(socket: &mut tcp::Socket, receive: bool, bytes: usize) {
@@ -1816,7 +1856,8 @@ impl Node {
                 }
             }
             if slots > 0 && slots < state.backlog {
-                let mut socket = state.new_tcp_socket(listener.mark.get());
+                let mut socket =
+                    state.new_tcp_socket(listener.mark.get(), self.port.ip_settings.as_deref());
                 if socket.listen_queued(listen_endpoint, state.backlog).is_ok() {
                     state.add_listener_slot(socket, &mut self.sockets, &mut self.tcp_waiters);
                 }
@@ -1927,7 +1968,8 @@ impl Node {
                         };
                         state.handles.push(self.sockets.add(u));
                     } else {
-                        let mut t = state.new_tcp_socket(socket.mark.get());
+                        let mut t = state
+                            .new_tcp_socket(socket.mark.get(), self.port.ip_settings.as_deref());
                         if t.listen_queued(ep, state.backlog).is_err() {
                             continue;
                         }
@@ -2115,6 +2157,23 @@ impl Network {
     pub(super) fn port_range(&self) -> [u16; 2] {
         self.ports().range()
     }
+    // A namespace write is rare. Refresh idle listener slots here so
+    // packet input and established stream I/O need no settings lookup.
+    pub(super) fn update_tcp_policy(&self, knob: crate::IpSysctl, settings: &crate::IpSettings) {
+        let mut fabric = self.0.fabric.0.borrow_mut();
+        let Some(node) = fabric.nodes.get_mut(&self.0.key) else {
+            return;
+        };
+        let value = settings.get(knob);
+        for (_, entry) in node.sockets.iter_mut() {
+            if let trames_tcpip_core::socket::Socket::Tcp(t) = entry {
+                if t.is_listening() || matches!(knob, crate::IpSysctl::TcpRecovery) {
+                    tcp_policy(t, knob, value);
+                }
+            }
+        }
+        node.dirty = true;
+    }
     pub(super) fn tcp_sack(&self) -> Result<bool> {
         let fabric = self.0.fabric.0.borrow();
         Ok(fabric
@@ -2205,6 +2264,8 @@ impl Network {
                 defer_accept_secs: 0,
                 user_timeout_ms: 0,
                 window_clamp: 0,
+                max_pacing_rate: u64::MAX,
+                buffer_locked: [false; 2],
                 linger_closing: false,
                 receive_inq: false,
                 receive_low_water: 1,
@@ -2858,6 +2919,101 @@ mod shared_lifetime_tests {
         fabric.tick();
         assert_eq!(servers.transport_counters().unwrap().0.udp_no_ports, 1);
         assert_eq!(clients.transport_counters().unwrap().0.udp_no_ports, 0);
+    }
+
+    #[test]
+    fn tcp_policy_is_per_namespace_and_ecn_survives_live_policy_changes() {
+        use crate::IpSysctl::*;
+        let fabric = Fabric::new().unwrap();
+        let net = crate::Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+        let other = crate::Network::virtual_network(&fabric, 3, NetworkMode::Full).unwrap();
+        let addr = "127.0.0.1:34114".parse().unwrap();
+        net.set_ip_sysctl(TcpEcn, 0).unwrap();
+        let listener = net.socket(2, 1, 0).unwrap();
+        listener.bind(addr).unwrap();
+        listener.listen(1).unwrap();
+        // The passive slot was allocated before the change.
+        net.set_ip_sysctl(TcpEcn, 1).unwrap();
+        net.set_ip_sysctl(TcpMtuProbing, 2).unwrap();
+        assert_eq!(other.ip_sysctl(TcpEcn), 2);
+        assert_eq!(other.ip_sysctl(TcpMtuProbing), 1);
+        let client = net.socket(2, 1, 0).unwrap();
+        assert_eq!(client.connect(addr), Err(NetError(115)));
+        assert!((0..100).any(|_| client.connect_complete().unwrap()));
+        let (peer, _) = listener.accept().unwrap();
+        net.set_ip_sysctl(TcpEcn, 0).unwrap();
+        net.set_ip_sysctl(TcpRecovery, 6).unwrap();
+        for end in [&client, &peer] {
+            let info = end.tcp_info().unwrap();
+            assert_eq!(info[5] & 8, 8);
+            assert_eq!(u32::from_le_bytes(info[60..64].try_into().unwrap()), 1200);
+            let crate::SocketBackend::Virtual(inner) = &end.backend else {
+                panic!()
+            };
+            let guard = fabric.0.borrow();
+            let h = inner.state.borrow().handles[0];
+            let t = guard.nodes[&inner.network.0.key]
+                .sockets
+                .get::<tcp::Socket>(h);
+            assert_eq!(
+                t.rack_options(),
+                tcp::RackOptions {
+                    static_window: true,
+                    time_only: true
+                }
+            );
+        }
+        assert_eq!(other.ip_sysctl(TcpRecovery), 1);
+        let later = net.socket(2, 1, 0).unwrap();
+        assert_eq!(later.connect(addr), Err(NetError(115)));
+        assert!((0..100).any(|_| later.connect_complete().unwrap()));
+        assert_eq!(later.tcp_info().unwrap()[5] & 8, 0);
+    }
+
+    #[test]
+    fn pacing_and_explicit_tcp_limits_follow_accept_and_live_updates() {
+        let fabric = Fabric::new().unwrap();
+        let net = crate::Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+        let listener = net.socket(2, 1, 0).unwrap();
+        let rate = 1u64 << 37;
+        listener
+            .set_option_bytes(1, 47, &rate.to_le_bytes())
+            .unwrap();
+        assert_eq!(listener.max_pacing_rate(), Ok(rate));
+        assert_eq!(listener.get_option(1, 47), Ok(-1));
+        listener.set_option(1, 8, 32768).unwrap();
+        let addr = "127.0.0.1:34115".parse().unwrap();
+        listener.bind(addr).unwrap();
+        listener.listen(2).unwrap();
+        let client = net.socket(2, 1, 0).unwrap();
+        assert_eq!(client.connect(addr), Err(NetError(115)));
+        assert!((0..100).any(|_| client.connect_complete().unwrap()));
+        let (peer, _) = listener.accept().unwrap();
+        assert_eq!(peer.max_pacing_rate(), Ok(rate));
+        assert_eq!(client.max_pacing_rate(), Ok(u64::MAX));
+        peer.set_option(1, 47, 123456).unwrap();
+        assert_eq!(peer.max_pacing_rate(), Ok(123456));
+        assert_eq!(listener.max_pacing_rate(), Ok(rate));
+        let inspect = || {
+            let crate::SocketBackend::Virtual(inner) = &peer.backend else {
+                panic!()
+            };
+            let guard = fabric.0.borrow();
+            let h = inner.state.borrow().handles[0];
+            let t = guard.nodes[&inner.network.0.key]
+                .sockets
+                .get::<tcp::Socket>(h);
+            t.pacing_rate()
+        };
+        assert_eq!(inspect(), Some(123456));
+        peer.set_option(1, 47, -1).unwrap();
+        assert_eq!(inspect(), None);
+        assert_eq!(client.send(&vec![10; BUFFER], 0, None), Ok(BUFFER));
+        assert_eq!(peer.recv(BUFFER, 0).unwrap().data, vec![10; BUFFER]);
+        assert_eq!(peer.get_option(1, 8), Ok(BUFFER as i32));
+        assert!(client.get_option(1, 7).unwrap() > BUFFER as i32);
+        client.set_option(1, 7, 32768).unwrap();
+        assert_eq!(client.get_option(1, 7), Ok(BUFFER as i32));
     }
 
     #[test]

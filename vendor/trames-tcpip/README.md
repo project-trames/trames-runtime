@@ -6,7 +6,7 @@
 
 <p align="center">
   <code>#![no_std]</code> + <code>alloc</code> · <code>#![forbid(unsafe_code)]</code> · Zero external dependencies · Zero idle wakeups<br>
-  IPv4 &amp; IPv6 · TCP (SACK, Reno/CUBIC, TIME_WAIT reuse) · UDP · ICMP · Raw IP · Flow Admission · Opt-in Private TCP Offloads
+  IPv4 &amp; IPv6 · TCP (SACK, RACK-TLP, PRR, ECN, Reno/CUBIC) · UDP · ICMP · Raw IP · Flow Admission · Opt-in Private TCP Offloads
 </p>
 
 <p align="center">
@@ -41,6 +41,15 @@
 
 ---
 
+## Loss recovery, congestion and scheduling
+
+The sender maintains a transmission history per outstanding byte range. Selective ACKs drive [RACK-TLP](https://www.rfc-editor.org/rfc/rfc8985) and duplicate reports adapt the reordering allowance. One tail probe can send fresh data within the advertised window or retransmit the last segment. The normal retransmission timeout remains armed. [PRR](https://www.rfc-editor.org/rfc/rfc9937) accounts for newly delivered bytes and charges repairs and new data to the same allowance. Reno and CUBIC use [HyStart++](https://www.rfc-editor.org/rfc/rfc9406) during initial slow start.
+
+- Call `set_ecn(EcnMode::Active)` before opening to offer classic ECN. `Passive` only accepts offers. The default is `Disabled`. The transport owns the two ECN bits of the IP traffic class.
+- `set_pacing(true)` enables window/RTT pacing. `set_max_pacing_rate(Some(bytes_per_second))` also works independently. Budget is quantized to packets and millisecond clock ticks, with fractional carry. ACKs and timeout recovery can run before the next ordinary data send.
+- `set_buffer_autotune(receive, Some(max_bytes))` permits demand-driven growth up to an explicit ceiling. Set it before the first SYN for receive window scaling. Application reads drive receive growth, while send growth depends on write pressure and the congestion window. An explicit resize or budget change disables tuning on that side.
+- `MtuDiscovery::OnLoss` (default) falls back after repeated timeouts and probes upward using one data segment at a time. `Always` starts with a conservative packet size. `Disabled` leaves interface and ICMP MTU handling in place. Probes need enough data for a following ordinary segment. There is no background probe timer.
+
 ## Path changes and connection lifetime
 
 - TCP uses ICMPv4 Fragmentation Needed and ICMPv6 Packet Too Big quotes for the outstanding sequence space. A smaller valid MTU triggers immediate resegmentation without a congestion penalty. The flow rechecks the link limit after ten minutes, on use. A matching error can fail a pending open. Established sockets retain transient errors until the next advancing ACK or timeout.
@@ -71,7 +80,7 @@ Add `trames-tcpip-core` (which re-exports `trames_tcpip_wire` as `trames_tcpip_c
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.2"
+trames-tcpip-core = "0.3"
 ```
 
 ### Driving an Interface
@@ -213,6 +222,7 @@ Run unit tests, integration suites, and strict Clippy locally:
 
 ```sh
 cargo test --locked --workspace
+TRAMES_TCP_SWEEP=50000 cargo test --locked --release --test streams extended_recovery_sweep -- --ignored
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
@@ -224,9 +234,10 @@ The Linux interop suite requires Python 3.9+, `iproute2`, `/dev/net/tun`, and un
 cargo build --locked --release --example ip_echo
 unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo
 unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo --loss --concurrent --pmtu
+unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo --loss --blackhole --ecn
 ```
 
-Linux and `trames-tcpip` each initiate IPv4 and IPv6 TCP connections, verifying half-closes, byte-exact payloads (65,539 B and 524,313 B), UDP fragmentation (up to 60,000 B), closed-port RST/ICMP errors, recovery after two consecutive lost segments per IP family, and 8 waves of 24 simultaneous connections (192 total) reusing a fixed 32-slot table.
+Linux and `trames-tcpip` each initiate IPv4 and IPv6 TCP connections, verifying half-closes, byte-exact payloads (65,539 B and 524,313 B), UDP fragmentation (up to 60,000 B), closed-port RST/ICMP errors, recovery after two consecutive lost segments per IP family, and 8 waves of 24 simultaneous connections (192 total) reusing a fixed 32-slot table. The MTU fixtures cover both a 1280-byte limit with ICMP feedback and a silent 1320-byte limit. The ECN case requires a Linux peer that accepts ECN offers. It checks ECT, CE, ECE and CWR on the actual TUN packets.
 
 ### External Conformance Summary (in Trames Runtime)
 
@@ -244,7 +255,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.2.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.3.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

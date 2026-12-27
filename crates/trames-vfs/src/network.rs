@@ -138,6 +138,12 @@ impl Sysctl {
             b"/proc/sys/net/ipv4/ping_group_range" => Some(Self::PingRange),
             b"/proc/sys/net/ipv4/ip_unprivileged_port_start" => Some(Self::UnprivilegedPort),
             b"/proc/sys/net/ipv4/ip_local_port_range" => Some(Self::LocalPortRange),
+            b"/proc/sys/net/ipv4/tcp_ecn" if net.has_guest_transport() => {
+                Some(Self::Ip(trames_net::IpSysctl::TcpEcn))
+            }
+            b"/proc/sys/net/ipv4/tcp_mtu_probing" if net.has_guest_transport() => {
+                Some(Self::Ip(trames_net::IpSysctl::TcpMtuProbing))
+            }
             b"/proc/sys/net/ipv4/tcp_sack" => Some(Self::TcpSack),
             b"/proc/sys/net/core/somaxconn" => Some(Self::Ip(trames_net::IpSysctl::Somaxconn)),
             b"/proc/sys/net/ipv4/tcp_recovery" => Some(Self::Ip(trames_net::IpSysctl::TcpRecovery)),

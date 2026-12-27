@@ -346,7 +346,7 @@ impl Interface {
         }
         if let Some(handle) = owner {
             let socket = sockets.get_mut::<tcp::Socket>(handle);
-            socket.input(&mut self.cx, local, peer, seg, p.payload);
+            socket.input(&mut self.cx, local, peer, seg, p.payload, h.traffic_class);
             socket.received_segments(segments);
             if let Some((old, sequence)) = reopening
                 && socket.state() == tcp::State::SynReceived
@@ -376,7 +376,7 @@ impl Interface {
                 Decision::Accept(mut socket) => {
                     socket.listen(local).ok()?;
                     socket.set_bind_priority(meta.ingress_index, 0, true);
-                    socket.input(&mut self.cx, local, peer, seg, p.payload);
+                    socket.input(&mut self.cx, local, peer, seg, p.payload, h.traffic_class);
                     if socket.state() != tcp::State::SynReceived {
                         return None;
                     }

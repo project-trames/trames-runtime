@@ -133,7 +133,16 @@ impl Network {
         self.1.ip_settings.get(knob)
     }
     pub fn set_ip_sysctl(&self, knob: IpSysctl, value: i32) -> Result<()> {
-        self.1.ip_settings.set(knob, value)
+        self.1.ip_settings.set(knob, value)?;
+        if matches!(
+            knob,
+            IpSysctl::TcpRecovery | IpSysctl::TcpEcn | IpSysctl::TcpMtuProbing
+        ) {
+            if let Backend::Virtual(stack) = &self.0 {
+                stack.update_tcp_policy(knob, &self.1.ip_settings);
+            }
+        }
+        Ok(())
     }
     pub fn is_managed_uplink(&self) -> bool {
         self.1.graph.read().unwrap().managed(self.namespace_id())
@@ -1196,6 +1205,15 @@ impl Socket {
             SocketBackend::Virtual(socket) => socket.icmp6_filter(),
             SocketBackend::Hybrid(socket) => socket.icmp6_filter(),
             _ => Err(NetError(95)),
+        }
+    }
+    /// Full Linux SO_MAX_PACING_RATE value for a 64-bit getsockopt.
+    pub fn max_pacing_rate(&self) -> Result<u64> {
+        let _operation = self.operation.read_recursive();
+        match &self.backend {
+            SocketBackend::Virtual(socket) => socket.max_pacing_rate(),
+            SocketBackend::Hybrid(socket) => socket.max_pacing_rate(),
+            _ => Err(NetError(92)),
         }
     }
     pub fn tcp_info(&self) -> Result<[u8; 104]> {

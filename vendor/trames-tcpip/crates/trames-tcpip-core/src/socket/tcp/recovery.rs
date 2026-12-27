@@ -1,0 +1,273 @@
+//! RACK-TLP (RFC 8985) and byte-counting PRR (RFC 9937).
+use super::input::after;
+use super::*;
+
+#[derive(Debug, Default)]
+pub(super) struct TailProbe {
+    pub at: Option<Instant>,
+    end: Option<(u32, bool)>,
+    pub sampled: bool,
+    pub last_size: usize,
+}
+impl TailProbe {
+    pub fn sent(&mut self, next: u32, retransmit: bool) {
+        self.at = None;
+        self.end = Some((next, retransmit));
+        self.sampled = false;
+    }
+    /// A plain ACK of the retransmitted tail cannot distinguish a delayed
+    /// original from a repaired loss. Wait for a DSACK, duplicate or progress
+    /// beyond the probe before reacting to congestion.
+    fn ack(&mut self, ack: u32, duplicate: bool, dsack: Option<u32>) -> bool {
+        if let Some((end, retried)) = self.end
+            && !after(end, ack)
+        {
+            if !retried || dsack == Some(end) {
+                self.end = None;
+            } else if after(ack, end) {
+                self.end = None;
+                return true;
+            } else if duplicate {
+                self.end = None;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Prr {
+    base: usize,
+    delivered: usize,
+    sent: usize,
+    pub credit: usize,
+}
+impl Prr {
+    fn new(base: usize, mss: usize) -> Self {
+        Self {
+            base: base.max(1),
+            delivered: 0,
+            sent: 0,
+            credit: mss,
+        }
+    }
+    fn update(&mut self, delivered: usize, pipe: usize, target: usize, safe: bool, mss: usize) {
+        if delivered == 0 {
+            return;
+        }
+        self.delivered = self.delivered.saturating_add(delivered);
+        self.credit = if pipe > target {
+            let out = (self.delivered as u128 * target as u128).div_ceil(self.base as u128);
+            (out.min(usize::MAX as u128) as usize).saturating_sub(self.sent)
+        } else {
+            let extra = if safe { mss } else { 0 };
+            self.delivered
+                .saturating_sub(self.sent)
+                .max(delivered)
+                .saturating_add(extra)
+                .min(target - pipe)
+        };
+        if self.sent == 0 && self.credit == 0 {
+            self.credit = mss;
+        }
+    }
+    pub fn spend(&mut self, count: usize) {
+        self.sent = self.sent.saturating_add(count);
+        self.credit = self.credit.saturating_sub(count);
+    }
+}
+
+impl Socket {
+    pub(super) fn schedule_tail(&mut self, now: Instant) {
+        let tx = &mut self.tx;
+        let probe = &mut tx.tail;
+        probe.at = None;
+        if !self.sack
+            || tx.flight == 0
+            || tx.window < tx.flight
+            || tx.recovery.is_some()
+            || tx.scoreboard.timer.is_some()
+            || !probe.sampled
+            || probe.end.is_some()
+        {
+            return;
+        }
+        let mut wait = 2 * self.path.srtt;
+        if tx.flight <= probe.last_size {
+            wait += 40;
+        }
+        let at = now + Duration::from_millis(wait.max(1));
+        if tx.rto.is_some_and(|rto| at < rto) {
+            probe.at = Some(at);
+        }
+    }
+
+    pub(super) fn restart_repairs(&mut self, now: Instant) {
+        self.tx.recovery = Some(self.tx.next());
+        self.tx.tail = TailProbe::default();
+        self.tx.prr = None;
+        self.tx.scoreboard.restart(self.tx.una, self.tx.flight, now);
+        self.tx.resend = true;
+        self.path.cancel_sample();
+    }
+
+    fn enter_recovery(&mut self, base: usize, ack: u32, now: Instant) {
+        if self.tx.recovery.is_some() {
+            return;
+        }
+        self.tx.recovery = Some(self.tx.next());
+        self.tx.tail = TailProbe::default();
+        if self.isolated_probe_loss(ack, now) {
+            self.path.cancel_sample();
+            return;
+        }
+        self.path.loss(self.tx.flight, false);
+        self.ecn.reduced(self.tx.next());
+        self.tx.prr = Some(Prr::new(base, self.send_mss()));
+    }
+    pub(super) fn rack_expired(&mut self, now: Instant) {
+        if self.tx.scoreboard.timer.is_some_and(|at| at <= now)
+            && self.tx.scoreboard.detect(
+                now,
+                self.send_mss(),
+                self.path.srtt,
+                self.tx.recovery.is_some(),
+            )
+        {
+            self.enter_recovery(
+                self.tx.flight.saturating_sub(self.tx.scoreboard.sacked),
+                self.tx.una,
+                now,
+            );
+            self.queue_repair();
+        }
+    }
+    pub(super) fn queue_repair(&mut self) {
+        self.tx.resend = self.tx.prr.as_ref().is_none_or(|r| r.credit != 0)
+            && self
+                .tx
+                .scoreboard
+                .repair(self.tx.una)
+                .is_some_and(|(start, _)| start < self.tx.window);
+    }
+
+    /// Apply selective evidence before releasing the cumulative bytes.
+    /// Returns true if this ACK belongs to congestion recovery.
+    pub(super) fn recovery_ack(
+        &mut self,
+        now: Instant,
+        t: Tcp<'_>,
+        old_window: usize,
+        dsack: Option<u32>,
+    ) -> bool {
+        let n = t.ack.wrapping_sub(self.tx.una) as usize;
+        let flight = self.tx.flight.saturating_sub(n);
+        let mss = self.send_mss();
+        let dup =
+            n == 0 && t.payload.is_empty() && !t.has(SYN | FIN) && self.tx.window == old_window;
+        let sacks: &[_] = if self.sack { &t.options.sack } else { &[] };
+        let mut recovering = self.tx.recovery.is_some();
+        let base = self.tx.flight.saturating_sub(self.tx.scoreboard.sacked);
+        if dsack.is_some() {
+            self.tx.scoreboard.duplicate(t.ack, self.tx.next());
+        }
+        let d = self.tx.scoreboard.update(now, t.ack, flight, sacks);
+        if n > 0 && !recovering && self.tx.flight != 0 {
+            self.path.startup_sample(t.ack, self.tx.next(), d.rtt);
+        }
+        let mut delivered = d.bytes;
+        self.tx.tail.sampled |= d.rtt.is_some();
+        if self
+            .tx
+            .tail
+            .ack(t.ack, dup && sacks.iter().all(|&(a, b)| a == b), dsack)
+        {
+            self.path.loss(self.tx.flight.max(self.path.cwnd), false);
+            recovering = true;
+        }
+        if let Some(end) = self.tx.recovery
+            && !after(end, t.ack)
+        {
+            self.tx.recovery = None;
+            self.tx.prr = None;
+            self.tx.resend = false;
+            self.tx.scoreboard.end_recovery();
+        }
+        let mut losses = flight != 0
+            && self.sack
+            && (self.tx.scoreboard.sacked != 0
+                || self.tx.scoreboard.timer.is_some()
+                || self.tx.prr.is_some())
+            && self
+                .tx
+                .scoreboard
+                .detect(now, mss, self.path.srtt, self.tx.recovery.is_some());
+        if dup && flight != 0 && dsack.is_none() {
+            self.tx.dup = self.tx.dup.saturating_add(1);
+            if self.tx.dup == 3
+                && self.tx.recovery.is_none()
+                && (!self.sack || self.tx.scoreboard.allow_dup_ack())
+            {
+                losses |= self.tx.scoreboard.mark_head(mss);
+            }
+            if !self.sack {
+                delivered = mss;
+            }
+        } else if n != 0 {
+            if !self.sack && self.tx.prr.is_some() {
+                delivered = delivered.saturating_sub(usize::from(self.tx.dup) * mss);
+                if flight != 0 {
+                    losses |= self.tx.scoreboard.mark_head(mss);
+                }
+            }
+            self.tx.dup = 0;
+        }
+        if losses {
+            self.enter_recovery(base, t.ack, now);
+        }
+        if let Some(r) = self.tx.prr.as_mut() {
+            let mut pipe =
+                flight.saturating_sub(self.tx.scoreboard.sacked + self.tx.scoreboard.lost);
+            if !self.sack {
+                delivered = delivered.min(r.base.saturating_sub(r.delivered));
+                pipe = pipe.saturating_sub(usize::from(self.tx.dup) * mss);
+            }
+            r.update(delivered, pipe, self.path.cwnd, n != 0 && !losses, mss);
+        }
+        if self.tx.recovery.is_some() && (losses || self.tx.prr.is_some() || n != 0) {
+            self.tx.resend = self.tx.prr.as_ref().is_none_or(|r| r.credit > 0)
+                && (self
+                    .tx
+                    .scoreboard
+                    .repair(t.ack)
+                    .is_some_and(|(start, _)| start < self.tx.window)
+                    || n != 0 && flight == 0 && self.tx.fin && after(self.tx.next(), t.ack));
+        }
+        if self.tx.scoreboard.timer.is_some() || self.tx.window < flight {
+            self.tx.tail.at = None;
+        }
+        recovering || self.tx.prr.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn proportional_credit_counts_repairs_new_data_and_duplicate_reports_once() {
+        let mut p = Prr::new(10_000, 1000);
+        p.update(1000, 8000, 7000, false, 1000);
+        assert_eq!(p.credit, 700);
+        p.spend(700);
+        p.update(0, 8000, 7000, false, 1000);
+        assert_eq!(p.credit, 0);
+        p.update(1000, 7500, 7000, false, 1000);
+        assert_eq!(p.credit, 700);
+        p.spend(700);
+        p.update(1000, 4500, 7000, true, 1000);
+        assert_eq!(p.credit, 2500);
+        p.spend(2500);
+        p.update(1000, 4500, 7000, false, 1000);
+        assert_eq!(p.credit, 1000);
+    }
+}

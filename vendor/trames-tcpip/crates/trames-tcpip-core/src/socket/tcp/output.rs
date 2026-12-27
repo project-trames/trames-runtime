@@ -45,7 +45,7 @@ fn earlier(slot: &mut Option<Instant>, next: Option<Instant>) {
 }
 
 impl Socket {
-    fn fin_needed(&self) -> bool {
+    pub(super) fn fin_needed(&self) -> bool {
         !self.tx.fin
             && matches!(
                 self.state,
@@ -53,10 +53,11 @@ impl Socket {
             )
     }
     fn send_room(&self) -> usize {
-        self.tx
-            .window
-            .min(self.path.window())
-            .saturating_sub(self.tx.flight)
+        let credit = self.tx.prr.as_ref().map_or_else(
+            || self.path.window().saturating_sub(self.tx.flight),
+            |r| r.credit,
+        );
+        self.tx.window.saturating_sub(self.tx.flight).min(credit)
     }
     fn data_ready(&mut self, now: Instant) -> bool {
         let n = self.tx.pending().min(self.send_room());
@@ -104,10 +105,9 @@ impl Socket {
             }
             _ => {}
         }
+        self.rx.tune(now, self.path.srtt);
         if self.immediate
-            || self.tx.resend
             || self.window_to_update()
-            || self.data_ready(now)
             || self.fin_needed() && self.tx.pending() == 0 && self.send_room() > 0
         {
             return Some(now);
@@ -120,10 +120,16 @@ impl Socket {
             self.tx.blocked.get_or_insert(now + self.path.rto());
         }
         let mut at = self.ack_due;
+        let ready = self.tx.resend || self.data_ready(now);
+        if ready {
+            earlier(&mut at, Some(self.pacer.at(now)));
+        }
         earlier(&mut at, self.tx.rto);
+        earlier(&mut at, self.tx.scoreboard.timer);
+        earlier(&mut at, self.tx.tail.at);
         earlier(&mut at, self.tx.blocked);
         earlier(&mut at, self.accept_at);
-        if self.tx.pending() != 0 && self.send_room() > 0 {
+        if !ready && self.tx.pending() != 0 && self.send_room() > 0 {
             earlier(&mut at, self.tx.cork_until);
         }
         if let (Some(start), Some(d)) = (self.tx.stall, self.user_timeout) {
@@ -220,7 +226,7 @@ impl Socket {
             rx.counters.in_segs += segments as u64;
             let local = SocketAddr::new(output.ip.destination, t.dst_port);
             let peer = SocketAddr::new(output.ip.source, t.src_port);
-            receiver.input(rx, local, peer, t, &[]);
+            receiver.input(rx, local, peer, t, &[], output.ip.traffic_class);
             // A coalesced receive represents more than one ACK opportunity.
             receiver.received_segments(segments);
             crate::iface::VirtualTransfer {
@@ -275,11 +281,15 @@ impl Socket {
         let mut segments = 1;
         let mut tcp_segment_size = 0;
         let mut urgent = 0;
+        let mut new_data = false;
         if self.reset {
             flags = RST | ACK;
             self.reset = false;
         } else if syn {
-            flags |= SYN;
+            flags |= SYN
+                | self
+                    .ecn
+                    .syn(self.state == State::SynSent, self.syn_count != 0);
             seq = self.tx.una.wrapping_sub(1);
             if self.syn_count != 0 {
                 if rto {
@@ -295,32 +305,58 @@ impl Socket {
             self.tx.resend = false;
             self.tx.rto = Some(now + self.path.rto());
         } else {
+            if rto && self.tx.outstanding() {
+                self.mtu_timeout(cx);
+            }
             let mss = self
                 .local_mss()
                 .min(self.tx.peer_mss.max(1))
                 .saturating_sub(options.size())
                 .max(1);
-            if (rto || self.tx.resend) && self.tx.outstanding() {
-                if rto {
-                    self.path.loss(self.tx.flight, true);
-                    self.tx.dup = 0;
-                    self.tx.recovery = Some(self.tx.next());
-                    // RTO invalidates selective evidence. The peer may have
-                    // discarded out-of-order data since its last report.
-                    self.tx.scoreboard.clear();
-                }
+            if rto && self.tx.outstanding() {
+                self.path.loss(self.tx.flight, true);
+                self.ecn.reduced(self.tx.next());
+                self.tx.dup = 0;
+                self.restart_repairs(now);
+            } else {
+                self.rack_expired(now);
+            }
+            let paced = self.pacer.at(now) <= now;
+            let rate = self.pacing_rate();
+            let probe = self.tx.tail.at.is_some_and(|at| at <= now);
+            let new_probe =
+                probe && paced && self.tx.pending() != 0 && self.tx.window > self.tx.flight;
+            if (self.tx.resend && (rto || paced) || probe && !new_probe) && self.tx.outstanding() {
+                let tail = probe && !self.tx.resend;
                 self.tx.resend = false;
-                let (lo, hi, _) = self.tx.scoreboard.hole(self.tx.flight, self.send_mss());
+                let (lo, len) = if tail {
+                    let n = self.tx.tail.last_size.min(self.tx.flight).min(mss);
+                    (self.tx.flight - n, n)
+                } else {
+                    self.tx
+                        .scoreboard
+                        .repair(self.tx.una)
+                        .unwrap_or((self.tx.flight, 0))
+                };
                 start = lo;
                 seq = self.tx.una.wrapping_add(start as u32);
                 count = mss
-                    .min(hi - lo)
+                    .min(len)
                     .min(self.tx.window.max(1).saturating_sub(start));
-                if self.sack {
-                    self.tx.scoreboard.repaired = start + count;
+                if let Some(prr) = &mut self.tx.prr {
+                    count = count.min(prr.credit);
+                    prr.spend(count);
                 }
+                self.search.retransmit(seq, count, now);
+                self.tx.scoreboard.retransmit(seq, count, now);
+                self.path.cancel_sample();
                 if start + count == self.tx.flight && self.tx.fin {
                     flags |= FIN;
+                }
+                if tail {
+                    self.tx.tail.sent(self.tx.next(), true);
+                } else if self.tx.prr.is_some() {
+                    self.queue_repair();
                 }
                 self.tx.rto = Some(now + self.path.rto());
                 cx.counters.retrans_segs += 1;
@@ -333,12 +369,23 @@ impl Socket {
                     .min(Duration::from_secs(120));
                 self.tx.blocked = Some(now + wait);
             } else {
-                if self.data_ready(now) {
+                if paced && (new_probe || self.data_ready(now)) {
+                    new_data = true;
                     // Only new, in-order payload may be batched. Keep the real
                     // MSS for SYN, congestion control, SACK and retransmission.
-                    let available = self.tx.pending().min(self.send_room());
+                    let available = self.tx.pending().min(if new_probe {
+                        self.tx.window.saturating_sub(self.tx.flight).min(mss)
+                    } else {
+                        self.send_room()
+                    });
+                    let available = available.min(self.pacer.budget(now, mss, rate));
                     count = available.min(mss);
-                    if gso_max_size != 0 && available > mss {
+                    if !TYPED
+                        && !new_probe
+                        && let Some(payload) = self.probe_payload(now, options.size(), available)
+                    {
+                        count = payload;
+                    } else if gso_max_size != 0 && available > mss && self.ecn.aggregate() {
                         let headers = if local.is_ipv4() { 40 } else { 60 } + options.size();
                         let cap = gso_max_size.min(65535).saturating_sub(headers) / mss;
                         count = available.min(mss * cap.clamp(1, 64));
@@ -349,6 +396,15 @@ impl Socket {
                         if segments > 1 {
                             tcp_segment_size = mss as u16;
                         }
+                    }
+                    self.tx.scoreboard.sent(seq, count, now);
+                    self.tx.tail.last_size = if segments > 1 {
+                        (count - 1) % mss + 1
+                    } else {
+                        count
+                    };
+                    if let Some(prr) = &mut self.tx.prr {
+                        prr.spend(count);
                     }
                     self.tx.flight += count;
                     self.tx.cork_until = None;
@@ -364,7 +420,15 @@ impl Socket {
                 if count != 0 || flags & FIN != 0 {
                     self.live.clear_probes();
                     self.path.sent(self.tx.next(), now);
-                    self.tx.rto.get_or_insert(now + self.path.rto());
+                    if new_probe {
+                        self.tx.tail.sent(self.tx.next(), false);
+                        self.tx.rto = Some(now + self.path.rto());
+                    } else {
+                        self.tx.rto.get_or_insert(now + self.path.rto());
+                        if !TYPED {
+                            self.schedule_tail(now);
+                        }
+                    }
                     self.tx.stall.get_or_insert(now);
                 } else if !self.immediate
                     && self.ack_due.is_none_or(|at| at > now)
@@ -378,6 +442,9 @@ impl Socket {
                     }
                 }
             }
+            if count > 0 {
+                self.pacer.charge(now, count, rate);
+            }
             if let Some(pos) = self.tx.urgent {
                 let mark = pos.wrapping_sub(seq) as usize;
                 if mark != 0 && mark <= count {
@@ -389,6 +456,7 @@ impl Socket {
         let mut ip = ip::IpHeader::new(local.ip(), peer.ip(), ip::TCP);
         ip.hop_limit = self.hops;
         ip.traffic_class = self.class[usize::from(local.is_ipv6())];
+        self.ecn.output(&mut flags, &mut ip.traffic_class, new_data);
         ip.dont_fragment = self.df && local.is_ipv4();
         let window = self.rx.window(syn);
         self.rx.advertised(window, syn);

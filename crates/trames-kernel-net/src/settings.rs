@@ -30,6 +30,8 @@ pub enum IpSysctl {
     BindV6Only,
     Ipv6FragmentTime,
     Ipv6NonlocalBind,
+    TcpEcn,
+    TcpMtuProbing,
 }
 /// One namespace owns both sysctls. A concurrent write must validate against
 /// the other field as it stands at commit, not against an earlier sample.
@@ -77,7 +79,7 @@ impl PortSettings {
     }
 }
 pub struct IpSettings {
-    knobs: [core::sync::atomic::AtomicI32; 6],
+    knobs: [core::sync::atomic::AtomicI32; 8],
     pub ports: PortSettings,
 }
 impl Default for IpSettings {
@@ -97,6 +99,8 @@ impl IpSettings {
                 AtomicI32::new(0),
                 AtomicI32::new(60),
                 AtomicI32::new(0),
+                AtomicI32::new(2), // Accept classic ECN on incoming SYNs.
+                AtomicI32::new(1), // Search after repeated large packet loss.
             ],
         }
     }
@@ -110,6 +114,7 @@ impl IpSettings {
         let valid = match knob {
             IpSysctl::Somaxconn => value >= 0,
             IpSysctl::TcpRecovery => true,
+            IpSysctl::TcpEcn | IpSysctl::TcpMtuProbing => (0..=2).contains(&value),
             IpSysctl::AutoFlowLabels => (0..=3).contains(&value),
             IpSysctl::BindV6Only | IpSysctl::Ipv6NonlocalBind => matches!(value, 0 | 1),
             IpSysctl::Ipv6FragmentTime => value > 0,
@@ -174,6 +179,17 @@ mod tests {
         net.set(Somaxconn, i32::MAX).unwrap();
         assert_eq!(net.listen_backlog(u32::MAX), i32::MAX as u32);
         assert_eq!(net.listen_backlog(5000), 5000);
+        assert_eq!(net.get(TcpEcn), 2);
+        assert_eq!(net.get(TcpMtuProbing), 1);
+        for knob in [TcpEcn, TcpMtuProbing] {
+            for value in 0..=2 {
+                net.set(knob, value).unwrap();
+                assert_eq!(net.get(knob), value);
+            }
+            assert_eq!(net.set(knob, 3), Err(NetError(22)));
+            assert_eq!(net.set(knob, -1), Err(NetError(22)));
+            assert_eq!(net.get(knob), 2);
+        }
         net.set(TcpRecovery, i32::MIN).unwrap();
         assert_eq!(net.get(TcpRecovery), i32::MIN);
     }

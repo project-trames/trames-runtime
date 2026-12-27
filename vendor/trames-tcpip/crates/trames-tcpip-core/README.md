@@ -13,10 +13,14 @@
 ## Highlights
 
 - **Event-Driven & Indexed**: `Interface` maintains ordered listener, active-tuple, dirty-socket, and deadline indexes. Idle interfaces arm no periodic timer (`poll_at` returns `None`), avoiding full-table scans on application I/O.
-- **Core Transport Fidelity**: TCP active/passive open, half-close, reset, reordering, window scaling, timestamps, SACK, Reno/CUBIC congestion control, and validated `TIME_WAIT` tuple reuse; IPv4/IPv6 fragmentation and bounded reassembly; UDP and raw IP byte + record budgets with optional oversized single-packet admission for Linux compatibility.
+- **Core Transport Fidelity**: TCP active/passive open, half-close, reset, reordering, window scaling, timestamps, SACK, RACK-TLP, proportional rate reduction, Reno/CUBIC with HyStart++, and validated `TIME_WAIT` tuple reuse; IPv4/IPv6 fragmentation and bounded reassembly; UDP and raw IP byte + record budgets with optional oversized single-packet admission for Linux compatibility.
 - **Flow Admission (`Forwarder`)**: `poll_with_forwarder` lets embedding TUN adapters and virtual NAT gateways inspect unmatched unicast TCP SYNs and UDP datagrams and return `Accept`, `Reject`, or `Drop`.
 - **Opt-In Private TCP Offloads**: Control-plane owners managing both endpoints can enable [`iface::VirtualTcp`](https://docs.rs/trames-tcpip-core/latest/trames_tcpip_core/iface/index.html) (per-connection typed transfer without wire serialization) or [`Device::tcp_gso_max_size`](https://docs.rs/trames-tcpip-core/latest/trames_tcpip_core/device/trait.Device.html) (bounded 64 KiB GSO batches with `device::segment_tcp` fallback for wire/BPF observers), preserving MSS, congestion/receive windows, and timers.
 - **Generational Handles**: `SocketSet` operates over caller-bounded storage slices; reused slots bump their generation so stale events are discarded safely.
+
+## TCP options
+
+Use `set_ecn` before opening to enable classic ECN. `set_pacing` and `set_max_pacing_rate` control timed data transmission. `set_buffer_autotune` allows each direction to grow within a caller-specified maximum. Repeated timeouts can trigger packetization-layer MTU discovery without ICMP. All deadlines use the interface clock.
 
 ## Quick Start
 
@@ -24,7 +28,7 @@ Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.2"
+trames-tcpip-core = "0.3"
 ```
 
 Implement `Device` for your layer-3 packet link, then drive `Interface` on packet arrival, socket I/O, or timer expiry:
@@ -80,7 +84,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.2.0`. Routing, Ethernet switching, ARP/NDP, firewall policy, and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.3.0`. Routing, Ethernet switching, ARP/NDP, firewall policy, and host socket lifecycles belong to the embedding application.
 
 ## License
 

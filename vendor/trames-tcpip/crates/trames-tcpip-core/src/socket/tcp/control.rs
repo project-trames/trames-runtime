@@ -6,8 +6,10 @@ impl Socket {
     /// Effective packet size for this flow. Learned limits expire on use
     /// without scheduling a timer for an otherwise idle connection.
     pub fn path_mtu(&self, now: Instant) -> usize {
-        self.learned_path_mtu(now)
-            .map_or(self.link_mtu, |mtu| mtu.min(self.link_mtu))
+        self.search.effective(
+            self.learned_path_mtu(now)
+                .map_or(self.link_mtu, |mtu| mtu.min(self.link_mtu)),
+        )
     }
     /// Return only a router-supplied limit, for callers owning the route.
     pub fn learned_path_mtu(&self, now: Instant) -> Option<usize> {
@@ -38,18 +40,22 @@ impl Socket {
         }
         let v6 = self.peer.unwrap().is_ipv6();
         if let Some(mtu) = report.mtu(v6) {
-            if !v6 && !self.df || mtu >= self.path_mtu(cx.now) {
+            if !v6 && !self.df
+                || mtu
+                    >= self
+                        .learned_path_mtu(cx.now)
+                        .unwrap_or(self.link_mtu)
+                        .min(self.link_mtu)
+            {
                 return;
             }
+            self.search.icmp(mtu, cx.now);
             self.learned_mtu = Some((mtu, cx.now + super::super::PMTU_LIFETIME));
             self.update_mtu(cx);
             if !syn && self.tx.flight > 0 {
                 // Repacketize from SND.UNA. Each partial ACK grants the next
                 // repair. A size error alone is not a congestion indication.
-                self.tx.recovery = Some(self.tx.next());
-                self.tx.scoreboard.repaired = 0;
-                self.tx.resend = true;
-                self.path.cancel_sample();
+                self.restart_repairs(cx.now);
             }
             return;
         }

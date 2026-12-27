@@ -1,9 +1,14 @@
 //! Reliable streams with caller-owned scheduling and lazy receive/send queues.
 mod congestion;
 mod control;
+mod ecn;
+mod hystart;
 mod input;
+mod mtu;
 mod output;
+mod pacing;
 mod receive;
+mod recovery;
 mod sack;
 mod timers;
 use super::{Binding, ReceiveFilter};
@@ -20,7 +25,10 @@ use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
 pub use congestion::CongestionControl;
 use congestion::Path;
 use core::net::{IpAddr, SocketAddr};
+pub use ecn::EcnMode;
+pub use mtu::MtuDiscovery;
 use receive::Receive;
+pub use sack::RackOptions;
 pub use timers::KeepAlive;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +63,7 @@ pub enum Failure {
 struct Transmit {
     data: VecDeque<u8>,
     budget: usize,
+    autotune: Option<usize>,
     capacity: usize,
     /// First byte in the send queue. SYN is accounted for separately.
     una: u32,
@@ -68,6 +77,8 @@ struct Transmit {
     dup: u8,
     recovery: Option<u32>,
     scoreboard: sack::Scoreboard,
+    prr: Option<recovery::Prr>,
+    tail: recovery::TailProbe,
     resend: bool,
     rto: Option<Instant>,
     blocked: Option<Instant>,
@@ -137,8 +148,11 @@ pub struct Socket {
     max_segment: Option<u16>,
     mtu: usize,
     link_mtu: usize,
+    search: mtu::Search,
     learned_mtu: Option<(usize, Instant)>,
     soft_error: Option<Failure>,
+    ecn: ecn::Ecn,
+    pacer: pacing::Pacer,
     path: Path,
     tx: Transmit,
     rx: Receive,
@@ -193,8 +207,11 @@ impl Socket {
             max_segment: None,
             mtu: 1500,
             link_mtu: 1500,
+            search: mtu::Search::default(),
             learned_mtu: None,
             soft_error: None,
+            ecn: ecn::Ecn::default(),
+            pacer: pacing::Pacer::default(),
             path: Path::default(),
             tx: Transmit {
                 budget: send,
@@ -519,7 +536,38 @@ impl Socket {
     pub fn send_queue(&self) -> usize {
         self.tx.data.len()
     }
+    /// Allow TCP to grow a queue up to a caller-supplied byte limit.
+    /// Configure the receive side before opening to negotiate sufficient
+    /// window scale. Explicit resizes disable tuning for that direction.
+    pub fn set_buffer_autotune(&mut self, receive: bool, maximum: Option<usize>) {
+        if receive {
+            self.rx.autotune(maximum);
+        } else {
+            self.tx.autotune = maximum.filter(|&n| n > self.tx.budget);
+        }
+    }
+    /// Current byte budget, independent of lazy payload allocation.
+    pub fn buffer_limit(&self, receive: bool) -> usize {
+        if receive {
+            self.rx.limit()
+        } else {
+            self.tx.budget
+        }
+    }
+    fn tune_send(&mut self) {
+        if let Some(limit) = self.tx.autotune
+            && self.tx.data.len() >= self.tx.budget.div_ceil(2)
+        {
+            let target = self.path.cwnd.saturating_mul(2).min(limit);
+            self.tx.budget = self.tx.budget.max(target);
+            self.tx.capacity = self.tx.capacity.max(self.tx.budget);
+            if self.tx.budget == limit {
+                self.tx.autotune = None;
+            }
+        }
+    }
     pub fn resize_owned_buffer(&mut self, receive: bool, bytes: usize) {
+        self.set_buffer_autotune(receive, None);
         if receive {
             self.rx.resize(bytes);
         } else {
@@ -528,6 +576,7 @@ impl Socket {
         }
     }
     pub fn set_owned_buffer_budget(&mut self, receive: bool, bytes: usize) {
+        self.set_buffer_autotune(receive, None);
         if receive {
             self.rx.budget(bytes);
         } else {

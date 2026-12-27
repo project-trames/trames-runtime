@@ -135,6 +135,16 @@ def packet_too_big(p, mtu):
     return header[:10] + internet_checksum(header) + addr + msg
 
 
+def mark_congestion(p):
+    if p[0] >> 4 == 6:
+        return p[:1] + bytes([p[1] | 0x30]) + p[2:]
+    header = bytearray(p[:20])
+    header[1] |= 3
+    header[10:12] = bytes(2)
+    header[10:12] = internet_checksum(header)
+    return bytes(header) + p[20:]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("example")
@@ -142,7 +152,12 @@ def main():
                         help="discard two adjacent TCP payloads per family")
     parser.add_argument("--concurrent", action="store_true",
                         help="reuse a bounded socket table across 192 dual-stack TCP streams")
-    parser.add_argument("--pmtu", action="store_true",
+    parser.add_argument("--ecn", action="store_true",
+                        help="mark the first active ECT packet per family and check ECE/CWR")
+    size = parser.add_mutually_exclusive_group()
+    size.add_argument("--blackhole", action="store_true",
+                      help="silently discard active TCP packets above 1320 bytes")
+    size.add_argument("--pmtu", action="store_true",
                         help="constrain each active TCP open to 1280 bytes after the handshake")
     args = parser.parse_args()
     with contextlib.ExitStack() as resources:
@@ -162,6 +177,7 @@ def main():
         dropped = 0
         reports = {4: 0, 6: 0}
         resized = set()
+        marked, echoed, reduced = set(), set(), set()
         with subprocess.Popen([args.example], stdin=child) as stack:
             child.close()
             try:
@@ -196,6 +212,21 @@ def main():
                                     continue
                                 if len(p) == 1280 and reports[version]:
                                     resized.add(version)
+                            if proto == 6 and p[offset:offset+2] == struct.pack("!H", 4000):
+                                if args.blackhole:
+                                    if len(p) > 1320:
+                                        reports[version] += 1
+                                        continue
+                                    if len(p) >= 1200 and reports[version]:
+                                        resized.add(version)
+                                if args.ecn:
+                                    field = p[1] if version == 4 else p[1] >> 4
+                                    if field & 3 == 2 and version not in marked:
+                                        p = mark_congestion(p)
+                                        marked.add(version)
+                                    if p[offset+13] & 0x80 and not p[offset+13] & 2:
+                                        if version in echoed:
+                                            reduced.add(version)
                             if (args.loss and proto == 6 and len(p) > 1000
                                     and p[offset:offset + 2] == struct.pack("!H", 4200)):
                                 seen[version] += 1
@@ -205,12 +236,28 @@ def main():
                             if tun.write(p) != len(p):
                                 raise RuntimeError("partial IP packet")
                         if tun in ready:
-                            queue.append(tun.read(65536))
+                            incoming = tun.read(65536)
+                            if args.ecn:
+                                v = incoming[0] >> 4
+                                proto = incoming[9] if v == 4 else incoming[6]
+                                off = 20 if v == 4 else 40
+                                if (proto == 6 and v in marked and incoming[off+13] & 64
+                                        and incoming[off+2:off+4] == struct.pack("!H", 4000)):
+                                    echoed.add(v)
+                            queue.append(incoming)
                     run.result()
                 parent.settimeout(2)
                 parent.send(b"")
                 if stack.wait(2) != 0 or dropped != (4 if args.loss else 0):
                     raise AssertionError((stack.returncode, dropped))
+                if args.ecn:
+                    if reduced != {4, 6}:
+                        raise AssertionError(("ECN", marked, echoed, reduced))
+                    print("ECN negotiated, CE marked, Linux ECE and stack CWR observed in both families")
+                if args.blackhole:
+                    if resized != {4, 6}:
+                        raise AssertionError((reports, resized))
+                    print(f"Silent MTU 1500 -> 1320 recovered in both families, discarded {reports}")
                 if args.pmtu:
                     if resized != {4, 6}:
                         raise AssertionError((reports, resized))

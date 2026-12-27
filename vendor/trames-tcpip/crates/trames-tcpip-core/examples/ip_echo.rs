@@ -40,6 +40,7 @@ fn main() {
         let mut s = tcp::Socket::new(256 * 1024, 256 * 1024);
         s.set_nagle_enabled(false);
         s.set_timestamps(true);
+        s.set_ecn(tcp::EcnMode::Active);
         s
     }
     struct Echo;

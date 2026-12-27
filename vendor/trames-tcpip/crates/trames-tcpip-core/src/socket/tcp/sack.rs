@@ -1,102 +1,357 @@
-//! Selective loss evidence for a single send queue. Offsets are relative to
-//! SND.UNA, so sequence wrap and retransmission never change the sort order.
-//! Selective ACKs are hints. Only cumulative ACKs actually release data.
-use alloc::vec::Vec;
+//! Transmission history and selective delivery (RFC 6675, RFC 8985).
+//! Only a cumulative ACK releases payload. The common in-order path pushes
+//! and pops a timestamp per send, including one per entire GSO write.
+//! A partial ACK or retransmission splits a run at the actual wire boundary.
+use super::input::after;
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Status {
+    Sent,
+    Sacked,
+    Lost,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    start: u32,
+    end: u32,
+    sent: Instant,
+    retried: bool,
+    status: Status,
+}
+impl Run {
+    fn len(self) -> usize {
+        self.end.wrapping_sub(self.start) as usize
+    }
+    fn newer(self, old: Self) -> bool {
+        self.sent > old.sent || self.sent == old.sent && after(self.end, old.end)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Delivery {
+    pub bytes: usize,
+    pub rtt: Option<u64>,
+}
+
+/// RACK reordering policy. Both switches default to false.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RackOptions {
+    /// Keep the allowance at a quarter minimum RTT after DSACK.
+    pub static_window: bool,
+    /// Require time evidence even after three selective acknowledgments.
+    /// Traditional duplicate ACK recovery remains available without SACK.
+    pub time_only: bool,
+}
+
+impl Socket {
+    pub fn set_rack_options(&mut self, options: RackOptions) {
+        self.tx.scoreboard.options = options;
+    }
+    pub fn rack_options(&self) -> RackOptions {
+        self.tx.scoreboard.options
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Scoreboard {
-    received: Vec<(usize, usize)>,
-    /// End of the last repair, relative to the current cumulative ACK.
-    pub repaired: usize,
+    options: RackOptions,
+    runs: VecDeque<Run>,
+    // SACK ranges are compacted even when sent in different polls.
+    blocks: usize,
+    pub sacked: usize,
+    pub lost: usize,
+    recent: Option<Run>,
+    rtt: u64,
+    min_rtt: u64,
+    reordered: bool,
+    extra: u16,
+    persist: u8,
+    round: Option<u32>,
+    pub timer: Option<Instant>,
 }
 
 impl Scoreboard {
-    pub fn clear(&mut self) {
-        self.received.clear();
-        self.repaired = 0;
+    pub fn sent(&mut self, seq: u32, len: usize, now: Instant) {
+        if len == 0 {
+            return;
+        }
+        debug_assert!(self.runs.back().is_none_or(|r| r.end == seq));
+        self.runs.push_back(Run {
+            start: seq,
+            end: seq.wrapping_add(len as u32),
+            sent: now,
+            status: Status::Sent,
+            retried: false,
+        });
+    }
+    // All live offsets are within one scaled TCP window (< 2^31).
+    fn split(&mut self, seq: u32) -> usize {
+        let i = self.runs.partition_point(|r| !after(r.end, seq));
+        if let Some(mut r) = self.runs.get(i).copied()
+            && after(seq, r.start)
+        {
+            self.runs[i].end = seq;
+            r.start = seq;
+            self.runs.insert(i + 1, r);
+            if r.status == Status::Sacked {
+                self.blocks += 1;
+            }
+            return i + 1;
+        }
+        i
     }
 
-    pub fn update(&mut self, advance: usize, ack: u32, flight: usize, sacks: &[(u32, u32)]) {
-        if advance != 0 {
-            self.repaired = self.repaired.saturating_sub(advance);
-            // The receiver may renege. An ACK stopping inside a previously
-            // SACKed interval supersedes that interval.
-            self.received.retain_mut(|(start, end)| {
-                if *start <= advance {
-                    return false;
-                }
-                *start -= advance;
-                *end -= advance;
-                true
+    pub fn retransmit(&mut self, seq: u32, len: usize, now: Instant) {
+        if len == 0 {
+            return;
+        }
+        let end = seq.wrapping_add(len as u32);
+        let i = self.split(seq);
+        let j = self.split(end);
+        for r in self.runs.range_mut(i..j) {
+            if r.status == Status::Lost {
+                self.lost -= r.len();
+            }
+            if r.status != Status::Sacked {
+                r.status = Status::Sent;
+                r.sent = now;
+                r.retried = true;
+            }
+        }
+    }
+
+    /// On RTO (possible reneging) or repacketization after an MTU change,
+    /// walk the original bytes again under the ACK clock.
+    pub fn restart(&mut self, una: u32, flight: usize, now: Instant) {
+        self.runs.clear();
+        self.sacked = 0;
+        self.blocks = 0;
+        self.lost = flight;
+        self.recent = None;
+        self.timer = None;
+        if flight != 0 {
+            self.runs.push_back(Run {
+                start: una,
+                end: una.wrapping_add(flight as u32),
+                sent: now,
+                status: Status::Lost,
+                retried: true,
             });
         }
-        for &(left, right) in sacks {
-            let mut start = left.wrapping_sub(ack) as usize;
-            let mut end = right.wrapping_sub(ack) as usize;
-            if start == 0 || start >= end || end > flight {
-                continue;
+    }
+    pub fn repair(&self, una: u32) -> Option<(usize, usize)> {
+        if self.lost == 0 {
+            return None;
+        }
+        let r = self.runs.iter().find(|r| r.status == Status::Lost)?;
+        Some((r.start.wrapping_sub(una) as usize, r.len()))
+    }
+
+    pub fn duplicate(&mut self, una: u32, next: u32) {
+        self.reordered = true;
+        if !self.options.static_window && self.round.is_none_or(|end| !after(end, una)) {
+            self.extra = self.extra.saturating_add(1);
+            self.persist = 16;
+            self.round = Some(next);
+        }
+    }
+    pub fn end_recovery(&mut self) {
+        self.persist = self.persist.saturating_sub(1);
+        if self.persist == 0 {
+            self.extra = 0;
+        }
+    }
+    fn delivered(&mut self, r: Run, now: Instant, d: &mut Delivery) {
+        let len = r.len();
+        if r.status == Status::Sacked {
+            self.sacked -= len;
+            self.blocks -= 1;
+            return;
+        }
+        if r.status == Status::Lost {
+            self.lost -= len;
+        }
+        d.bytes += len;
+        let ms = (now - r.sent).as_millis().clamp(1, 120_000) as u64;
+        if !r.retried {
+            d.rtt = Some(ms);
+            if self.min_rtt == 0 || ms < self.min_rtt {
+                self.min_rtt = ms;
             }
-            let i = self.received.partition_point(|&(_, right)| right < start);
-            let mut j = i;
-            while let Some(&(a, b)) = self.received.get(j) {
-                if a > end {
-                    break;
-                }
-                start = start.min(a);
-                end = end.max(b);
-                j += 1;
-            }
-            if i == j {
-                // Keep the nearest hints on highly fragmented reports.
-                // Forgotten hints can cause a redundant retransmission only.
-                if self.received.len() == 128 {
-                    if i == 128 {
-                        continue;
-                    }
-                    self.received.pop();
-                }
-                self.received.insert(i, (start, end));
-            } else {
-                self.received[i] = (start, end);
-                self.received.drain(i + 1..j);
-            }
+        } else if ms < self.min_rtt {
+            // An implausibly quick ACK may refer to the original transmission.
+            return;
+        }
+        self.rtt = ms;
+        if self.recent.is_none_or(|old| r.newer(old)) {
+            self.recent = Some(r);
+        } else if !r.retried {
+            self.reordered = true;
         }
     }
 
-    /// Find the first hole after the last retransmission. Three disjoint
-    /// blocks or more than two SMSS above it are evidence of loss (RFC 6675).
-    pub fn hole(&self, flight: usize, mss: usize) -> (usize, usize, bool) {
-        let mut at = self.repaired;
-        let mut end = flight;
-        let mut blocks = 0;
-        let mut bytes = 0;
-        for &(lo, hi) in &self.received {
-            if lo <= at {
-                at = at.max(hi);
+    pub fn update(
+        &mut self,
+        now: Instant,
+        ack: u32,
+        flight: usize,
+        sacks: &[(u32, u32)],
+    ) -> Delivery {
+        let mut d = Delivery::default();
+        while let Some(mut r) = self.runs.front().copied() {
+            if !after(ack, r.start) {
+                break;
+            }
+            if after(r.end, ack) {
+                self.runs[0].start = ack;
+                if r.status == Status::Sacked {
+                    self.blocks += 1;
+                }
+                r.end = ack;
+            } else {
+                self.runs.pop_front();
+            }
+            self.delivered(r, now, &mut d);
+        }
+        if self.round.is_some_and(|r| !after(r, ack)) {
+            self.round = None;
+        }
+        if flight == 0 {
+            self.recent = None;
+            self.timer = None;
+            debug_assert!(self.runs.is_empty() && self.sacked == 0 && self.lost == 0);
+            return d;
+        }
+        // If the cumulative ACK stops in or at a previously SACKed
+        // interval, the receiver may have discarded those bytes.
+        if let Some(r) = self.runs.front_mut()
+            && r.status == Status::Sacked
+        {
+            self.sacked -= r.len();
+            self.blocks -= 1;
+            r.status = Status::Sent;
+        }
+        for &(left, right) in sacks {
+            let a = left.wrapping_sub(ack) as usize;
+            let b = right.wrapping_sub(ack) as usize;
+            if a == 0 || a >= b || b > flight {
                 continue;
             }
-            end = end.min(lo);
-            blocks += 1;
-            bytes += hi - lo;
-            if blocks >= 3 || bytes > 2 * mss {
-                return (at, end, true);
+            let first = self.runs.partition_point(|r| !after(r.end, left));
+            if self
+                .runs
+                .get(first)
+                .is_some_and(|r| r.status == Status::Sacked && !after(right, r.end))
+            {
+                continue;
+            }
+            // Bound storage induced by arbitrary selective hints. Discarding
+            // an excess hint leaves the underlying payload available.
+            if self.blocks >= 128 {
+                continue;
+            }
+            let mut i = self.split(left);
+            let mut j = self.split(right);
+            if i > 0 && self.runs[i - 1].status == Status::Sacked {
+                i -= 1;
+            }
+            if self.runs.get(j).is_some_and(|r| r.status == Status::Sacked) {
+                j += 1;
+            }
+            debug_assert!(i < j);
+            let mut range = self.runs[i];
+            for k in i..j {
+                let r = self.runs[k];
+                self.delivered(r, now, &mut d);
+                range.end = r.end;
+                range.sent = range.sent.max(r.sent);
+                range.retried |= r.retried;
+            }
+            self.runs.drain(i + 1..j);
+            range.status = Status::Sacked;
+            self.runs[i] = range;
+            self.blocks += 1;
+            self.sacked += range.len();
+        }
+        d
+    }
+    /// A retransmission can itself be lost. Only delivery of a later
+    /// transmission can prove this, including when both share a clock tick.
+    pub fn detect(&mut self, now: Instant, mss: usize, srtt: u64, recovery: bool) -> bool {
+        self.timer = None;
+        let Some(latest) = self.recent else {
+            return false;
+        };
+        let extra = if self.options.static_window {
+            0
+        } else {
+            self.extra
+        };
+        let allowance =
+            if !self.reordered && (recovery || !self.options.time_only && self.sacked >= 3 * mss) {
+                0
+            } else {
+                (self.min_rtt * (1 + u64::from(extra)))
+                    .div_ceil(4)
+                    .clamp(1, srtt.max(1))
+            };
+        let fast = self.allow_dup_ack();
+        let mut changed = false;
+        let mut bytes = 0;
+        let mut blocks = 0;
+        for r in self.runs.iter_mut().rev() {
+            if r.status == Status::Sacked {
+                bytes += r.len();
+                blocks += 1;
+                continue;
+            }
+            if r.status != Status::Sent || !latest.newer(*r) {
+                continue;
+            }
+            let at = r.sent + Duration::from_millis(self.rtt + allowance);
+            if at <= now || fast && !r.retried && (bytes > 2 * mss || blocks >= 3) {
+                r.status = Status::Lost;
+                self.lost += r.len();
+                changed = true;
+            } else {
+                self.timer = Some(self.timer.map_or(at, |old| old.max(at)));
             }
         }
-        (at, end, false)
+        changed
+    }
+    pub fn mark_head(&mut self, mss: usize) -> bool {
+        let Some(head) = self.runs.front() else {
+            return false;
+        };
+        if head.status != Status::Sent {
+            return false;
+        }
+        if head.len() > mss {
+            self.split(head.start.wrapping_add(mss as u32));
+        }
+        self.runs[0].status = Status::Lost;
+        self.lost += self.runs[0].len();
+        true
+    }
+    pub fn allow_dup_ack(&self) -> bool {
+        !self.options.time_only && !self.reordered
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn merge_validate_wrap_and_reneging() {
         let mut s = Scoreboard::default();
         let a = u32::MAX - 12;
         let span = |l, r| (a.wrapping_add(l), a.wrapping_add(r));
-        s.update(
-            0,
+        let now = Instant::from_millis(20);
+        s.sent(a, 64, Instant::ZERO);
+        let d = s.update(
+            now,
             a,
             64,
             &[
@@ -107,14 +362,76 @@ mod tests {
                 span(0, 9),
             ],
         );
-        assert_eq!(s.hole(64, 7), (0, 10, false));
-        s.update(0, a, 64, &[span(28, 32), span(38, 42)]);
-        assert_eq!(s.hole(64, 12), (0, 10, true));
-        s.repaired = 10;
-        assert_eq!(s.hole(64, 12), (24, 28, false));
-        s.update(18, a.wrapping_add(18), 46, &[]);
-        assert_eq!(s.hole(46, 12), (0, 10, false));
-        s.clear();
-        assert_eq!(s.hole(46, 12), (0, 46, false));
+        assert_eq!((d.bytes, s.sacked, s.blocks), (14, 14, 1));
+        assert_eq!(s.update(now, a, 64, &[span(10, 24)]).bytes, 0);
+        s.update(now, a, 64, &[span(28, 32), span(38, 42)]);
+        assert!(s.detect(Instant::from_millis(30), 12, 20, false));
+        assert_eq!(s.repair(a), Some((0, 10)));
+        s.retransmit(a, 10, Instant::from_millis(31));
+        assert_eq!(s.repair(a), Some((24, 4)));
+        let ack = a.wrapping_add(18);
+        let d = s.update(Instant::from_millis(50), ack, 46, &[]);
+        assert_eq!((d.bytes, s.sacked, s.blocks), (10, 8, 2));
+        s.restart(ack, 46, now);
+        assert_eq!(s.repair(ack), Some((0, 46)));
+        assert_eq!(s.update(now, a.wrapping_add(64), 0, &[]).bytes, 46);
+    }
+
+    #[test]
+    fn newer_repair_delivered_while_an_older_repair_is_lost() {
+        let mut s = Scoreboard::default();
+        let at = Instant::from_millis;
+        for seq in [0, 1000, 2000] {
+            s.sent(seq, 1000, at(0));
+        }
+        s.update(at(20), 0, 3000, &[(2000, 3000)]);
+        assert!(!s.detect(at(20), 1000, 20, false));
+        assert_eq!(s.timer, Some(at(25)));
+        assert!(s.detect(at(25), 1000, 20, false));
+        for seq in [0, 1000] {
+            s.retransmit(seq, 1000, at(26));
+        }
+        assert_eq!(s.lost, 0);
+        assert!(!s.detect(at(30), 1000, 20, true));
+        s.update(at(46), 0, 3000, &[(1000, 3000)]);
+        assert!(s.detect(at(46), 1000, 20, true));
+        assert_eq!(s.repair(0), Some((0, 1000)));
+    }
+
+    #[test]
+    fn dsack_grows_reordering_allowance_once_per_round_and_expires() {
+        let mut s = Scoreboard::default();
+        s.sent(0, 2000, Instant::ZERO);
+        let now = Instant::from_millis(20);
+        s.update(now, 0, 2000, &[(1000, 2000)]);
+        s.duplicate(0, 2000);
+        s.duplicate(0, 2000);
+        assert!(!s.detect(now, 1000, 20, false));
+        assert_eq!(s.timer, Some(Instant::from_millis(30)));
+        for _ in 0..16 {
+            s.end_recovery();
+        }
+        assert!(!s.detect(now, 1000, 20, false));
+        assert_eq!(s.timer, Some(Instant::from_millis(25)));
+    }
+
+    #[test]
+    fn time_only_waits_for_the_static_allowance_even_after_a_full_sack_train() {
+        let mut s = Scoreboard {
+            options: RackOptions {
+                static_window: true,
+                time_only: true,
+            },
+            ..Scoreboard::default()
+        };
+        s.sent(0, 5000, Instant::ZERO);
+        let now = Instant::from_millis(20);
+        s.update(now, 0, 5000, &[(1000, 5000)]);
+        assert!(!s.detect(now, 1000, 20, false));
+        assert_eq!(s.timer, Some(Instant::from_millis(25)));
+        s.duplicate(0, 5000);
+        assert!(!s.detect(now, 1000, 20, false));
+        assert_eq!(s.timer, Some(Instant::from_millis(25)));
+        assert!(s.detect(Instant::from_millis(25), 1000, 20, false));
     }
 }

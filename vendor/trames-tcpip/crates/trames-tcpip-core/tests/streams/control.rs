@@ -199,3 +199,86 @@ fn old_router_plateau_and_established_soft_error() {
     a.poll(37);
     assert_eq!(a.socket().failure(), Some(Failure::TimedOut));
 }
+
+#[test]
+fn silent_mtu_drop_recovers_without_icmp_and_revalidates_one_probe_at_a_time() {
+    for v6 in [false, true] {
+        let (mut a, mut b) = connected(v6, 256 * 1024);
+        let data: Vec<u8> = (0..100000).map(|n| (n % 197) as u8).collect();
+        a.socket().send_slice(&data).unwrap();
+        let mut now = 10;
+        let mut dropped = 0;
+        let mut saw_small = false;
+        let mut saw_search = false;
+        for _ in 0..1500 {
+            a.poll(now);
+            let mut probes = 0;
+            while let Some(p) = a.link.tx.pop_front() {
+                if p.0.len() > 1320 {
+                    dropped += 1;
+                    if saw_small {
+                        probes += 1;
+                        saw_search = true;
+                    }
+                } else {
+                    saw_small |= p.0.len() >= 1200;
+                    b.link.rx.push_back(p);
+                }
+            }
+            assert!(probes <= 1, "more than one speculative size in flight");
+            b.send(&mut a, now + 1);
+            if a.socket().send_queue() == 0 {
+                break;
+            }
+            now = if a.link.rx.is_empty() {
+                a.deadline(now + 1)
+                    .into_iter()
+                    .chain(b.deadline(now + 1))
+                    .min()
+                    .unwrap()
+                    .max(now + 2)
+            } else {
+                now + 2
+            };
+            assert!(
+                now < 15000,
+                "no progress after silent MTU change, v6={v6}, {now}"
+            );
+        }
+        assert!(saw_search && dropped >= 2);
+        assert_eq!(a.socket().send_queue(), 0);
+        assert_eq!(b.socket().peek(data.len()).unwrap(), data);
+        assert!(a.socket().path_mtu(Instant::from_millis(now)) <= 1320);
+        assert_eq!(a.deadline(now), None);
+    }
+}
+
+#[test]
+fn upward_search_without_sack_respects_the_peer_mss_and_finishes_idle() {
+    use trames_tcpip_core::socket::tcp::MtuDiscovery;
+    let (mut a, mut b) = pair(false, 256 * 1024);
+    b.iface.set_tcp_sack(false);
+    b.socket().set_max_segment(Some(1300));
+    a.socket().set_mtu_discovery(MtuDiscovery::Always);
+    a.send(&mut b, 0);
+    b.send(&mut a, 1);
+    a.send(&mut b, 2);
+    b.poll(3);
+    b.socket().leave_accept_queue();
+    assert!(!a.socket().sack_negotiated());
+    assert_eq!(a.socket().send_mss(), 1160);
+    for tick in 0..12 {
+        let at = 10 + tick * 5;
+        a.socket().send_slice(&vec![4; 4096]).unwrap();
+        a.socket().set_nagle_enabled(false);
+        a.send(&mut b, at);
+        assert!(b.link.rx.iter().all(|f| f.0.len() <= 1340));
+        b.send(&mut a, at + 1);
+        a.poll(at + 2);
+        b.socket().discard_received(4096).unwrap();
+    }
+    b.send(&mut a, 69);
+    a.poll(70);
+    assert_eq!(a.socket().send_mss(), 1300);
+    assert_eq!(a.deadline(70), None);
+}

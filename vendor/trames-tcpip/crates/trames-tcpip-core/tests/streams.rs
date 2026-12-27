@@ -262,7 +262,12 @@ fn deadlines_cork_defer_and_user_timeout() {
     assert_eq!(a.deadline(5000), Some(5200));
     a.poll(5200);
     assert_eq!(a.link.tx.len(), 1);
-    assert_eq!(a.deadline(5200), Some(5300));
+    // A single-segment tail probe precedes USER_TIMEOUT. It cannot
+    // extend the application's absolute deadline for this write.
+    assert_eq!(a.deadline(5200), Some(5244));
+    a.poll(5244);
+    assert_eq!(a.iface.transport_counters().retrans_segs, 1);
+    assert_eq!(a.deadline(5244), Some(5300));
     a.poll(5300);
     assert_eq!(a.socket().take_failure(), Some(Failure::TimedOut));
 }
@@ -781,3 +786,12 @@ mod lifecycle;
 
 #[path = "streams/control.rs"]
 mod control;
+
+#[path = "streams/recovery.rs"]
+mod recovery;
+
+#[path = "streams/congestion.rs"]
+mod congestion;
+
+#[path = "streams/impairment.rs"]
+mod impairment;

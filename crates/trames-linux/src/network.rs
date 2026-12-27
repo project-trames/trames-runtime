@@ -248,6 +248,11 @@ pub(super) fn control(
             if (a[1], a[2]) == (1, 13) {
                 return read_option(memory, a, || socket.linger().map_err(net));
             }
+            if option == (1, 47) && u32_at(memory, a[4])? >= 8 {
+                return read_option(memory, a, || {
+                    socket.max_pacing_rate().map(u64::to_le_bytes).map_err(net)
+                });
+            }
             if (a[1], a[2]) == (6, 11) {
                 return read_option(memory, a, || socket.tcp_info().map_err(net));
             }
@@ -949,6 +954,33 @@ mod tests {
         assert_eq!(socket.get_option(1, 4), Ok(0));
         assert_eq!(socket.connect_complete(), Err(NetError(111)));
         assert!(v.direct_tcp_fd(fd).is_none());
+    }
+    #[test]
+    fn guest_pacing_rate_uses_the_callers_option_width() {
+        let mut v = trames_vfs::Vfs::default();
+        v.configure_network(NetworkMode::Loopback).unwrap();
+        v.unshare_net().unwrap();
+        let fd = v.socket(2, 1, 0).unwrap() as u64;
+        let mut m = Memory::default();
+        m.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        for (width, value, expected) in [
+            (8, 1u64 << 38, 1u64 << 38),
+            (4, 42, 42),
+            (4, u32::MAX as u64, u64::MAX),
+        ] {
+            m.write(0x1000, &value.to_le_bytes()).unwrap();
+            Linux::network_vfs(&mut v, 208, [fd, 1, 47, 0x1000, width, 0], &mut m).unwrap();
+            for n in [4u32, 8] {
+                m.write(0x1010, &n.to_le_bytes()).unwrap();
+                Linux::network_vfs(&mut v, 209, [fd, 1, 47, 0x1020, 0x1010, 0], &mut m).unwrap();
+                assert_eq!(u32_at(&m, 0x1010), Ok(n));
+                if n == 4 {
+                    assert_eq!(u32_at(&m, 0x1020), Ok(expected.min(u32::MAX as u64) as u32));
+                } else {
+                    assert_eq!(m.read_array::<8>(0x1020).unwrap(), expected.to_le_bytes());
+                }
+            }
+        }
     }
     #[test]
     fn netlink_force_buffer_keeps_the_authorized_option_number() {
