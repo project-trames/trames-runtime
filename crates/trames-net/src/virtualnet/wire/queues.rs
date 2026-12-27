@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Extra streams are created lazily on the existing private listener. The
+//! ordinary link, ARP/NDP, broadcasts and older peers keep the TL2 v1 stream.
+//! A queue retains the same partial records and write offsets across handoffs.
+use super::*;
+use crate::virtualnet::{discovery, packet, v4, v6, Tuple};
+use alloc::collections::BTreeSet;
+use core::{net::IpAddr, num::NonZeroUsize};
+use trames_tcpip_core::iface::QueueMap;
+
+type Mac = [u8; 6];
+pub(in crate::virtualnet) fn mac(id: u8) -> Mac {
+    [2, 0x54, 0x72, 0x61, 0, id]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::virtualnet) struct QueueKey {
+    pub peer: u8,
+    pub index: u16,
+}
+fn address(id: u8, ip: IpAddr) -> bool {
+    ip == IpAddr::V4(v4(id)) || ip == IpAddr::V6(v6(id))
+}
+
+struct Sender {
+    tx: Outbound,
+    scratch: Vec<u8>,
+}
+struct Peer {
+    map: QueueMap,
+    // A failed stream open can leave an ordered prefix on the regular
+    // link. Keep that queue on the same link until the peer is replaced.
+    legacy: BTreeSet<u16>,
+}
+pub(super) struct Queues {
+    _lease: std::fs::File,
+    pub(super) width: u16,
+    peers: BTreeMap<u8, Option<Peer>>,
+    tx: BTreeMap<QueueKey, Sender>,
+    retired: Stalls,
+}
+
+impl Queues {
+    pub(super) fn forget(&mut self, peer: u8) {
+        self.peers.remove(&peer);
+    }
+    pub(super) fn advertise(directory: &Path, id: u8, width: u16) -> Option<Self> {
+        Some(Self {
+            _lease: discovery::advertise_queues(directory, id, width).ok()?,
+            width,
+            peers: BTreeMap::new(),
+            tx: BTreeMap::new(),
+            retired: Stalls::default(),
+        })
+    }
+
+    fn key(&self, peer: u8, tuple: Tuple) -> Option<QueueKey> {
+        let endpoint = self.peers.get(&peer)?.as_ref()?;
+        let index = endpoint.map.flow(6, tuple.source, tuple.destination) as u16;
+        (!endpoint.legacy.contains(&index)).then_some(QueueKey { peer, index })
+    }
+
+    pub(super) fn transmitter(
+        &mut self,
+        path: &Path,
+        id: u8,
+        peer: u8,
+        frame: &Frame,
+    ) -> Option<&mut Outbound> {
+        if frame.source() != mac(id)
+            || frame.destination() != mac(peer)
+            || !matches!(frame.outer_protocol(), 0x0800 | 0x86dd)
+        {
+            return None;
+        }
+        let header = packet::header(frame.payload())?;
+        if header.protocol != 6
+            || header.fragmented
+            || !address(id, header.tuple.source.ip())
+            || !address(peer, header.tuple.destination.ip())
+        {
+            return None;
+        }
+        let directory = path.parent()?;
+        // Both processes choose the smaller advertised width and the same
+        // seed. Each direction uses its own ordered unidirectional stream.
+        self.peers.entry(peer).or_insert_with(|| {
+            let width = self.width.min(discovery::peer_queues(directory, peer)?);
+            Some(Peer {
+                map: QueueMap::new(NonZeroUsize::new(usize::from(width))?, 0),
+                legacy: BTreeSet::new(),
+            })
+        });
+        let key = self.key(peer, header.tuple)?;
+        let sender = match self.tx.entry(key) {
+            alloc::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            alloc::collections::btree_map::Entry::Vacant(e) => {
+                let Ok(mut tx) = Outbound::connect(&directory.join(format!("p{peer}")), id) else {
+                    self.peers
+                        .get_mut(&peer)?
+                        .as_mut()?
+                        .legacy
+                        .insert(key.index);
+                    return None;
+                };
+                tx.hello[..4].copy_from_slice(&QUEUE_HELLO);
+                tx.hello[5..7].copy_from_slice(&key.index.to_le_bytes());
+                e.insert(Sender {
+                    tx,
+                    scratch: Vec::new(),
+                })
+            }
+        };
+        Some(&mut sender.tx)
+    }
+
+    pub(super) fn flush(&mut self, wait: &WireWait) -> usize {
+        // The control path can run several port batches between receives.
+        // Collect write edges here too, while the fabric owns all channels.
+        if self.tx.values().any(|s| !s.tx.writable()) {
+            wait.drain();
+        }
+        let mut dropped = 0;
+        self.tx.retain(|key, sender| {
+            if sender.tx.flush(wait).is_ok() {
+                return true;
+            }
+            dropped += sender.tx.queue.len();
+            self.retired.merge(sender.tx.stalls);
+            self.peers.remove(&key.peer);
+            false
+        });
+        dropped
+    }
+}
+
+pub(in crate::virtualnet) struct Channel {
+    key: QueueKey,
+    local: u8,
+    wait: Arc<WireWait>,
+    rx: Inbound,
+    sender: Sender,
+    broken: bool,
+    sources_changed: bool,
+}
+
+impl Wire {
+    pub(in crate::virtualnet) fn queue_waits(&self) -> (u64, u64) {
+        let Some(q) = &self.queues else { return (0, 0) };
+        let mut total = q.retired;
+        for sender in q.tx.values() {
+            total.merge(sender.tx.stalls);
+        }
+        (total.count, total.nanos)
+    }
+    pub(super) fn transmitters(&self) -> impl Iterator<Item = &Outbound> {
+        self.outgoing.values().chain(
+            self.queues
+                .iter()
+                .flat_map(|q| q.tx.values().map(|sender| &sender.tx)),
+        )
+    }
+
+    pub(in crate::virtualnet) fn queue_key(&self, tuple: Tuple) -> Option<QueueKey> {
+        if !address(self.id, tuple.source.ip()) {
+            return None;
+        }
+        let remote = tuple.destination.ip();
+        let peer = match remote {
+            IpAddr::V4(v) => v.octets()[3],
+            IpAddr::V6(v) => v.octets()[15],
+        };
+        if !address(peer, remote) || peer == self.id {
+            return None;
+        }
+        self.queues.as_ref()?.key(peer, tuple)
+    }
+
+    pub(in crate::virtualnet) fn take_channel(&mut self, key: QueueKey) -> Option<Channel> {
+        if !self.returned.is_empty() {
+            return None;
+        }
+        let index = self
+            .incoming
+            .iter()
+            .position(|rx| rx.peer == Some(key.peer) && rx.queue == Some(key.index))?;
+        let mut sender = self.queues.as_mut()?.tx.remove(&key)?;
+        if sender.scratch.is_empty() {
+            sender.scratch.resize(65536, 0);
+        }
+        Some(Channel {
+            key,
+            local: self.id,
+            wait: self.wait.clone(),
+            rx: self.incoming.remove(index).unwrap(),
+            sender,
+            broken: false,
+            sources_changed: false,
+        })
+    }
+
+    pub(in crate::virtualnet) fn put_channel(
+        &mut self,
+        channel: Channel,
+        returned: impl IntoIterator<Item = (u8, Frame)>,
+    ) {
+        let queues = self.queues.as_mut().expect("negotiated TCP queues");
+        let old = queues.tx.insert(channel.key, channel.sender);
+        debug_assert!(old.is_none());
+        self.returned.extend(returned);
+        self.incoming.push_back(channel.rx);
+    }
+}
+
+impl Channel {
+    pub(in crate::virtualnet) fn tx_credit(&self) -> usize {
+        // One maximum-size IP packet, Ethernet header and record length.
+        // Charge partial writes in full. Reserve one ordinary port batch
+        // for a control handoff before the next writer wake.
+        ((QUEUE_BYTES - self.sender.tx.bytes) / (packet::MTU + 14 + 4))
+            .saturating_sub(packet::QUEUE)
+    }
+
+    pub(in crate::virtualnet) fn send(&mut self, frame: Frame) -> bool {
+        self.sender.tx.enqueue(frame)
+    }
+
+    pub(in crate::virtualnet) fn flush(&mut self, driven: impl FnOnce() -> bool) {
+        if !self.sender.tx.writable() && !driven() {
+            // A live driver owns the aggregate wait descriptor. Consuming
+            // its event here could strand an unrelated parked reader.
+            self.wait.drain();
+        }
+        // Windows flattens the current subscriptions into the executor
+        // wait set. Rearm if flush installed, replaced or retired a source.
+        #[cfg(windows)]
+        let prior = (
+            self.sender.tx.blocked.is_some(),
+            self.sender.tx.stalls.count,
+        );
+        self.broken |= self.sender.tx.flush(&self.wait).is_err();
+        #[cfg(windows)]
+        {
+            self.sources_changed |= prior
+                != (
+                    self.sender.tx.blocked.is_some(),
+                    self.sender.tx.stalls.count,
+                );
+        }
+    }
+
+    pub(in crate::virtualnet) fn sources_changed(&mut self) -> bool {
+        core::mem::take(&mut self.sources_changed)
+    }
+
+    pub(in crate::virtualnet) fn receive(&mut self, limit: usize, out: &mut Vec<(u8, Frame)>) {
+        self.broken |= self
+            .rx
+            .receive(self.local, 0, limit, out, &mut self.sender.scratch)
+            .is_err();
+    }
+
+    pub(in crate::virtualnet) fn broken(&self) -> bool {
+        self.broken
+    }
+    pub(in crate::virtualnet) fn runnable(&self) -> bool {
+        let tx = &self.sender.tx;
+        self.rx.buffered() || self.rx.read.signal.ready() || tx.pending() && tx.writable()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::time::Duration;
+    use trames_tcpip_core::wire::{ip, transport};
+
+    fn wire(dir: &Path, id: u8, width: u16) -> Wire {
+        let mut w = Wire::bind(dir.join(format!("p{id}")), id).unwrap();
+        if width != 0 {
+            w.queues = Some(Queues::advertise(dir, id, width).unwrap());
+        }
+        w
+    }
+
+    fn frame(a: u8, b: u8, n: u32) -> Frame {
+        let h = ip::IpHeader::new(v4(a).into(), v4(b).into(), 6);
+        let mut bytes = vec![0; 1440];
+        h.emit(&mut bytes, 1420).unwrap();
+        let tcp = &mut bytes[20..];
+        tcp[..2].copy_from_slice(&(30000 + u16::from(a)).to_be_bytes());
+        tcp[2..4].copy_from_slice(&(30000 + u16::from(b)).to_be_bytes());
+        tcp[12] = 0x50;
+        tcp[13] = transport::ACK;
+        tcp[20..24].copy_from_slice(&n.to_le_bytes());
+        transport::fill_checksum(h.source, h.destination, 6, tcp).unwrap();
+        Frame::build(mac(a), mac(b), 0x0800, &bytes)
+    }
+
+    #[test]
+    fn active_channel_hands_back_partial_writes_without_reordering_the_suffix() {
+        let dir = std::env::temp_dir().join(format!("tnq-bp-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut a = wire(&dir, 2, 4);
+        let mut b = wire(&dir, 3, 2);
+        for (w, peer) in [(&mut a, 3), (&mut b, 2)] {
+            assert!(w.enqueue(peer, frame(w.id, peer, 0)));
+            assert_eq!(w.flush(), 0);
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        for w in [&mut a, &mut b] {
+            while w.receive(1).is_empty() {
+                assert!(Instant::now() < until);
+            }
+        }
+        let tuple = packet::header(frame(2, 3, 0).payload()).unwrap().tuple;
+        let key = a.queue_key(tuple).unwrap();
+        let mut channel = a.take_channel(key).unwrap();
+        let initial = channel.tx_credit();
+        let mut sent = 0;
+        while channel.tx_credit() != 0 {
+            sent += 1;
+            assert!(channel.send(frame(2, 3, sent)));
+        }
+        assert!(initial > 0 && sent as usize >= initial);
+        let left = QUEUE_BYTES - channel.sender.tx.bytes;
+        assert_eq!(left / (packet::MTU + 18), packet::QUEUE);
+        channel.flush(|| false);
+        assert!(channel.sender.tx.blocked.is_some());
+        assert!(a.queues.as_ref().unwrap().tx.is_empty());
+        a.put_channel(channel, []);
+        for _ in 0..packet::QUEUE {
+            sent += 1;
+            assert!(a.enqueue(3, frame(2, 3, sent)));
+        }
+        let mut seen = 0;
+        while seen < sent {
+            for (_, f) in b.receive(64) {
+                seen += 1;
+                assert_eq!(f.0, frame(2, 3, seen).0);
+            }
+            assert_eq!(a.flush(), 0);
+            assert!(Instant::now() < until);
+        }
+        assert!(a.queue_waits().0 > 0);
+        assert!(a.queues.as_ref().unwrap().tx[&key].tx.queue.is_empty());
+        let channel = a.take_channel(key).unwrap();
+        assert_eq!(channel.tx_credit(), initial);
+        a.put_channel(channel, []);
+        drop((a, b));
+        assert_eq!(discovery::peer_queues(&dir, 3), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_extra_stream_keeps_its_ordered_prefix_on_the_regular_link() {
+        let dir = std::env::temp_dir().join(format!("tnq-open-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut a = wire(&dir, 2, 1);
+        let mut b = wire(&dir, 3, 1);
+        let first = frame(2, 3, 1);
+        let tuple = packet::header(first.payload()).unwrap().tuple;
+        let q = a.queues.as_mut().unwrap();
+        q.peers.insert(
+            3,
+            Some(Peer {
+                map: QueueMap::new(NonZeroUsize::MIN, 0),
+                legacy: BTreeSet::new(),
+            }),
+        );
+        assert!(q.key(3, tuple).is_some());
+        assert!(q
+            .transmitter(&dir.join("missing/p2"), 2, 3, &first)
+            .is_none());
+        assert!(a.enqueue(3, first));
+        assert!(a.enqueue(3, frame(2, 3, 2)));
+        assert!(a.queue_key(tuple).is_none());
+        assert_eq!(a.flush(), 0);
+        let until = Instant::now() + Duration::from_secs(5);
+        for n in 1..=2 {
+            loop {
+                if let Some((_, f)) = b.receive(1).pop() {
+                    assert_eq!(f.0, frame(2, 3, n).0);
+                    break;
+                }
+                assert!(Instant::now() < until);
+            }
+        }
+        a.queues.as_mut().unwrap().forget(3);
+        assert!(a.enqueue(3, frame(2, 3, 3)));
+        assert!(a.queue_key(tuple).is_some());
+        drop((a, b));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn peer_replacement_rechecks_queue_lease_in_both_directions() {
+        let dir = std::env::temp_dir().join(format!("tnq-reopen-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut a = wire(&dir, 2, 4);
+        let until = Instant::now() + Duration::from_secs(5);
+        for width in [0, 3, 0, 1] {
+            let mut b = wire(&dir, 3, width);
+            let f = frame(2, 3, 0);
+            let t = packet::header(f.payload()).unwrap().tuple;
+            assert!(b.enqueue(2, frame(3, 2, 0)));
+            assert_eq!(b.flush(), 0);
+            while a.receive(1).is_empty() {
+                assert!(Instant::now() < until);
+            }
+            for _ in 0..2 {
+                assert!(a.enqueue(3, f.clone()));
+                if a.flush() == 0 {
+                    break;
+                }
+            }
+            while b.receive(1).is_empty() {
+                assert!(Instant::now() < until);
+            }
+            assert_eq!(a.queue_key(t).is_some(), width != 0);
+            drop(b);
+            while !a.incoming.is_empty() {
+                assert!(a.receive(2).is_empty());
+                assert!(Instant::now() < until);
+            }
+            assert_eq!(discovery::peer_queues(&dir, 3), None);
+        }
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -74,10 +74,20 @@ Use [`device::Batch`](crates/trames-tcpip-core/src/device/batch.rs) to hand a bo
 
 - `udp::Socket::send_segmented_at` charges one queue entry. It checks the segment payload plus headers against the route MTU and requires a checksum. The group contains at most 128 datagrams, with a possibly shorter tail. A zero size is an ordinary send. By default, the interface emits individual wire packets. A private device opting into `udp_gso_max_size` must preserve the segment tag and use `segment_udp` before wire output or observation.
 - `Interface::coalesce` merges compatible consecutive TCP data and opted-in UDP datagrams on ingress. All original checksums are verified. Gaps, changed options, packet marks, different interfaces and short final segments end a run. The interface rechecks the actual receiver at delivery. A UDP socket with `set_gro(true)` gets the original segment size in `UdpMetadata::meta.udp_segment_size`. Filters and raw observers see individual packets.
-- [`QueueMap`](crates/trames-tcpip-core/src/iface/queues.rs) selects an execution queue for both directions and quoted ICMP errors. Keep one interface, socket set and listener per owner. Pick the owner for an active open before connecting. Steer fragments by ID to a budgeted `FragmentQueue`, then dispatch the reassembled IP packet to the returned flow owner. Drive `expire` on its reported deadline. Keep the queue count and seed fixed while flows are live. The library does not schedule workers or transfer sockets between queues.
+- [`QueueMap`](crates/trames-tcpip-core/src/iface/queues.rs) selects the same queue for both directions and quoted ICMP errors. Keep the queue count and seed fixed while flows are live. For independent interfaces, keep a listener on each owner and choose an active open's queue before connecting. For one shared listener, use `TcpQueue` after acceptance. Steer fragments by ID to a budgeted `FragmentQueue` and drive `expire` at its deadline.
 - `tcp::Socket::send_with` hands a writable span of the retransmission queue to a nonblocking reader. The callback commits a prefix. Returning zero rolls back the reservation. This also works with a short read at a ring boundary.
 
 The runnable [UDP queue example](crates/trames-tcpip-core/examples/udp_queues.rs) compares three in-memory paths and verifies all bytes. Run `cargo run --release --example udp_queues -- 4 2048` to use four owners with 2,048 groups each. Each group carries 32 full 1,200-byte payloads and a 17-byte tail. The software path segments before the driver and reassembles with GRO. The private path preserves the aggregate across transfer. The timer includes worker startup and verification.
+
+### Parallel TCP with one listener
+
+[`TcpQueue`](crates/trames-tcpip-core/src/iface/tcp_queue.rs) lets an application keep one table for binding, connecting and accepting. Each queue runs on a worker supplied by the application, with its own TCP timers and packet buffers. Queues on the same interface share the IPv4 ID allocator.
+
+1. Create a queue with `TcpQueue::new(&mut iface, &mut sockets, mtu, capacity)`. After the handshake, use `map.flow(6, local, remote)` and call `queue.attach(&mut sockets, handle)` on the selected queue. The original socket moves with its buffers. Its slot stays reserved until restored.
+2. Route application I/O through `queue.socket(handle)`. Submit complete data and ACK packets with `receive`, poll on device and application events, and arm the timer from `poll_at`. Drain `transmit_batch` in wire order, keeping any unwritten suffix. If the device has limited space, pass the number of packets it can accept to `poll_with_credit`. With zero credit, continue to process input and wait for writable readiness before retrying a due send. Forward `drain_ready` events using the original observer handles.
+3. Keep the first rejected packet and the rest of its batch in order. Before handling control traffic, changing policy or closing, stop steering to that queue and drain outstanding packet work. Call `queue.restore(&mut iface, &mut sockets)`, then poll the parent with the retained input. A failed restore leaves ownership with the queue. Restore all sockets before dropping the queue.
+
+Run `cargo test -p trames-tcpip-core --test streams queues::` for [working examples](crates/trames-tcpip-core/tests/streams/queues.rs) covering concurrent workers, loss, short writes, slot reuse and FIN handoff.
 
 ## Loss recovery, congestion and scheduling
 
@@ -126,7 +136,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.5" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.6" }
 ```
 
 ### Driving an Interface
@@ -323,6 +333,34 @@ TRAMES_TCP_BBR=1 unshare -Urn python3 -I tests/linux-interop.py target/release/e
 Omit `TRAMES_TCP_BBR` for CUBIC. An isolated VM can also run this command
 inside a privileged network namespace when user namespaces are unavailable.
 
+### 0.5 integration results
+
+Upgrading from 0.1.1? The [migration notes](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.5/migration.md)
+cover packet metadata, exhaustive matches, callbacks and two changes in
+TCP timer scheduling.
+
+The [0.5 validation report](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.5/README.md) covers the tested
+source revisions, reproduction commands, packet captures, delayed Linux
+links and the limitations of each measurement.
+
+- **packetdrill** — Native Linux, Linux KVM, macOS Hosted and macOS HVF
+  Guest each passed 314 IPv4/IPv6 scenarios. All four rejected the
+  intentional UDP length mismatch. One Guest timing miss passed on a
+  complete rerun at the original tolerance.
+- **gVisor ARM64 sockets** — Of 3,614 transport and socket cases, 3,526
+  passed, 86 skipped and two timed out. The two passed both individually
+  and in a group at the same timeout. The counts exclude the earlier
+  device-only tests.
+- **Long writes** — A separate 16-case comparison found identical payloads
+  and segment boundaries. Linux set PSH on an additional full segment.
+  See the [single-write results](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.5/single-write.csv).
+- **Portability** — Native ARM64 and 32-bit WASI now match in all 12
+  simulated bottleneck cases. CI also builds the library for Cortex-M
+  targets with and without pointer atomics.
+- **Sustained traffic** — A [one-hour dual-stack TUN run](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.5/README.md#sustained-linux-traffic)
+  verified 494.28 GB of TCP payload across both directions while also
+  serving 29,458 short TCP connections and 117,832 UDP echo checks.
+
 ### Earlier external conformance results in Trames Runtime
 
 These measurements predate the 0.5 workspace. They describe the integration at the time of the run.
@@ -341,7 +379,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.5.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.6.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

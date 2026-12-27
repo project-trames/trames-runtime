@@ -24,7 +24,7 @@ pub mod virtio;
 pub use host_wait::{wait, wait_with_fds};
 mod wait;
 #[cfg(not(target_os = "none"))]
-pub use virtualnet::{WireSource, WireWait};
+pub use virtualnet::{WireQueueStats, WireSource, WireWait};
 pub use wait::WaitSource;
 mod hybrid;
 mod interfaces;

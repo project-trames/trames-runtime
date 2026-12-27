@@ -4,6 +4,40 @@ use super::*;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 
+#[cfg(not(any(feature = "wire-queues", feature = "tcp-counters")))]
+fn report(_: &Context, _: &str) {}
+
+#[cfg(any(feature = "wire-queues", feature = "tcp-counters"))]
+fn report(ctx: &Context, side: &str) {
+    if std::env::var_os("TRAMES_BENCH_WIRE_STATS").is_none() {
+        return;
+    }
+    #[cfg(feature = "wire-queues")]
+    {
+        let stats = ctx._fabrics[0].wire_queue_stats();
+        eprintln!(
+            "wire-queues {side} peak={} activations={} tx={} rx={} dropped={} waits={} wait_ns={}",
+            stats.peak_queues,
+            stats.activations,
+            stats.tx_packets,
+            stats.rx_packets,
+            stats.dropped,
+            stats.write_waits,
+            stats.write_wait_ns,
+        );
+    }
+    #[cfg(feature = "tcp-counters")]
+    if let Some((tcp, _)) = ctx.networks[0].transport_counters() {
+        eprintln!(
+            "wire-tcp {side} tx={} rx={} retrans={} fabric_dropped={}",
+            tcp.out_segs,
+            tcp.in_segs,
+            tcp.retrans_segs,
+            ctx._fabrics[0].stats().dropped,
+        );
+    }
+}
+
 fn context(directory: &std::path::Path, id: u8, nat: bool) -> Arc<Context> {
     let wake: Arc<dyn IoWake> = Arc::new(NoWake);
     let signal = IoSignal::new(1, Arc::downgrade(&wake));
@@ -13,6 +47,15 @@ fn context(directory: &std::path::Path, id: u8, nat: bool) -> Arc<Context> {
             .map_host_ip("198.18.0.1".parse().unwrap(), "127.0.0.1".parse().unwrap())
             .unwrap();
     } else {
+        #[cfg(feature = "wire-queues")]
+        if let Ok(n) = std::env::var("TRAMES_BENCH_WIRE_QUEUES") {
+            fabric
+                .attach_with_queues(directory, id, false, None, n.parse().unwrap())
+                .unwrap();
+        } else {
+            fabric.attach(directory, id, false).unwrap();
+        }
+        #[cfg(not(feature = "wire-queues"))]
         fabric.attach(directory, id, false).unwrap();
     }
     let network = Network::virtual_network(&fabric, id, NetworkMode::Outbound).unwrap();
@@ -67,6 +110,7 @@ fn server(args: &[String]) {
         Protocol::Udp
     };
     let rtt = args[3] == "rtt";
+    let mixed = args[3] == "mixed";
     let size: usize = args[4].parse().unwrap();
     let flows: usize = args[5].parse().unwrap();
     let iterations: usize = args[6].parse().unwrap();
@@ -76,7 +120,7 @@ fn server(args: &[String]) {
         return;
     }
     let ctx = context(&directory, 3, false);
-    let listeners: Vec<_> = (0..flows)
+    let listeners: Vec<_> = (0..flows + usize::from(mixed))
         .map(|i| {
             let s = ctx.networks[0]
                 .socket(
@@ -130,12 +174,13 @@ fn server(args: &[String]) {
         .collect();
     let done = Arc::new(AtomicBool::new(false));
     let mut handles = Vec::new();
-    let ready = Arc::new(Barrier::new(flows + 1));
-    for p in pairs {
+    let ready = Arc::new(Barrier::new(pairs.len() + 1));
+    for (i, p) in pairs.into_iter().enumerate() {
         let done = done.clone();
         let ready = ready.clone();
         handles.push(std::thread::spawn(move || {
-            let mut buf = vec![0; size];
+            let echo = mixed && i == flows;
+            let mut buf = vec![0; if echo { 64 } else { size }];
             let mut bytes = 0u64;
             let mut units = 0u64;
             ready.wait();
@@ -151,6 +196,11 @@ fn server(args: &[String]) {
                 loop {
                     match p.a.recv(&mut buf) {
                         Ok(0) => break,
+                        Ok(n) if echo => {
+                            // Runtime recv verifies the pattern in-place and
+                            // returns the length without copying into buf.
+                            p.exact_send(&p.a, &[0x5a; 64][..n], end);
+                        }
                         Ok(n) => {
                             bytes += n as u64;
                             units += 1;
@@ -186,6 +236,7 @@ fn server(args: &[String]) {
     assert_eq!(line(&mut control, &ctx), "END");
     done.store(true, Ordering::Release);
     let counts: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    report(&ctx, "server");
     signal(
         &mut control,
         &format!(
@@ -277,8 +328,15 @@ pub(super) fn row(
     std::fs::create_dir(&directory).unwrap();
     let cleanup = Directory(directory.clone());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // The same fixture can be linked to two Runtime revisions to check
+    // mixed-version Wire sessions in either direction.
+    let peer = (!nat)
+        .then(|| std::env::var_os("TRAMES_BENCH_WIRE_PEER"))
+        .flatten()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_exe().unwrap());
     let mut child = OwnedChild(
-        Command::new(std::env::current_exe().unwrap())
+        Command::new(peer)
             .args([
                 "--wire-child",
                 &listener.local_addr().unwrap().to_string(),
@@ -308,7 +366,10 @@ pub(super) fn row(
         assert_eq!(ready, "READY");
         34000
     };
-    let pairs: Vec<_> = (0..case.flows)
+    // The extra stream shares the two processes, interfaces and start
+    // barrier. Only the bulk streams contribute to byte and call counts.
+    let mixed = case.kind == "mixed";
+    let pairs: Vec<_> = (0..case.flows + usize::from(mixed))
         .map(|i| {
             let s = ctx.networks[0]
                 .socket(
@@ -376,22 +437,32 @@ pub(super) fn row(
             times,
         )
     } else {
-        let barrier = Arc::new(Barrier::new(case.flows));
+        let barrier = Arc::new(Barrier::new(pairs.len()));
         let started = Arc::new(OnceLock::new());
         let counts: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> = pairs
                 .into_iter()
-                .map(|p| {
+                .enumerate()
+                .map(|(i, p)| {
                     let barrier = barrier.clone();
                     let started = started.clone();
                     scope.spawn(move || {
                         let data = vec![0x5a; case.size];
                         let mut bytes = 0;
                         let mut units = 0;
+                        let mut echoes = Vec::new();
                         barrier.wait();
                         let start = *started.get_or_init(Instant::now);
                         let end = start + Duration::from_secs_f64(seconds);
                         while Instant::now() < end {
+                            if mixed && i == case.flows {
+                                let now = Instant::now();
+                                let deadline = end + Duration::from_secs(30);
+                                p.exact_send(&p.a, &data[..64], deadline);
+                                p.exact_recv(&p.a, &mut [0; 64], deadline);
+                                echoes.push(now.elapsed().as_nanos());
+                                continue;
+                            }
                             match p.a.send(&data) {
                                 Ok(n) => {
                                     assert!(n != 0);
@@ -412,7 +483,7 @@ pub(super) fn row(
                         if matches!(p.protocol, Protocol::Tcp) {
                             p.exact_recv(&p.a, &mut [0; 64], end + Duration::from_secs(30));
                         }
-                        (bytes, units)
+                        (bytes, units, echoes)
                     })
                 })
                 .collect();
@@ -421,7 +492,7 @@ pub(super) fn row(
         (
             counts.iter().map(|x| x.0).sum(),
             counts.iter().map(|x| x.1).sum(),
-            vec![],
+            counts.into_iter().flat_map(|x| x.2).collect(),
         )
     };
     let elapsed = start.elapsed().as_secs_f64();
@@ -441,6 +512,11 @@ pub(super) fn row(
     };
     signal(&mut control, "FINISHED");
     assert!(child.0.wait().unwrap().success());
+    if mixed {
+        assert!(!times.is_empty());
+        eprintln!("wire-echo samples={}", times.len());
+    }
+    report(&ctx, "client");
     if matches!(case.protocol, Protocol::Tcp) {
         assert_eq!(sent, received);
     }

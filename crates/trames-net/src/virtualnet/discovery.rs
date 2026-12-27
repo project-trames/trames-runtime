@@ -92,7 +92,23 @@ impl Discovery {
         })
     }
 }
+/// Keep the original DNS records byte-compatible. Only an endpoint holding
+/// this additional lease for the very same listener can receive queue hellos.
+pub(super) fn advertise_queues(dir: &Path, id: u8, width: u16) -> io::Result<File> {
+    let (volume, file) = socket_key(&dir.join(format!("p{id}")))?;
+    lease(
+        &dir.join(format!("mq-{id}")),
+        format!("{id} {volume} {file} {width}\n").as_bytes(),
+    )
+}
+pub(super) fn peer_queues(dir: &Path, id: u8) -> Option<u16> {
+    let (owner, width) = record(dir, &format!("mq-{id}"), true)?;
+    (owner == id && width > 0).then_some(width)
+}
 fn active(dir: &Path, key: &str) -> Option<u8> {
+    record(dir, key, false).map(|(id, _)| id)
+}
+fn record(dir: &Path, key: &str, queues: bool) -> Option<(u8, u16)> {
     let file = open(&dir.join(key), false).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -103,7 +119,7 @@ fn active(dir: &Path, key: &str) -> Option<u8> {
     let mut text = String::new();
     (&file).take(128).read_to_string(&mut text).ok()?;
     let fields = text.split_whitespace().collect::<Vec<_>>();
-    if fields.len() != 3 {
+    if fields.len() != 3 + usize::from(queues) {
         return None;
     }
     let id = fields[0].parse::<u8>().ok()?;
@@ -111,8 +127,9 @@ fn active(dir: &Path, key: &str) -> Option<u8> {
         return None;
     }
     let (volume, file) = socket_key(&dir.join(format!("p{id}"))).ok()?;
+    let width = if queues { fields[3].parse().ok()? } else { 0 };
     (fields[1].parse::<u64>().ok()? == volume && fields[2].parse::<u64>().ok()? == file)
-        .then_some(id)
+        .then_some((id, width))
 }
 pub(super) fn resolve(dir: &Path, name: &str) -> Option<u8> {
     let stem = name

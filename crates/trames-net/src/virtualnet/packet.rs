@@ -29,7 +29,7 @@ pub(super) fn raw_v6_checksum(src: Ipv6Addr, dst: Ipv6Addr, protocol: u8, payloa
         .expect("IPv6 transport length")
 }
 pub(super) const MTU: usize = 1500;
-const QUEUE: usize = 96;
+pub(super) const QUEUE: usize = 96;
 pub(crate) mod reassembly;
 use reassembly::{Fragment, Reassembly};
 pub(super) struct Outgoing {
@@ -201,18 +201,7 @@ impl Device for Port {
         if self.tx.len() >= QUEUE {
             return Err(p);
         }
-        if p.len() >= 44
-            && p[0] >> 4 == 6
-            && matches!(p[6], 6 | 17)
-            && self.ip_settings.as_ref().is_some_and(|settings| {
-                matches!(settings.get(crate::IpSysctl::AutoFlowLabels), 1 | 3)
-            })
-            && p[1] & 0xf == 0
-            && p[2..4] == [0, 0]
-        {
-            let label = trames_shared::flows::ipv6_label(p[6], &p[8..44]);
-            ip::set_flow_label(&mut p, label).expect("IPv6 header");
-        }
+        auto_flow_label(&mut p, self.ip_settings.as_deref());
         self.tx.push_back(Outgoing {
             bytes: p,
             route: None,
@@ -220,6 +209,19 @@ impl Device for Port {
             segment_size: meta.tcp_segment_size,
         });
         Ok(())
+    }
+}
+pub(super) fn auto_flow_label(p: &mut [u8], settings: Option<&crate::IpSettings>) {
+    if p.len() >= 44
+        && p[0] >> 4 == 6
+        && matches!(p[6], 6 | 17)
+        && settings
+            .is_some_and(|settings| matches!(settings.get(crate::IpSysctl::AutoFlowLabels), 1 | 3))
+        && p[1] & 0xf == 0
+        && p[2..4] == [0, 0]
+    {
+        let label = trames_shared::flows::ipv6_label(p[6], &p[8..44]);
+        ip::set_flow_label(p, label).expect("IPv6 header");
     }
 }
 pub(crate) use trames_shared::flows::Tuple;

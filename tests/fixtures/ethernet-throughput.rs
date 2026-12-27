@@ -695,6 +695,15 @@ fn main() {
     }
     let eight_flows = filter.split(':').nth(3) == Some("8");
     for flows in [1, 4].into_iter().chain(eight_flows.then_some(8)) {
+        if filter.starts_with("cross_process_wire:tcp:mixed:") {
+            cases.push(Case {
+                protocol: Protocol::Tcp,
+                kind: "mixed",
+                size: 65536,
+                flows,
+                window: 4,
+            });
+        }
         cases.push(Case {
             protocol: Protocol::Tcp,
             kind: "bulk",

@@ -40,6 +40,8 @@ The `async` feature exposes `asynchronous::Driver` and `AsyncDevice` without add
 
 `iface::QueueMap` assigns both directions and ICMP reports to the same owner. Independent owners can process their own socket sets concurrently. Use `iface::FragmentQueue` to reassemble fragmented IP traffic before transport dispatch.
 
+For one shared listener, use `iface::TcpQueue` after accepting a connection. Each queue owns the original sockets, protocol deadlines and packet rings for its assigned flows. Keep routing and port allocation on the parent. Poll on I/O and timer events, pass on readiness with the original handles, and drain output in order. Use `poll_with_credit` to bound output to available device slots while continuing to process input. Before control changes or closing, restore the queue to its original interface and table. The application supplies workers and packet steering.
+
 ## TCP options
 
 Use `set_ecn` before opening to enable classic ECN. `set_pacing` and `set_max_pacing_rate` control timed data transmission. `set_buffer_autotune` allows each direction to grow within a caller-specified maximum. Repeated timeouts can trigger packetization-layer MTU discovery without ICMP. All deadlines use the interface clock.
@@ -52,7 +54,7 @@ Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.5"
+trames-tcpip-core = "0.6"
 ```
 
 Implement `Device` for your layer-3 packet link, then drive `Interface` on packet arrival, socket I/O, or timer expiry:
@@ -108,7 +110,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.5.0`. Routing, Ethernet switching, ARP/NDP, firewall policy, and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.6.0`. Routing, Ethernet switching, ARP/NDP, firewall policy, and host socket lifecycles belong to the embedding application.
 
 ## License
 

@@ -46,23 +46,36 @@ pub trait ExternalLink: Send {
     fn close(&mut self);
 }
 pub(super) struct External {
-    pub link: Box<dyn ExternalLink>,
+    pub link: Uplink,
     pub nat: bool,
+}
+pub(super) enum Uplink {
+    Device(Box<dyn ExternalLink>),
+    #[cfg(not(target_os = "none"))]
+    Wire(Box<wire::Wire>),
 }
 impl core::ops::Deref for External {
     type Target = dyn ExternalLink;
     fn deref(&self) -> &Self::Target {
-        &*self.link
+        match &self.link {
+            Uplink::Device(link) => &**link,
+            #[cfg(not(target_os = "none"))]
+            Uplink::Wire(link) => &**link,
+        }
     }
 }
 impl core::ops::DerefMut for External {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut *self.link
+        match &mut self.link {
+            Uplink::Device(link) => &mut **link,
+            #[cfg(not(target_os = "none"))]
+            Uplink::Wire(link) => &mut **link,
+        }
     }
 }
 impl Drop for External {
     fn drop(&mut self) {
-        self.link.close();
+        self.close();
     }
 }
 #[cfg(test)]

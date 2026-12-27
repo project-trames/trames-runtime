@@ -1,0 +1,262 @@
+use super::*;
+use trames_tcpip_core::iface::{SocketStorage, TcpQueue};
+
+fn queue(side: &mut Side, capacity: usize) -> TcpQueue {
+    let mut q = TcpQueue::new(&mut side.iface, &mut side.set, 1500, capacity);
+    assert!(q.attach(&mut side.set, side.h));
+    q
+}
+
+#[test]
+fn queue_owns_the_original_generation_and_rejects_cross_table_returns() {
+    let (mut a, mut b) = connected(false, 65536);
+    let mut table = [SocketStorage::EMPTY];
+    let mut fixed = SocketSet::new(&mut table[..]);
+    let h = fixed.add(a.set.remove(a.h));
+    assert_eq!(h, b.h);
+    let mut q = TcpQueue::new(&mut a.iface, &mut fixed, 1500, 32);
+    assert!(!q.attach(&mut b.set, b.h));
+    assert!(q.attach(&mut fixed, h));
+    assert!(!q.attach(&mut fixed, h));
+    assert_eq!(fixed.len(), 1);
+    assert!(!fixed.has_room());
+    assert!(fixed.try_get::<Socket>(h).is_none());
+    assert!(fixed.iter().next().is_none());
+    assert!(!q.restore(&mut a.iface, &mut b.set));
+    assert!(!q.restore(&mut b.iface, &mut fixed));
+    assert!(q.restore(&mut a.iface, &mut fixed));
+    assert!(fixed.contains(h));
+    assert_eq!(fixed.get::<Socket>(h).state(), State::Established);
+    assert!(q.socket(h).is_none());
+    fixed.remove(h);
+    let next = fixed.add(Socket::new(0, 0));
+    assert_eq!(h.slot(), next.slot());
+    assert_ne!(h, next);
+    assert!(!q.attach(&mut fixed, h));
+    assert!(!q.attach(&mut fixed, next));
+    assert!(fixed.contains(next));
+}
+
+#[test]
+fn queue_preserves_unacknowledged_bytes_deadline_readiness_and_counters() {
+    for v6 in [false, true] {
+        let (mut a, mut b) = connected(v6, 65536);
+        let now = Instant::from_millis(10);
+        b.iface.drain_tcp_ready().for_each(drop);
+        let before = a.iface.transport_counters();
+        let mut tx = queue(&mut a, 1);
+        let mut rx = queue(&mut b, 16);
+        let mss = tx.socket(a.h).unwrap().send_mss();
+        let data: Vec<_> = (0..3 * mss).map(|i| (i % 251) as u8).collect();
+        assert_eq!(tx.socket(a.h).unwrap().send_slice(&data), Ok(data.len()));
+        assert_eq!(tx.poll_at(now), Some(now));
+        assert!(tx.poll(now).blocked);
+        assert!(!tx.restore(&mut a.iface, &mut a.set));
+        assert_eq!(tx.transmit_batch(&mut b.link.rx), 2);
+        assert!(!tx.poll(now).blocked);
+        assert_eq!(tx.transmit_batch(&mut b.link.rx), 1);
+        let due = tx.poll_at(now).unwrap();
+        assert!(due > now);
+        assert!(a.deadline(10).is_none());
+        for packet in b.link.rx.drain(..) {
+            rx.receive(now, packet).unwrap();
+        }
+        assert!(!rx.restore(&mut b.iface, &mut b.set));
+        assert_eq!(rx.poll_at(now), Some(now));
+        rx.poll(now);
+        // Lose the cumulative ACK. The original table must own the repair.
+        let mut lost = VecDeque::new();
+        assert!(rx.transmit_batch(&mut lost) > 0);
+        assert!(tx.restore(&mut a.iface, &mut a.set));
+        assert!(rx.restore(&mut b.iface, &mut b.set));
+        assert_eq!(b.iface.drain_tcp_ready().collect::<Vec<_>>(), [b.h]);
+        assert_eq!(b.socket().peek(data.len()).unwrap(), data);
+        assert_eq!(b.socket().receive_timestamp(data.len()), Some(77));
+        assert_eq!(a.deadline(10), Some(due.total_millis()));
+        assert_eq!(
+            a.iface.transport_counters().orig_data_sent - before.orig_data_sent,
+            3
+        );
+        a.send(&mut b, due.total_millis());
+        assert!(!b.link.rx.is_empty());
+        b.send(&mut a, due.total_millis() + 1);
+        a.poll(due.total_millis() + 2);
+        assert_eq!(a.socket().send_queue(), 0);
+        assert_eq!(b.socket().recv_queue(), data.len());
+    }
+}
+
+#[test]
+fn no_transmit_credit_keeps_both_receivers_live_and_pending_data_unsent() {
+    for v6 in [false, true] {
+        let (mut a, mut b) = connected(v6, 65536);
+        let now = Instant::from_millis(10);
+        let mut left = queue(&mut a, 32);
+        let mut right = queue(&mut b, 32);
+        let data = vec![7; left.socket(a.h).unwrap().send_mss() * 4];
+        let mut ab = VecDeque::new();
+        let mut ba = VecDeque::new();
+        for (q, h, tx) in [(&mut left, a.h, &mut ab), (&mut right, b.h, &mut ba)] {
+            q.socket(h).unwrap().send_slice(&data).unwrap();
+            assert!(q.poll_with_credit(now, 1).blocked);
+            assert_eq!(q.transmit_batch(tx), 1);
+        }
+        for (q, h, rx) in [(&mut left, a.h, &mut ba), (&mut right, b.h, &mut ab)] {
+            q.receive(now, rx.pop_front().unwrap()).unwrap();
+            let p = q.poll_with_credit(now, 0);
+            assert!(p.blocked);
+            assert_eq!(p.received, 1);
+            assert_eq!(p.transmitted, 0);
+            assert_eq!(q.transmit_batch(rx), 0);
+            assert_eq!(q.socket(h).unwrap().recv_queue(), data.len() / 4);
+            assert_eq!(q.poll_at(now), Some(now));
+            q.poll_with_credit(now, 2);
+            assert_eq!(q.transmit_batch(rx), 2);
+            assert_eq!(segment(&rx[0]).payload.len(), data.len() / 4);
+        }
+        assert!(left.restore(&mut a.iface, &mut a.set));
+        assert!(right.restore(&mut b.iface, &mut b.set));
+        for side in [&mut a, &mut b] {
+            assert_eq!(side.iface.transport_counters().orig_data_sent, 3);
+            side.poll(11);
+            assert_eq!(side.iface.transport_counters().orig_data_sent, 4);
+        }
+    }
+}
+
+#[test]
+fn queue_rejects_foreign_control_and_fragment_traffic_and_validates_input() {
+    let (mut a, mut b) = connected(false, 65536);
+    let now = Instant::from_millis(10);
+    let mut rx = queue(&mut b, 8);
+    a.socket().send_slice(&[4; 500]).unwrap();
+    a.send(&mut b, 10);
+    let packet = b.link.rx.pop_front().unwrap();
+    let mut bad = packet.clone();
+    bad.0[45] ^= 1;
+    rx.receive(now, bad).unwrap();
+    rx.poll(now);
+    assert_eq!(rx.socket(b.h).unwrap().recv_queue(), 0);
+    for byte in [6, 16, 22] {
+        let mut other = packet.clone();
+        other.0[byte] ^= 1;
+        assert_eq!(rx.receive(now, other.clone()), Err(other));
+    }
+    rx.receive(now, packet).unwrap();
+    rx.poll(now);
+    rx.transmit_batch(&mut a.link.rx);
+    a.socket().close();
+    a.send(&mut b, 11);
+    let fin = b.link.rx.pop_front().unwrap();
+    assert!(segment(&fin).has(FIN));
+    assert_eq!(rx.receive(now, fin.clone()), Err(fin.clone()));
+    assert!(rx.restore(&mut b.iface, &mut b.set));
+    b.link.rx.push_back(fin);
+    b.poll(12);
+    assert_eq!(b.socket().state(), State::CloseWait);
+    assert_eq!(b.socket().recv_queue(), 500);
+}
+
+fn two_streams() -> (Side, Side, Side, SocketHandle) {
+    let (mut a, first) = connected(false, 65536);
+    let peer = "10.0.0.2:4001".parse().unwrap();
+    let mut b = Side::new(peer, None, 65536);
+    let mut second = Socket::new(65536, 65536);
+    second
+        .connect(
+            a.iface.context(),
+            peer,
+            "10.0.0.1:3001".parse::<SocketAddr>().unwrap(),
+        )
+        .unwrap();
+    let h = a.set.add(second);
+    a.send(&mut b, 6);
+    b.send(&mut a, 7);
+    a.send(&mut b, 8);
+    b.poll(9);
+    assert_eq!(a.set.get::<Socket>(h).state(), State::Established);
+    b.socket().leave_accept_queue();
+    (a, first, b, h)
+}
+
+#[test]
+fn queues_share_ipv4_identifiers_and_keep_independent_deadlines() {
+    let (mut a, _, _, h) = two_streams();
+    let mut one = queue(&mut a, 8);
+    let mut two = TcpQueue::new(&mut a.iface, &mut a.set, 1500, 8);
+    assert!(two.attach(&mut a.set, h));
+    let next = a.set.add(Socket::new(0, 0));
+    assert_ne!(next.slot(), a.h.slot());
+    assert_ne!(next.slot(), h.slot());
+    let now = Instant::from_millis(10);
+    let mut output = VecDeque::new();
+    one.socket(a.h).unwrap().send_slice(b"one").unwrap();
+    one.poll(now);
+    assert_eq!(one.transmit_batch(&mut output), 1);
+    assert!(one.poll_at(now).is_some());
+    assert_eq!(two.poll_at(now), None);
+    two.socket(h).unwrap().send_slice(b"two").unwrap();
+    two.poll(now);
+    assert_eq!(two.transmit_batch(&mut output), 1);
+    assert!(two.restore(&mut a.iface, &mut a.set));
+    assert!(!a.set.contains(a.h));
+    a.set.get_mut::<Socket>(h).set_nagle_enabled(false);
+    a.set.get_mut::<Socket>(h).send_slice(b"again").unwrap();
+    a.poll(11);
+    output.append(&mut a.link.tx);
+    assert_eq!(output.len(), 3);
+    let ids: Vec<_> = output
+        .iter()
+        .map(|p| IpPacket::parse(&p.0).unwrap().header.id)
+        .collect();
+    assert_eq!(ids[0].wrapping_add(1), ids[1]);
+    assert_eq!(ids[1].wrapping_add(1), ids[2]);
+    assert!(one.restore(&mut a.iface, &mut a.set));
+}
+
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn workers_drain_original_read_edges_and_emit_distinct_ids_concurrently() {
+    let (mut a, mut b, mut c, h) = two_streams();
+    a.set.get_mut::<Socket>(h).observe_io(Some(h));
+    a.iface.drain_tcp_ready().for_each(drop);
+    let mut left = queue(&mut a, 32);
+    let mut right = TcpQueue::new(&mut a.iface, &mut a.set, 1500, 32);
+    assert!(right.attach(&mut a.set, h));
+    let barrier = std::sync::Barrier::new(2);
+    let run = |q: &mut TcpQueue, id, side: &mut Side, byte| {
+        let data = vec![byte; 6 * side.socket().send_mss()];
+        barrier.wait();
+        side.socket().send_slice(&data).unwrap();
+        side.poll(10);
+        let now = Instant::from_millis(11);
+        for frame in side.link.tx.drain(..) {
+            q.receive(now, frame).unwrap();
+        }
+        q.poll(now);
+        assert_eq!(q.drain_ready().collect::<Vec<_>>(), [id]);
+        let s = q.socket(id).unwrap();
+        assert_eq!(s.recv_queue(), data.len());
+        assert!(s.peek(data.len()).unwrap() == data);
+        assert_eq!(s.send_slice(&data), Ok(data.len()));
+        q.poll(now);
+        let mut frames = VecDeque::new();
+        assert!(q.transmit_batch(&mut frames) > 1);
+        frames
+    };
+    let (mut x, y) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| run(&mut left, a.h, &mut b, 1));
+        let y = run(&mut right, h, &mut c, 2);
+        (worker.join().unwrap(), y)
+    });
+    x.extend(y);
+    let ids: std::collections::BTreeSet<_> = x
+        .iter()
+        .map(|p| IpPacket::parse(&p.0).unwrap().header.id)
+        .collect();
+    assert_eq!(ids.len(), x.len());
+    assert!(right.restore(&mut a.iface, &mut a.set));
+    assert!(left.restore(&mut a.iface, &mut a.set));
+    assert_eq!(a.socket().peek(1).unwrap(), [1]);
+    assert_eq!(a.set.get_mut::<Socket>(h).peek(1).unwrap(), [2]);
+}

@@ -19,7 +19,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('samples', nargs='?', type=int, default=3, help='samples per case (default: 3)')
 parser.add_argument('seconds', nargs='?', type=float, default=0.5, help='bulk-send window per sample')
 parser.add_argument('rtt_iterations', nargs='?', type=int, default=2000, help='timed echoes per RTT sample')
-parser.add_argument('--filter', default='', help='optional path:protocol:test:flows[:bytes] key, including 8-flow bulk')
+parser.add_argument('--filter', default='', help='path:protocol:test:flows[:bytes], e.g. cross_process_wire:tcp:mixed:4 for four bulk streams plus a 64-byte RTT probe')
 parser.add_argument('--runtime', type=Path, help='build the same fixture against another local Runtime checkout')
 parser.add_argument('--allocator', choices=('system', 'bomalloc'), default='system',
                     help='select the benchmark allocator for both endpoints (default: system)')
@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix='trames-ethernet-bench-') as tmp:
     (project / 'src').mkdir()
     (project / 'Cargo.toml').write_text(
         '[package]\nname="trames-ethernet-bench"\nversion="0.1.0"\nedition="2024"\n'
-        f'[features]\nallocation-profile=[]\nbomalloc={bo_feature}\n[dependencies]\n{bo_dep}'
+        f'[features]\nallocation-profile=[]\nwire-queues=[]\ntcp-counters=[]\nbomalloc={bo_feature}\n[dependencies]\n{bo_dep}'
         'trames-net={path=' + json.dumps(str(source / 'crates/trames-net')) + '}\n'
         'trames-shared={path=' + json.dumps(str(source / 'crates/trames-shared')) + '}\n'
         'socket2="=0.6.1"\n'
@@ -66,6 +66,10 @@ with tempfile.TemporaryDirectory(prefix='trames-ethernet-bench-') as tmp:
     env = dict(os.environ)
     env.setdefault('CARGO_TARGET_DIR', str(root / 'target'))
     common = ['--manifest-path', str(project / 'Cargo.toml'), '--release', '--offline']
+    if (source / 'crates/trames-net/src/virtualnet/wire_tcp.rs').is_file():
+        common += ['--features', 'wire-queues']
+    if 'pub fn transport_counters(' in (source / 'crates/trames-net/src/lib.rs').read_text():
+        common += ['--features', 'tcp-counters']
     if args.allocator == 'bomalloc':
         common += ['--features', 'bomalloc']
     if args.allocations:

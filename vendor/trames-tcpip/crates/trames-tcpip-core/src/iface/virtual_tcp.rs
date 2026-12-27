@@ -65,8 +65,14 @@ impl VirtualTcp {
 
     /// Return counters and any undelivered readiness edges to the owner once.
     pub fn flush(&mut self, interface: &mut Interface) {
-        let delta = core::mem::take(&mut self.0.counters);
-        let totals = &mut interface.cx.counters;
+        self.0.flush_tcp(&mut interface.cx);
+    }
+}
+
+impl Context {
+    pub(super) fn flush_tcp(&mut self, parent: &mut Self) {
+        let delta = core::mem::take(&mut self.counters);
+        let totals = &mut parent.counters;
         totals.estab_resets += delta.estab_resets;
         totals.in_segs += delta.in_segs;
         totals.out_segs += delta.out_segs;
@@ -75,8 +81,8 @@ impl VirtualTcp {
         totals.orig_data_sent += delta.orig_data_sent;
         totals.dsack_recv += delta.dsack_recv;
         totals.dsack_ofo_recv += delta.dsack_ofo_recv;
-        for handle in self.drain_ready() {
-            interface.cx.ready(handle);
+        for handle in self.tcp_ready.drain(..) {
+            parent.ready(handle);
         }
     }
 }

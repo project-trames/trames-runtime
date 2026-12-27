@@ -11,8 +11,9 @@ use crate::{
 };
 use core::num::NonZeroUsize;
 
-/// Fixed for the lifetime of the affected flows. Keep a listener on
-/// each owner, and place active opens with [Self::flow] before connecting.
+/// Fixed for the lifetime of the affected flows. Use per-owner listeners
+/// and place active opens with [Self::flow], or keep admission centralized
+/// and lend established streams to a [super::TcpQueue] on each owner.
 /// The index is independent of packet direction and IPv6 flow labels.
 #[derive(Clone, Copy, Debug)]
 pub struct QueueMap {

@@ -92,6 +92,44 @@ external Ethernet peers use the packet path. These controls remain serialized
 within their fabric. A registry lookup or wake publication is separate from
 moving stream data. Callbacks run after release.
 
+### TCP queues between Hosted processes
+
+Two directly connected Trames peers can use several streams under the
+same Wire listener. Each peer advertises its queue count in an optional
+locked `mq-ID` record tied to its current listener. `Fabric::attach_named`
+uses the available parallelism. `attach_with_queues` accepts a limit, with
+zero selecting the original TL2 v1 stream. Both peers use the smaller
+advertised count and the same `QueueMap` seed. Each direction of a TCP flow
+uses its queue index from the SYN onwards. The extra TL2 v2 streams open
+on demand. A missing advertisement keeps the v1 protocol. ARP, neighbor
+discovery, broadcasts and datagrams retain their original link.
+
+The fabric owns port binding, listeners, handshakes, policy and close.
+For established, accepted streams with an unchanged direct route and
+neighbor, it lends the original sockets, their timers and the matching
+Wire channel to one `TcpQueue`. Several flows can hash to one queue.
+Different queues can progress on existing application workers. A short
+data borrow covers that queue only. The driver observes the same wait
+sources, handles ready or due queues and incorporates their deadlines
+into the next wake. It can deliver a read edge on one queue while another
+is busy. Completed callbacks run after releasing the data and registry locks.
+
+Each direction charges complete records, including partially written ones,
+against its existing 2 MiB limit. A queue only asks TCP to produce as many
+full MTU frames as can fit after reserving one ordinary port batch for
+handoff. At zero credit the queue still accepts data and ACKs. A writable
+event resumes output. The ordinary path also checks for write edges between
+batches when it has a blocked queue.
+
+Packets still carry Ethernet and IP headers and TCP checksums. A control
+segment, unknown flow or change in eligibility hands the channel and
+unprocessed input back in order. Control operations recover the same
+slot generations, ready events, counters, partial frames and write offsets
+before accessing sockets. NAT, packet observation, raw input, filtering and
+policy routes retain ordinary packet processing. These queues cover the
+Hosted Wire link. Guest split rings, external devices, TUN and TAP retain
+their own queue arrangements.
+
 ### Private Guest gateway
 
 A Session monitor terminating a private outbound grant can negotiate TCP
@@ -148,16 +186,18 @@ a read lock and relaxed timestamp update; MAC moves update that bridge's table.
 Absent packet observers, capture skips its observer/queue lock and packet copy.
 
 Private Trames networks transport length-framed Ethernet through nonblocking
-Unix streams. Each peer owns its connection, partial-write offset and bounded
+Unix streams. Each outbound stream owns its partial-write offset and bounded
 2 MiB pending-frame queue. A frame is retained across short writes; actual
-writable readiness resumes a blocked connection. The wire allocates one 64 KiB
-read buffer on its first incoming connection. Each peer retains its own
+writable readiness resumes a blocked connection. Wire allocates one 64 KiB
+read buffer on first input and one per independently driven channel on
+first activation. Each receiving stream retains its own
 incomplete header or payload. Decoding accepts full-size IP datagrams across
 reads. The existing executor observes one stable resource event source.
 Learned unicast avoids directory discovery. Flooding discovers peers only
-within that named network. The transport is internal to Trames and
-requires matching runtime versions at both ends. It never exposes the LAN's L2
-segment. STP/RSTP, distributed loop detection, LACP and multicast snooping are
+within that named network. The link is internal to Trames. The 0.6 queue
+extension interoperates with the 0.5 v1 link in both directions. Other
+version pairs require separate validation. The link never exposes the LAN's
+L2 segment. STP/RSTP, distributed loop detection, LACP and multicast snooping are
 not implemented; userspace relays must not form forwarding cycles. The bounded
 work slice/queues contain floods, but do not make a cyclic topology useful.
 
@@ -194,7 +234,7 @@ not reassemble packets.
 The fabric owns registration, packet processing, forwarding, shared protocol
 timers and control operations. Only dirty nodes, queued ingress and due
 deadlines poll interfaces. Buffered reads do not advance unrelated nodes.
-Eligible private TCP data uses the per-connection path above. Empty policy
+Eligible private TCP data uses a local pair or a Wire queue as described above. Empty policy
 and non-translating conntrack hits avoid redundant rule locks, route lookups
 and transport checksum rewrites.
 
@@ -235,6 +275,9 @@ gVisor socket results and paired measurements against the previous stack.
 The [offload report](../validation/trames-tcpip-offload-20261226.md) covers
 small datagrams, per-connection TCP execution, private device negotiation
 and measured HVF and WHPX guest transfers.
+The [multi-queue report](../validation/trames-tcpip-queues-20261227.md)
+compares the previous Wire path, one queue and automatic steering for
+bulk TCP, RTT and mixed traffic.
 
 ## Validation checkpoint — 2026-11-17
 

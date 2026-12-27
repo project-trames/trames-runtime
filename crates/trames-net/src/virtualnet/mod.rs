@@ -15,9 +15,13 @@ pub use endpoint::EthernetGateway;
 mod multicast;
 #[cfg(not(target_os = "none"))]
 mod wire;
+#[cfg(not(target_os = "none"))]
+mod wire_tcp;
 use trames_shared::flows;
 #[cfg(not(target_os = "none"))]
 pub use wire::{WireSource, WireWait};
+#[cfg(not(target_os = "none"))]
+pub use wire_tcp::WireQueueStats;
 mod gateway;
 mod gso;
 mod link;
@@ -110,6 +114,8 @@ struct Inner {
     transaction: u64,
     drivers: Vec<Weak<trames_shared::Readiness>>,
     active_tcp: Vec<Arc<local_tcp::Pair>>,
+    #[cfg(not(target_os = "none"))]
+    wire_tcp: wire_tcp::Queues,
     offload_stats: local_tcp::OffloadStats,
     driver_dirty: bool,
     udp_pressure: bool,
@@ -118,7 +124,7 @@ struct Inner {
     notifications: Vec<Arc<trames_shared::Readiness>>,
     transit: VecDeque<TransitPacket>,
     ethernet: VecDeque<(crate::netdev::View, crate::ethernet::Action)>,
-    ethernet_switch: crate::ethernet::Switch,
+    ethernet_switch: Arc<crate::ethernet::Switch>,
     started: Instant,
     next_node: u64,
     // Keep per-node protocol state out of B-tree insertion/split frames.
@@ -435,6 +441,8 @@ pub(super) struct SocketMeta {
     // retains the gate, never a second socket or a close callback.
     state: FabricMember<Inner, State>,
     local_tcp: trames_shared::Published<local_tcp::Endpoint>,
+    #[cfg(not(target_os = "none"))]
+    wire_tcp: trames_shared::Published<Box<wire_tcp::Endpoint>>,
     empty_udp_at: Cell<u64>,
     // SO_LINGER is one socket option. A final close with no wait needs
     // neither the transport state nor a separate pass through the fabric.
@@ -767,6 +775,8 @@ impl Fabric {
             transaction: 1,
             drivers: Vec::new(),
             active_tcp: Vec::new(),
+            #[cfg(not(target_os = "none"))]
+            wire_tcp: Default::default(),
             offload_stats: Default::default(),
             driver_dirty: false,
             udp_pressure: false,
@@ -791,7 +801,10 @@ impl Fabric {
     /// Attach a trusted host-provided uplink without filesystem discovery.
     /// NAT policy belongs to the attachment, independent of L2 transport.
     pub fn attach_link(&self, uplink: Box<dyn ExternalLink>, nat: bool) -> Result<()> {
-        let uplink = link::External { link: uplink, nat };
+        let uplink = link::External {
+            link: link::Uplink::Device(uplink),
+            nat,
+        };
         if !(2..=254).contains(&uplink.local_id()) || nat && uplink.owns_gateway() {
             return Err(NetError(22));
         }
@@ -828,7 +841,13 @@ impl Fabric {
         {
             // Draining native observers may enter the OS. Keep only the
             // original sockets alive, and retry admission before mutating.
-            let previous = self.0.borrow_on(signal)?.gateway.waiters();
+            let previous = {
+                let mut registry = self.0.borrow_registry_on(signal)?;
+                if let Some(snapshot) = registry.wire_turn(signal)? {
+                    return Ok(snapshot);
+                }
+                registry.gateway.waiters()
+            };
             for (socket, _) in previous {
                 for source in socket.wait_interests() {
                     source.drain();
@@ -1166,6 +1185,8 @@ impl crate::shared_state::AfterUnlock for Inner {
         signal: Option<&Arc<trames_shared::IoSignal>>,
     ) -> core::result::Result<(), trames_shared::IoSubscription> {
         self.transaction = self.transaction.wrapping_add(1).max(1);
+        #[cfg(not(target_os = "none"))]
+        self.restore_wire(signal)?;
         self.restore_tcp(signal)
     }
     fn take_callbacks(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
@@ -1721,7 +1742,7 @@ impl Inner {
                 }
             }
         }
-        for node in self.nodes.values_mut() {
+        for (&_key, node) in &mut self.nodes {
             node.opening.retain(|weak| {
                 let Some(socket) = weak.upgrade() else {
                     return false;
@@ -1731,7 +1752,18 @@ impl Inner {
                     if let Some(&h) = state.handles.first() {
                         match node.sockets.get::<tcp::Socket>(h).state() {
                             tcp::State::Established | tcp::State::CloseWait => {
-                                state.connection = Connection::Connected
+                                state.connection = Connection::Connected;
+                                #[cfg(not(target_os = "none"))]
+                                if let Some((local, peer)) = state.bound.zip(state.peer) {
+                                    self.wire_tcp.register(
+                                        &self.external,
+                                        _key,
+                                        &socket,
+                                        h,
+                                        local,
+                                        peer,
+                                    );
+                                }
                             }
                             tcp::State::Closed => {
                                 let e = state
@@ -2330,6 +2362,8 @@ impl Network {
                 protocol,
                 state: self.0.fabric.0.member(state),
                 local_tcp: Default::default(),
+                #[cfg(not(target_os = "none"))]
+                wire_tcp: Default::default(),
                 empty_udp_at: Cell::new(0),
                 linger_policy: Cell::default(),
                 mark: Cell::new(0),
@@ -2352,6 +2386,10 @@ impl Drop for Socket {
         let mut i = self.network.0.fabric.0.borrow_mut();
         let now = i.now();
         let mut pending_fin = false;
+        #[cfg(not(target_os = "none"))]
+        if let Some(end) = self.wire_tcp.get() {
+            i.wire_tcp.unregister(self.network.0.key, end);
+        }
         if let Some(n) = i.nodes.get_mut(&self.network.0.key) {
             n.dirty = true;
             let mut state = self.state.borrow_mut();

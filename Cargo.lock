@@ -1162,14 +1162,14 @@ dependencies = [
 
 [[package]]
 name = "trames-tcpip-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "trames-tcpip-wire",
 ]
 
 [[package]]
 name = "trames-tcpip-wire"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "trames-vfs"

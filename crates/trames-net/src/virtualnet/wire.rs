@@ -10,12 +10,14 @@ use trames_platform::fd::BorrowedFd;
 use trames_platform::local_net::{UnixListener, UnixStream};
 use trames_shared::io;
 use trames_shared::prelude::*;
-#[cfg(any(unix, test))]
 use trames_shared::time::Instant;
 use trames_shared::{io::IoSlice, io::Read};
 #[cfg(unix)]
 use trames_shared::{HostEvents, HostSubscription};
 use trames_shared::{HostFd, IoSignal, IoWake};
+mod queues;
+use queues::Queues;
+pub(super) use queues::{mac, Channel, QueueKey};
 impl ExternalLink for Wire {
     fn local_id(&self) -> u8 {
         self.id
@@ -72,6 +74,21 @@ impl super::Fabric {
         nat: bool,
         name: Option<&str>,
     ) -> super::Result<()> {
+        let width = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(u16::MAX as usize) as u16);
+        self.attach_with_queues(directory, id, nat, name, width)
+    }
+    /// Limit the number of TCP queues per peer. Zero keeps the single
+    /// original Wire stream. Both endpoints must advertise support and
+    /// the smaller width wins. Streams open on first use.
+    pub fn attach_with_queues(
+        &self,
+        directory: &std::path::Path,
+        id: u8,
+        nat: bool,
+        name: Option<&str>,
+        width: u16,
+    ) -> super::Result<()> {
         if !(2..=254).contains(&id) {
             return Err(NetError(22));
         }
@@ -79,8 +96,14 @@ impl super::Fabric {
         if inner.external.is_some() {
             return Err(NetError(16));
         }
-        let link = inner.open_wire(directory, id, name)?;
-        inner.external = Some(super::link::External { link, nat });
+        let mut link = inner.open_wire(directory, id, name)?;
+        if width != 0 {
+            link.queues = Queues::advertise(directory, id, width);
+        }
+        inner.external = Some(super::link::External {
+            link: super::link::Uplink::Wire(link),
+            nat,
+        });
         inner.uplink_changed();
         Ok(())
     }
@@ -110,6 +133,7 @@ impl super::Inner {
 const MAX_FRAME: usize = 65597;
 const QUEUE_BYTES: usize = 2 * crate::MAX_TRANSFER;
 const HELLO: [u8; 4] = *b"TL2\x01";
+const QUEUE_HELLO: [u8; 4] = *b"TL2\x02";
 fn connecting(error: &io::Error) -> bool {
     #[cfg(unix)]
     return error.raw_os_error() == Some(nix::libc::EINPROGRESS);
@@ -226,13 +250,29 @@ impl Message {
         4 + self.frame.0.len()
     }
 }
+struct Writable {
+    interest: Interest,
+    since: Instant,
+}
+#[derive(Clone, Copy, Default)]
+struct Stalls {
+    count: u64,
+    nanos: u64,
+}
+impl Stalls {
+    fn merge(&mut self, other: Self) {
+        self.count = self.count.saturating_add(other.count);
+        self.nanos = self.nanos.saturating_add(other.nanos);
+    }
+}
 struct Outbound {
     stream: Arc<UnixStream>,
     hello: [u8; 8],
     hello_offset: usize,
     queue: VecDeque<Message>,
     bytes: usize,
-    blocked: Option<Interest>,
+    blocked: Option<Writable>,
+    stalls: Stalls,
 }
 impl Outbound {
     fn connect(path: &Path, id: u8) -> io::Result<Self> {
@@ -256,6 +296,7 @@ impl Outbound {
             queue: VecDeque::new(),
             bytes: 0,
             blocked: None,
+            stalls: Stalls::default(),
         })
     }
     fn enqueue(&mut self, frame: Frame) -> bool {
@@ -270,13 +311,21 @@ impl Outbound {
     fn pending(&self) -> bool {
         self.hello_offset < 8 || !self.queue.is_empty()
     }
+    fn writable(&self) -> bool {
+        self.blocked
+            .as_ref()
+            .is_none_or(|b| b.interest.signal.ready())
+    }
     fn flush(&mut self, wait: &WireWait) -> io::Result<()> {
-        if let Some(blocked) = &self.blocked {
-            if !blocked.signal.ready() {
-                return Ok(());
-            }
+        if !self.writable() {
+            return Ok(());
         }
-        self.blocked.take();
+        if let Some(blocked) = self.blocked.take() {
+            self.stalls.merge(Stalls {
+                count: 1,
+                nanos: blocked.since.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            });
+        }
         for _ in 0..64 {
             if !self.pending() {
                 return Ok(());
@@ -323,7 +372,10 @@ impl Outbound {
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.blocked = Some(wait.subscribe(stream_fd(&self.stream)?, true)?);
+                    self.blocked = Some(Writable {
+                        since: Instant::now(),
+                        interest: wait.subscribe(stream_fd(&self.stream)?, true)?,
+                    });
                     return Ok(());
                 }
                 Err(e) => return Err(e),
@@ -338,6 +390,7 @@ struct Inbound {
     buffer: Vec<u8>,
     start: usize,
     peer: Option<u8>,
+    queue: Option<u16>,
 }
 impl Inbound {
     fn new(stream: UnixStream, wait: &WireWait) -> io::Result<Self> {
@@ -352,6 +405,7 @@ impl Inbound {
             buffer: vec![],
             start: 0,
             peer: None,
+            queue: None,
         })
     }
     fn buffered(&self) -> bool {
@@ -366,6 +420,7 @@ impl Inbound {
     fn receive(
         &mut self,
         local: u8,
+        width: u16,
         limit: usize,
         out: &mut Vec<(u8, Frame)>,
         scratch: &mut [u8],
@@ -381,11 +436,16 @@ impl Inbound {
         while out.len() < limit {
             let bytes = &self.buffer[self.start..];
             if self.peer.is_none() && bytes.len() >= 8 {
-                if bytes[..4] != HELLO
-                    || !(2..=254).contains(&bytes[4])
-                    || bytes[4] == local
-                    || bytes[5..8] != [0; 3]
-                {
+                if !(2..=254).contains(&bytes[4]) || bytes[4] == local {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                if bytes[..4] == QUEUE_HELLO {
+                    let index = u16::from_le_bytes([bytes[5], bytes[6]]);
+                    if bytes[7] != 0 || index >= width {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    self.queue = Some(index);
+                } else if bytes[..4] != HELLO || bytes[5..8] != [0; 3] {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
                 self.peer = Some(bytes[4]);
@@ -439,11 +499,14 @@ pub(super) struct Wire {
     pub wait: Arc<WireWait>,
     pub path: PathBuf,
     pub id: u8,
-    incoming: Vec<Inbound>,
+    incoming: VecDeque<Inbound>,
+    accept_paused: bool,
     // Only the current read borrows this space. Incomplete headers and
     // frames remain in the respective Inbound, never in the shared scratch.
     read_scratch: Vec<u8>,
     outgoing: BTreeMap<u8, Outbound>,
+    queues: Option<Queues>,
+    returned: VecDeque<(u8, Frame)>,
 }
 impl Wire {
     #[cfg(test)]
@@ -464,9 +527,12 @@ impl Wire {
                 wait,
                 path: path.clone(),
                 id,
-                incoming: vec![],
+                incoming: VecDeque::new(),
+                accept_paused: false,
                 read_scratch: vec![],
                 outgoing: BTreeMap::new(),
+                queues: None,
+                returned: VecDeque::new(),
             })
         })();
         if result.is_err() {
@@ -477,6 +543,11 @@ impl Wire {
     pub fn enqueue(&mut self, peer: u8, frame: Frame) -> bool {
         if peer == self.id || !(2..=254).contains(&peer) {
             return false;
+        }
+        if let Some(queues) = &mut self.queues {
+            if let Some(tx) = queues.transmitter(&self.path, self.id, peer, &frame) {
+                return tx.enqueue(frame);
+            }
         }
         if !self.outgoing.contains_key(&peer) {
             let path = self.path.parent().unwrap().join(format!("p{peer}"));
@@ -489,9 +560,15 @@ impl Wire {
     }
     pub fn flush(&mut self) -> usize {
         let mut dropped = 0;
-        self.outgoing.retain(|_, tx| match tx.flush(&self.wait) {
+        if let Some(q) = &mut self.queues {
+            dropped += q.flush(&self.wait);
+        }
+        self.outgoing.retain(|peer, tx| match tx.flush(&self.wait) {
             Ok(()) => true,
             Err(_) => {
+                if let Some(q) = &mut self.queues {
+                    q.forget(*peer);
+                }
                 dropped += tx.queue.len();
                 false
             }
@@ -499,46 +576,69 @@ impl Wire {
         dropped
     }
     pub(super) fn receive_into(&mut self, limit: usize, out: &mut Vec<(u8, Frame)>) {
+        let n = limit.saturating_sub(out.len()).min(self.returned.len());
+        out.extend(self.returned.drain(..n));
         #[cfg(windows)]
         self.wait.drain();
         // Active callers already attempt nonblocking socket I/O. Consult the
         // poller only for an actually blocked writer; ordinary receives do not
         // need a second readiness syscall before their deciding read.
         #[cfg(unix)]
-        if self
-            .outgoing
-            .values()
-            .any(|tx| tx.blocked.as_ref().is_some_and(|b| !b.signal.ready()))
-        {
+        if self.transmitters().any(|tx| !tx.writable()) {
             self.wait.drain();
         }
         let notified = self.accept.signal.ready();
         if notified {
             self.accept.signal.reset();
         }
-        while self.incoming.len() < 254 {
+        let width = self.queues.as_ref().map_or(0, |q| q.width);
+        // Reserve the original peer budget for ordinary streams and
+        // incomplete hellos. Only a parsed queue hello adds a queue slot.
+        let capacity = 254 + 253 * usize::from(width);
+        let mut ordinary = self.incoming.iter().filter(|rx| rx.queue.is_none()).count();
+        while ordinary < 254 && self.incoming.len() < capacity {
             match self.listener.accept() {
                 Ok((s, _)) => {
                     if let Ok(rx) = Inbound::new(s, &self.wait) {
-                        self.incoming.push(rx)
+                        self.incoming.push_back(rx);
+                        ordinary += 1;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
-        if notified && self.incoming.len() < 254 {
-            let _ = self.accept.rearm();
-        }
         // Read requires initialized memory, including for a would-block
         // return. Initialize it once per active wire, not for each probe.
         if !self.incoming.is_empty() && self.read_scratch.is_empty() {
             self.read_scratch.resize(65536, 0);
         }
-        self.incoming.retain_mut(|rx| {
-            rx.receive(self.id, limit, out, &mut self.read_scratch)
-                .is_ok()
-        });
+        // Resume at the following stream if a busy peer consumed this
+        // turn's budget. No other stream can starve behind its next batch.
+        for _ in 0..self.incoming.len() {
+            if out.len() >= limit {
+                break;
+            }
+            let mut rx = self.incoming.pop_front().unwrap();
+            let unclassified = rx.queue.is_none();
+            let keep = rx
+                .receive(self.id, width, limit, out, &mut self.read_scratch)
+                .is_ok();
+            if unclassified && (!keep || rx.queue.is_some()) {
+                ordinary -= 1;
+            }
+            if keep {
+                self.incoming.push_back(rx);
+            } else if let (Some(q), Some(peer)) = (&mut self.queues, rx.peer) {
+                q.forget(peer);
+            }
+        }
+        if notified || self.accept_paused {
+            self.accept_paused = ordinary >= 254 || self.incoming.len() >= capacity;
+            if !self.accept_paused {
+                let _ = self.accept.rearm();
+            }
+        }
     }
     #[cfg(test)]
     pub fn receive(&mut self, limit: usize) -> Vec<(u8, Frame)> {
@@ -549,18 +649,18 @@ impl Wire {
     pub(super) fn close(&mut self) {
         self.incoming.clear();
         self.outgoing.clear();
+        self.queues = None;
+        self.returned.clear();
         let _ = std::fs::remove_file(&self.path);
     }
     pub fn runnable(&self) -> bool {
-        self.accept.signal.ready() && self.incoming.len() < 254
+        !self.returned.is_empty()
+            || (!self.accept_paused && self.accept.signal.ready())
             || self
                 .incoming
                 .iter()
                 .any(|rx| rx.buffered() || rx.read.signal.ready())
-            || self
-                .outgoing
-                .values()
-                .any(|tx| tx.pending() && tx.blocked.as_ref().is_none_or(|b| b.signal.ready()))
+            || self.transmitters().any(|tx| tx.pending() && tx.writable())
     }
 }
 impl Drop for Wire {

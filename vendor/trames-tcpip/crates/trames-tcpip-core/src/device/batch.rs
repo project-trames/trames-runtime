@@ -10,7 +10,7 @@ pub struct Batch {
     mtu: usize,
     capacity: usize,
     offload: usize,
-    rx: VecDeque<Packet>,
+    pub(crate) rx: VecDeque<Packet>,
     tx: VecDeque<Packet>,
 }
 impl Batch {

@@ -1,0 +1,248 @@
+//! Borrow established transports from one socket table. Listener selection,
+//! binding and connection admission remain on the original interface.
+use super::{Instant, Interface, SocketHandle, SocketSet};
+use crate::{
+    device::{Batch, Packet},
+    socket::{Shared, tcp},
+    wire::{ip, transport},
+};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
+use core::net::SocketAddr;
+
+#[cfg(target_has_atomic = "ptr")]
+type Counter = core::sync::atomic::AtomicUsize;
+#[cfg(not(target_has_atomic = "ptr"))]
+type Counter = core::cell::Cell<usize>;
+
+// IPv4 fragments use an address-pair ID space. Never clone the parent's
+// counter into several transmitters. Single-owner interfaces stay local.
+pub(super) enum IpIds {
+    Local(u16),
+    Shared(Shared<Counter>),
+}
+impl IpIds {
+    fn share(&mut self) -> Self {
+        if let Self::Local(value) = *self {
+            *self = Self::Shared(Shared::new(Counter::new(usize::from(value))));
+        }
+        let Self::Shared(ids) = self else {
+            unreachable!()
+        };
+        Self::Shared(ids.clone())
+    }
+    fn same(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Shared(a), Self::Shared(b)) if Shared::ptr_eq(a, b))
+    }
+    pub(super) fn reserve(&mut self, count: usize) -> u16 {
+        match self {
+            Self::Local(id) => {
+                let first = *id;
+                *id = first.wrapping_add(count as u16);
+                first
+            }
+            Self::Shared(ids) => {
+                #[cfg(target_has_atomic = "ptr")]
+                {
+                    ids.fetch_add(count, core::sync::atomic::Ordering::Relaxed) as u16
+                }
+                #[cfg(not(target_has_atomic = "ptr"))]
+                {
+                    ids.replace(ids.get().wrapping_add(count)) as u16
+                }
+            }
+        }
+    }
+}
+
+/// An independently polled set of established TCP flows on one interface.
+///
+/// After admission, [Self::attach] moves the original transport into this
+/// queue. The parent slot stays reserved and inaccessible. Drive this queue
+/// on application I/O, device readiness and [Self::poll_at], on any worker.
+/// Handles and readiness events always name the original generation.
+///
+/// The caller owns steering, routing, policy and observation. Keep one
+/// [super::QueueMap] stable while flows are assigned. Before processing a
+/// control packet, installing an observer, changing the route or closing a
+/// socket, finish pending I/O and call [Self::restore]. Never send a packet
+/// for a borrowed flow through the parent's demultiplexer until then.
+/// Dropping a nonempty queue abandons the transports and their reserved slots.
+#[must_use = "restore borrowed TCP sockets before dropping their queue"]
+pub struct TcpQueue {
+    parent: Shared<()>,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    handles: BTreeMap<SocketHandle, SocketHandle>,
+    link: Batch,
+    export_retry: bool,
+}
+
+impl TcpQueue {
+    /// Snapshot the interface configuration and share its IPv4 ID allocator.
+    /// Capacity in packets applies to each direction independently.
+    pub fn new(
+        parent: &mut Interface,
+        sockets: &mut SocketSet<'_>,
+        mtu: usize,
+        capacity: usize,
+    ) -> Self {
+        let mut iface = Interface::new(parent.cx.config, parent.cx.now);
+        iface.cx.next_id = parent.cx.next_id.share();
+        iface.cx.addresses.clone_from(&parent.cx.addresses);
+        iface.cx.sack = parent.cx.sack;
+        iface.any_ip = parent.any_ip;
+        Self {
+            parent: sockets
+                .identity
+                .get_or_insert_with(|| Shared::new(()))
+                .clone(),
+            iface,
+            sockets: SocketSet::new(Vec::new()),
+            handles: BTreeMap::new(),
+            link: Batch::new(mtu, capacity),
+            export_retry: true,
+        }
+    }
+
+    fn owns(&self, set: &SocketSet<'_>) -> bool {
+        set.identity
+            .as_ref()
+            .is_some_and(|id| Shared::ptr_eq(id, &self.parent))
+    }
+
+    /// Fail without changing either owner for a stale handle, wrong table,
+    /// listener, unaccepted stream or socket needing per-segment processing.
+    pub fn attach(&mut self, parent: &mut SocketSet<'_>, h: SocketHandle) -> bool {
+        if !self.owns(parent)
+            || !parent
+                .try_get::<tcp::Socket>(h)
+                .is_some_and(tcp::Socket::can_aggregate)
+        {
+            return false;
+        }
+        let local = self.sockets.add(parent.take(h));
+        self.handles.insert(h, local);
+        true
+    }
+
+    pub fn socket(&mut self, h: SocketHandle) -> Option<&mut tcp::Socket> {
+        self.sockets.try_get_mut(*self.handles.get(&h)?)
+    }
+
+    /// Accept only ordinary, complete data or ACK packets for an assigned
+    /// flow. An exception, including a FIN, returns the intact packet to the
+    /// caller for ordered handoff. Poll still verifies the checksums.
+    pub fn receive(&mut self, now: Instant, packet: Packet) -> Result<(), Packet> {
+        if self.link.receive_capacity() == 0 || !self.accepts(now, &packet) {
+            return Err(packet);
+        }
+        self.link.rx.push_back(packet);
+        Ok(())
+    }
+
+    fn accepts(&mut self, now: Instant, (bytes, meta): &Packet) -> bool {
+        let Ok(p) = ip::IpPacket::parse(bytes) else {
+            return false;
+        };
+        let h = p.header;
+        if h.protocol != ip::TCP
+            || p.fragment.is_some()
+            || p.prefix.len() != h.size()
+            || p.prefix.len() + p.payload.len() != bytes.len()
+            || meta.tcp_segment_size != 0
+            || meta.udp_segment_size != 0
+        {
+            return false;
+        }
+        let Ok(t) = transport::Tcp::parse(p.payload) else {
+            return false;
+        };
+        if !t.has(transport::ACK)
+            || t.has(transport::SYN | transport::FIN | transport::RST | transport::URG)
+        {
+            return false;
+        }
+        let local = SocketAddr::new(h.destination, t.dst_port);
+        let remote = SocketAddr::new(h.source, t.src_port);
+        self.sockets.reconcile(now);
+        self.sockets
+            .stream(local, remote, meta.ingress_index)
+            .is_some_and(|id| self.sockets.get::<tcp::Socket>(id).can_aggregate())
+    }
+
+    /// Run a bounded ordinary protocol turn. A blocked output remains in
+    /// order after the transmit ring. Drain it before polling again.
+    pub fn poll(&mut self, now: Instant) -> super::Progress {
+        self.poll_with_credit(now, usize::MAX)
+    }
+
+    /// Limit new output to the supplied number of packets. Drain previous
+    /// output before granting new credit. A queue with zero credit can still
+    /// consume ordinary ACKs and data without advancing unsent sequence space.
+    /// When blocked, resume on transmit capacity or new input. A due send in
+    /// [Self::poll_at] alone cannot make progress without credit.
+    pub fn poll_with_credit(&mut self, now: Instant, packets: usize) -> super::Progress {
+        self.iface
+            .coalesce(now, &mut self.sockets, &mut self.link.rx);
+        let progress = self
+            .iface
+            .exchange(now, &mut self.link, &mut self.sockets, None, packets);
+        self.export_retry = progress.transmitted < packets;
+        progress
+    }
+
+    pub fn poll_at(&mut self, now: Instant) -> Option<Instant> {
+        if !self.link.rx.is_empty() {
+            return Some(now);
+        }
+        self.iface.poll_at(now, &mut self.sockets)
+    }
+
+    /// Move all emitted packets, including the retained last transmit if
+    /// the batch limit or ring capacity stopped the turn and there is
+    /// remaining credit. The caller owns
+    /// the ordered suffix across a partial device write.
+    pub fn transmit_batch(&mut self, out: &mut VecDeque<Packet>) -> usize {
+        let n = self.link.transmit_batch(out);
+        if self.export_retry
+            && let Some(packet) = self.iface.retry.take()
+        {
+            out.push_back(packet);
+            n + 1
+        } else {
+            n
+        }
+    }
+
+    pub fn drain_ready(&mut self) -> impl Iterator<Item = SocketHandle> + '_ {
+        self.iface.drain_tcp_ready()
+    }
+
+    /// Move every socket back together, preserving timers, unsent data,
+    /// retransmissions and unconsumed readiness. A wrong parent or pending
+    /// device work leaves the queue untouched. Poll the parent again to
+    /// rearm its deadline.
+    pub fn restore(&mut self, parent: &mut Interface, set: &mut SocketSet<'_>) -> bool {
+        let (a, b) = self.link.pending();
+        if !self.owns(set)
+            || !self.iface.cx.next_id.same(&parent.cx.next_id)
+            || !self.link.rx.is_empty()
+            || !a.is_empty()
+            || !b.is_empty()
+            || self.iface.retry.is_some()
+            || self.iface.segments.is_some()
+            || self.iface.fragments.is_some()
+            || self.iface.ingress.is_some()
+        {
+            return false;
+        }
+        for (original, local) in core::mem::take(&mut self.handles) {
+            set.put(original, self.sockets.remove(local));
+        }
+        self.iface.cx.flush_tcp(&mut parent.cx);
+        true
+    }
+}

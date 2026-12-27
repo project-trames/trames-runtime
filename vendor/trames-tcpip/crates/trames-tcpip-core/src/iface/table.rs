@@ -2,7 +2,7 @@
 //! A caller can change a binding through a mutable socket borrow. Remember
 //! the touched slot and reconcile its keys before processing the next packet.
 use crate::{
-    socket::{Socket, TypedSocket},
+    socket::{Shared, Socket, TypedSocket},
     time::Instant,
 };
 use alloc::{
@@ -77,6 +77,9 @@ impl DerefMut for Slots<'_> {
 }
 pub struct SocketSet<'a> {
     slots: Slots<'a>,
+    // Allocated only when TCP queues borrow slots. Two socket sets may
+    // contain exactly the same slot numbers and generations.
+    pub(super) identity: Option<Shared<()>>,
     free: BTreeSet<usize>,
     index: BTreeMap<Key, BTreeSet<SocketHandle>>,
     touched: Vec<SocketHandle>,
@@ -89,6 +92,7 @@ impl<'a> SocketSet<'a> {
         let free = (0..slots.len()).collect();
         let mut set = Self {
             slots,
+            identity: None,
             free,
             index: BTreeMap::new(),
             touched: Vec::new(),
@@ -119,15 +123,20 @@ impl<'a> SocketSet<'a> {
         });
         self.slots[i].1 = self.slots[i].1.wrapping_add(1);
         let h = SocketHandle(i, self.slots[i].1);
-        self.slots[i].0 = Some(Entry {
-            socket: socket.into(),
+        self.put(h, socket.into());
+        h
+    }
+    pub(super) fn put(&mut self, h: SocketHandle, socket: Socket) {
+        let slot = &mut self.slots[h.0];
+        debug_assert!(slot.0.is_none() && slot.1 == h.1 && !self.free.contains(&h.0));
+        slot.0 = Some(Entry {
+            socket,
             key: None,
             listener: None,
             work: None,
             touched: Some(self.touched.len()),
         });
         self.touched.push(h);
-        h
     }
     fn unlink(&mut self, key: Key, h: SocketHandle) {
         if let Some(group) = self.index.get_mut(&key) {
@@ -144,6 +153,8 @@ impl<'a> SocketSet<'a> {
             .get(h.0)
             .is_some_and(|s| s.1 == h.1 && s.0.is_some())
     }
+    /// Includes slots reserved by a TCP queue. Borrowed sockets are absent
+    /// from lookups and iteration until that queue returns them.
     pub fn len(&self) -> usize {
         self.slots.len() - self.free.len()
     }
@@ -154,6 +165,13 @@ impl<'a> SocketSet<'a> {
         !self.free.is_empty() || matches!(self.slots, Slots::Owned(_))
     }
     pub fn remove(&mut self, h: SocketHandle) -> Socket {
+        let socket = self.take(h);
+        self.free.insert(h.0);
+        socket
+    }
+    // Detach the *original* transport and all of its indexes, retaining
+    // exclusive ownership of the slot. Only remove() recycles a generation.
+    pub(super) fn take(&mut self, h: SocketHandle) -> Socket {
         assert_eq!(self.slots[h.0].1, h.1, "stale socket handle");
         let entry = self.slots[h.0].0.take().expect("socket already removed");
         if let Some(i) = entry.touched {
@@ -171,7 +189,6 @@ impl<'a> SocketSet<'a> {
         if let Some(key) = entry.listener {
             self.unlink(key, h);
         }
-        self.free.insert(h.0);
         entry.socket
     }
     /// A fallible borrow for delayed work that may outlive its socket.
