@@ -3,7 +3,7 @@
 use crate::{
     device::PacketMeta,
     time::{Duration, Instant},
-    wire::ip::{IpPacket, fill_v4_checksum},
+    wire::ip::{IpPacket, complete_first_fragment, fill_v4_checksum},
 };
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::net::IpAddr;
@@ -13,6 +13,7 @@ pub(super) struct Transmit {
     pos: usize,
     id: u32,
     prefix: usize,
+    next_header: usize,
     chunk: usize,
     meta: PacketMeta,
 }
@@ -20,12 +21,23 @@ impl Transmit {
     pub fn new(packet: Vec<u8>, meta: PacketMeta, mtu: usize, id: u32) -> Option<Self> {
         let h = IpPacket::parse(&packet).ok()?;
         let v6 = h.header.source.is_ipv6();
-        if h.fragment.is_some() || h.header.dont_fragment || (v6 && h.prefix.len() != 40) {
+        if h.fragment.is_some() || h.header.dont_fragment {
             return None;
         }
-        let prefix = h.prefix.len();
+        let (prefix, next_header) = if v6 {
+            let layout = h.fragment_layout().ok()?;
+            (layout.prefix_len, layout.next_header)
+        } else {
+            (h.prefix.len(), 9)
+        };
         let chunk = mtu.checked_sub(prefix + if v6 { 8 } else { 0 })? & !7;
-        if chunk == 0 {
+        if chunk == 0
+            || v6
+                && !complete_first_fragment(
+                    packet[next_header],
+                    &packet[prefix..packet.len().min(prefix + chunk)],
+                )
+        {
             return None;
         }
         Some(Self {
@@ -34,6 +46,7 @@ impl Transmit {
             pos: 0,
             id,
             prefix,
+            next_header,
             chunk,
         })
     }
@@ -44,9 +57,10 @@ impl Transmit {
         let mut part = Vec::with_capacity(self.prefix + 8 + end - start);
         part.extend_from_slice(&self.packet[..self.prefix]);
         if part[0] >> 4 == 6 {
-            let protocol = part[6];
-            part[6] = 44;
-            part[4..6].copy_from_slice(&((8 + end - start) as u16).to_be_bytes());
+            let protocol = part[self.next_header];
+            part[self.next_header] = 44;
+            part[4..6]
+                .copy_from_slice(&((self.prefix - 40 + 8 + end - start) as u16).to_be_bytes());
             part.extend_from_slice(&[protocol, 0]);
             part.extend_from_slice(&(self.pos as u16 | u16::from(more)).to_be_bytes());
             part.extend_from_slice(&self.id.to_be_bytes());
@@ -107,32 +121,42 @@ impl Reassembly {
         let f = p.fragment?;
         let h = p.header;
         let v6 = h.source.is_ipv6();
-        // Fragment extension is last in the parsed prefix. The core currently
-        // emits and reassembles IPv6 fragments directly after the base header.
-        if v6 && p.prefix.len() != 48 {
-            return None;
-        }
-        let header = if v6 { 40 } else { p.prefix.len() };
+        let (header, next_header) = if v6 {
+            let layout = p.fragment_layout().ok()?;
+            if f.offset == 0 && !complete_first_fragment(h.protocol, p.payload) {
+                return None;
+            }
+            (layout.prefix_len, layout.next_header)
+        } else {
+            (p.prefix.len(), 9)
+        };
+        // IPv6's identification space is shared across upper-layer protocols.
+        // The offset-zero fragment supplies the reassembled Next Header.
         let key = (
             meta.ingress_index,
             h.source,
             h.destination,
-            h.protocol,
+            if v6 { 0 } else { h.protocol },
             f.id,
         );
         let start = usize::from(f.offset);
         let end = start + p.payload.len();
         if p.payload.is_empty()
             || f.more && !p.payload.len().is_multiple_of(8)
-            || end > if v6 { 65535 } else { 65535 - header }
+            || end
+                > if v6 {
+                    65535 - (header - 40)
+                } else {
+                    65535 - header
+                }
         {
             return None;
         }
         if v6 && !f.more && start == 0 {
             // Atomic fragments never interact with an incomplete datagram.
-            let mut bytes = p.prefix[..40].to_vec();
-            bytes[6] = h.protocol;
-            bytes[4..6].copy_from_slice(&(end as u16).to_be_bytes());
+            let mut bytes = p.prefix[..header].to_vec();
+            bytes[next_header] = h.protocol;
+            bytes[4..6].copy_from_slice(&((header - 40 + end) as u16).to_be_bytes());
             bytes.extend_from_slice(p.payload);
             return Some((bytes, meta));
         }
@@ -183,7 +207,9 @@ impl Reassembly {
             a.end = Some(end);
         }
         if start == 0 {
-            a.first = Some((p.prefix[..header].to_vec(), meta));
+            let mut prefix = p.prefix[..header].to_vec();
+            prefix[next_header] = h.protocol;
+            a.first = Some((prefix, meta));
         }
         self.used += charge;
         a.charged += charge;
@@ -195,8 +221,8 @@ impl Reassembly {
         let a = self.remove(key)?;
         let (mut packet, first) = a.first?;
         if v6 {
-            packet[6] = h.protocol;
-            packet[4..6].copy_from_slice(&(a.filled as u16).to_be_bytes());
+            let len = u16::try_from(packet.len() - 40 + a.filled).ok()?;
+            packet[4..6].copy_from_slice(&len.to_be_bytes());
         } else {
             let total = u16::try_from(packet.len() + a.filled).ok()?;
             packet[2..4].copy_from_slice(&total.to_be_bytes());
@@ -208,5 +234,23 @@ impl Reassembly {
             packet.extend_from_slice(&part);
         }
         Some((packet, first))
+    }
+}
+
+/// Materialize a complete, locally originated datagram for a selected
+/// egress link. Honors IPv4 DF and the IPv6 per-fragment header chain.
+/// Devices that need backpressure should use the streaming Interface path.
+pub fn fragment_ip(packet: Vec<u8>, mtu: usize, id: u32) -> Option<Vec<Vec<u8>>> {
+    if packet.len() <= mtu {
+        return Some(alloc::vec![packet]);
+    }
+    let mut parts = Transmit::new(packet, PacketMeta::default(), mtu, id)?;
+    let mut out = Vec::new();
+    loop {
+        let (part, _, more) = parts.next();
+        out.push(part);
+        if !more {
+            return Some(out);
+        }
     }
 }

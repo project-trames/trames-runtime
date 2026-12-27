@@ -1,0 +1,87 @@
+# trames-tcpip-core
+
+[![Crates.io](https://img.shields.io/crates/v/trames-tcpip-core?style=flat-square&color=f06b45)](https://crates.io/crates/trames-tcpip-core)
+[![docs.rs](https://img.shields.io/docsrs/trames-tcpip-core?style=flat-square&color=4c9aff)](https://docs.rs/trames-tcpip-core)
+[![Rust 1.88+ no_std](https://img.shields.io/badge/Rust-1.88%2B%20%7C%20no__std-b65437?style=flat-square&logo=rust&logoColor=white)](https://github.com/project-trames/trames-tcpip)
+[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-2e7d32?style=flat-square)](https://github.com/project-trames/trames-tcpip/blob/main/crates/trames-tcpip-core/src/lib.rs)
+[![License: Apache-2.0 OR MIT](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-7c5269?style=flat-square)](https://github.com/project-trames/trames-tcpip/blob/main/LICENSE-MIT)
+
+**A caller-driven, zero-dependency `#![no_std]` TCP/IP stack in pure safe Rust for virtual networks, TUN gateways, and freestanding kernels.**
+
+`trames-tcpip-core` provides IPv4/IPv6 interfaces and TCP, UDP, ICMP, and raw IP sockets with `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, and zero external dependencies. The caller supplies packets and monotonic time; the crate opens no host sockets and spawns no threads.
+
+## Highlights
+
+- **Event-Driven & Indexed**: `Interface` maintains ordered listener, active-tuple, dirty-socket, and deadline indexes. Idle interfaces arm no periodic timer (`poll_at` returns `None`), avoiding full-table scans on application I/O.
+- **Core Transport Fidelity**: TCP active/passive open, half-close, reset, reordering, window scaling, timestamps, SACK, Reno/CUBIC congestion control, and validated `TIME_WAIT` tuple reuse; IPv4/IPv6 fragmentation and bounded reassembly; UDP and raw IP byte + record budgets with optional oversized single-packet admission for Linux compatibility.
+- **Flow Admission (`Forwarder`)**: `poll_with_forwarder` lets embedding TUN adapters and virtual NAT gateways inspect unmatched unicast TCP SYNs and UDP datagrams and return `Accept`, `Reject`, or `Drop`.
+- **Opt-In Private TCP Offloads**: Control-plane owners managing both endpoints can enable [`iface::VirtualTcp`](https://docs.rs/trames-tcpip-core/latest/trames_tcpip_core/iface/index.html) (per-connection typed transfer without wire serialization) or [`Device::tcp_gso_max_size`](https://docs.rs/trames-tcpip-core/latest/trames_tcpip_core/device/trait.Device.html) (bounded 64 KiB GSO batches with `device::segment_tcp` fallback for wire/BPF observers), preserving MSS, congestion/receive windows, and timers.
+- **Generational Handles**: `SocketSet` operates over caller-bounded storage slices; reused slots bump their generation so stale events are discarded safely.
+
+## Quick Start
+
+Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported as `trames_tcpip_core::wire`):
+
+```toml
+[dependencies]
+trames-tcpip-core = "0.2"
+```
+
+Implement `Device` for your layer-3 packet link, then drive `Interface` on packet arrival, socket I/O, or timer expiry:
+
+```rust
+use trames_tcpip_core::{
+    device::Device,
+    iface::{Interface, SocketSet},
+    time::Instant,
+};
+
+fn drive_once<D: Device>(
+    link: &mut D,
+    iface: &mut Interface,
+    sockets: &mut SocketSet<'_>,
+    now: Instant,
+) {
+    let progress = iface.poll(now, link, sockets);
+    if progress.blocked {
+        // Wait for link writability before retrying pending transmissions.
+    }
+    if let Some(deadline) = iface.poll_at(now, sockets) {
+        // Arm a one-shot timer for `deadline`; None means zero idle wakeups.
+        let _ = deadline;
+    }
+}
+```
+
+For a runnable dual-stack IPv4/IPv6 TUN echo adapter with a 32-slot bounded socket table, see [`examples/ip_echo.rs`](https://github.com/project-trames/trames-tcpip/blob/main/crates/trames-tcpip-core/examples/ip_echo.rs).
+
+## Performance Snapshot
+
+Measured in the Trames virtual-network embedding harness (release build):
+
+- **Host library vs. `smoltcp` (Apple M6, OS system allocator)**:
+  - **256-stream Gateway NAT TCP**: `61.38 → 293.64 MB/s` (**+378.4%**)
+  - **Cross-process wire TCP (1 stream)**: `744.37 → 1,375.36 MB/s` (**+84.8%**, ~11.0 Gbit/s)
+  - **Internal Ethernet TCP (`VirtualTcp`, 1 / 4 / 8 streams)**: **4,931 / 15,582 / 22,242 MB/s** (~178 Gbit/s at 8 streams)
+  - **64 B RTT (P50 / P99)**: **2.23 / 3.88 µs** internal TCP; **8.00 / 13.58 µs** Unix link TCP
+  - **50 ms WAN BDP efficiency**: **95.8%** (64 KiB buffer) and **93.8%** (256 KiB buffer) of theoretical line rate
+- **Paired OS system allocator vs. [`bomalloc`](https://github.com/project-trames/bomalloc)** (same `trames-tcpip` build): `bomalloc` won **23/24** paired rounds on cross-process single-stream TCP — **+13.8%** on Windows (`605 → 691 MB/s`), **+5.6%** on Linux (`1,092 → 1,136 MB/s`), and **+2.8%** on macOS (`1,206 → 1,231 MB/s`) — plus **+5.9%–+7.9%** (11/12) on quiet macOS internal TCP (up to **23,424 MB/s**, ~187 Gbit/s) and **−19.6%** (8/8) Windows internal TCP P99. Linux multi-stream internal TCP was neutral/slightly slower (`−4.4%` / `−2.5%`).
+- **End-to-end 2-vCPU Alpine Guest (`iperf3`, 64 KiB GSO, `bomalloc` on host & guest)**: up to **19.85 Gbit/s** loopback / **7.93 Gbit/s** Guest → Host on HVF (M6), and **16.44 / 4.63 Gbit/s** on WHPX (i7-12700K).
+
+See the [main repository README](https://github.com/project-trames/trames-tcpip#benchmarks) for full tables and known weaknesses (including flat multi-flow scaling on standard shared-fabric wire links and inbound Host → Guest 4-stream saturation).
+
+## Related Crates
+
+- [`trames-tcpip-wire`](https://crates.io/crates/trames-tcpip-wire): Borrowed packet parsers, emitters, checksums, and reusable packet buffers.
+
+## Documentation & Scope
+
+- [Main Repository, Architecture & Validation](https://github.com/project-trames/trames-tcpip#readme)
+- [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
+- [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
+
+`trames-tcpip-core` has workspace version `0.2.0`. Routing, Ethernet switching, ARP/NDP, firewall policy, and host socket lifecycles belong to the embedding application.
+
+## License
+
+Dual-licensed under either the [Apache License, Version 2.0](https://github.com/project-trames/trames-tcpip/blob/main/LICENSE-APACHE) or the [MIT License](https://github.com/project-trames/trames-tcpip/blob/main/LICENSE-MIT), at your option.

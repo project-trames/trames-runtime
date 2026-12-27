@@ -111,6 +111,30 @@ def exercise(servers, run_concurrent):
         concurrent_streams()
 
 
+def internet_checksum(data):
+    if len(data) % 2:
+        data += b"\0"
+    value = sum(word for word, in struct.iter_unpack("!H", data))
+    while value >> 16:
+        value = (value >> 16) + (value & 65535)
+    return struct.pack("!H", value ^ 65535)
+
+
+def packet_too_big(p, mtu):
+    # Simulated router on the Rust -> Linux direction. The opposite
+    # direction retains a 1500-byte MTU and a real Linux TCP endpoint.
+    v6 = p[0] >> 4 == 6
+    size = 40 if v6 else 20
+    addr = p[24:40] + p[8:24] if v6 else p[16:20] + p[12:16]
+    msg = struct.pack("!BBHI", 2 if v6 else 3, 0 if v6 else 4, 0, mtu) + p[:size+8]
+    pseudo = addr + struct.pack("!II", len(msg), 58) if v6 else b""
+    msg = msg[:2] + internet_checksum(pseudo + msg) + msg[4:]
+    if v6:
+        return struct.pack("!IHBB", 6 << 28, len(msg), 58, 64) + addr + msg
+    header = struct.pack("!BBHHHBBH", 0x45, 0, len(msg)+20, 0, 0, 64, 1, 0) + addr
+    return header[:10] + internet_checksum(header) + addr + msg
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("example")
@@ -118,6 +142,8 @@ def main():
                         help="discard two adjacent TCP payloads per family")
     parser.add_argument("--concurrent", action="store_true",
                         help="reuse a bounded socket table across 192 dual-stack TCP streams")
+    parser.add_argument("--pmtu", action="store_true",
+                        help="constrain each active TCP open to 1280 bytes after the handshake")
     args = parser.parse_args()
     with contextlib.ExitStack() as resources:
         tun = resources.enter_context(open("/dev/net/tun", "r+b", buffering=0))
@@ -134,6 +160,8 @@ def main():
             servers[family] = server
         seen = {4: 0, 6: 0}
         dropped = 0
+        reports = {4: 0, 6: 0}
+        resized = set()
         with subprocess.Popen([args.example], stdin=child) as stack:
             child.close()
             try:
@@ -157,6 +185,17 @@ def main():
                             version = p[0] >> 4
                             offset = 20 if version == 4 else 40
                             proto = p[9] if version == 4 else p[6]
+                            if (args.pmtu and proto == 6
+                                    and p[offset:offset+2] == struct.pack("!H", 4000)):
+                                if len(p) > 1280:
+                                    if version in resized:
+                                        raise AssertionError(("oversized after feedback", version))
+                                    if reports[version] == 0:
+                                        queue.append(packet_too_big(p, 1280))
+                                    reports[version] += 1
+                                    continue
+                                if len(p) == 1280 and reports[version]:
+                                    resized.add(version)
                             if (args.loss and proto == 6 and len(p) > 1000
                                     and p[offset:offset + 2] == struct.pack("!H", 4200)):
                                 seen[version] += 1
@@ -172,6 +211,10 @@ def main():
                 parent.send(b"")
                 if stack.wait(2) != 0 or dropped != (4 if args.loss else 0):
                     raise AssertionError((stack.returncode, dropped))
+                if args.pmtu:
+                    if resized != {4, 6}:
+                        raise AssertionError((reports, resized))
+                    print(f"PMTU 1500 -> 1280 recovered in both families, discarded {reports}")
                 print(f"TUN interop complete, dropped {dropped} TCP segments")
             finally:
                 if stack.poll() is None:

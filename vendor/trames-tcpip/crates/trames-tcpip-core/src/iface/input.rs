@@ -207,14 +207,14 @@ impl Interface {
                     }
                 });
             }
-            (true, 3) | (false, 1) => {
-                let quote = msg.quote().ok()?;
+            (true, 3 | 11 | 12) | (false, 1..=4) => {
+                if !valid_source(h.source) {
+                    return None;
+                }
+                let (error, quote) = msg.report(!v4).ok()?;
                 let q = quote.header;
                 let data = quote.payload;
-                if q.source != h.destination
-                    || data.len() < 8
-                    || quote.fragment.is_some_and(|f| f.offset != 0)
-                {
+                if q.source != h.destination || data.len() < 8 || !valid_source(q.destination) {
                     return None;
                 }
                 let report = |socket: &Socket| {
@@ -224,7 +224,7 @@ impl Interface {
                         _ => None,
                     };
                     if let Some(observer) = observer {
-                        observer.unreachable(&h, &q, msg.code, data, meta.ingress_index);
+                        observer.report(&h, &q, error, data, meta.ingress_index);
                     }
                 };
                 sockets.deliver(Key::Raw(q.source.is_ipv6(), q.protocol), |s| report(s));
@@ -233,21 +233,35 @@ impl Interface {
                         report(s)
                     });
                 }
-                if q.protocol == ip::UDP {
+                if matches!(q.protocol, ip::TCP | ip::UDP) {
                     let local = SocketAddr::new(q.source, u16::from_be_bytes([data[0], data[1]]));
                     let peer =
                         SocketAddr::new(q.destination, u16::from_be_bytes([data[2], data[3]]));
+                    if q.protocol == ip::TCP {
+                        if let Some(handle) = sockets.stream(local, peer, meta.ingress_index) {
+                            let seq = u32::from_be_bytes(data[4..8].try_into().unwrap());
+                            sockets
+                                .get_mut::<crate::socket::tcp::Socket>(handle)
+                                .control(&mut self.cx, seq, error);
+                        }
+                        return None;
+                    }
                     let n = usize::from(u16::from_be_bytes([data[4], data[5]]));
                     if n >= 8
                         && let Some(handle) =
                             self.udp_owner(sockets, local, peer, meta.ingress_index)
                     {
-                        sockets.get::<udp::Socket>(handle).report(
+                        let socket = sockets.get_mut::<udp::Socket>(handle);
+                        let notify = socket.report(
+                            self.cx.now,
                             h.source,
                             peer,
-                            msg.code,
+                            error,
                             &data[8..n.min(data.len())],
                         );
+                        if notify && let Some(id) = socket.reader {
+                            self.cx.udp_ready.push(id);
+                        }
                     }
                 }
             }

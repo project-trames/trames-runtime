@@ -85,8 +85,11 @@ impl Path {
             self.srtt + (4 * self.variance).max(1)
         };
         Duration::from_millis(
-            (base.clamp(self.floor_ms, 60_000) << self.backoff.min(9)).min(120_000),
+            (base.clamp(self.floor_ms, 60_000) << self.backoff.min(17)).min(120_000),
         )
+    }
+    pub fn cancel_sample(&mut self) {
+        self.sample = None;
     }
     pub fn sent(&mut self, end: u32, now: Instant) {
         if self.sample.is_none() {

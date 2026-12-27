@@ -892,7 +892,7 @@ impl Socket {
                         .map_err(|_| NetError(22))?;
                 }
             } else if pending < backlog {
-                let mut slot = state.new_tcp_socket(ip, self.mark.get());
+                let mut slot = state.new_tcp_socket(self.mark.get());
                 slot.listen_queued(ep, backlog).map_err(|_| NetError(22))?;
                 state.add_listener_slot(slot, &mut n.sockets, &mut n.tcp_waiters);
             }
@@ -950,7 +950,7 @@ impl Socket {
             n.growing_listeners.push(Arc::downgrade(&self.meta));
         }
         for a in addresses {
-            let mut socket = state.new_tcp_socket(a.ip(), self.mark.get());
+            let mut socket = state.new_tcp_socket(self.mark.get());
             socket.listen_queued(a, backlog).map_err(|_| NetError(22))?;
             state.add_listener_slot(socket, &mut n.sockets, &mut n.tcp_waiters);
         }
@@ -1007,7 +1007,7 @@ impl Socket {
             slot.is_listening()
         });
         if !has_idle && occupied < state.backlog {
-            let mut replacement = state.new_tcp_socket(listen_address, self.mark.get());
+            let mut replacement = state.new_tcp_socket(self.mark.get());
             replacement
                 .listen_queued(SocketAddr::new(listen_address, local.port()), state.backlog)
                 .map_err(|_| NetError(22))?;
@@ -1060,6 +1060,7 @@ impl Socket {
             hop_limit: state.hop_limit,
             receive_hops: state.receive_hops,
             ipv4_pmtu: state.ipv4_pmtu,
+            ipv6_pmtu: state.ipv6_pmtu,
             udp_options: state.udp_options,
             last_hop: None,
             broadcast: state.broadcast,
@@ -1251,7 +1252,7 @@ impl Socket {
             return Err(NetError(99));
         }
         n.opening.try_reserve(1).map_err(|_| NetError(12))?;
-        let mut s = state.new_tcp_socket(bound.ip(), self.mark.get());
+        let mut s = state.new_tcp_socket(self.mark.get());
         s.connect(n.iface.context(), a, bound)
             .map_err(|_| NetError(22))?;
         if let PortSlot::Recycle(index, sequence) = slot {
@@ -1490,7 +1491,11 @@ impl Socket {
             } else {
                 initial.peer.ok_or(NetError(89))?
             };
-            let policy = initial.ipv4_pmtu;
+            let policy = if a.is_ipv4() {
+                initial.ipv4_pmtu
+            } else {
+                initial.ipv6_pmtu
+            };
             drop(initial);
             if self.udp_group(a.ip()) {
                 return self.send_group(a, bytes, control);
@@ -1507,7 +1512,7 @@ impl Socket {
                 if ip_size > 65535 {
                     return Err(NetError(90));
                 }
-            } else if bytes.len() > 65527 {
+            } else if bytes.len() > 65527 || policy.enforce_mtu() && ip_size > mtu as usize {
                 return Err(self.udp_too_big(a, mtu));
             }
             if self.state.borrow().bound.is_none() {
@@ -1536,6 +1541,7 @@ impl Socket {
             } else {
                 None
             };
+            let now = i.now();
             let n = i.nodes.get_mut(&self.network.0.key).ok_or(NetError(100))?;
             let h = state
                 .handles
@@ -1562,6 +1568,18 @@ impl Socket {
                         NetError(99)
                     }
                 })?;
+            if let Some(limit) = n
+                .sockets
+                .get::<udp::Socket>(h)
+                .path_mtu(a.ip(), now)
+                .filter(|&limit| {
+                    ip_size > limit && matches!(policy, PmtuPolicy::Want | PmtuPolicy::Do)
+                })
+            {
+                drop(state);
+                drop(i);
+                return Err(self.udp_too_big(a, limit as u32));
+            }
             n.dirty = true;
             let sent = n
                 .sockets
@@ -2114,8 +2132,12 @@ impl Socket {
                 let fields = &mut state.udp_options[usize::from(level == 41)].fields;
                 fields.traffic_class = Some((class & !3) | (fields.traffic_class.unwrap_or(0) & 3));
             }
+            (41, 23) if self.family == 10 && matches!(self.kind, 1 | 2) => {
+                state.ipv6_pmtu = PmtuPolicy::parse(value)?;
+                return Ok(());
+            }
             (0, 10) if matches!(self.kind, 1 | 2) => {
-                let policy = Ipv4Pmtu::parse(value)?;
+                let policy = PmtuPolicy::parse(value)?;
                 if self.kind == 1 {
                     let node = i.nodes.get_mut(&self.network.0.key).ok_or(NetError(100))?;
                     for &handle in &state.handles {
@@ -2351,9 +2373,6 @@ impl Socket {
                 }
                 match name {
                     4 => state.keep_idle = value as u32,
-                    // The transport uses a single idle/probe interval. These two
-                    // Linux tuning values are retained for ABI compatibility;
-                    // they do not replace its retransmission/expiry policy.
                     5 => state.keep_interval = value as u32,
                     _ => state.keep_count = value as u32,
                 }
@@ -2412,9 +2431,7 @@ impl Socket {
                     }
                     (6, 3) => s.set_cork(state.cork),
                     (6, 12) => s.set_quick_ack(state.quick_ack),
-                    (1, 9) | (6, 4) => s.set_keep_alive(state.keepalive.then_some(
-                        trames_tcpip_core::time::Duration::from_secs(state.keep_idle as u64),
-                    )),
+                    (1, 9) | (6, 4..=6) => s.set_keepalive(state.keepalive_policy()),
                     _ => {}
                 }
             }
@@ -2508,6 +2525,7 @@ impl Socket {
             for (offset, value) in [
                 (8, rto),
                 (16, mss),
+                (60, socket.path_mtu(fabric.now()) as u32),
                 (68, rtt),
                 (72, variance),
                 (80, cwnd / mss.max(1)),
@@ -2581,18 +2599,33 @@ impl Socket {
                 .unwrap_or(0)
                 .into());
         }
-        if level == 0 && matches!(self.kind, 1 | 2) {
-            match name {
-                10 => return Ok(state.ipv4_pmtu as i32),
-                14 => {
+        if matches!(self.kind, 1 | 2) && (level == 0 || level == 41 && self.family == 10) {
+            match (level, name) {
+                (0, 10) => return Ok(state.ipv4_pmtu as i32),
+                (41, 23) => return Ok(state.ipv6_pmtu as i32),
+                (0, 14) | (41, 24) => {
                     let peer = state.peer.ok_or(NetError(107))?;
                     drop(state);
-                    let mtu = if self.kind == 2 && self.udp_group(peer.ip()) {
-                        self.group_source(peer, None)?.0.mtu
-                    } else {
-                        self.path_mtu(peer.ip())?
-                    };
-                    return Ok(mtu as i32);
+                    if self.kind == 2 && self.udp_group(peer.ip()) {
+                        return Ok(self.group_source(peer, None)?.0.mtu as i32);
+                    }
+                    let mtu = self.path_mtu(peer.ip())?;
+                    let fabric = self.network.0.fabric.0.borrow();
+                    let now = fabric.now();
+                    let n = fabric.nodes.get(&self.network.0.key).ok_or(NetError(100))?;
+                    let state = self.state.borrow();
+                    let learned = state
+                        .handles
+                        .iter()
+                        .filter_map(|&h| {
+                            if self.kind == 1 {
+                                n.sockets.get::<tcp::Socket>(h).learned_path_mtu(now)
+                            } else {
+                                n.sockets.get::<udp::Socket>(h).path_mtu(peer.ip(), now)
+                            }
+                        })
+                        .min();
+                    return Ok(learned.map_or(mtu, |value| mtu.min(value as u32)) as i32);
                 }
                 _ => {}
             }

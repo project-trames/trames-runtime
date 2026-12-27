@@ -23,6 +23,8 @@ impl Socket {
             self.handshake_until = None;
             self.tx.last_window = None;
             self.ts_peer = None;
+            self.learned_mtu = None;
+            self.soft_error = None;
             self.rx.credit = 0;
             let mode = self.path.mode;
             self.path = Path::default();
@@ -57,7 +59,9 @@ impl Socket {
             },
         ));
         self.ts_peer = t.options.timestamp.map(|(val, _)| val);
-        self.mtu = cx.mtu;
+        self.ts_updated = cx.now;
+        self.last_ack_sent = self.rx.ack();
+        self.update_mtu(cx);
         self.path.floor_ms = cx.config.tcp_min_rto.as_millis().clamp(1, 60_000) as u64;
         self.path.start(self.send_mss());
     }
@@ -123,6 +127,7 @@ impl Socket {
         }
         if self.tx.window != 0 {
             self.tx.blocked = None;
+            self.live.persist_backoff = 0;
         }
         // A reply to a keepalive is progress even at zero window. A
         // pending zero-window write, however, still has a delivery stall.
@@ -161,6 +166,7 @@ impl Socket {
             }
             return;
         }
+        self.soft_error = None;
         self.tx.dup = 0;
         if let Some(end) = self.tx.recovery {
             // A partial ACK advances the oldest missing range. A selective
@@ -225,6 +231,27 @@ impl Socket {
         self.check_ready(was, cx);
     }
     fn process(&mut self, cx: &mut Context, local: SocketAddr, peer: SocketAddr, mut t: Tcp<'_>) {
+        // RFC 7323, section 5. A missing negotiated timestamp is silently
+        // discarded. An old segment needs an ACK, but cannot advance either
+        // side of the stream, refresh liveness or complete a passive open.
+        if !t.has(RST)
+            && self.timestamp_enabled()
+            && !matches!(self.state, State::TimeWait | State::Closed)
+        {
+            let Some((ts, _)) = t.options.timestamp else {
+                return;
+            };
+            if after(self.ts_peer.unwrap(), ts)
+                && cx.now - self.ts_updated < Duration::from_secs(24 * 86400)
+            {
+                if self.state == State::SynReceived {
+                    self.tx.resend = true;
+                } else {
+                    self.immediate = true;
+                }
+                return;
+            }
+        }
         match self.state {
             State::Closed => return,
             State::Listen => {
@@ -336,12 +363,13 @@ impl Socket {
         }
         if let Some((ts, _)) = t.options.timestamp
             && self.timestamp_enabled()
-            && t.seq == self.rx.ack()
+            && !after(t.seq, self.last_ack_sent)
         {
             self.ts_peer = Some(ts);
+            self.ts_updated = cx.now;
         }
         self.last_rx = cx.now;
-        self.probe = None;
+        self.live.clear_probes();
         self.acknowledge(cx, t);
         if matches!(self.state, State::TimeWait | State::Closed) {
             return;
@@ -403,7 +431,7 @@ mod tests {
         old.time_wait(Instant::ZERO);
         let next = old.tx.next().wrapping_add(65537);
         assert_eq!(old.reopen_sequence(syn), Some(next));
-        old.ts_generator = Some(|| 10);
+        old.set_tsval_generator(Some(|| 10));
         old.ts_peer = Some(u32::MAX - 1);
         // A newer sequence with an older negotiated timestamp is stale.
         syn.options.timestamp = Some((u32::MAX - 2, 0));

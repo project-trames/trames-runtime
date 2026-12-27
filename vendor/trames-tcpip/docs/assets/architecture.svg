@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" width="1000" height="560" role="img" aria-label="trames-tcpip architecture diagram">
+  <defs>
+    <style>
+      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .font-mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+      .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 12px; font-weight: 500; fill: #475569; }
+      .layer-tag { font-size: 11px; font-weight: 700; letter-spacing: 0.6px; text-transform: uppercase; }
+      .card-title { font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .card-sub { font-size: 11px; font-weight: 500; fill: #475569; }
+      .card-code { font-size: 10.5px; font-weight: 500; fill: #334155; }
+      .arrow-label { font-size: 11px; font-weight: 600; fill: #64748b; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#94a3b8"/>
+    </marker>
+    <filter id="shadow" x="-2%" y="-2%" width="104%" height="108%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.05"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas background (clean on both GitHub light & dark themes) -->
+  <rect x="4" y="4" width="992" height="552" rx="14" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="36" class="font-sans title">trames-tcpip Architecture</text>
+  <text x="242" y="36" class="font-sans subtitle">Caller-driven #![no_std] TCP/IP stack · #![forbid(unsafe_code)] · zero external dependencies</text>
+
+  <!-- LAYER 1: Application & Embedding Surfaces -->
+  <rect x="28" y="54" width="944" height="104" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" filter="url(#shadow)"/>
+  <text x="44" y="75" class="font-sans layer-tag" fill="#7c5269">Embedding &amp; Application Surfaces</text>
+
+  <!-- Surface 1: Virtual Networks / TUN -->
+  <rect x="44" y="86" width="294" height="58" rx="8" fill="#fdf4f0" stroke="#e9c4b7" stroke-width="1.2"/>
+  <text x="58" y="107" class="font-sans card-title" fill="#9a3412">Virtual NICs &amp; TUN Links</text>
+  <text x="58" y="128" class="font-mono card-code">Interface::poll · poll_at · MTU / GSO</text>
+
+  <!-- Surface 2: Transparent Gateways -->
+  <rect x="353" y="86" width="294" height="58" rx="8" fill="#f8f2f6" stroke="#dfc7d5" stroke-width="1.2"/>
+  <text x="367" y="107" class="font-sans card-title" fill="#6b3b55">Flow Admission &amp; NAT Gateways</text>
+  <text x="367" y="128" class="font-mono card-code">poll_with_forwarder · Decision::Accept</text>
+
+  <!-- Surface 3: Private Intra-Host Links -->
+  <rect x="662" y="86" width="294" height="58" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="676" y="107" class="font-sans card-title">Private Links &amp; Freestanding Kernels</text>
+  <text x="676" y="128" class="font-mono card-code">VirtualTcp · no_std + alloc · no threads</text>
+
+  <!-- Connector 1 -> 2 -->
+  <line x1="500" y1="158" x2="500" y2="186" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="514" y="176" class="font-mono arrow-label">SocketHandle (generational) · readiness events · explicit deadlines</text>
+
+  <!-- LAYER 2: trames-tcpip-core -->
+  <rect x="28" y="190" width="944" height="176" rx="10" fill="#ffffff" stroke="#b65437" stroke-width="1.6" filter="url(#shadow)"/>
+  <rect x="28" y="190" width="944" height="30" rx="10" fill="#b65437"/>
+  <rect x="28" y="208" width="944" height="12" fill="#b65437"/>
+  <text x="44" y="210" class="font-mono" font-size="12.5" font-weight="700" fill="#ffffff">trames-tcpip-core</text>
+  <text x="190" y="210" class="font-sans" font-size="11.5" font-weight="500" fill="#fde8e0">#![no_std] · alloc · #![forbid(unsafe_code)] · event-driven IP &amp; transport engine</text>
+
+  <!-- Core Card 1: Interface & Indexes -->
+  <rect x="44" y="234" width="294" height="118" rx="8" fill="#fffaf8" stroke="#f0d5c9" stroke-width="1.2"/>
+  <text x="58" y="255" class="font-sans card-title" fill="#9a3412">Interface &amp; Ordered Indexes</text>
+  <text x="58" y="275" class="font-mono card-code">• Active-tuple &amp; listener tables</text>
+  <text x="58" y="293" class="font-mono card-code">• Dirty-socket reconciliation only</text>
+  <text x="58" y="311" class="font-mono card-code">• Next-deadline timer (0 idle wake)</text>
+  <text x="58" y="329" class="font-mono card-code">• IPv4/IPv6 frag &amp; bounded reassembly</text>
+
+  <!-- Core Card 2: Sockets -->
+  <rect x="353" y="234" width="294" height="118" rx="8" fill="#fffaf8" stroke="#f0d5c9" stroke-width="1.2"/>
+  <text x="367" y="255" class="font-sans card-title" fill="#9a3412">TCP / UDP / ICMP / Raw Sockets</text>
+  <text x="367" y="275" class="font-mono card-code">• TCP: SACK, WS, TS, Reno &amp; CUBIC</text>
+  <text x="367" y="293" class="font-mono card-code">• Verified TIME_WAIT SYN reuse</text>
+  <text x="367" y="311" class="font-mono card-code">• UDP/raw byte + record budgets</text>
+  <text x="367" y="329" class="font-mono card-code">• Bounded SocketSet with generations</text>
+
+  <!-- Core Card 3: Opt-in Private Offloads -->
+  <rect x="662" y="234" width="294" height="118" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="676" y="255" class="font-sans card-title">Opt-In Private TCP Offloads</text>
+  <text x="676" y="275" class="font-mono card-code">• VirtualTcp: typed peer transfer</text>
+  <text x="676" y="293" class="font-mono card-code">• GSO batches: ≤64 segs / 65,535 B</text>
+  <text x="676" y="311" class="font-mono card-code">• Keeps MSS, cwnd, rwnd &amp; timers</text>
+  <text x="676" y="329" class="font-mono card-code">• segment_tcp for wire/BPF visibility</text>
+
+  <!-- Connector 2 -> 3 -->
+  <line x1="500" y1="366" x2="500" y2="394" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="514" y="384" class="font-mono arrow-label">borrowed zero-copy views · reusable packet storage · selectable checksums</text>
+
+  <!-- LAYER 3: trames-tcpip-wire -->
+  <rect x="28" y="398" width="464" height="136" rx="10" fill="#ffffff" stroke="#7c5269" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="28" y="398" width="464" height="28" rx="10" fill="#7c5269"/>
+  <rect x="28" y="414" width="464" height="12" fill="#7c5269"/>
+  <text x="44" y="417" class="font-mono" font-size="12" font-weight="700" fill="#ffffff">trames-tcpip-wire</text>
+  <text x="190" y="417" class="font-sans" font-size="11" font-weight="500" fill="#f3e8ef">Packet parsers, emitters &amp; checksums</text>
+  <text x="44" y="448" class="font-mono card-code">• Borrowed Ethernet, IPv4, IPv6, ICMP, UDP &amp; TCP views</text>
+  <text x="44" y="468" class="font-mono card-code">• Separate parser for truncated ICMP error quotations</text>
+  <text x="44" y="488" class="font-mono card-code">• Caller-selected checksum verification &amp; emission</text>
+  <text x="44" y="508" class="font-mono card-code">• Reusable header-reserved PacketStorage buffers</text>
+
+  <!-- LAYER 3b: Caller-Supplied Environment -->
+  <rect x="508" y="398" width="464" height="136" rx="10" fill="#ffffff" stroke="#64748b" stroke-width="1.4" filter="url(#shadow)"/>
+  <rect x="508" y="398" width="464" height="28" rx="10" fill="#475569"/>
+  <rect x="508" y="414" width="464" height="12" fill="#475569"/>
+  <text x="524" y="417" class="font-sans" font-size="12" font-weight="700" fill="#ffffff">Caller-Supplied Link, Clock &amp; Policy</text>
+  <text x="524" y="448" class="font-mono card-code">• Device trait: L3 IP packet RX/TX + retry backpressure</text>
+  <text x="524" y="468" class="font-mono card-code">• Forwarder trait: explicit SYN/UDP admission &amp; limits</text>
+  <text x="524" y="488" class="font-mono card-code">• Monotonic Instant clock &amp; per-interface random_seed</text>
+  <text x="524" y="508" class="font-mono card-code">• Routing, L2 switching, NAT policy &amp; host I/O stay outside</text>
+</svg>

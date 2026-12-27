@@ -49,6 +49,10 @@ type Result<T> = core::result::Result<T, NetError>;
 fn tcp_errno(failure: tcp::Failure) -> u32 {
     match failure {
         tcp::Failure::HostUnreachable => 113,
+        tcp::Failure::NetworkUnreachable => 101,
+        tcp::Failure::PermissionDenied => 13,
+        tcp::Failure::ProtocolUnreachable => 92,
+        tcp::Failure::ParameterProblem => 71,
         tcp::Failure::Refused => 111,
         tcp::Failure::Reset => 104,
         tcp::Failure::PeerAlreadyClosed => 32,
@@ -305,10 +309,10 @@ struct UdpOptions {
     receive_info: bool,
     original_destination: bool,
 }
-/// Linux IP_MTU_DISCOVER for IPv4 traffic, including v4-mapped peers.
+/// Linux IP_MTU_DISCOVER and IPV6_MTU_DISCOVER. Mapped peers use IPv4.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 #[repr(i32)]
-enum Ipv4Pmtu {
+enum PmtuPolicy {
     Dont,
     #[default]
     Want,
@@ -318,7 +322,7 @@ enum Ipv4Pmtu {
     Omit,
 }
 
-impl Ipv4Pmtu {
+impl PmtuPolicy {
     fn parse(value: i32) -> Result<Self> {
         match value {
             0 => Ok(Self::Dont),
@@ -388,7 +392,8 @@ struct State {
     backlog: usize,
     hop_limit: u8,
     receive_hops: bool,
-    ipv4_pmtu: Ipv4Pmtu,
+    ipv4_pmtu: PmtuPolicy,
+    ipv6_pmtu: PmtuPolicy,
     udp_options: [UdpOptions; 2],
     receive_filter: Option<Arc<dyn trames_tcpip_core::socket::ReceiveFilter>>,
     udp_errors: Option<Arc<udp_errors::Errors>>,
@@ -465,6 +470,7 @@ fn tcp_socket_with_buffers(receive: usize, send: usize) -> tcp::Socket {
     if send > MAX_BUFFER {
         configure_tcp_buffer(&mut s, false, send);
     }
+    s.set_timestamps(true);
     s.set_ack_delay(Some(trames_tcpip_core::time::Duration::from_millis(10)));
     s.set_handshake_timeout(trames_tcpip_core::time::Duration::from_secs(60));
     s
@@ -559,15 +565,16 @@ impl State {
         self.handles.push(handle);
     }
 
-    fn new_tcp_socket(&self, local: IpAddr, mark: u32) -> tcp::Socket {
+    fn keepalive_policy(&self) -> Option<tcp::KeepAlive> {
+        self.keepalive.then_some(tcp::KeepAlive {
+            idle: Duration::from_secs(self.keep_idle.into()),
+            interval: Duration::from_secs(self.keep_interval.into()),
+            probes: self.keep_count as u8,
+        })
+    }
+    fn new_tcp_socket(&self, mark: u32) -> tcp::Socket {
         let mut socket = tcp_socket_with_buffers(self.receive_buffer, self.send_buffer);
         socket.set_mark(mark);
-        if local.is_loopback() {
-            socket.set_tsval_generator(Some(|| {
-                static EPOCH: trames_shared::Published<Instant> = trames_shared::Published::new();
-                EPOCH.get_or_publish(Instant::now).elapsed().as_millis() as u32
-            }));
-        }
         socket.set_receive_filter(self.receive_filter.clone());
         socket.set_ipv4_dont_fragment(self.ipv4_pmtu.tcp_df());
         socket.set_bind_priority(
@@ -599,11 +606,7 @@ impl State {
         for (index, options) in self.udp_options.iter().enumerate() {
             socket.set_traffic_class(index == 1, options.fields.traffic_class.unwrap_or(0));
         }
-        if self.keepalive {
-            socket.set_keep_alive(Some(trames_tcpip_core::time::Duration::from_secs(
-                self.keep_idle as u64,
-            )));
-        }
+        socket.set_keepalive(self.keepalive_policy());
         socket
     }
     fn bound_udp_handle(&self, local: SocketAddr, specific: bool) -> Result<udp::Socket> {
@@ -1813,7 +1816,7 @@ impl Node {
                 }
             }
             if slots > 0 && slots < state.backlog {
-                let mut socket = state.new_tcp_socket(listen_endpoint.ip(), listener.mark.get());
+                let mut socket = state.new_tcp_socket(listener.mark.get());
                 if socket.listen_queued(listen_endpoint, state.backlog).is_ok() {
                     state.add_listener_slot(socket, &mut self.sockets, &mut self.tcp_waiters);
                 }
@@ -1924,7 +1927,7 @@ impl Node {
                         };
                         state.handles.push(self.sockets.add(u));
                     } else {
-                        let mut t = state.new_tcp_socket(*a, socket.mark.get());
+                        let mut t = state.new_tcp_socket(socket.mark.get());
                         if t.listen_queued(ep, state.backlog).is_err() {
                             continue;
                         }
@@ -2216,7 +2219,8 @@ impl Network {
                 backlog: 1,
                 hop_limit: 64,
                 receive_hops: false,
-                ipv4_pmtu: Ipv4Pmtu::default(),
+                ipv4_pmtu: PmtuPolicy::default(),
+                ipv6_pmtu: PmtuPolicy::default(),
                 udp_options: Default::default(),
                 last_hop: None,
                 broadcast: false,

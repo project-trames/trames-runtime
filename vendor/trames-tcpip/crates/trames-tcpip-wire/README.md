@@ -1,0 +1,65 @@
+# trames-tcpip-wire
+
+[![Crates.io](https://img.shields.io/crates/v/trames-tcpip-wire?style=flat-square&color=f06b45)](https://crates.io/crates/trames-tcpip-wire)
+[![docs.rs](https://img.shields.io/docsrs/trames-tcpip-wire?style=flat-square&color=4c9aff)](https://docs.rs/trames-tcpip-wire)
+[![Rust 1.88+ no_std](https://img.shields.io/badge/Rust-1.88%2B%20%7C%20no__std-b65437?style=flat-square&logo=rust&logoColor=white)](https://github.com/project-trames/trames-tcpip)
+[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-2e7d32?style=flat-square)](https://github.com/project-trames/trames-tcpip/blob/main/crates/trames-tcpip-wire/src/lib.rs)
+[![License: Apache-2.0 OR MIT](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-7c5269?style=flat-square)](https://github.com/project-trames/trames-tcpip/blob/main/LICENSE-MIT)
+
+**Borrowed packet views, emitters, checksums, and reusable packet storage for Ethernet, IPv4, IPv6, ICMP, UDP, and TCP in `#![no_std]` safe Rust.**
+
+`trames-tcpip-wire` enforces `#![no_std]` + `alloc` and `#![forbid(unsafe_code)]`, has zero external dependencies, and separates structural packet parsing from caller-selected checksum policy.
+
+## Highlights
+
+- **Zero-Dependency `#![no_std]` Safe Rust**: Compiles cleanly for freestanding targets (`aarch64-unknown-none-softfloat`, `x86_64-unknown-none`) with `#![forbid(unsafe_code)]`.
+- **Borrowed Zero-Copy Views**: Parse Ethernet (with 802.1Q VLAN tags), IPv4, IPv6 (with extension/fragment headers), ICMP/ICMPv6, UDP, and TCP directly from `&[u8]` slices.
+- **Truncated ICMP Quotation Parser**: Dedicated `IpPacket::quoted` parser for ICMP error quotations whose inner payload is truncated below the original header length.
+- **Caller-Controlled Checksums**: Parsing validates packet framing without forcing checksum verification; validate or update IPv4/transport checksums explicitly (including incremental updates).
+- **Reusable Packet Buffers**: [`buf`](https://docs.rs/trames-tcpip-wire/latest/trames_tcpip_wire/buf/index.html) provides bounded, header-reserved packet storage for low-allocation transmit/receive loops.
+
+## Quick Start
+
+Add `trames-tcpip-wire` to your `Cargo.toml`:
+
+```toml
+[dependencies]
+trames-tcpip-wire = "0.2"
+```
+
+Emit and parse an IPv4 UDP packet:
+
+```rust
+use core::net::{IpAddr, Ipv4Addr};
+use trames_tcpip_wire::{
+    ip::{IpHeader, IpPacket, UDP},
+    transport::{Udp, valid_checksum},
+};
+
+let src = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+let dst = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+let udp = Udp { src_port: 12345, dst_port: 4200, payload: b"hello" };
+
+let mut wire = [0u8; 20 + 8 + 5];
+let udp_len = udp.emit(src, dst, &mut wire[20..]).unwrap();
+IpHeader::new(src, dst, UDP).emit(&mut wire, udp_len).unwrap();
+
+let ip = IpPacket::parse(&wire).unwrap();
+assert!(ip.valid_checksum());
+assert!(valid_checksum(ip.header.source, ip.header.destination, UDP, ip.payload));
+let parsed = Udp::parse(ip.payload).unwrap();
+assert_eq!(parsed.payload, b"hello");
+```
+
+## Related Crates
+
+- [`trames-tcpip-core`](https://crates.io/crates/trames-tcpip-core): Caller-driven IP interface and TCP, UDP, ICMP, and raw IP socket engine built on `trames-tcpip-wire` (also re-exports this crate as `trames_tcpip_core::wire`).
+
+## Documentation & Benchmarks
+
+- [Main Repository, Architecture & Benchmarks](https://github.com/project-trames/trames-tcpip#readme)
+- [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
+
+## License
+
+Dual-licensed under either the [Apache License, Version 2.0](https://github.com/project-trames/trames-tcpip/blob/main/LICENSE-APACHE) or the [MIT License](https://github.com/project-trames/trames-tcpip/blob/main/LICENSE-MIT), at your option.

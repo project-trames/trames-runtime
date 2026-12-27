@@ -1,0 +1,72 @@
+//! ICMP handling for the quoted TCP sequence space.
+use super::*;
+use crate::wire::icmp::Report;
+
+impl Socket {
+    /// Effective packet size for this flow. Learned limits expire on use
+    /// without scheduling a timer for an otherwise idle connection.
+    pub fn path_mtu(&self, now: Instant) -> usize {
+        self.learned_path_mtu(now)
+            .map_or(self.link_mtu, |mtu| mtu.min(self.link_mtu))
+    }
+    /// Return only a router-supplied limit, for callers owning the route.
+    pub fn learned_path_mtu(&self, now: Instant) -> Option<usize> {
+        self.learned_mtu
+            .filter(|(_, until)| now < *until)
+            .map(|(mtu, _)| mtu)
+    }
+
+    pub(super) fn update_mtu(&mut self, cx: &Context) {
+        self.link_mtu = cx.mtu;
+        let next = self.path_mtu(cx.now);
+        if self.mtu != next {
+            self.mtu = next;
+            self.path.mss = self.send_mss();
+        }
+    }
+
+    pub(crate) fn control(&mut self, cx: &mut Context, seq: u32, report: Report) {
+        let syn = matches!(self.state, State::SynSent | State::SynReceived);
+        if syn {
+            if self.syn_count == 0 || seq.wrapping_add(1) != self.tx.una {
+                return;
+            }
+        } else if matches!(self.state, State::Closed | State::TimeWait | State::Listen)
+            || seq.wrapping_sub(self.tx.una) >= self.tx.next().wrapping_sub(self.tx.una)
+        {
+            return;
+        }
+        let v6 = self.peer.unwrap().is_ipv6();
+        if let Some(mtu) = report.mtu(v6) {
+            if !v6 && !self.df || mtu >= self.path_mtu(cx.now) {
+                return;
+            }
+            self.learned_mtu = Some((mtu, cx.now + super::super::PMTU_LIFETIME));
+            self.update_mtu(cx);
+            if !syn && self.tx.flight > 0 {
+                // Repacketize from SND.UNA. Each partial ACK grants the next
+                // repair. A size error alone is not a congestion indication.
+                self.tx.recovery = Some(self.tx.next());
+                self.tx.scoreboard.repaired = 0;
+                self.tx.resend = true;
+                self.path.cancel_sample();
+            }
+            return;
+        }
+        let reason = match (v6, report.kind, report.code) {
+            (false, 3, 3) | (true, 1, 4) => Failure::Refused,
+            (false, 3, 0 | 6 | 9 | 11) | (true, 1, 0) => Failure::NetworkUnreachable,
+            (true, 1, 1 | 5 | 6) => Failure::PermissionDenied,
+            (false, 3, 2) | (true, 4, 1) => Failure::ProtocolUnreachable,
+            (false, 12, _) | (true, 4, _) => Failure::ParameterProblem,
+            _ => Failure::HostUnreachable,
+        };
+        if syn {
+            self.fail(cx, reason);
+        } else {
+            // Established streams survive transient route errors. Preserve
+            // the diagnosis until forward progress or final timeout.
+            self.soft_error = Some(reason);
+        }
+    }
+}

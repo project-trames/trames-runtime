@@ -5,6 +5,7 @@ use crate::{
     storage::PacketQueue,
     wire::{self, Error, Result, ip, transport::Udp},
 };
+use crate::{time::Instant, wire::icmp::Report};
 use alloc::{sync::Arc, vec::Vec};
 use core::net::{IpAddr, SocketAddr};
 
@@ -15,6 +16,21 @@ pub enum SendError {
     TooLarge,
 }
 pub trait ErrorReceiver: core::fmt::Debug + Send + Sync {
+    /// A queued DF datagram no longer fits at transmit time.
+    fn too_big(&self, _peer: SocketAddr, _mtu: usize) -> bool {
+        false
+    }
+    fn report(
+        &self,
+        connected: bool,
+        reporter: IpAddr,
+        peer: SocketAddr,
+        error: Report,
+        quote: &[u8],
+    ) -> bool {
+        error.unreachable(reporter.is_ipv6())
+            && self.unreachable(connected, reporter, peer, error.code, quote)
+    }
     fn unreachable(
         &self,
         connected: bool,
@@ -62,6 +78,7 @@ pub struct Socket {
     allow_oversized_receive: bool,
     device: u32,
     group: Option<u64>,
+    learned_mtu: Option<(IpAddr, usize, Instant)>,
     pub(crate) reader: Option<u64>,
 }
 impl Socket {
@@ -79,6 +96,7 @@ impl Socket {
             allow_oversized_receive: false,
             device: 0,
             group: None,
+            learned_mtu: None,
             reader: None,
         }
     }
@@ -94,6 +112,7 @@ impl Socket {
         self.local = Binding::default();
         self.peer = None;
         self.reader = None;
+        self.learned_mtu = None;
         self.device = 0;
     }
     pub fn endpoint(&self) -> Binding {
@@ -170,6 +189,27 @@ impl Socket {
         peer.is_none_or(|p| p == meta.endpoint)
             .then_some(data.len())
     }
+    /// Check a DF send against the current device and learned path limit
+    /// before consuming queue space. Output checks again on route changes.
+    pub fn send_slice_at(
+        &mut self,
+        bytes: &[u8],
+        meta: impl Into<UdpMetadata>,
+        now: Instant,
+        link_mtu: usize,
+    ) -> core::result::Result<(), SendError> {
+        let meta = meta.into();
+        let ip = meta.endpoint.ip();
+        if meta.meta.dont_fragment
+            && bytes
+                .len()
+                .saturating_add(if ip.is_ipv4() { 28 } else { 48 })
+                > self.path_mtu(ip, now).unwrap_or(link_mtu).min(link_mtu)
+        {
+            return Err(SendError::TooLarge);
+        }
+        self.send_slice(bytes, meta)
+    }
     pub fn send_slice(
         &mut self,
         bytes: &[u8],
@@ -224,10 +264,29 @@ impl Socket {
             + u8::from(self.device != 0);
         Some((rank, self.order, self.group))
     }
-    pub(crate) fn report(&self, reporter: IpAddr, peer: SocketAddr, code: u8, quote: &[u8]) {
-        if let Some(sink) = &self.errors {
-            sink.unreachable(self.peer.is_some(), reporter, peer, code, quote);
+    /// The most recent PMTU learned for this endpoint. A different
+    /// destination cannot inherit the previous destination's limit.
+    pub fn path_mtu(&self, peer: IpAddr, now: Instant) -> Option<usize> {
+        self.learned_mtu
+            .filter(|&(ip, _, until)| ip == peer && now < until)
+            .map(|(_, mtu, _)| mtu)
+    }
+    pub(crate) fn report(
+        &mut self,
+        now: Instant,
+        reporter: IpAddr,
+        peer: SocketAddr,
+        error: Report,
+        quote: &[u8],
+    ) -> bool {
+        if let Some(mtu) = error.mtu(peer.is_ipv6())
+            && self.path_mtu(peer.ip(), now).is_none_or(|old| mtu < old)
+        {
+            self.learned_mtu = Some((peer.ip(), mtu, now + super::PMTU_LIFETIME));
         }
+        self.errors
+            .as_ref()
+            .is_some_and(|sink| sink.report(self.peer.is_some(), reporter, peer, error, quote))
     }
     /// Queue a validated datagram, including any link or group policy selected
     /// by the caller. The filter sees the original UDP header and payload.
@@ -269,14 +328,33 @@ impl Socket {
     }
     pub(crate) fn output(
         &mut self,
-        source: impl FnOnce(IpAddr) -> Option<IpAddr>,
+        cx: &mut crate::iface::Context,
+        mtu: &mut usize,
+        egress: bool,
     ) -> Option<(Vec<u8>, PacketMeta)> {
         let (m, mut packet, start) = self.tx.dequeue_packet().ok()?;
         let dst = m.endpoint.ip();
+        if !egress {
+            if let Some(limit) = self.path_mtu(dst, cx.now) {
+                *mtu = (*mtu).min(limit);
+            }
+            let size = packet.len() - start + if dst.is_ipv4() { 28 } else { 48 };
+            if m.meta.dont_fragment && size > *mtu {
+                if self
+                    .errors
+                    .as_ref()
+                    .is_some_and(|sink| sink.too_big(m.endpoint, *mtu))
+                    && let Some(id) = self.reader
+                {
+                    cx.udp_ready.push(id);
+                }
+                return None;
+            }
+        }
         let src = m
             .local_address
             .filter(|a| !a.is_unspecified())
-            .or_else(|| source(dst))?;
+            .or_else(|| cx.source_for(dst))?;
         let mut h = ip::IpHeader::new(src, dst, ip::UDP);
         h.hop_limit = m.meta.hop_limit.unwrap_or(self.hops);
         h.traffic_class = m.meta.traffic_class;

@@ -1,9 +1,11 @@
 //! Reliable streams with caller-owned scheduling and lazy receive/send queues.
 mod congestion;
+mod control;
 mod input;
 mod output;
 mod receive;
 mod sack;
+mod timers;
 use super::{Binding, ReceiveFilter};
 use crate::{
     device::PacketMeta,
@@ -19,6 +21,7 @@ pub use congestion::CongestionControl;
 use congestion::Path;
 use core::net::{IpAddr, SocketAddr};
 use receive::Receive;
+pub use timers::KeepAlive;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -38,6 +41,10 @@ pub enum State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     HostUnreachable,
+    NetworkUnreachable,
+    PermissionDenied,
+    ProtocolUnreachable,
+    ParameterProblem,
     Refused,
     Reset,
     PeerAlreadyClosed,
@@ -117,16 +124,21 @@ pub struct Socket {
     syn_timeout: Duration,
     handshake_until: Option<Instant>,
     user_timeout: Option<Duration>,
-    keep_alive: Option<Duration>,
-    probe: Option<Instant>,
+    live: timers::Liveness,
     last_rx: Instant,
     close_at: Option<Instant>,
+    ts_clock: bool,
     ts_generator: Option<fn() -> u32>,
     ts_peer: Option<u32>,
+    ts_updated: Instant,
+    last_ack_sent: u32,
     sack: bool,
     scale_enabled: bool,
     max_segment: Option<u16>,
     mtu: usize,
+    link_mtu: usize,
+    learned_mtu: Option<(usize, Instant)>,
+    soft_error: Option<Failure>,
     path: Path,
     tx: Transmit,
     rx: Receive,
@@ -168,16 +180,21 @@ impl Socket {
             syn_timeout: Duration::from_secs(60),
             handshake_until: None,
             user_timeout: None,
-            keep_alive: None,
-            probe: None,
+            live: timers::Liveness::default(),
             last_rx: Instant::ZERO,
             close_at: None,
+            ts_clock: false,
             ts_generator: None,
             ts_peer: None,
+            ts_updated: Instant::ZERO,
+            last_ack_sent: 0,
             sack: false,
             scale_enabled: false,
             max_segment: None,
             mtu: 1500,
+            link_mtu: 1500,
+            learned_mtu: None,
+            soft_error: None,
             path: Path::default(),
             tx: Transmit {
                 budget: send,
@@ -378,16 +395,6 @@ impl Socket {
     pub fn set_user_timeout(&mut self, t: Option<Duration>) {
         self.user_timeout = t.filter(|d| !d.is_zero());
     }
-    pub fn set_keep_alive(&mut self, t: Option<Duration>) {
-        let interval = t.filter(|d| !d.is_zero());
-        if interval == self.keep_alive {
-            return;
-        }
-        self.keep_alive = interval;
-        if self.probe.take().is_some() && !self.tx.outstanding() && self.tx.blocked.is_none() {
-            self.tx.stall = None;
-        }
-    }
     pub fn set_nagle_enabled(&mut self, enabled: bool) {
         self.nagle = enabled;
     }
@@ -429,10 +436,17 @@ impl Socket {
         self.max_segment = mss.filter(|n| *n != 0);
     }
     pub fn set_tsval_generator(&mut self, f: Option<fn() -> u32>) {
+        self.ts_clock = f.is_some();
         self.ts_generator = f;
     }
+    /// Use the interface monotonic millisecond clock for TCP timestamps.
+    /// Set before connecting or listening. A custom generator replaces it.
+    pub fn set_timestamps(&mut self, enabled: bool) {
+        self.ts_clock = enabled;
+        self.ts_generator = None;
+    }
     pub fn timestamp_enabled(&self) -> bool {
-        self.ts_generator.is_some() && self.ts_peer.is_some()
+        self.ts_clock && self.ts_peer.is_some()
     }
     pub fn sack_negotiated(&self) -> bool {
         self.sack && !matches!(self.state, State::SynSent | State::Listen)

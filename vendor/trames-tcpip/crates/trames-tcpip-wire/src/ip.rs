@@ -233,3 +233,74 @@ impl<'a> IpPacket<'a> {
         })
     }
 }
+
+/// IPv6 per-fragment headers (RFC 8200 §4.5). `next_header` points to
+/// the byte that must be changed when inserting/removing a Fragment header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FragmentLayout {
+    pub prefix_len: usize,
+    pub next_header: usize,
+}
+
+impl IpPacket<'_> {
+    /// Locate the existing Fragment header or choose the source insertion
+    /// point after Hop-by-Hop and any Routing header. Destination Options
+    /// following the last Routing header travel in the fragmentable part.
+    pub fn fragment_layout(&self) -> Result<FragmentLayout> {
+        let bytes = self.prefix;
+        if bytes.len() < 40 || bytes[0] >> 4 != 6 {
+            return Err(Error::Invalid);
+        }
+        let mut current = FragmentLayout {
+            prefix_len: 40,
+            next_header: 6,
+        };
+        let mut insertion = current;
+        loop {
+            match bytes[current.next_header] {
+                44 if current.prefix_len + 8 == bytes.len() => return Ok(current),
+                protocol @ (0 | 43 | 60) => {
+                    let size =
+                        (usize::from(*bytes.get(current.prefix_len + 1).ok_or(Error::Short)?) + 1)
+                            * 8;
+                    current.next_header = current.prefix_len;
+                    current.prefix_len += size;
+                    if current.prefix_len > bytes.len() {
+                        return Err(Error::Short);
+                    }
+                    if protocol != 60 {
+                        insertion = current;
+                    }
+                }
+                _ if current.prefix_len == bytes.len() && self.fragment.is_none() => {
+                    return Ok(insertion);
+                }
+                _ => return Err(Error::Invalid),
+            }
+        }
+    }
+}
+
+/// The first IPv6 fragment must contain the full chain up through the
+/// upper layer header. Upper layers unknown to the stack remain opaque.
+pub fn complete_first_fragment(mut protocol: u8, mut bytes: &[u8]) -> bool {
+    while protocol == 60 {
+        if bytes.len() < 8 {
+            return false;
+        }
+        let size = (usize::from(bytes[1]) + 1) * 8;
+        protocol = bytes[0];
+        let Some(rest) = bytes.get(size..) else {
+            return false;
+        };
+        bytes = rest;
+    }
+    match protocol {
+        TCP => bytes
+            .get(12)
+            .is_some_and(|&off| off >> 4 >= 5 && usize::from(off >> 4) * 4 <= bytes.len()),
+        UDP | ICMPV6 => bytes.len() >= 8,
+        0 | 43 | 44 => false,
+        _ => true,
+    }
+}

@@ -409,7 +409,8 @@ fn user_timeout_tracks_probes_and_a_blocked_window_but_not_idle_time() {
     let second = a.deadline(first + 2).unwrap();
     assert_eq!(second, first + 102);
     a.poll(second);
-    assert_eq!(a.deadline(second), Some(second + 80));
+    // USER_TIMEOUT is checked at the next probe after an unanswered one.
+    assert_eq!(a.deadline(second), Some(second + 100));
     a.socket().set_keep_alive(None);
     assert_eq!(a.deadline(second), None);
     a.poll(second + 500);
@@ -774,3 +775,9 @@ fn blocked_batch_loses_its_grant_before_retry_and_preserves_order_on_another_blo
         assert_eq!(received, data);
     }
 }
+
+#[path = "streams/lifecycle.rs"]
+mod lifecycle;
+
+#[path = "streams/control.rs"]
+mod control;

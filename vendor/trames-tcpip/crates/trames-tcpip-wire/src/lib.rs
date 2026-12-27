@@ -1,4 +1,31 @@
-//! Borrowed packet views. Parsing validates structure, not checksum policy.
+//! Borrowed packet views, emitters, checksums, and reusable packet storage
+//! for Ethernet, IPv4, IPv6, ICMP/ICMPv6, UDP, and TCP.
+//!
+//! Parsing validates framing and header lengths without forcing checksum
+//! verification, allowing callers to choose checksum policy (for example on
+//! offloaded or trusted internal links). Truncated ICMP error quotations are
+//! parsed separately via [`ip::IpPacket::quoted`].
+//!
+//! ```
+//! use core::net::{IpAddr, Ipv4Addr};
+//! use trames_tcpip_wire::{
+//!     ip::{IpHeader, IpPacket, UDP},
+//!     transport::{Udp, valid_checksum},
+//! };
+//!
+//! let src = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+//! let dst = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+//! let udp = Udp { src_port: 12345, dst_port: 4200, payload: b"hello" };
+//!
+//! let mut wire = [0u8; 20 + 8 + 5];
+//! let udp_len = udp.emit(src, dst, &mut wire[20..]).unwrap();
+//! IpHeader::new(src, dst, UDP).emit(&mut wire, udp_len).unwrap();
+//!
+//! let ip = IpPacket::parse(&wire).unwrap();
+//! assert!(ip.valid_checksum());
+//! assert!(valid_checksum(ip.header.source, ip.header.destination, UDP, ip.payload));
+//! assert_eq!(Udp::parse(ip.payload).unwrap().payload, b"hello");
+//! ```
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;

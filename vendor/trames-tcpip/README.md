@@ -1,122 +1,260 @@
-# trames-tcpip
+<h1 align="center">trames-tcpip</h1>
 
-A caller-driven Rust TCP/IP stack for virtual networks and freestanding kernels.
-Both crates use `no_std` and `alloc`, forbid unsafe code, and have no external
-dependencies. An application supplies packets and time. The library opens no
-host sockets and starts no threads.
+<p align="center">
+  <strong>A caller-driven, zero-dependency <code>#![no_std]</code> TCP/IP stack in pure safe Rust for virtual networks and freestanding kernels.</strong>
+</p>
 
-- `trames-tcpip-wire` provides borrowed Ethernet, IPv4, IPv6, ICMP, UDP and TCP
-  packet views, emitters, checksums and reusable packet storage. The caller
-  chooses checksum policy. Truncated ICMP quotations have a separate parser.
-- `trames-tcpip-core` provides IP interfaces, TCP streams, UDP datagrams, ICMP
-  and raw sockets. The interface keeps ordered indexes for bindings, active
-  tuples and deadlines. Application changes mark only the borrowed sockets
-  for reconciliation.
+<p align="center">
+  <code>#![no_std]</code> + <code>alloc</code> · <code>#![forbid(unsafe_code)]</code> · Zero external dependencies · Zero idle wakeups<br>
+  IPv4 &amp; IPv6 · TCP (SACK, Reno/CUBIC, TIME_WAIT reuse) · UDP · ICMP · Raw IP · Flow Admission · Opt-in Private TCP Offloads
+</p>
 
-## Driving an interface
+<p align="center">
+  <a href="https://crates.io/crates/trames-tcpip-core"><img src="https://img.shields.io/crates/v/trames-tcpip-core?style=flat-square&amp;color=f06b45" alt="Crates.io"></a>
+  <a href="https://docs.rs/trames-tcpip-core"><img src="https://img.shields.io/docsrs/trames-tcpip-core?style=flat-square&amp;color=4c9aff" alt="docs.rs"></a>
+  <a href="https://github.com/project-trames/trames-tcpip/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/project-trames/trames-tcpip/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="CI"></a>
+  <a href="https://github.com/project-trames/trames-tcpip/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.88%2B%20%7C%20no__std-b65437?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Rust 1.88+ no_std"></a>
+  <a href="https://github.com/project-trames/trames-tcpip/blob/main/crates/trames-tcpip-core/src/lib.rs"><img src="https://img.shields.io/badge/unsafe-forbidden-2e7d32?style=flat-square" alt="unsafe forbidden"></a>
+  <a href="https://github.com/project-trames/trames-tcpip/blob/main/LICENSE-MIT"><img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-7c5269?style=flat-square" alt="Apache-2.0 OR MIT"></a>
+</p>
 
-1. Implement `Device` for a layer-three link. Transfer a complete IP packet
-   with its ingress interface and mark. Return the original buffer if a
-   transmit must wait. The interface retains it across retries.
-2. Construct `Interface` with monotonic time and a fresh `Config::random_seed`
-   per interface. The default seed is for reproducible tests. Configure local
-   addresses and optionally a separate nanosecond receive clock. Give each
-   endpoint its own buffer budget and register it with a `SocketSet`.
-3. Call `poll` on packet arrival, application IO or a deadline. Use `poll_at`
-   to arm the next timer. An idle interface has no periodic timer. If
-   `Progress::blocked` is set, wait for device writability before retrying
-   the pending transmission. Schedule another turn if the batch is exhausted.
-4. Drain subscribed readiness events. Keep the complete `SocketHandle`.
-   A storage slot can be reused with a different generation. Use
-   `SocketSet::contains` to discard a late event after removal.
+<p align="center">
+  <a href="#highlights">Highlights</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#private-tcp-links">Private TCP Offloads</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#validation">Validation</a> ·
+  <a href="#releases">Releases</a>
+</p>
 
-TCP handles active and passive opens, half-close, resets, timeouts, receive
-reordering, window scaling, timestamps, SACK, retransmission and Reno or CUBIC
-congestion control. A fresh SYN can reuse a TIME_WAIT tuple after listener
-or forwarder admission. A stale SYN or filtered handshake preserves the old
-timer. Receive credit already granted survives buffer shrink.
-Datagrams have independent byte and record budgets. Linux socket adapters
-can opt into `set_allow_oversized_receive(true)` to admit one complete UDP
-datagram or raw IP packet to an otherwise empty queue. Its full size counts
-against the budget, including while a reader peeks.
-The IP layer fragments transmissions and bounds retained reassembly data.
-A software router can opt into `Device::fragments_at_egress` to apply its
-actual link MTU after routing.
+---
 
-## Private TCP links
+## Highlights
 
-Ordinary IP devices, including TUN, use the link MTU by default. There are
-two opt-in paths for a link owner that controls both endpoints.
+- **Pure Safe `#![no_std]` + `alloc`, Zero Dependencies**: Both [`trames-tcpip-wire`](crates/trames-tcpip-wire) and [`trames-tcpip-core`](crates/trames-tcpip-core) enforce `#![no_std]` and `#![forbid(unsafe_code)]`, open no host sockets, spawn no threads, and link cleanly into freestanding `aarch64-unknown-none-softfloat` and `x86_64-unknown-none` kernels.
+- **Event-Driven & Indexed**: `Interface` maintains ordered indexes for listeners, active tuples, dirty sockets, and deadlines. Idle interfaces arm no periodic timer (`poll_at` returns `None`), and application writes reconcile only borrowed sockets rather than scanning the entire socket table.
+- **Complete Core Transport Semantics**: IPv4/IPv6 with fragmentation and bounded reassembly; TCP active/passive opens, half-close, resets, receive reordering, window scaling, timestamps, SACK, Reno and CUBIC congestion control, and validated `TIME_WAIT` tuple reuse (stale SYNs or rejected handshakes preserve the existing `TIME_WAIT` entry).
+- **Linux-Friendly Datagram Budgets**: UDP and raw IP sockets enforce independent byte and record budgets, retain granted receive credit across buffer shrinks, and optionally allow a single oversized packet into an empty queue (`set_allow_oversized_receive(true)`) with full accounting across `MSG_PEEK`.
+- **Transparent Flow Admission (`Forwarder`)**: `poll_with_forwarder` exposes unmatched unicast TCP SYNs and UDP datagrams for explicit `Accept` / `Reject` / `Drop` decisions, enabling bounded TUN gateways and virtual NAT without baking host policy or sockets into the stack.
+- **Opt-In Private TCP Offloads**: Link owners controlling both endpoints can opt into [`iface::VirtualTcp`](crates/trames-tcpip-core/src/iface/virtual_tcp.rs) (typed peer transfer with per-connection lock isolation) or [`Device::tcp_gso_max_size`](crates/trames-tcpip-core/src/device.rs) (up to 64 logical segments / 65,535 IP bytes) while preserving MSS, congestion/receive windows, timers, and on-demand packet reconstruction for observers (`device::segment_tcp`).
 
-* `iface::VirtualTcp` drives an established, accepted socket pair directly.
-  Keep one context per half and exclusive access to both original sockets.
-  Check `eligible`, alternate `transmit` calls with a bounded work budget,
-  drain readiness and arm the next `deadline`. A typed transfer borrows the
-  retransmission queue and needs no serialized IP packet or checksum. The
-  caller must rule out traffic in flight, filters, observers, loss, route
-  changes and third-party receivers. Recheck on each turn. Before resuming
-  ordinary polling, `flush` each context to its owning interface and restore
-  the same sockets, including pending bytes and their original handles.
-* `Device::tcp_gso_max_size` advertises the maximum **complete IP length**
-  for a negotiated route. `PacketMeta::tcp_segment_size` carries the logical
-  TCP payload limit, in bytes. A nonzero value requires the device to retain
-  the tag on retries and use `device::segment_tcp` before delivery to a wire
-  or packet observer. The aggregate and each generated segment carry complete
-  checksums. Incoming bytes always undergo checksum validation.
+---
 
-Both paths keep the negotiated MSS, congestion and receive windows, normal
-control packets and retransmission logic. Only new data can be coalesced, to
-at most 64 logical segments and 65,535 IP bytes. Never infer eligibility from
-length alone. See the [stream tests](crates/trames-tcpip-core/tests/streams.rs)
-for handoff, backpressure, checksums and IPv4/IPv6 examples.
+## Path changes and connection lifetime
 
-## Flow admission and TUN
+- TCP uses ICMPv4 Fragmentation Needed and ICMPv6 Packet Too Big quotes for the outstanding sequence space. A smaller valid MTU triggers immediate resegmentation without a congestion penalty. The flow rechecks the link limit after ten minutes, on use. A matching error can fail a pending open. Established sockets retain transient errors until the next advancing ACK or timeout.
+- UDP keeps the most recent destination MTU per socket. Use `send_slice_at` for a synchronous size check before enqueuing a DF datagram. On devices that own egress fragmentation the embedding router applies the MTU. Error observers receive the ICMP type, code, parameter and available quoted bytes.
+- `tcp::KeepAlive` configures idle time, probe interval and count separately. User timeouts bound blocked writes, and override the keepalive count at retry time. The default established data retry horizon is 924.6 seconds, checked on retransmission. A responding zero-window peer can stay blocked indefinitely without a user timeout. Idle sockets with no keepalive still require no timer.
+- Negotiated TCP timestamps provide PAWS and delayed ACK timestamp selection. IPv6 source fragmentation and reassembly support Hop-by-Hop, Destination Options and Routing headers with no segments left. Unknown mandatory options, active source routes and jumbograms are outside the supported set.
 
-`poll_with_forwarder` offers an unmatched unicast TCP SYN or UDP datagram to
-a `Forwarder`. Specific bindings and full listener groups take precedence.
-`Decision::Accept` supplies a fresh endpoint. The application gets the original
-source, destination, ingress metadata and a handle. TCP begins in SYN-RECEIVED.
-UDP queues the first datagram and restricts subsequent delivery to that peer.
-`Reject` uses closed-port behavior and `Drop` sends no reply.
+## Architecture
 
-Use `set_any_ip(true)` only when the caller owns nonlocal destination policy.
-Keep callbacks nonblocking and enforce application limits on pending flows.
-A borrowed storage slice bounds the number of endpoints. The caller owns
-routing, host socket policy, descriptor lifetimes and scheduling. The
-[echo fixture](crates/trames-tcpip-core/examples/ip_echo.rs) demonstrates
-the interface with a bounded table and a Unix datagram link.
+`trames-tcpip` cleanly separates borrowed wire parsing from the caller-driven IP/transport engine, keeping routing, Ethernet switching, firewall policy, and host I/O in the embedding runtime:
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/project-trames/trames-tcpip/main/docs/assets/architecture.svg" alt="trames-tcpip architecture" width="900">
+</p>
+
+### Workspace Crates
+
+| Crate | Target | Responsibility |
+| :--- | :--- | :--- |
+| [`trames-tcpip-wire`](crates/trames-tcpip-wire) | `#![no_std]` + `alloc` | Borrowed Ethernet, IPv4, IPv6, ICMP, UDP, and TCP packet views, emitters, caller-selected checksums, truncated ICMP quotation parsing, and reusable packet storage. |
+| [`trames-tcpip-core`](crates/trames-tcpip-core) | `#![no_std]` + `alloc` | `Interface`, generational `SocketSet`, TCP/UDP/ICMP/raw sockets, `Forwarder` flow admission, IP fragmentation/reassembly, `VirtualTcp`, and GSO batch segmentation. |
+
+---
+
+## Quick Start
+
+Add `trames-tcpip-core` (which re-exports `trames_tcpip_wire` as `trames_tcpip_core::wire`) to your `Cargo.toml`:
+
+```toml
+[dependencies]
+trames-tcpip-core = "0.2"
+```
+
+### Driving an Interface
+
+1. **Implement [`Device`](crates/trames-tcpip-core/src/device.rs)** for a layer-3 IP link. Transfer complete IP packets with ingress interface and mark metadata; return the original buffer on `Err(buf)` when a transmit must wait so the interface retains it across retries.
+2. **Construct [`Interface`](crates/trames-tcpip-core/src/iface/mod.rs)** with monotonic time and a fresh `Config::random_seed` per interface (the default seed is for deterministic tests). Configure local addresses and register sockets in a bounded [`SocketSet`](crates/trames-tcpip-core/src/iface/mod.rs).
+3. **Poll on events only**: Call `poll` (or `poll_with_forwarder`) on packet arrival, application I/O, or timer expiry, and arm your next timer from `poll_at`. If `Progress::blocked` is set, wait for device writability before retrying.
+4. **Track generational handles**: Always retain the full `SocketHandle`; reused storage slots carry a new generation, and `SocketSet::contains` discards stale events after removal.
+
+```rust
+use trames_tcpip_core::{
+    device::Device,
+    iface::{Interface, SocketSet},
+    time::Instant,
+};
+
+// Provide a layer-3 packet link implementing `Device` (see examples/ip_echo.rs).
+fn drive_once<D: Device>(
+    link: &mut D,
+    iface: &mut Interface,
+    sockets: &mut SocketSet<'_>,
+    now: Instant,
+) {
+    let progress = iface.poll(now, link, sockets);
+    if progress.blocked {
+        // Wait for link writability before retrying pending transmissions.
+    }
+    if let Some(deadline) = iface.poll_at(now, sockets) {
+        // Arm a one-shot timer for `deadline`; None means zero idle wakeups.
+        let _ = deadline;
+    }
+}
+```
+
+### Flow Admission & TUN Gateways
+
+`poll_with_forwarder` offers unmatched unicast TCP SYNs and UDP datagrams to a caller-implemented [`Forwarder`](crates/trames-tcpip-core/src/iface/forwarder.rs):
+
+- Specific bindings and full listener groups take precedence over the forwarder.
+- `Decision::accept(socket)` supplies a fresh endpoint: TCP enters `SYN-RECEIVED`, and UDP queues the first datagram while restricting subsequent delivery to that peer.
+- `Decision::Reject` triggers closed-port behavior (TCP RST / ICMP unreachable); `Decision::Drop` silently discards.
+- Enable `set_any_ip(true)` only when the embedding application owns nonlocal destination policy.
+
+See [`crates/trames-tcpip-core/examples/ip_echo.rs`](crates/trames-tcpip-core/examples/ip_echo.rs) for a complete dual-stack IPv4/IPv6 TUN echo adapter with a bounded 32-slot socket table.
+
+---
+
+## Private TCP Links
+
+Ordinary IP devices, including TUN links, segment at the link MTU by default. For link owners that control both endpoints, `trames-tcpip-core` provides two opt-in paths that retain full TCP congestion control, receive windows, MSS accounting, control packets, and retransmission logic:
+
+- **`iface::VirtualTcp`**: Drives an established, accepted socket pair directly under caller-managed per-connection locks. Check `eligible` on each turn, alternate `transmit` calls with a bounded work budget, drain readiness, and arm `deadline`. Typed transfers borrow the retransmission queue without serializing IP headers or computing software checksums. Before resuming ordinary polling (e.g., when a packet observer, filter, or route change attaches), `flush` each context back to its owning `Interface` preserving pending bytes and original handles.
+- **`Device::tcp_gso_max_size` & `device::segment_tcp`**: Advertises the maximum complete IP packet length for a negotiated route and tags logical MSS in `PacketMeta::tcp_segment_size`. Coalesces only new data up to 64 logical segments and 65,535 IP bytes. Devices retain the tag across retries and expand via `device::segment_tcp` whenever a wire link or packet observer requires individual MSS-sized frames. Aggregate and segmented packets carry valid checksums, and incoming bytes are always checksum-verified.
+
+See [`crates/trames-tcpip-core/tests/streams.rs`](crates/trames-tcpip-core/tests/streams.rs) for IPv4/IPv6 handoff, backpressure, checksum, and observer-fallback examples.
+
+---
+
+## Benchmarks
+
+Because `trames-tcpip` opens no host sockets and starts no threads, end-to-end throughput and latency are measured in its primary embedding harness (`trames-net`, which adds L2 Ethernet switching, routing, and optional private offloads) against the previous `smoltcp` backend and native host BSD loopback on the same machine.
+
+- **Host-library comparisons (`smoltcp` vs. `trames-tcpip`)**: Apple M6 (12 cores, macOS 27.0.1, release build, **OS system allocator**), 6 balanced permutation rounds per workload (`0.75 s` bulk windows, `12,500` RTT echoes/round), plus 8-round alternating 256-stream NAT and 50 ms WAN runs.
+- **Guest VM end-to-end measurements**: Real 2-vCPU Alpine 3.22.6 guests running `iperf3` and `curl` to `/dev/null` on Apple HVF (M6) and Windows WHPX (Intel Core i7-12700K), with 64 KiB negotiated GSO batches (reducing 96 MiB download ring descriptors by **95.4%**, from `69,129` to `3,210`). Both the host monitor and freestanding Guest kernel in Trames Runtime link [**`bomalloc`**](https://github.com/project-trames/bomalloc) (`BoGlobalAllocator` / `bomalloc-core`).
+- **Paired allocator comparison (system allocator vs. `bomalloc`)**: Isolated AB/BA/BA/AB paired rounds using the exact same `trames-tcpip` build on macOS ARM64, Windows 11 x86-64, and Linux ARM64 (see table below).
+
+### Bulk TCP Throughput — OS System Allocator (64 KiB writes, median received MB/s)
+
+| Path | Streams | `smoltcp` | `trames-tcpip` | Change | Notes |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Internal Ethernet | 1 | 448.94 | **4,931.37** | **11.0×** | `VirtualTcp` per-connection lock (~39.5 Gbit/s) |
+| Internal Ethernet | 4 | 436.54 | **15,581.63** | **35.7×** | 3.16× vs 1-stream; surpasses host BSD 4-stream (~13.6 GB/s) |
+| Internal Ethernet | 8 | 416.45 | **22,242.36** | **53.4×** | 4.51× vs 1-stream (~178 Gbit/s) |
+| Unix link | 1 | 525.81 | **1,245.11** | **+136.8%** | Standard frame-by-frame wire path (~10.0 Gbit/s) |
+| Unix link | 4 | 582.25 | **1,232.18** | **+111.6%** | *Flat multi-flow scaling on shared wire/fabric lock* |
+| Cross-process | 1 | 744.37 | **1,375.36** | **+84.8%** | Two independent fabrics over Unix stream (~11.0 Gbit/s) |
+| Cross-process | 4 | 768.32 | **1,223.08** | **+59.2%** | *Flat multi-flow scaling on shared wire/fabric lock* |
+| Gateway NAT *(8-round)* | 256 | 61.38 | **293.64** | **+378.4%** | Indexed active-tuple lookup under 256 concurrent flows |
+
+### UDP Throughput & 64 B Round-Trip Latency — OS System Allocator (median)
+
+| Workload | `smoltcp` | `trames-tcpip` | Delivery / Notes |
+| :--- | ---: | ---: | :--- |
+| Internal Ethernet · UDP 64 B × 1 | 19.58 MB/s | **36.74 MB/s** | Delivery `75.1% → 100.0%`; 4 allocs / 376 B per datagram |
+| Unix link · UDP 64 B × 1 | 16.43 MB/s | **30.29 MB/s** | 100.0% delivery |
+| Cross-process · UDP 64 B × 1 | 23.48 MB/s | **38.01 MB/s** | Matches host BSD loopback (~38.3 MB/s) |
+| Internal Ethernet · UDP 60,000 B × 1 | 257.16 MB/s | **1,600.11 MB/s** | Delivery `33.9% → 99.5%` |
+| Cross-process · UDP 60,000 B × 1 | 1,149.54 MB/s | **2,221.16 MB/s** | +93.2%, 99.99% delivery (~17.8 Gbit/s) |
+| Internal Ethernet · TCP 64 B RTT *(P50 / P99)* | 18.44 / 97.38 µs | **2.23 / 3.88 µs** | Host BSD loopback on same M6: 23.83 / 84.29 µs |
+| Internal Ethernet · UDP 64 B RTT *(P50 / P99)* | 20.29 / 114.42 µs | **7.12 / 18.83 µs** | Host BSD loopback on same M6: 19.00 / 82.12 µs |
+| Unix link · TCP 64 B RTT *(P50 / P99)* | 12.62 / 21.38 µs | **8.00 / 13.58 µs** | After eliminating per-recv 64 KiB buffer zeroing |
+| Cross-process · TCP 64 B RTT *(P50 / P99)* | 18.67 / 35.02 µs | **16.00 / 29.29 µs** | Lower than host BSD TCP loopback (23.83 µs) |
+
+### Allocator Comparison: OS System Allocator vs. `bomalloc` (same `trames-tcpip` build)
+
+Because `trames-tcpip` is allocator-agnostic (`alloc`), embedding runtimes choose the global allocator. Each cell reports the **paired median change** `(bomalloc / system − 1) × 100%` across 8 alternating AB/BA rounds (`0.75 s` bulk / `12,500` RTT echoes; parentheses show rounds where `bomalloc` was better). Higher is better for throughput; lower is better for P99 latency.
+
+| Workload | macOS ARM64 (M6) | Windows 11 x86-64 (i7-12700K) | Linux ARM64 (6 vCPU VM) |
+| :--- | ---: | ---: | ---: |
+| Cross-process · TCP 64 KiB × 1 | +2.8% (7/8) | **+13.8% (8/8)** | **+5.6% (8/8)** |
+| Cross-process · TCP 64 KiB × 4 | +0.5% (6/8) | **+10.0% (8/8)** | +2.4% (5/8) |
+| Unix link · TCP 64 KiB × 1 | +2.7% (7/8) | **+11.1% (8/8)** | +4.6% (5/8) |
+| Unix link · TCP 64 KiB × 4 | +0.9% (5/8) | **+12.1% (8/8)** | +3.4% (5/8) |
+| Internal Ethernet · TCP 64 KiB × 1 | **+5.5% (8/8)** *(+7.9% quiet)* | +1.1% (8/8) | +1.4% (5/8) |
+| Internal Ethernet · TCP 64 KiB × 4 | **+5.4% (6/8)** *(+6.6% quiet)* | +1.7% (7/8) | *−4.4% (3/8)* |
+| Internal Ethernet · TCP 64 KiB × 8 | **+6.6% (6/8)** *(+5.9% quiet)* | **+5.6% (8/8)** | *−2.5% (4/8)* |
+| Internal Ethernet · TCP 64 B P99 | **−11.5% (7/8)** *(−3.5% quiet)* | **−19.6% (8/8)** | +1.3% (4/8) |
+| Internal Ethernet · UDP 64 B × 1 | +1.7% (6/8) | **+4.7% (8/8)** | +0.3% (6/8) |
+| Cross-process · UDP 64 B × 1 | *−2.1% (2/8)* | +3.5% (7/8) | *−0.5% (3/8)* |
+
+*Notes*: In cross-process single-stream TCP, `bomalloc` won **23 of 24** paired rounds across all three platforms (standalone medians: Windows `605 → 691 MB/s`, macOS `1,206 → 1,231 MB/s`, Linux `1,092 → 1,136 MB/s`). A 12-round quiet macOS internal retest (`1 s` bulk / `40,000` RTT echoes, marked *quiet* above) recorded **11/12** wins for 1/4/8-stream internal TCP (reaching `5,964 / 15,745 / 23,424 MB/s`, ~187 Gbit/s at 8 streams) and `−8.5%` (12/12) UDP P50, with UDP P99 flat (`−1.2%`, 6/12). On Linux ARM64, multi-stream internal Ethernet TCP showed no consistent gain over glibc `malloc`.
+
+### WAN BDP Efficiency & End-to-End Guest VM (`iperf3` / `curl`, Gbit/s)
+
+- **Simulated 50 ms RTT WAN** (OS system allocator, 25 ms each way, 4 MiB verified transfer): **10.05 Mbit/s** with a 64 KiB buffer (**95.8%** of the 10.49 Mbit/s BDP ceiling) and **39.33 Mbit/s** with a 256 KiB buffer (**93.8%** of the 41.94 Mbit/s ceiling).
+- **2-vCPU Alpine Guest VM** (`bomalloc` on host monitor + freestanding Guest kernel, median Gbit/s, `1-stream / 4-stream`, 64 KiB GSO batches):
+
+| Direction / Workload | HVF (Apple M6) | WHPX (Windows i7-12700K) | Notes |
+| :--- | ---: | ---: | :--- |
+| Guest loopback (`127.0.0.1`) | 8.76 / **19.68** | 7.88 / **16.22** | In-guest `VirtualTcp` + per-connection lock |
+| Guest self `eth0` | 9.12 / **19.85** | 8.11 / **16.44** | In-guest `VirtualTcp` |
+| Guest → Host (across gateway) | 5.05 / **7.93** | 2.14 / **4.63** | Clean multi-stream scaling outbound |
+| Host → Guest (across gateway) | **6.34** / 5.79 | 2.11 / 2.21 | *Weak case: inbound 4-stream does not scale yet* |
+| Loopback via host published port | 2.88 / 2.77 | 1.64 / 1.75 | Crosses virtual gateway twice |
+| HTTP 96 MiB → `/dev/null` (`curl`) | **4.48** | **1.67** | Pure network + HTTP receive path |
+
+### Known Trade-Offs & Current Weaknesses
+
+- **Single-fabric multi-flow scaling without `VirtualTcp`**: On standard frame-by-frame links (Unix stream, cross-process wire, or links with active BPF/`AF_PACKET` observers), one `Interface` transaction serializes protocol processing, so 4-stream TCP remains flat (`1,245 → 1,232 MB/s` on Unix link; `1,375 → 1,223 MB/s` cross-process).
+- **Inbound Host → Guest multi-stream saturation**: While Guest → Host scales cleanly to 4 streams (`7.93 Gbit/s` HVF / `4.63 Gbit/s` WHPX), Host → Guest peaks at 1 stream (`6.34` / `2.11 Gbit/s`) and does not scale across 4 concurrent streams yet.
+- **Raw wire bulk vs. host kernel loopback**: On standard 1500 B MTU wire paths, software framing and checksums remain below native kernel loopback (~7.6 GB/s single-stream TCP and ~6.1 GB/s 60 KB UDP on the same M6), even though `VirtualTcp` multi-stream TCP exceeds host BSD loopback.
+- **Early-stage protocol boundaries**: Congestion control currently supports Reno and CUBIC (no BBR or pacing yet). Long-haul public-Internet middlebox exposure and hardware NIC offloads are not yet validated.
+
+---
 
 ## Validation
+
+Run unit tests, integration suites, and strict Clippy locally:
 
 ```sh
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-The optional Linux interop fixture needs Python 3.9+, iproute2, a TUN device
-and a fresh network namespace. Run from the upstream checkout on a host that
-allows unprivileged user namespaces.
+### Linux Kernel TUN Interoperability
+
+The Linux interop suite requires Python 3.9+, `iproute2`, `/dev/net/tun`, and unprivileged user namespaces:
 
 ```sh
 cargo build --locked --release --example ip_echo
 unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo
-unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo --loss --concurrent
+unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo --loss --concurrent --pmtu
 ```
 
-Linux and the library each initiate TCP connections. The fixture checks
-half-closes, data integrity, UDP fragmentation, port errors and recovery
-after two consecutive lost segments per IP family. With `--concurrent`, eight
-waves of 24 simultaneous TCP clients reuse the same 32-slot table. Each
-connection checks a distinct payload and waits for EOF. The adapter is a
-test fixture. TUN provisioning and a general-purpose proxy remain application
-work.
+Linux and `trames-tcpip` each initiate IPv4 and IPv6 TCP connections, verifying half-closes, byte-exact payloads (65,539 B and 524,313 B), UDP fragmentation (up to 60,000 B), closed-port RST/ICMP errors, recovery after two consecutive lost segments per IP family, and 8 waves of 24 simultaneous connections (192 total) reusing a fixed 32-slot table.
 
-## Scope
+### External Conformance Summary (in Trames Runtime)
 
-The first consumer is Trames Runtime. Ethernet switching, neighbor discovery,
-routing, firewall policy and the Linux ABI live in the embedding system.
-Standalone IPv6 reassembly currently supports fragment headers immediately
-after the base IPv6 header. The release is early and has no claim of full
-Linux or gVisor protocol parity.
+- **packetdrill**: 14/14 IPv4 & IPv6 cases passing across native Linux, Linux KVM, macOS Hosted, and macOS HVF Guest (plus 1 negative control failing as expected).
+- **gVisor ARM64 socket suite**: 3,562 / 3,652 passing (86 upstream skips; remaining 4 match native ARM64 Linux kernel behavior).
+- **Freestanding bare-kernel link & instruction audit**: Verified on both `aarch64-unknown-none-softfloat` and `x86_64-unknown-none` with zero `std` references.
 
-Dual licensed under Apache-2.0 or MIT.
+---
+
+## Releases
+
+See [RELEASING.md](RELEASING.md) for package verification, first-time manual `cargo publish`, and subsequent crates.io Trusted Publishing via GitHub Actions.
+
+---
+
+## Status
+
+`trames-tcpip` is currently at workspace version **`0.2.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+
+---
+
+## Contributing & AI Agent Consent
+
+- **AI Agent Consent**: AI agents interacting with this repository are requested to read and respect [`AGENT-CONSENT.md`](AGENT-CONSENT.md) (ARCP).
+- **License**: Dual-licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT License](LICENSE-MIT), at your option.
+
+---
+
+<p align="center">
+  Part of <a href="https://github.com/project-trames">Project Trames</a> · Pure-Rust systems infrastructure for virtual networks and freestanding kernels.
+</p>

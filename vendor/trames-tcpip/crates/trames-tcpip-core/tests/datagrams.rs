@@ -430,3 +430,64 @@ fn udp_pressure_leaves_the_last_quarter_available_to_the_sender() {
         }
     }
 }
+
+#[test]
+fn ipv6_extensions_before_and_after_fragment_reassemble_in_wire_order() {
+    use trames_tcpip_core::{
+        iface::fragment_ip,
+        wire::{ip, transport::Udp},
+    };
+    let (a, b) = pairs()[1];
+    for chain in [&[0, 60, 43, 60][..], &[0, 60], &[60], &[43], &[0]] {
+        let n = 40 + 8 * chain.len();
+        let mut whole = vec![0; n + 8 + 3000];
+        let mut ip = ip::IpHeader::new(a.ip(), b.ip(), chain[0]);
+        ip.flow_label = 0xabcde;
+        ip.emit(&mut whole, n - 40 + 3008).unwrap();
+        for (i, _) in chain.iter().enumerate() {
+            whole[40 + i * 8] = chain.get(i + 1).copied().unwrap_or(ip::UDP);
+        }
+        Udp {
+            src_port: a.port(),
+            dst_port: b.port(),
+            payload: &[11; 3000],
+        }
+        .emit(a.ip(), b.ip(), &mut whole[n..])
+        .unwrap();
+        let mut parts = fragment_ip(whole.clone(), 1280, 71).unwrap();
+        let expected = 40
+            + chain
+                .iter()
+                .rposition(|&p| p == 43 || p == 0)
+                .map_or(0, |i| (i + 1) * 8);
+        assert_eq!(parts.len(), 3);
+        for p in &parts {
+            let view = IpPacket::parse(p).unwrap();
+            assert_eq!(view.prefix.len(), expected + 8);
+            assert_eq!(view.fragment.unwrap().id, 71);
+            assert!(p.len() <= 1280);
+        }
+        let mut rx = iface(b.ip());
+        let mut sockets = SocketSet::new(vec![]);
+        let u = sockets.add(udp(b));
+        let r = sockets.add(raw::Socket::new(true, ip::UDP, 2, 10000));
+        let mut link = Link::default();
+        parts.reverse();
+        link.rx
+            .extend(parts.into_iter().map(|p| (p, PacketMeta::default())));
+        rx.poll(NOW, &mut link, &mut sockets);
+        assert_eq!(
+            sockets.get_mut::<udp::Socket>(u).recv().unwrap().0,
+            [11; 3000]
+        );
+        assert_eq!(
+            sockets
+                .get_mut::<raw::Socket>(r)
+                .recv_with_metadata()
+                .unwrap()
+                .1,
+            whole
+        );
+        assert_eq!(rx.poll_at(NOW, &mut sockets), None);
+    }
+}

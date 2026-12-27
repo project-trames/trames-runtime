@@ -9,6 +9,17 @@ use crate::{
 use alloc::{sync::Arc, vec::Vec};
 
 pub trait ErrorReceiver: core::fmt::Debug + Send + Sync {
+    fn report(
+        &self,
+        outer: &IpHeader,
+        quoted: &IpHeader,
+        error: crate::wire::icmp::Report,
+        data: &[u8],
+        interface: u32,
+    ) -> bool {
+        error.unreachable(outer.source.is_ipv6())
+            && self.unreachable(outer, quoted, error.code, data, interface)
+    }
     fn unreachable(
         &self,
         outer: &IpHeader,

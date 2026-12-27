@@ -1,4 +1,21 @@
-//! A caller-driven, IP-layer transport stack. All clocks and I/O come from the caller.
+//! A caller-driven, `#![no_std]` IP-layer transport stack in pure safe Rust.
+//!
+//! All packets, routing policy, and monotonic timestamps are supplied by the
+//! embedding application; the library opens no host sockets and starts no
+//! threads.
+//!
+//! # Overview
+//!
+//! - [`device`]: Layer-3 [`device::Device`] trait, packet metadata, retry
+//!   backpressure, and [`device::segment_tcp`] for GSO fallback.
+//! - [`iface`]: Event-driven [`iface::Interface`], generational
+//!   [`iface::SocketSet`], [`iface::Forwarder`] flow admission, and opt-in
+//!   [`iface::VirtualTcp`] private links.
+//! - [`socket`]: TCP (SACK, timestamps, window scaling, Reno/CUBIC, validated
+//!   `TIME_WAIT` reuse), UDP, ICMP, and raw IP sockets.
+//! - [`storage`]: Bounded byte/record queues and ring buffers.
+//! - [`time`]: Monotonic [`time::Instant`] and [`time::Duration`] types.
+//! - [`wire`]: Re-export of [`trames_tcpip_wire`].
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;

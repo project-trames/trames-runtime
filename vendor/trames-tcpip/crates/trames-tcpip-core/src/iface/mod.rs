@@ -1,6 +1,7 @@
 //! IP interface driven by packets, endpoint operations and protocol deadlines.
 mod forwarder;
 mod fragment;
+pub use fragment::fragment_ip;
 mod virtual_tcp;
 pub use forwarder::{Decision, Flow, Forwarder};
 pub use virtual_tcp::{VirtualTcp, VirtualTransfer};
@@ -93,7 +94,7 @@ pub struct Context {
     seq: u32,
     pub(crate) counters: TransportCounters,
     addresses: Vec<IpCidr>,
-    udp_ready: Vec<u64>,
+    pub(crate) udp_ready: Vec<u64>,
     udp_pressure: bool,
     tcp_ready: Vec<SocketHandle>,
     filled: Vec<SocketAddr>,
@@ -275,13 +276,16 @@ impl Interface {
     ) -> Progress {
         self.exchange(now, device, sockets, Some(forwarder))
     }
-    fn queue_output(&mut self, device: &impl Device, packet: Vec<u8>, meta: PacketMeta) {
-        if meta.tcp_segment_size == 0
-            && packet.len() > device.mtu()
-            && !device.fragments_at_egress()
-        {
+    fn queue_output(
+        &mut self,
+        device: &impl Device,
+        packet: Vec<u8>,
+        meta: PacketMeta,
+        mtu: usize,
+    ) {
+        if meta.tcp_segment_size == 0 && packet.len() > mtu && !device.fragments_at_egress() {
             self.serial = self.serial.wrapping_add(1);
-            self.fragments = fragment::Transmit::new(packet, meta, device.mtu(), self.serial);
+            self.fragments = fragment::Transmit::new(packet, meta, mtu, self.serial);
         } else {
             self.retry = Some((packet, meta));
         }
@@ -341,7 +345,7 @@ impl Interface {
                 if parts.len() == 0 {
                     self.segments = None;
                 }
-                self.queue_output(device, packet, meta);
+                self.queue_output(device, packet, meta, device.mtu());
                 continue;
             }
             let incoming = if self.prefer_output && sockets.deadline().is_some_and(|at| at <= now) {
@@ -350,6 +354,7 @@ impl Interface {
                 device.receive()
             };
             self.prefer_output = incoming.is_some();
+            let mut mtu = device.mtu();
             let output = if let Some((p, meta)) = incoming {
                 progress.received += 1;
                 let result = self.input(sockets, p, meta, &mut forwarder);
@@ -359,7 +364,7 @@ impl Interface {
                 match s {
                     Socket::Tcp(s) => s.output(&mut self.cx, device),
                     Socket::Udp(u) => {
-                        let output = u.output(|peer| self.cx.source_for(peer));
+                        let output = u.output(&mut self.cx, &mut mtu, device.fragments_at_egress());
                         if output.as_ref().is_some_and(|(p, _)| p[0] >> 4 == 4) {
                             self.cx.counters.udp_out += 1;
                         }
@@ -381,7 +386,7 @@ impl Interface {
             };
             sockets.reconcile(now);
             if let Some((packet, meta)) = output {
-                self.queue_output(device, packet, meta);
+                self.queue_output(device, packet, meta, mtu);
             }
         }
         self.more = true;

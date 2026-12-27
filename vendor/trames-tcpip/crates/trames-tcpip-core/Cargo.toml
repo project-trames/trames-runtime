@@ -1,9 +1,14 @@
 [package]
 name = "trames-tcpip-core"
 edition.workspace = true
+rust-version.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Caller-driven TCP, UDP, ICMP and raw IP sockets for no_std networking"
+readme = "README.md"
+keywords = ["tcp", "udp", "ip", "tun", "no-std"]
+categories = ["network-programming", "no-std"]
 
 [dependencies]
-trames-tcpip-wire = { path = "../trames-tcpip-wire" }
+trames-tcpip-wire = { path = "../trames-tcpip-wire", version = "=0.2.0" }

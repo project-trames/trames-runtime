@@ -129,15 +129,10 @@ impl Socket {
         if let (Some(start), Some(d)) = (self.tx.stall, self.user_timeout) {
             earlier(&mut at, Some(start + d));
         }
-        if let Some(interval) = self.keep_alive
-            && !self.tx.outstanding()
-            && self.tx.pending() == 0
-        {
-            earlier(&mut at, Some(self.probe.unwrap_or(self.last_rx) + interval));
-        }
+        earlier(&mut at, self.probe_at());
         at
     }
-    fn options(&self, syn: bool) -> Options {
+    fn options(&self, syn: bool, now: Instant) -> Options {
         let mut o = Options::default();
         if syn {
             o.mss = Some(self.local_mss() as u16);
@@ -146,12 +141,25 @@ impl Socket {
                 o.scale = Some(self.rx.scale());
             }
         } else if self.sack {
-            o.sack = self.rx.sacks(if self.timestamp_enabled() { 3 } else { 4 });
+            // Even the smallest learned IPv4 MTU must leave payload room
+            // after timestamp and padded SACK options.
+            let options = self
+                .mtu
+                .saturating_sub(if self.local.unwrap().is_ipv6() {
+                    61
+                } else {
+                    41
+                })
+                .min(40)
+                & !3;
+            let head = if self.timestamp_enabled() { 12 } else { 2 };
+            o.sack = self.rx.sacks((options.saturating_sub(head) / 8).min(4));
         }
-        if let Some(clock) = self.ts_generator
-            && (self.state == State::SynSent || self.ts_peer.is_some())
-        {
-            o.timestamp = Some((clock(), self.ts_peer.unwrap_or(0)));
+        if self.ts_clock && (self.state == State::SynSent || self.ts_peer.is_some()) {
+            let sent = self
+                .ts_generator
+                .map_or_else(|| now.total_millis() as u32, |clock| clock());
+            o.timestamp = Some((sent, self.ts_peer.unwrap_or(0)));
         }
         o
     }
@@ -232,7 +240,7 @@ impl Socket {
         let local = self.local?;
         let peer = self.peer?;
         let now = cx.now;
-        self.mtu = cx.mtu;
+        self.update_mtu(cx);
         if self.close_at.is_some_and(|at| at <= now) {
             self.state = State::Closed;
             self.close_at = None;
@@ -246,19 +254,19 @@ impl Socket {
         if !self.reset
             && (self.handshake_until.is_some_and(|d| d <= now)
                 || syn && rto && self.syn_count > u16::from(self.syn_retries)
-                || self
-                    .tx
-                    .stall
-                    .zip(self.user_timeout)
-                    .is_some_and(|(t, d)| t + d <= now))
+                || self.stalled(now, rto))
         {
-            self.fail(cx, Failure::TimedOut);
+            self.fail(cx, self.soft_error.unwrap_or(Failure::TimedOut));
             return None;
+        }
+        if !self.reset && self.probe_expired(now) {
+            self.fail(cx, Failure::TimedOut);
+            self.reset = true;
         }
         let options = if self.reset {
             Options::default()
         } else {
-            self.options(syn)
+            self.options(syn, now)
         };
         let mut flags = if self.state == State::SynSent { 0 } else { ACK };
         let mut seq = self.tx.next();
@@ -320,7 +328,10 @@ impl Socket {
                 // A zero-window probe retransmits the previous sequence point.
                 // The peer's current ACK supplies a fresh advertised window.
                 seq = self.tx.una.wrapping_sub(1);
-                self.tx.blocked = Some(now + self.path.rto());
+                self.live.persist_backoff = (self.live.persist_backoff + 1).min(17);
+                let wait = (self.path.rto() * (1 << self.live.persist_backoff))
+                    .min(Duration::from_secs(120));
+                self.tx.blocked = Some(now + wait);
             } else {
                 if self.data_ready(now) {
                     // Only new, in-order payload may be batched. Keep the real
@@ -351,6 +362,7 @@ impl Socket {
                     self.tx.fin = true;
                 }
                 if count != 0 || flags & FIN != 0 {
+                    self.live.clear_probes();
                     self.path.sent(self.tx.next(), now);
                     self.tx.rto.get_or_insert(now + self.path.rto());
                     self.tx.stall.get_or_insert(now);
@@ -358,13 +370,8 @@ impl Socket {
                     && self.ack_due.is_none_or(|at| at > now)
                     && !self.window_to_update()
                 {
-                    if let Some(interval) = self.keep_alive
-                        && self.probe.unwrap_or(self.last_rx) + interval <= now
-                        && !self.tx.outstanding()
-                        && self.tx.pending() == 0
-                    {
-                        self.probe = Some(now);
-                        self.tx.stall.get_or_insert(now);
+                    if self.probe_at().is_some_and(|at| at <= now) {
+                        self.live.probe(now);
                         seq = self.tx.una.wrapping_sub(1);
                     } else {
                         return None;
@@ -398,6 +405,9 @@ impl Socket {
         let (a, b) = self.tx.data.as_slices();
         let payload = &a[start.min(a.len())..end.min(a.len())];
         let tail = &b[start.saturating_sub(a.len())..end.saturating_sub(a.len())];
+        if flags & ACK != 0 {
+            self.last_ack_sent = self.rx.ack();
+        }
         let segment = Tcp {
             src_port: local.port(),
             dst_port: peer.port(),

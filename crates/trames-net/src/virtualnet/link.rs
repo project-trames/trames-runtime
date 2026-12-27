@@ -251,7 +251,14 @@ mod tests {
             for (_, frame) in l.sent.drain(..) {
                 if frame.0.len() > 1514 {
                     let h = frame.tcp_gso_header().unwrap();
-                    assert_eq!(&h[..6], &[0, 1, 54, 0, 180, 5]);
+                    // 14 Ethernet + 20 IPv4 + 32 TCP including timestamps.
+                    assert_eq!(&h[..2], &[0, 1]);
+                    assert_eq!(u16::from_le_bytes([h[2], h[3]]), 66);
+                    assert_eq!(u16::from_le_bytes([h[4], h[5]]), 1448);
+                    let tcp =
+                        trames_tcpip_core::wire::transport::Tcp::parse(&frame.payload()[20..])
+                            .unwrap();
+                    assert!(tcp.options.timestamp.is_some());
                     sent_larges += 1;
                     assert!(gateway.ingress_tcp_batch(&frame, &h));
                     continue;

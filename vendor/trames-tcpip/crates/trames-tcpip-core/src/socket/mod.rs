@@ -108,3 +108,5 @@ variant!(Udp, udp);
 variant!(Icmp, icmp);
 variant!(Raw, raw);
 variant!(Tcp, tcp);
+
+const PMTU_LIFETIME: crate::time::Duration = crate::time::Duration::from_secs(600);

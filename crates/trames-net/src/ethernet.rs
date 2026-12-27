@@ -278,13 +278,15 @@ impl BridgeFragments {
         let p = frame.payload();
         let fragmented = match p.first().map(|v| v >> 4) {
             Some(4) if p.len() >= 20 => u16::from_be_bytes([p[6], p[7]]) & 0x3fff != 0,
-            Some(6) if p.len() >= 40 => p[6] == 44,
+            Some(6) if p.len() >= 40 => matches!(p[6], 0 | 43 | 44 | 60),
             _ => false,
         };
         if !fragmented {
             return Some((frame, false));
         }
-        let fragment = Fragment::parse(p, input, frame.1).ok()??;
+        let Some(fragment) = Fragment::parse(p, input, frame.1).ok()? else {
+            return Some((frame, false));
+        };
         let now = Instant::now();
         let timeout = self.settings.get(crate::IpSysctl::Ipv6FragmentTime) as u64;
         let (p, mark) = self

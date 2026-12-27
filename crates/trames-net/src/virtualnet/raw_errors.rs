@@ -2,7 +2,7 @@
 //! Raw descriptors share the existing bounded Linux error queue. Wire errors
 //! are matched to the original endpoint before applying any raw data filter.
 use super::*;
-use trames_tcpip_core::wire::ip::IpHeader;
+use trames_tcpip_core::wire::{icmp::Report, ip::IpHeader};
 pub(super) struct Receiver(pub Weak<SocketMeta>);
 impl core::fmt::Debug for Receiver {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -15,6 +15,27 @@ impl raw::ErrorReceiver for Receiver {
         outer: &IpHeader,
         quoted: &IpHeader,
         code: u8,
+        data: &[u8],
+        interface: u32,
+    ) -> bool {
+        let kind = if quoted.source.is_ipv6() { 1 } else { 3 };
+        self.report(
+            outer,
+            quoted,
+            Report {
+                kind,
+                code,
+                info: 0,
+            },
+            data,
+            interface,
+        )
+    }
+    fn report(
+        &self,
+        outer: &IpHeader,
+        quoted: &IpHeader,
+        error: Report,
         data: &[u8],
         interface: u32,
     ) -> bool {
@@ -43,12 +64,12 @@ impl raw::ErrorReceiver for Receiver {
         {
             return false;
         }
-        udp::ErrorReceiver::unreachable(
+        udp::ErrorReceiver::report(
             state.udp_errors.as_ref().unwrap().as_ref(),
             state.peer.is_some(),
             outer.source,
             SocketAddr::new(quoted.destination, 0),
-            code,
+            error,
             data,
         )
     }

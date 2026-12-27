@@ -267,21 +267,14 @@ fn parse_header(p: &[u8], verify_checksum: bool) -> Option<Header> {
             if p.len() < 40 || p.len() != 40 + u16::from_be_bytes([p[4], p[5]]) as usize {
                 return None;
             }
-            let (proto, n, first) = if p[6] == 44 {
-                if p.len() < 48 {
-                    return None;
-                }
-                (p[40], 48, u16::from_be_bytes([p[42], p[43]]) & 0xfff8 == 0)
-            } else {
-                (p[6], 40, true)
-            };
+            let view = ip::IpPacket::parse(p).ok()?;
             (
-                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&p[8..24]).ok()?)),
-                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&p[24..40]).ok()?)),
-                proto,
-                n,
-                first,
-                p[6] == 44,
+                view.header.source,
+                view.header.destination,
+                view.header.protocol,
+                view.prefix.len(),
+                view.fragment.is_none_or(|f| f.offset == 0),
+                view.fragment.is_some(),
             )
         }
         _ => return None,
@@ -326,51 +319,10 @@ pub(super) fn valid_transport_after_header(p: &[u8], h: &Header) -> bool {
 }
 /// L3 filtering uses reassembled datagrams; Ethernet egress restores real MTU fragments.
 pub(crate) fn fragment_link(packet: Vec<u8>, mtu: usize, serial: u32) -> Option<Vec<Vec<u8>>> {
-    if packet.len() <= mtu {
-        return Some(vec![packet]);
+    if packet.len() > mtu {
+        header(&packet)?;
     }
-    let h = header(&packet)?;
-    let mut out = Vec::new();
-    if packet[0] >> 4 == 4 {
-        if packet[6] & 0x40 != 0 {
-            return None;
-        }
-        let chunk = (mtu.checked_sub(h.offset)? / 8) * 8;
-        if chunk == 0 {
-            return None;
-        }
-        let chunks = packet[h.offset..].chunks(chunk);
-        let total = chunks.len();
-        for (n, data) in chunks.enumerate() {
-            let mut p = packet[..h.offset].to_vec();
-            p[2..4].copy_from_slice(&((h.offset + data.len()) as u16).to_be_bytes());
-            p[4..6].copy_from_slice(&(serial as u16).to_be_bytes());
-            p[6..8].copy_from_slice(
-                &(((n * chunk / 8) as u16) | if n + 1 < total { 0x2000 } else { 0 }).to_be_bytes(),
-            );
-            trames_tcpip_core::wire::ip::fill_v4_checksum(&mut p).expect("IPv4 header");
-            p.extend_from_slice(data);
-            out.push(p);
-        }
-    } else {
-        let chunk = (mtu.checked_sub(48)? / 8) * 8;
-        if chunk == 0 {
-            return None;
-        }
-        let chunks = packet[40..].chunks(chunk);
-        let total = chunks.len();
-        for (n, data) in chunks.enumerate() {
-            let mut p = packet[..40].to_vec();
-            p[6] = 44;
-            p[4..6].copy_from_slice(&((8 + data.len()) as u16).to_be_bytes());
-            p.extend_from_slice(&[packet[6], 0]);
-            p.extend_from_slice(&(((n * chunk) as u16) | u16::from(n + 1 < total)).to_be_bytes());
-            p.extend_from_slice(&serial.to_be_bytes());
-            p.extend_from_slice(data);
-            out.push(p);
-        }
-    }
-    Some(out)
+    trames_tcpip_core::iface::fragment_ip(packet, mtu, serial)
 }
 
 #[cfg(test)]
@@ -621,5 +573,34 @@ mod tests {
             }
             assert!(!port.receive_packet(small));
         }
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+
+    #[test]
+    fn fragment_chain_survives_link_and_filter_reassembly() {
+        let mut original = vec![0; 3064];
+        let h = ip::IpHeader::new(super::super::v6(2).into(), super::super::v6(3).into(), 0);
+        h.emit(&mut original, 3024).unwrap();
+        original[40] = 43;
+        original[48] = 60;
+        original[56] = ip::UDP;
+        let mut port = Port::default();
+        for packet in fragment_link(original.clone(), 1280, 123)
+            .unwrap()
+            .into_iter()
+            .rev()
+        {
+            assert!(header(&packet).unwrap().fragmented);
+            assert_eq!(packet[48], 44);
+            assert!(port.receive_packet(packet));
+        }
+        let (packet, _) = port.receive().unwrap();
+        assert_eq!(packet, original);
+        assert_eq!(header(&packet).unwrap().offset, 64);
+        assert_eq!(header(&packet).unwrap().protocol, 17);
     }
 }

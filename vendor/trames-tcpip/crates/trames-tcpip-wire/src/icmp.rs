@@ -62,3 +62,74 @@ pub fn fill_checksum(src: IpAddr, dst: IpAddr, buf: &mut [u8]) -> Result<()> {
     put(buf, 2, c);
     Ok(())
 }
+
+/// An ICMP error identified by the family of its quoted datagram. `info`
+/// contains the next-hop MTU for size errors or the parameter pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub kind: u8,
+    pub code: u8,
+    pub info: u32,
+}
+impl Report {
+    pub fn mtu(self, v6: bool) -> Option<usize> {
+        matches!((v6, self.kind, self.code), (false, 3, 4) | (true, 2, 0))
+            .then_some(self.info as usize)
+    }
+    pub fn unreachable(self, v6: bool) -> bool {
+        matches!((v6, self.kind), (false, 3) | (true, 1)) && self.mtu(v6).is_none()
+    }
+}
+impl<'a> Message<'a> {
+    /// Decode a quoted error. The caller verifies the outer checksum,
+    /// destination, interface, transport tuple and outstanding sequence.
+    pub fn report(&self, v6: bool) -> Result<(Report, IpPacket<'a>)> {
+        let packet = self.quote()?;
+        if packet.header.source.is_ipv6() != v6
+            || !packet.valid_checksum()
+            || packet.fragment.is_some_and(|f| f.offset != 0)
+        {
+            return Err(Error::Invalid);
+        }
+        let len = packet.prefix.len() + packet.payload_len;
+        let info = match (v6, self.kind, self.code) {
+            (false, 3, 4) => {
+                let mtu = usize::from(word(&self.parameter, 2));
+                // RFC 1191 section 7.1, for routers without a next-hop MTU.
+                let mtu = if mtu == 0 {
+                    [
+                        65535, 32000, 17914, 8166, 4352, 2002, 1492, 1006, 508, 296, 68,
+                    ]
+                    .into_iter()
+                    .find(|&n| n < len)
+                    .ok_or(Error::Invalid)?
+                } else {
+                    mtu
+                };
+                if mtu < 68 || mtu >= len || !packet.header.dont_fragment {
+                    return Err(Error::Invalid);
+                }
+                mtu as u32
+            }
+            (true, 2, 0) => {
+                let mtu = u32::from_be_bytes(self.parameter);
+                if mtu < 1280 || mtu as usize >= len {
+                    return Err(Error::Invalid);
+                }
+                mtu
+            }
+            (false, 12, 0..=2) => u32::from(self.parameter[0]),
+            (true, 4, 0..=2) => u32::from_be_bytes(self.parameter),
+            (false, 3, 0..=15) | (true, 1, 0..=7) | (false, 11, 0..=1) | (true, 3, 0..=1) => 0,
+            _ => return Err(Error::Unsupported),
+        };
+        Ok((
+            Report {
+                kind: self.kind,
+                code: self.code,
+                info,
+            },
+            packet,
+        ))
+    }
+}

@@ -284,3 +284,141 @@ fn ping_queue_growth_obeys_byte_and_record_limits() {
     assert_eq!(socket.send_queue(), 64);
     assert!(!socket.can_send());
 }
+
+#[test]
+fn router_size_feedback_reaches_connected_udp_and_error_queue() {
+    use trames_tcpip_core::wire::{icmp, ip, transport::Udp};
+    for (family, level, err_opt, learn, mtu_opt, src, dst, router, proto, kind, code) in [
+        (
+            2,
+            0,
+            11,
+            10,
+            14,
+            "10.0.0.2:32142",
+            "10.0.0.3:32141",
+            "10.0.0.1",
+            ip::ICMP,
+            3,
+            4,
+        ),
+        (
+            10,
+            41,
+            25,
+            23,
+            24,
+            "[fd00::2]:32142",
+            "[fd00::3]:32141",
+            "fd00::1",
+            ip::ICMPV6,
+            2,
+            0,
+        ),
+    ] {
+        let fabric = Fabric::new().unwrap();
+        let net = fabric.environment(2, NetworkMode::Full).unwrap();
+        let servers = fabric.environment(3, NetworkMode::Full).unwrap();
+        let server = servers.socket(family, 2, 0).unwrap();
+        let client = net.socket(family, 2, 0).unwrap();
+        let src: SocketAddr = src.parse().unwrap();
+        let dst: SocketAddr = dst.parse().unwrap();
+        let router: IpAddr = router.parse().unwrap();
+        server.bind(dst).unwrap();
+        client.bind(src).unwrap();
+        client.set_option(level, err_opt, 1).unwrap();
+        client.set_option(level, learn, 2).unwrap();
+        client.connect(dst).unwrap();
+        assert_eq!(client.send(&[8; 1400], 0, None), Ok(1400));
+        assert_eq!(server.recv(1500, 0).unwrap().length, 1400);
+        let mut original = ip::IpHeader::new(src.ip(), dst.ip(), ip::UDP);
+        original.dont_fragment = family == 2;
+        let mut p = vec![0; original.size() + 1408];
+        original.emit(&mut p, 1408).unwrap();
+        Udp {
+            src_port: src.port(),
+            dst_port: dst.port(),
+            payload: &[8; 1400],
+        }
+        .emit(src.ip(), dst.ip(), &mut p[original.size()..])
+        .unwrap();
+        let msg = icmp::Message {
+            kind,
+            code,
+            parameter: 1280u32.to_be_bytes(),
+            data: &p[..original.size() + 12],
+        };
+        let h = ip::IpHeader::new(router, src.ip(), proto);
+        let mut wire = vec![0; h.size() + 8 + msg.data.len()];
+        h.emit(&mut wire, 8 + msg.data.len()).unwrap();
+        msg.emit(router, src.ip(), &mut wire[h.size()..]).unwrap();
+        {
+            let mut inner = fabric.0.borrow_mut();
+            let node = inner.nodes.get_mut(&net.0.key).unwrap();
+            assert!(node.port.receive_packet(wire));
+            node.dirty = true;
+            inner.tick();
+        }
+        assert_eq!(client.get_option(level, mtu_opt), Ok(1280));
+        assert_eq!(client.get_option(1, 4), Ok(90));
+        let record = client.recv(100, crate::MSG_ERRQUEUE).unwrap();
+        assert_eq!(record.data, [8; 4]);
+        let err = record.ip.error.unwrap();
+        assert_eq!(
+            (err.kind, err.code, err.info, err.reporter),
+            (kind, code, 1280, Some(router))
+        );
+        assert_eq!(client.send(&[0; 1400], 0, None), Err(NetError(90)));
+        assert_eq!(
+            client
+                .recv(100, crate::MSG_ERRQUEUE)
+                .unwrap()
+                .ip
+                .error
+                .unwrap()
+                .info,
+            1280
+        );
+        client.set_option(level, learn, 3).unwrap();
+        assert_eq!(client.send(&[1; 1400], 0, None), Ok(1400));
+        assert_eq!(server.recv(1500, 0).unwrap().length, 1400);
+    }
+}
+
+#[test]
+fn tcp_keepalive_policy_reaches_accepted_and_live_sockets() {
+    let fabric = Fabric::new().unwrap();
+    let net = fabric.environment(2, NetworkMode::Full).unwrap();
+    let listener = net.socket(2, 1, 0).unwrap();
+    for (level, name, value) in [(6, 4, 10), (6, 5, 3), (6, 6, 2), (1, 9, 1)] {
+        listener.set_option(level, name, value).unwrap();
+    }
+    let dest = "127.0.0.1:32143".parse().unwrap();
+    listener.bind(dest).unwrap();
+    listener.listen(3).unwrap();
+    let client = net.socket(2, 1, 0).unwrap();
+    assert_eq!(client.connect(dest), Err(NetError(115)));
+    let (peer, _) = listener.accept().unwrap();
+    let policy = || {
+        let inner = fabric.0.borrow();
+        let state = peer.state.borrow();
+        inner.nodes[&net.0.key]
+            .sockets
+            .get::<tcp::Socket>(state.handles[0])
+            .keepalive()
+    };
+    assert_eq!(
+        policy(),
+        Some(tcp::KeepAlive {
+            idle: Duration::from_secs(10),
+            interval: Duration::from_secs(3),
+            probes: 2
+        })
+    );
+    peer.set_option(6, 5, 7).unwrap();
+    peer.set_option(6, 6, 5).unwrap();
+    assert_eq!(policy().unwrap().interval, Duration::from_secs(7));
+    assert_eq!(policy().unwrap().probes, 5);
+    peer.set_option(1, 9, 0).unwrap();
+    assert_eq!(policy(), None);
+}

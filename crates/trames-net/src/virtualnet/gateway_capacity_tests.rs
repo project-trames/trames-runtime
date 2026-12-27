@@ -209,6 +209,13 @@ fn gateway_syn_negotiates_scaling_and_advertises_more_than_64k_after_handshake()
         }
     }
     assert!(large_window, "negotiated window never exceeded 64 KiB");
+    assert_eq!(mss, 1460);
+    let socket = a.sockets.get::<tcp::Socket>(client);
+    assert!(socket.timestamp_enabled());
+    // SYN MSS excludes TCP options. Two full data packets each spend
+    // twelve bytes on the timestamp and its alignment.
+    let mss = socket.send_mss();
+    assert_eq!(mss, 1448);
     // Observe the existing ACK policy on real emitted segments, using a
     // deterministic protocol clock rather than high-resolution wall sampling.
     let at = trames_tcpip_core::time::Instant::from_millis(1);

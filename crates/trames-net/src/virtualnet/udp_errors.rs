@@ -7,6 +7,7 @@ use trames_shared::{
     queue::{Record as Node, Records},
     state::Slot,
 };
+use trames_tcpip_core::wire::icmp::Report;
 
 #[derive(Debug)]
 struct Record {
@@ -233,7 +234,51 @@ impl udp::ErrorReceiver for Errors {
         code: u8,
         quote: &[u8],
     ) -> bool {
+        let kind = if peer.is_ipv6() { 1 } else { 3 };
+        udp::ErrorReceiver::report(
+            self,
+            connected,
+            reporter,
+            peer,
+            Report {
+                kind,
+                code,
+                info: 0,
+            },
+            quote,
+        )
+    }
+    fn report(
+        &self,
+        connected: bool,
+        reporter: IpAddr,
+        peer: SocketAddr,
+        report: Report,
+        quote: &[u8],
+    ) -> bool {
         let v6 = peer.is_ipv6();
+        let Report { kind, code, info } = report;
+        if !report.unreachable(v6) {
+            let (errno, hard) = match (v6, kind, code) {
+                (false, 3, 4) | (true, 2, 0) => (90, true),
+                (false, 11, _) | (true, 3, _) => (113, false),
+                (false, 12, _) | (true, 4, _) => (71, true),
+                _ => return false,
+            };
+            return self.report(
+                peer,
+                ExtendedError {
+                    errno,
+                    origin: if v6 { 3 } else { 2 },
+                    kind,
+                    code,
+                    info,
+                    reporter: Some(reporter),
+                },
+                quote,
+                connected && hard,
+            );
+        }
         let (errno, hard) = match (v6, code) {
             (false, 3) | (true, 4) => (111, true),
             (false, 2) => (92, true),
