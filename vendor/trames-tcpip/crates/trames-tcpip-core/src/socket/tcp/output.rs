@@ -94,9 +94,42 @@ impl Socket {
                 State::FinWait1 | State::Closing | State::LastAck
             )
     }
+    fn congestion_room(&self) -> usize {
+        let window = self.path.window();
+        let room = window.saturating_sub(self.tx.flight);
+        if self.sack || self.tx.recovery.is_some() || self.tx.urgent.is_some() {
+            return room;
+        }
+        let mss = self.send_mss();
+        if self.tx.pending() < mss {
+            return room;
+        }
+        // Limited Transmit (RFC 3042) for non-SACK flows at risk of
+        // running out of duplicate ACKs. Lend up to one full segment
+        // per ACK. Count bytes already sent above cwnd against the loan.
+        if (1..=2).contains(&self.tx.dup) && window <= 4 * mss {
+            let bound = window + usize::from(self.tx.dup) * mss;
+            let full = bound.saturating_sub(self.tx.flight) / mss;
+            if full != 0 {
+                return room.max(full * mss);
+            }
+        }
+        // With no SACK ranges the repair clock counts duplicate ACKs as
+        // whole segments. Avoid fragmenting a bulk write on tiny credits.
+        if self.tx.flight >= mss && room < mss / 2 {
+            return 0;
+        }
+        room
+    }
     fn send_room(&self) -> usize {
         let credit = self.tx.prr.as_ref().map_or_else(
-            || self.path.window().saturating_sub(self.tx.flight),
+            || {
+                self.congestion_room().min(
+                    self.pacing_window()
+                        .unwrap_or(usize::MAX)
+                        .saturating_sub(self.tx.flight),
+                )
+            },
             |r| r.credit,
         );
         self.tx
@@ -591,6 +624,50 @@ impl Socket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limited_transmit_borrows_once_per_duplicate_and_obeys_receive_credit() {
+        let mut s = Socket::new(65536, 65536);
+        let mss = s.send_mss();
+        s.tx.data.resize(10 * mss, 0);
+        s.tx.window = 8 * mss;
+        s.tx.flight = 3 * mss;
+        s.path.cwnd = s.tx.flight;
+        assert_eq!(s.send_room(), 0);
+        s.tx.dup = 1;
+        s.sack = true;
+        assert_eq!(s.send_room(), 0);
+        s.sack = false;
+        assert_eq!(s.send_room(), mss);
+        s.tx.flight += mss;
+        assert_eq!(s.send_room(), 0);
+        s.tx.dup = 2;
+        s.tx.window = s.tx.flight;
+        assert_eq!(s.send_room(), 0);
+        s.tx.window += 4 * mss;
+        assert_eq!(s.send_room(), mss);
+        s.tx.flight += mss;
+        assert_eq!(s.send_room(), 0);
+        assert_eq!(s.path.cwnd, 3 * mss);
+        s.tx.dup = 3;
+        assert_eq!(s.send_room(), 0);
+    }
+
+    #[test]
+    fn non_sack_bulk_waits_for_credit_but_short_writes_keep_their_room() {
+        let mut s = Socket::new(65536, 65536);
+        let mss = s.send_mss();
+        s.tx.window = 8 * mss;
+        s.tx.flight = 2 * mss;
+        s.path.cwnd = s.tx.flight + 100;
+        s.tx.data.resize(4 * mss, 0);
+        assert_eq!(s.send_room(), 0);
+        s.sack = true;
+        assert_eq!(s.send_room(), 100);
+        s.sack = false;
+        s.tx.data.truncate(s.tx.flight + 80);
+        assert_eq!(s.send_room(), 100);
+    }
 
     #[test]
     fn direct_segmentation_matches_gso_across_payload_and_sequence_wrap() {

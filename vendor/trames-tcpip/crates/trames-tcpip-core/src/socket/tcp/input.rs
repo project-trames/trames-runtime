@@ -182,7 +182,11 @@ impl Socket {
             0
         } else if restart {
             bytes.min(self.send_mss())
-        } else if recovering {
+        } else if recovering
+            || self
+                .pacing_window()
+                .is_some_and(|limit| limit < self.path.cwnd)
+        {
             0
         } else {
             bytes

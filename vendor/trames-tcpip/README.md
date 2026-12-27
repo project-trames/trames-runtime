@@ -104,11 +104,17 @@ Select `tcp::CongestionControl::Bbr` for an experimental [BBRv1-style controller
 The model retains ten delivery rounds of bandwidth samples and a ten-second
 minimum RTT. Startup, Drain, ProbeBW and ProbeRTT advance on traffic. This
 stack adds a flight limit on ECN or loss with persistent queueing after growth
-stalls. The limit reopens on measured delivery rounds. The
-[0.7 measurements](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.7/README.md)
-include both start orders, short links and a long-RTT case where the first
-sender can still dominate. To run the Linux TUN fixture with BBR, add
+stalls. The limit reopens on measured delivery rounds. To run the Linux
+TUN fixture with BBR, add
 `env TRAMES_TCP_BBR=1` after `unshare -n` before Python.
+
+With `set_pacing(true)` on Reno or CUBIC, and automatically on BBR, a
+backlogged sender can also limit outstanding payload when RTT rises.
+`pacing_window()` returns this additional limit in bytes or `None` when it
+is inactive. It releases the limit when bulk reverse traffic can account
+for the delay or a deep queue persists despite backing off. A fixed rate
+cap by itself does not enable delay control.
+Congestion recovery and receiver flow control still apply.
 
 Use `time::Instant::from_duration(elapsed)` or `from_micros` with the same
 monotonic origin on every queue. Keep the instant returned by
@@ -123,6 +129,10 @@ After a retransmission timeout the sender starts with one repair segment.
 Each advancing ACK can open at most one extra MSS during the restart, including
 when the ACK covers previously SACKed bytes. Without SACK, an ACK spanning
 more than the repair window triggers a single probe of the next hole.
+On small windows without SACK, [Limited Transmit](https://www.rfc-editor.org/rfc/rfc3042)
+can use each of the first two duplicate ACKs to send another segment
+within the receive window. With SACK, disjoint ranges can indicate
+reordering. The sender lets RACK time these holes before entering recovery.
 CUBIC applies [fast convergence](https://www.rfc-editor.org/rfc/rfc9438.html#section-4.7)
 and starts a new curve after a timeout.
 
@@ -165,7 +175,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.7" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.8" }
 ```
 
 ### Driving an Interface
@@ -327,13 +337,13 @@ FIFO with tail drop. The reverse path has propagation delay and no queue limit.
 The test verifies the delivered stream and final ACKs, then prints per-flow
 goodput over seconds 3–15, Jain’s fairness index and drops over the full run.
 The index is 1 for equal shares. The reference cases run with a 1 ms clock
-and with microsecond arrivals and deadlines. On a 12 Mbit/s, 20 ms path with
-one bandwidth-delay product of queue and 1 ms scheduling, CUBIC followed by
-BBR delivered 5.68 and 5.96 Mbit/s in 0.7. The fairness index rose from 0.665
-in 0.6 to 0.999. With microsecond scheduling those flows delivered 4.95 and
-6.70 Mbit/s. At 48 Mbit/s and 80 ms, 80 additional cases vary the stagger
-and 32 longer runs track the shares over two minutes. See the
-[per-flow results, loss sweeps and Linux measurements](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.7/README.md).
+and with microsecond arrivals and deadlines. Across the 108 cases shared
+with 0.7 the lowest index rose from 0.524 to 0.910. At 48 Mbit/s, 80 ms RTT
+and two bandwidth-delay products of queue, with BBR joining CUBIC 480 ms
+later, the split changed from 44.80/1.10 to 24.02/22.46 Mbit/s. A competing
+0.7 sender can still dominate. The suite also tests 84 more path and start
+combinations and 32 two-minute runs. See the
+[per-flow results, mixed versions, loss sweeps and Linux measurements](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.8/README.md).
 
 ### Linux Kernel TUN Interoperability
 
@@ -410,7 +420,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.7.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.8.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

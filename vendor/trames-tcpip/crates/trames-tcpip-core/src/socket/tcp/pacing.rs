@@ -1,5 +1,6 @@
 //! Schedule payload at microsecond deadlines. Keep fractional transmission
 //! time across packets, including GSO writes and late wakeups.
+mod flight;
 use super::*;
 
 const TICK: u128 = 1_000;
@@ -8,6 +9,7 @@ const CATCH_UP: u128 = 1_000_000;
 
 #[derive(Default, Debug)]
 pub(super) struct Pacer {
+    flight: flight::Flight,
     limit: Option<u64>,
     adaptive: bool,
     backlogged: bool,
@@ -15,6 +17,7 @@ pub(super) struct Pacer {
 }
 impl Pacer {
     pub fn reset(&mut self) {
+        self.flight = flight::Flight::default();
         self.next_ns = 0;
         self.backlogged = false;
     }
@@ -58,6 +61,29 @@ impl Pacer {
     }
 }
 impl Socket {
+    /// Current delay-based limit on outstanding payload bytes, if active.
+    /// The congestion and receiver windows can impose smaller limits.
+    pub fn pacing_window(&self) -> Option<usize> {
+        self.pacer.flight.limit()
+    }
+    pub(super) fn sample_queue(&mut self, now: Instant, rtt_us: Option<u64>, mss: usize) {
+        if (self.pacer.adaptive || self.path.bbr.is_some())
+            && self.path.mode != CongestionControl::None
+            && self.tx.recovery.is_none()
+            && self.tx.pending() >= mss
+            && let Some(us) = rtt_us
+        {
+            self.pacer.flight.observe(
+                now,
+                us,
+                self.path.srtt_us,
+                self.tx.flight,
+                mss,
+                self.rx.ack(),
+            );
+        }
+    }
+
     /// Enable window/RTT pacing for Reno or CUBIC. No idle timer is armed.
     pub fn set_pacing(&mut self, enabled: bool) {
         if self.pacer.adaptive != enabled {
@@ -96,6 +122,48 @@ impl Socket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delay_limit_needs_adaptive_pacing_and_backlog_and_resets_on_mode_changes() {
+        fn sample(s: &mut Socket) {
+            for at in [0, 10, 20] {
+                s.sample_queue(Instant::from_millis(at), Some(120_000), 1000);
+            }
+        }
+
+        let mut s = Socket::new(256_000, 256_000);
+        s.path.srtt_us = 80_000;
+        s.tx.flight = 120_000;
+        s.tx.data.resize(125_000, 0);
+        s.set_max_pacing_rate(Some(500_000));
+        sample(&mut s);
+        assert_eq!(s.pacing_window(), None);
+        assert_eq!(s.pacing_rate(), Some(500_000));
+
+        s.set_pacing(true);
+        s.tx.data.truncate(s.tx.flight);
+        sample(&mut s);
+        assert_eq!(s.pacing_window(), None);
+        s.tx.data.resize(125_000, 0);
+        sample(&mut s);
+        assert_eq!(s.pacing_window(), Some(108_000));
+        s.set_pacing(false);
+        assert_eq!(s.pacing_window(), None);
+
+        s.set_congestion_control(CongestionControl::Bbr);
+        sample(&mut s);
+        assert_eq!(s.pacing_window(), Some(108_000));
+        s.set_congestion_control(CongestionControl::Reno);
+        assert_eq!(s.pacing_window(), None);
+        s.set_pacing(true);
+        sample(&mut s);
+        assert_eq!(s.pacing_window(), Some(108_000));
+        s.set_max_pacing_rate(None);
+        assert_eq!(s.pacing_window(), None);
+        s.set_congestion_control(CongestionControl::None);
+        sample(&mut s);
+        assert_eq!(s.pacing_window(), None);
+    }
 
     #[test]
     fn late_wakeups_catch_up_one_millisecond_but_idle_never_banks_credit() {

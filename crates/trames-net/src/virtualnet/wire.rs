@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Private framed streams. Real backpressure and stable event readiness, no pump thread.
-use super::{ExternalLink, LinkWait, NetError};
+use super::{packet, ExternalLink, LinkWait, NetError};
 use crate::ethernet::Frame;
 use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc};
 use std::{path::Path, path::PathBuf};
@@ -334,6 +334,11 @@ impl Outbound {
     fn enqueue(&mut self, frame: Frame) -> bool {
         self.push(Message::new(frame))
     }
+    fn packet_slots(&self) -> usize {
+        // Charge partial writes in full, including the Ethernet header
+        // and the four-byte record length.
+        (QUEUE_BYTES - self.bytes) / (packet::MTU + 14 + 4)
+    }
     fn push(&mut self, m: Message) -> bool {
         if self.bytes + m.len() > QUEUE_BYTES {
             return false;
@@ -449,6 +454,35 @@ impl Inbound {
                 && bytes.len() >= 4 + u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize
         }
     }
+    // Consume only complete records. A control frame returns the whole
+    // suffix to the regular link in order, even across multiple reads.
+    fn records(
+        peer: u8,
+        bytes: &[u8],
+        left: &mut usize,
+        out: &mut Vec<(u8, Frame)>,
+        accept: &mut impl FnMut(u8, &[u8]) -> bool,
+    ) -> io::Result<usize> {
+        let mut used = 0;
+        while *left != 0 && bytes.len() - used >= 4 {
+            let header = &bytes[used..used + 4];
+            let n = u32::from_le_bytes(header.try_into().unwrap()) as usize;
+            if !(14..=MAX_FRAME).contains(&n) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let Some(packet) = bytes[used + 4..].get(..n) else {
+                break;
+            };
+            if !out.is_empty() || !accept(peer, packet) {
+                let frame =
+                    Frame::new(packet).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+                out.push((peer, frame));
+            }
+            *left -= 1;
+            used += 4 + n;
+        }
+        Ok(used)
+    }
     fn receive(
         &mut self,
         local: u8,
@@ -487,25 +521,9 @@ impl Inbound {
                 continue;
             }
             if let Some(peer) = self.peer {
-                if bytes.len() >= 4 {
-                    let n = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-                    if !(14..=MAX_FRAME).contains(&n) {
-                        return Err(io::ErrorKind::InvalidData.into());
-                    }
-                    if bytes.len() >= 4 + n {
-                        let bytes = &bytes[4..4 + n];
-                        // Only an uninterrupted prefix can be borrowed by
-                        // an active TCP queue. After a control frame, keep
-                        // the whole suffix in order for the regular link.
-                        if !out.is_empty() || !accept(peer, bytes) {
-                            let frame = Frame::new(bytes)
-                                .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-                            out.push((peer, frame));
-                        }
-                        left -= 1;
-                        self.start += 4 + n;
-                        continue;
-                    }
+                self.start += Self::records(peer, bytes, &mut left, out, &mut accept)?;
+                if left == 0 {
+                    break;
                 }
             }
             if reads == 8 {
@@ -514,8 +532,22 @@ impl Inbound {
             match (&*self.stream).read(scratch) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => {
-                    self.buffer.extend_from_slice(&scratch[..n]);
                     reads += 1;
+                    // Borrow a negotiated queue's read directly. Retain
+                    // partial records and anything past this turn's limit.
+                    let mut used = 0;
+                    if let Some(peer) = self
+                        .peer
+                        .filter(|_| self.start == self.buffer.len() && self.queue.is_some())
+                    {
+                        used = Self::records(peer, &scratch[..n], &mut left, out, &mut accept)?;
+                        if used == n && n < scratch.len() && out.is_empty() {
+                            // No partial header or payload. Leave further
+                            // arrivals to the next turn and rearm below.
+                            break;
+                        }
+                    }
+                    self.buffer.extend_from_slice(&scratch[used..n]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -604,14 +636,25 @@ impl Wire {
         if let Some(q) = &mut self.queues {
             dropped += q.flush(&self.wait);
         }
-        self.outgoing.retain(|peer, tx| match tx.flush(&self.wait) {
-            Ok(()) => true,
-            Err(_) => {
-                if let Some(q) = &mut self.queues {
-                    q.forget(*peer);
+        let mut sampled = false;
+        self.outgoing.retain(|peer, tx| {
+            // One fabric turn can emit several port batches between
+            // receive calls. If another batch might overflow a blocked
+            // ordinary stream, collect any pending writable edge once
+            // for the whole link. Never wait for a slow peer here.
+            if !sampled && tx.packet_slots() < packet::QUEUE && !tx.writable() {
+                self.wait.drain();
+                sampled = true;
+            }
+            match tx.flush(&self.wait) {
+                Ok(()) => true,
+                Err(_) => {
+                    if let Some(q) = &mut self.queues {
+                        q.forget(*peer);
+                    }
+                    dropped += tx.queue.len();
+                    false
                 }
-                dropped += tx.queue.len();
-                false
             }
         });
         dropped
@@ -721,6 +764,55 @@ impl Drop for Wire {
 mod tests {
     use super::*;
     use core::time::Duration;
+    #[test]
+    fn ordinary_writer_sees_restored_credit_before_the_next_port_batch() {
+        let dir = std::env::temp_dir().join(format!("tn-wire-credit-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut a = Wire::bind(dir.join("p2"), 2).unwrap();
+        let mut b = Wire::bind(dir.join("p3"), 3).unwrap();
+        let frame = Frame::build(mac(2), mac(3), 0x88b5, &[0x5a; packet::MTU]);
+        let record = frame.0.len() + 4;
+        let capacity = QUEUE_BYTES / record;
+        for _ in 0..capacity {
+            assert!(a.enqueue(3, frame.clone()));
+        }
+        assert_eq!(a.flush(), 0);
+        assert!(!a.outgoing[&3].writable());
+        // Fill the remaining slots. A reader can relieve the pressure
+        // between two port batches within one fabric turn.
+        let remaining = a.outgoing[&3].packet_slots();
+        for _ in 0..remaining {
+            assert!(a.enqueue(3, frame.clone()));
+        }
+        assert!(!a.enqueue(3, frame.clone()));
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut received = 0;
+        loop {
+            received += b.receive(capacity).len();
+            assert_eq!(a.flush(), 0);
+            if a.enqueue(3, frame.clone()) {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "stale write interest across port batches"
+            );
+            std::thread::yield_now();
+        }
+        let total = capacity + remaining + 1;
+        let until = Instant::now() + Duration::from_secs(3);
+        while received < total {
+            received += b.receive(capacity).len();
+            a.wait.drain();
+            assert_eq!(a.flush(), 0);
+            assert!(Instant::now() < until);
+        }
+        assert_eq!(received, total);
+        assert_eq!(a.outgoing[&3].bytes, 0);
+        drop((a, b));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn owned_ip_records_match_ethernet_at_every_partial_write_offset() {
         for (version, protocol, len) in [(4, 0x0800, 40), (6, 0x86dd, 1500)] {

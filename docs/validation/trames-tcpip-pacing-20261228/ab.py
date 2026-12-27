@@ -16,14 +16,14 @@ VERSIONS = ("0.6", "0.7")
 SIDES = ("client", "server")
 
 
-def schedule(n, pressure):
+def schedule(n, pressure, versions=VERSIONS, cases=CASES):
     for i in range(n):
         if pressure:
             yield i + 1, 1, "one", "bulk:8"
             continue
-        offset = i % len(CASES)
-        for case in CASES[offset:] + CASES[:offset]:
-            order = VERSIONS if (i + CASES.index(case)) % 2 == 0 else VERSIONS[::-1]
+        offset = i % len(cases)
+        for case in cases[offset:] + cases[:offset]:
+            order = versions if (i + cases.index(case)) % 2 == 0 else versions[::-1]
             for pos, version in enumerate(order, 1):
                 yield i + 1, pos, version, case
 
@@ -32,9 +32,9 @@ def measure(args):
     pressure = args.old is None
     if args.rounds < 1 or (not pressure and args.rounds % 2):
         raise ValueError("use complete pairs of AB and BA rounds")
-    binaries = {"0.6": args.old, "0.7": args.new, "one": args.new}
+    binaries = {args.versions[0]: args.old, args.versions[1]: args.new, "one": args.new}
     writer = None
-    for i, pos, version, case in schedule(args.rounds, pressure):
+    for i, pos, version, case in schedule(args.rounds, pressure, args.versions, args.cases):
         print(i, version, case, file=sys.stderr, flush=True)
         # Both releases negotiate queues. Use the same fixture, checks,
         # CPU accounting and counter parser for both sides of every pair.
@@ -49,18 +49,18 @@ def measure(args):
         sys.stdout.flush()
 
 
-def summarize(path):
+def summarize(path, versions=VERSIONS, cases=CASES):
     with path.open(newline="") as f:
         rows = list(csv.DictReader(f))
     if not rows:
         raise ValueError(f"empty file {path}")
     pressure = rows[0]["config"] == "one"
     n = int(rows[-1]["round"])
-    if (n < 1 or (not pressure and n % 2)
-            or len(rows) != n * (1 if pressure else len(CASES) * len(VERSIONS))):
+    if (n < 1 or (pressure and cases != CASES) or (not pressure and n % 2)
+            or len(rows) != n * (1 if pressure else len(cases) * len(versions))):
         raise ValueError(f"incomplete pairs in {path}")
     groups = {}
-    for expected, r in zip(schedule(n, pressure), rows):
+    for expected, r in zip(schedule(n, pressure, versions, cases), rows):
         case, version = r["case"], r["config"]
         if (int(r["round"]), int(r["position"]), version, case) != expected:
             raise ValueError(r)
@@ -92,6 +92,8 @@ def summarize(path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--versions", nargs=2, default=VERSIONS, metavar=("OLD", "NEW"))
+    parser.add_argument("--case", choices=CASES, help="compare or verify one workload in isolation")
     subs = parser.add_subparsers(dest="action", required=True)
     for name in ("compare", "pressure"):
         p = subs.add_parser(name)
@@ -105,9 +107,14 @@ if __name__ == "__main__":
         p.add_argument("--echoes", type=int, default=10000)
     subs.add_parser("summary").add_argument("files", type=Path, nargs="+")
     args = parser.parse_args()
+    if args.case and args.action == "pressure":
+        parser.error("the pressure test always uses eight streams on one queue")
+    args.cases = (args.case,) if args.case else CASES
+    if len(set(args.versions)) < 2 or "one" in args.versions:
+        parser.error("choose distinct version labels other than 'one'")
     if args.action == "summary":
         for path in args.files:
-            summarize(path)
+            summarize(path, args.versions, args.cases)
     elif not 0 < args.seconds < 30 or args.echoes < 1:
         parser.error("use a positive send window under 30 seconds and a positive echo count")
     else:

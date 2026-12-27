@@ -102,6 +102,23 @@ fn selective_partial_delivery_across_wrap_counts_each_byte_once() {
 }
 
 #[test]
+fn pacing_window_can_finish_a_high_gain_probe_after_a_full_rtt() {
+    let mut model = Model::default();
+    model.info.phase = BbrPhase::ProbeBw;
+    model.info.bandwidth_bytes_per_second = 10_000_000;
+    model.info.minimum_rtt_us = Some(80_000);
+    model.advance(ms(80), 0, 300_000, 301_000, 1000);
+    assert_eq!(model.cycle, 0);
+    model.cycle_start = ms(80);
+    model.probe_limited();
+    model.advance(ms(159), 0, 300_000, 301_000, 1000);
+    assert_eq!(model.cycle, 0);
+    model.advance(ms(160), 0, 300_000, 301_000, 1000);
+    assert_eq!(model.cycle, 1);
+    assert!(!model.probe_limited);
+}
+
+#[test]
 fn tiny_first_message_does_not_rate_limit_following_bulk_data() {
     let mut m = Model::default();
     let mut cwnd = 14_600;
@@ -172,9 +189,9 @@ fn loss_requires_queueing_over_a_whole_delivery_round() {
             };
             m.ack(ms(at), ack, 10_000, 1000, &d, &mut cwnd);
         }
-        assert!(!m.queued);
+        assert_eq!(m.queued_rtt_us, None);
         deliver(&mut m, &mut cwnd, 70, 0, false, 10_000);
-        assert_eq!(m.queued, !low_sample);
+        assert_eq!(m.queued_rtt_us.is_some(), !low_sample);
         let reduced = m.reduce(20_000, 1000, cwnd, CongestionEvent::Loss);
         if low_sample {
             assert_eq!(reduced, 19_000);
@@ -187,4 +204,21 @@ fn loss_requires_queueing_over_a_whole_delivery_round() {
         }
         assert_eq!(m.reduce(20_000, 1000, cwnd, CongestionEvent::Timeout), 1000);
     }
+}
+
+#[test]
+fn standing_delay_only_adjusts_the_window_and_respects_congestion_limits() {
+    let mut m = Model::default();
+    m.info.bandwidth_bytes_per_second = 1_000_000;
+    m.info.minimum_rtt_us = Some(80_000);
+    let pace = m.rate(100_000, 80_000);
+    assert_eq!(m.target(CWND_GAIN, 1000), 163_000);
+    m.queued_rtt_us = Some(160_000);
+    assert_eq!(m.target(CWND_GAIN, 1000), 243_000);
+    m.queued_rtt_us = Some(800_000);
+    assert_eq!(m.target(CWND_GAIN, 1000), 323_000);
+    assert_eq!(m.target(1000, 1000), 83_000);
+    assert_eq!(m.rate(100_000, 80_000), pace);
+    m.inflight_limit = Some(100_000);
+    assert_eq!(m.bound(m.target(CWND_GAIN, 1000)), 100_000);
 }

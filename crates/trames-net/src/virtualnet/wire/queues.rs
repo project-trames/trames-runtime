@@ -214,11 +214,9 @@ impl Wire {
 
 impl Channel {
     pub(in crate::virtualnet) fn tx_credit(&self) -> usize {
-        // One maximum-size IP packet, Ethernet header and record length.
-        // Charge partial writes in full. Reserve one ordinary port batch
-        // for a control handoff before the next writer wake.
-        ((QUEUE_BYTES - self.sender.tx.bytes) / (packet::MTU + 14 + 4))
-            .saturating_sub(packet::QUEUE)
+        // Reserve one ordinary port batch for a control handoff before
+        // the next writer wake.
+        self.sender.tx.packet_slots().saturating_sub(packet::QUEUE)
     }
 
     pub(in crate::virtualnet) fn send_ip(&mut self, packet: Vec<u8>) -> bool {
@@ -290,6 +288,9 @@ impl Channel {
     pub(in crate::virtualnet) fn broken(&self) -> bool {
         self.broken
     }
+    pub(in crate::virtualnet) fn idle(&self) -> bool {
+        self.rx.buffer.is_empty() && !self.rx.read.signal.ready() && !self.sender.tx.pending()
+    }
     pub(in crate::virtualnet) fn runnable(&self) -> bool {
         let tx = &self.sender.tx;
         self.rx.buffered() || self.rx.read.signal.ready() || tx.pending() && tx.writable()
@@ -342,6 +343,75 @@ mod tests {
         let key = a.queue_key(tuple).unwrap();
         let channel = a.take_channel(key).unwrap();
         (a, b, channel)
+    }
+
+    #[test]
+    fn short_reads_preserve_split_headers_payloads_and_control_handoffs() {
+        use trames_shared::io::Write;
+        let dir = std::env::temp_dir().join(format!("tnq-split-{}", std::process::id()));
+        let (a, b, mut channel) = connected(&dir);
+        let mut peer = &*b
+            .queues
+            .as_ref()
+            .unwrap()
+            .tx
+            .values()
+            .next()
+            .unwrap()
+            .tx
+            .stream;
+        let record = |f: &Frame| {
+            let mut bytes = (f.0.len() as u32).to_le_bytes().to_vec();
+            bytes.extend_from_slice(&f.0);
+            bytes
+        };
+        let first = frame(3, 2, 1);
+        let second = frame(3, 2, 2);
+        let control = Frame::build(mac(3), mac(2), 0x0806, &[0; 28]);
+        let last = frame(3, 2, 3);
+        let mut bytes = record(&first);
+        let split = record(&second);
+        bytes.extend_from_slice(&split[..2]);
+        peer.write_all(&bytes).unwrap();
+        let mut returned = Vec::new();
+        let mut got = Vec::new();
+        let until = Instant::now() + Duration::from_secs(3);
+        for end in [2, 19] {
+            if end > 2 {
+                peer.write_all(&split[2..end]).unwrap();
+            }
+            while channel.rx.buffer.len() < end {
+                assert!(Instant::now() < until && !channel.broken());
+                channel.receive_ip(8, &mut returned, |_, packet| {
+                    got.push(packet.to_vec());
+                    true
+                });
+            }
+            assert_eq!(channel.rx.buffer, &split[..end]);
+            assert!(!channel.idle());
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0], first.payload());
+            assert!(returned.is_empty());
+            channel.sender.scratch.fill(0xff);
+        }
+        let mut tail = split[19..].to_vec();
+        tail.extend(record(&control));
+        tail.extend(record(&last));
+        peer.write_all(&tail).unwrap();
+        while returned.len() < 2 {
+            assert!(Instant::now() < until && !channel.broken());
+            channel.receive_ip(8, &mut returned, |_, packet| {
+                got.push(packet.to_vec());
+                true
+            });
+        }
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1], second.payload());
+        assert_eq!(returned[0].1 .0, control.0);
+        assert_eq!(returned[1].1 .0, last.0);
+        assert!(channel.rx.buffer.is_empty());
+        drop((channel, a, b));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

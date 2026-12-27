@@ -139,6 +139,24 @@ the queue. The first exception and everything that follows stay in order
 for ordinary frame processing. Both paths count against the same read
 budget and use the existing record format.
 
+When a negotiated queue has no partial input, the reader can consume
+complete records directly from the shared scratch buffer. It saves an
+incomplete header, a partial packet or bytes beyond the current budget in
+the channel before reusing the scratch space. A short read ending at a
+complete, accepted record can end the turn. The existing subscription
+handles new input. A single flow with an empty send queue can also start
+a write without a speculative read if there is no buffered input, pending
+output, read notification or due deadline. A shared owner still services
+the other flows. Readiness changes are published after the turn.
+
+An ordinary TL2 v1 stream can fill during a fabric turn, which may send
+several batches between input polls. If a blocked stream has less than a
+port batch of room, the link checks for pending writable events once per
+flush before retrying the send. Each slot accounts for the complete IP
+packet, Ethernet header and record length. Partial writes retain their
+full charge. A slow peer can still exhaust the bounded FIFO. The check
+does not wait for a reader or enlarge the queue.
+
 Packets still carry Ethernet and IP headers and TCP checksums. A control
 segment, unknown flow or change in eligibility hands the channel and
 unprocessed input back in order. Control operations recover the same
@@ -299,6 +317,8 @@ bulk TCP, RTT and mixed traffic.
 The [0.7 report](../validation/trames-tcpip-pacing-20261228.md) compares
 the same automatic steering across two stack versions, including process
 CPU time, retransmissions, pacing and loss recovery.
+The [0.8 report](../validation/trames-tcpip-fairness-20261228.md) covers
+contention, bidirectional traffic, queue reads and cross-version transfers.
 
 ## Validation checkpoint — 2026-11-17
 

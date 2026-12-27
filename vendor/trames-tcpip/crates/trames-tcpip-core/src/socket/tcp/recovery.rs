@@ -123,7 +123,14 @@ impl Socket {
             self.path.cancel_sample();
             return;
         }
-        self.path.reduce(self.tx.flight, CongestionEvent::Loss);
+        // Extra data sent under Limited Transmit must not raise ssthresh.
+        // PRR still accounts for every byte on the wire.
+        let flight = if self.sack {
+            self.tx.flight
+        } else {
+            self.tx.flight.min(self.path.window())
+        };
+        self.path.reduce(flight, CongestionEvent::Loss);
         self.ecn.reduced(self.tx.next());
         self.tx.prr = Some(Prr::new(base, self.send_mss()));
     }
@@ -187,8 +194,13 @@ impl Socket {
             self.tx.scoreboard.duplicate(t.ack, self.tx.next());
         }
         let d = self.tx.scoreboard.update(now, t.ack, flight, sacks);
+        self.sample_queue(now, d.rtt_us, mss);
+        let budget = self.pacing_window();
         if let Some(model) = &mut self.path.bbr {
             let pipe = flight.saturating_sub(self.tx.scoreboard.sacked + self.tx.scoreboard.lost);
+            if budget.is_some_and(|limit| pipe.saturating_add(d.bytes) >= limit) {
+                model.probe_limited();
+            }
             model.ack(now, t.ack, pipe, mss, &d, &mut self.path.cwnd);
         }
         if n > 0 && !recovering && self.tx.flight != 0 {
@@ -285,6 +297,21 @@ impl Socket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limited_transmit_bytes_count_towards_prr_but_do_not_raise_ssthresh() {
+        let mut s = Socket::new(65_536, 65_536);
+        s.set_congestion_control(CongestionControl::Reno);
+        let mss = s.send_mss();
+        s.path.start(mss);
+        s.path.cwnd = 4 * mss;
+        s.sack = false;
+        s.tx.flight = 6 * mss;
+        s.enter_recovery(s.tx.flight, s.tx.una, Instant::ZERO);
+        assert_eq!(s.path.cwnd, 2 * mss);
+        assert_eq!(s.tx.prr.unwrap().base, 6 * mss);
+    }
+
     #[test]
     fn proportional_credit_counts_repairs_new_data_and_duplicate_reports_once() {
         let mut p = Prr::new(10_000, 1000);

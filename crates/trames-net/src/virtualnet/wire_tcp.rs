@@ -621,7 +621,13 @@ impl Socket {
         } else {
             !socket.can_send()
         };
-        if poll || data.scheduled.is_some_and(|d| d <= now) {
+        let progress = poll || data.scheduled.is_some_and(|d| d <= now);
+        // A solitary sender with no pending or outstanding data has no
+        // ACK credit to collect before its first write. Still service
+        // shared owners, partial records, notifications and due timers.
+        let idle =
+            !receive && socket.send_queue() == 0 && data.flows.len() == 1 && data.channel.idle();
+        if progress {
             data.ingress(now, time);
             data.progress(now, time);
         }
@@ -634,7 +640,7 @@ impl Socket {
         } else {
             let result = op(socket, read);
             if result.is_ok() && (!receive || socket.window_to_update()) {
-                if !poll && !receive {
+                if !progress && !receive && !idle {
                     data.ingress(now, time);
                 }
                 data.progress(now, time);

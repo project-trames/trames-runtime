@@ -9,6 +9,7 @@ use super::{CongestionEvent, Instant, Socket, sack::Delivery};
 use sampler::Sampler;
 const HIGH: u64 = 2885;
 const DRAIN: u64 = 347;
+const CWND_GAIN: u64 = 2000;
 const GAINS: [u64; 8] = [1250, 750, 1000, 1000, 1000, 1000, 1000, 1000];
 const WINDOW: usize = 10;
 const MIN_RTT_MS: u64 = 10_000;
@@ -58,10 +59,10 @@ pub(super) struct Model {
     saved_cwnd: usize,
     idle_resume: bool,
     last_delivery: Option<Instant>,
-    loss_in_cycle: bool,
+    probe_limited: bool,
     inflight_limit: Option<usize>,
     round_min_us: Option<u64>,
-    queued: bool,
+    queued_rtt_us: Option<u64>,
 }
 fn scale(n: u64, gain: u64) -> u64 {
     (u128::from(n) * u128::from(gain) / 1000).min(u128::from(u64::MAX)) as u64
@@ -105,6 +106,17 @@ impl Model {
         if bw == 0 {
             return MAX_CWND;
         }
+        // A deep standing queue shared with a loss-based sender can
+        // consume the entire two-BDP window. Leave room to probe at the
+        // measured delivery rate for 1.5 queued RTTs, capped at four
+        // base BDPs. Keep the pacing, drain and phase clocks unchanged.
+        let rtt = if gain == CWND_GAIN
+            && let Some(queued) = self.queued_rtt_us
+        {
+            (queued * 3 / 4).clamp(rtt, rtt * 2)
+        } else {
+            rtt
+        };
         let bdp = (u128::from(bw) * u128::from(rtt) / 1_000_000).min(MAX_CWND as u128) as u64;
         // Include three scheduling quanta for send, wire and receive.
         let quantum = (scale(bw, self.gain()) / 1_000_000).clamp(mss as u64, 65536);
@@ -138,13 +150,13 @@ impl Model {
         cwnd: usize,
         event: CongestionEvent,
     ) -> usize {
-        self.loss_in_cycle = true;
+        self.probe_limited = true;
         // The ten-round maximum can keep a sender at the old bottleneck
         // share long after another flow joins. After growth stalls, use a
         // congestion event to leave Startup early and limit the flight.
         // A single loss during initial growth still goes through PRR.
-        let pressure =
-            event == CongestionEvent::Ecn || self.queued && (self.filled || self.stagnant != 0);
+        let pressure = event == CongestionEvent::Ecn
+            || self.queued_rtt_us.is_some() && (self.filled || self.stagnant != 0);
         if pressure
             && self.info.phase != BbrPhase::ProbeRtt
             && self.info.bandwidth_bytes_per_second != 0
@@ -166,12 +178,17 @@ impl Model {
     fn bound(&self, window: usize) -> usize {
         window.min(self.inflight_limit.unwrap_or(MAX_CWND))
     }
+    // A paced sender may reach a lower flight bound before it can put
+    // 1.25 BDP on the wire. Still spend one minimum RTT probing.
+    pub fn probe_limited(&mut self) {
+        self.probe_limited = true;
+    }
     fn probe_bw(&mut self, now: Instant, ack: u32) {
         self.info.phase = BbrPhase::ProbeBw;
         // Vary the entry point per flow, never start in the low-gain slot.
         self.cycle = (ack as usize % 7 + 2) % GAINS.len();
         self.cycle_start = now;
-        self.loss_in_cycle = false;
+        self.probe_limited = false;
     }
     fn advance(&mut self, now: Instant, ack: u32, pipe: usize, prior: usize, mss: usize) {
         if self.info.phase == BbrPhase::Drain && pipe <= self.target(1000, mss) {
@@ -185,14 +202,14 @@ impl Model {
             .saturating_sub(self.cycle_start.total_micros());
         let full = elapsed >= self.info.minimum_rtt_us.unwrap_or(1);
         let due = match self.cycle {
-            0 => full && (self.loss_in_cycle || prior >= self.bound(self.target(GAINS[0], mss))),
+            0 => full && (self.probe_limited || prior >= self.bound(self.target(GAINS[0], mss))),
             1 => full || pipe <= self.target(1000, mss),
             _ => full,
         };
         if due {
             self.cycle = (self.cycle + 1) % GAINS.len();
             self.cycle_start = now;
-            self.loss_in_cycle = false;
+            self.probe_limited = false;
         }
     }
 }
@@ -256,11 +273,11 @@ impl Model {
         // loss as sustained queueing. An explicit ECN signal needs no delay
         // evidence. Keep the round separate from the ten-second minimum.
         if sample.as_ref().is_some_and(|s| s.round_start) {
-            self.queued = self
-                .round_min_us
-                .take()
-                .zip(self.info.minimum_rtt_us)
-                .is_some_and(|(min, base)| min > base + base / 4);
+            self.queued_rtt_us = self.round_min_us.take().filter(|&min| {
+                self.info
+                    .minimum_rtt_us
+                    .is_some_and(|base| min > base + base / 4)
+            });
         }
         if let Some(rtt) = d.rtt_us {
             self.round_min_us = Some(self.round_min_us.map_or(rtt, |min| min.min(rtt)));
@@ -308,7 +325,7 @@ impl Model {
             }
             return;
         }
-        let target = self.bound(self.target(if self.filled { 2000 } else { HIGH }, mss));
+        let target = self.bound(self.target(if self.filled { CWND_GAIN } else { HIGH }, mss));
         if self.filled || *cwnd < target {
             let increased = cwnd.saturating_add(d.bytes);
             *cwnd = if self.filled {

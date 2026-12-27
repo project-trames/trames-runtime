@@ -193,7 +193,7 @@ impl Scoreboard {
             self.extra = 0;
         }
     }
-    fn delivered(&mut self, r: Run, now: Instant, d: &mut Delivery) {
+    fn delivered(&mut self, r: Run, now: Instant, previous: Option<u32>, d: &mut Delivery) {
         let len = r.len();
         if r.status == Status::Sacked {
             self.sacked -= len;
@@ -222,8 +222,16 @@ impl Scoreboard {
         self.rtt_us = us;
         if self.recent.is_none_or(|old| r.newer(old)) {
             self.recent = Some(r);
-        } else if !r.retried {
+        }
+        if !r.retried && previous.is_some_and(|end| after(end, r.end)) {
             self.reordered = true;
+            // A late original is direct reordering evidence. Give the
+            // next holes three quarters of a minimum RTT, bounded by
+            // SRTT below. DSACK can still extend this once per round.
+            if !self.options.static_window {
+                self.extra = self.extra.max(2);
+                self.persist = 16;
+            }
         }
     }
 
@@ -235,6 +243,9 @@ impl Scoreboard {
         sacks: &[(u32, u32)],
     ) -> Delivery {
         let mut d = Delivery::default();
+        // SACK blocks within one ACK need not be in sequence order. Only
+        // delivery established by an earlier ACK can prove reordering.
+        let previous = self.recent.map(|r| r.end);
         while let Some(mut r) = self.runs.front().copied() {
             if !after(ack, r.start) {
                 break;
@@ -248,7 +259,7 @@ impl Scoreboard {
             } else {
                 self.runs.pop_front();
             }
-            self.delivered(r, now, &mut d);
+            self.delivered(r, now, previous, &mut d);
         }
         if self.round.is_some_and(|r| !after(r, ack)) {
             self.round = None;
@@ -299,7 +310,7 @@ impl Scoreboard {
             let mut range = self.runs[i];
             for k in i..j {
                 let r = self.runs[k];
-                self.delivered(r, now, &mut d);
+                self.delivered(r, now, previous, &mut d);
                 range.end = r.end;
                 range.sent = range.sent.max(r.sent);
                 range.retried |= r.retried;
@@ -324,29 +335,26 @@ impl Scoreboard {
         } else {
             self.extra
         };
-        let allowance =
-            if !self.reordered && (recovery || !self.options.time_only && self.sacked >= 3 * mss) {
-                0
-            } else {
-                (self.min_rtt_us * (1 + u64::from(extra)))
-                    .div_ceil(4)
-                    .clamp(1, srtt_us.max(1))
-            };
         let fast = self.allow_dup_ack();
+        let allowance = if (!self.reordered && recovery) || (fast && self.sacked >= 3 * mss) {
+            0
+        } else {
+            (self.min_rtt_us * (1 + u64::from(extra)))
+                .div_ceil(4)
+                .clamp(1, srtt_us.max(1))
+        };
         let mut changed = false;
         let mut bytes = 0;
-        let mut blocks = 0;
         for r in self.runs.iter_mut().rev() {
             if r.status == Status::Sacked {
                 bytes += r.len();
-                blocks += 1;
                 continue;
             }
             if r.status != Status::Sent || !latest.newer(*r) {
                 continue;
             }
             let at = r.sent + Duration::from_micros(self.rtt_us + allowance);
-            if at <= now || fast && !r.retried && (bytes > 2 * mss || blocks >= 3) {
+            if at <= now || fast && !r.retried && bytes > 2 * mss {
                 r.status = Status::Lost;
                 self.lost += r.len();
                 changed = true;
@@ -370,8 +378,11 @@ impl Scoreboard {
         self.lost += self.runs[0].len();
         true
     }
+    // Multiple disjoint ranges can be the first sign of reordering.
+    // Before counting a train of duplicate ACKs as loss, let RACK time
+    // those holes. One contiguous train retains the fast path.
     pub fn allow_dup_ack(&self) -> bool {
-        !self.options.time_only && !self.reordered
+        !self.options.time_only && !self.reordered && self.blocks <= 1
     }
 }
 
@@ -421,6 +432,8 @@ mod tests {
             ],
         );
         assert_eq!((d.bytes, s.sacked, s.blocks), (14, 14, 1));
+        assert!(!s.reordered);
+        assert_eq!(s.extra, 0);
         assert_eq!(s.update(now, a, 64, &[span(10, 24)]).bytes, 0);
         s.update(now, a, 64, &[span(28, 32), span(38, 42)]);
         assert!(s.detect(Instant::from_millis(30), 12, 20_000, false));
@@ -454,6 +467,45 @@ mod tests {
         s.update(at(46), 0, 3000, &[(1000, 3000)]);
         assert!(s.detect(at(46), 1000, 20_000, true));
         assert_eq!(s.repair(0), Some((0, 1000)));
+    }
+
+    #[test]
+    fn disjoint_ranges_retain_a_timer_before_reordering_is_confirmed() {
+        let at = Instant::from_millis;
+        let mut s = Scoreboard::default();
+        s.sent(0, 6000, at(0));
+        s.update(at(20), 0, 6000, &[(1000, 3000), (4000, 6000)]);
+        assert!(!s.reordered);
+        assert!(!s.allow_dup_ack());
+        assert!(!s.detect(at(20), 1000, 20_000, false));
+        assert_eq!(s.timer, Some(at(25)));
+        assert!(s.detect(at(25), 1000, 20_000, false));
+        assert_eq!(s.lost, 2000);
+    }
+
+    #[test]
+    fn only_a_late_original_expands_the_adaptive_allowance() {
+        let at = Instant::from_millis;
+        for (static_window, retried, delay) in
+            [(false, false, 15), (true, false, 5), (false, true, 5)]
+        {
+            let mut s = Scoreboard::default();
+            s.options.static_window = static_window;
+            let base = u32::MAX - 1999;
+            let seq = |n| base.wrapping_add(n);
+            s.sent(base, 3000, at(0));
+            if retried {
+                s.retransmit(seq(1000), 1000, at(1));
+            }
+            s.update(at(20), base, 3000, &[(seq(2000), seq(3000))]);
+            s.update(at(21), base, 3000, &[(seq(1000), seq(3000))]);
+            assert!(!s.detect(at(21), 1000, 20_000, false));
+            assert_eq!(s.timer, Some(at(if retried { 20 } else { 21 } + delay)));
+            for _ in 0..16 {
+                s.end_recovery();
+            }
+            assert_eq!(s.extra, 0);
+        }
     }
 
     #[test]

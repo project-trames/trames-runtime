@@ -55,11 +55,17 @@ Use `set_ecn` before opening to enable classic ECN. `set_pacing` and `set_max_pa
 
 Select `tcp::CongestionControl::Bbr` for an experimental [BBRv1-style controller](https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control-00). It estimates [delivery rate](https://datatracker.ietf.org/doc/html/draft-cheng-iccrg-delivery-rate-estimation-02) from cumulative and selective ACKs. Only BBR sockets allocate sample history. `bbr_info()` returns the current phase, rate estimate, minimum RTT and round count. Pacing is always active in BBR and respects the application rate cap. CUBIC remains the default.
 
-In 0.7, `BbrInfo::minimum_rtt_us` reports the minimum RTT in microseconds and
+`BbrInfo::minimum_rtt_us` reports the minimum RTT in microseconds and
 `minimum_rtt_ms` rounds up. ECN or loss with sustained queueing after a
-bandwidth plateau can limit bytes in flight. Competing flows on a long-RTT
-FIFO can still receive uneven shares. See the
-[measurements and limitations](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.7/README.md).
+bandwidth plateau can limit bytes in flight.
+
+In 0.8, Reno and CUBIC with `set_pacing(true)`, and BBR with its built-in
+pacing, also respond to queueing delay on a backlogged connection.
+`pacing_window()` reports the additional limit on outstanding payload
+in bytes or `None` when inactive. A fixed rate cap alone leaves this
+control off. The limit can relax under sustained cross traffic.
+Senders running different versions may still divide a shared FIFO
+unevenly. See the [measurements and limitations](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.8/README.md).
 
 ## Quick Start
 
@@ -67,7 +73,7 @@ Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.7"
+trames-tcpip-core = "0.8"
 ```
 
 Implement `Device` for your layer-3 packet link, then drive `Interface` on packet arrival, socket I/O, or timer expiry:
@@ -123,7 +129,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.7.0`. Routing, Ethernet switching, ARP/NDP, firewall policy, and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.8.0`. Routing, Ethernet switching, ARP/NDP, firewall policy, and host socket lifecycles belong to the embedding application.
 
 ## License
 
