@@ -114,12 +114,30 @@ sources, handles ready or due queues and incorporates their deadlines
 into the next wake. It can deliver a read edge on one queue while another
 is busy. Completed callbacks run after releasing the data and registry locks.
 
+Each owner reads the monotonic clock after obtaining the queue. Reading it
+before the borrow can put a driver behind an intervening application send
+and cause PAWS to reject valid data. Local pairs and Wire queues use the
+same microsecond origin as the parent interface. TCP timestamp options
+still count milliseconds. The next wake follows the earliest deadline or
+readiness event. No periodic tick is needed.
+
 Each direction charges complete records, including partially written ones,
 against its existing 2 MiB limit. A queue only asks TCP to produce as many
 full MTU frames as can fit after reserving one ordinary port batch for
 handoff. At zero credit the queue still accepts data and ACKs. A writable
 event resumes output. The ordinary path also checks for write edges between
 batches when it has a blocked queue.
+
+One credit covers one physical IP packet. TCP can prepare up to 64
+consecutive segments within the remaining credits, poll work and ring
+space. It assigns individual IPv4 IDs and checksums. A queued Wire write
+keeps the length and Ethernet header alongside the owned IP buffer and
+submits both slices in order. On input, the direct path checks the
+addresses, protocol, lengths, checksums and socket eligibility while the
+record is still in the read buffer. Only the accepted IP bytes move into
+the queue. The first exception and everything that follows stay in order
+for ordinary frame processing. Both paths count against the same read
+budget and use the existing record format.
 
 Packets still carry Ethernet and IP headers and TCP checksums. A control
 segment, unknown flow or change in eligibility hands the channel and
@@ -278,6 +296,9 @@ and measured HVF and WHPX guest transfers.
 The [multi-queue report](../validation/trames-tcpip-queues-20261227.md)
 compares the previous Wire path, one queue and automatic steering for
 bulk TCP, RTT and mixed traffic.
+The [0.7 report](../validation/trames-tcpip-pacing-20261228.md) compares
+the same automatic steering across two stack versions, including process
+CPU time, retransmissions, pacing and loss recovery.
 
 ## Validation checkpoint — 2026-11-17
 

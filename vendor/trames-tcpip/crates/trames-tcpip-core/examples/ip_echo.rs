@@ -146,7 +146,7 @@ fn main() {
     let mut opened = false;
     let mut scratch = vec![0; 65536];
     let start = Clock::now();
-    let clock = || Instant::from_millis(start.elapsed().as_millis() as u64);
+    let clock = || Instant::from_duration(start.elapsed());
     loop {
         #[cfg(feature = "ethernet")]
         if let Some(port) = &mut link.port {

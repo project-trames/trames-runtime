@@ -42,11 +42,24 @@ The `async` feature exposes `asynchronous::Driver` and `AsyncDevice` without add
 
 For one shared listener, use `iface::TcpQueue` after accepting a connection. Each queue owns the original sockets, protocol deadlines and packet rings for its assigned flows. Keep routing and port allocation on the parent. Poll on I/O and timer events, pass on readiness with the original handles, and drain output in order. Use `poll_with_credit` to bound output to available device slots while continuing to process input. Before control changes or closing, restore the queue to its original interface and table. The application supplies workers and packet steering.
 
-## TCP options
+## TCP timers and options
+
+Use `time::Instant::from_duration` or `from_micros` with a common monotonic
+origin. Service `poll_at` deadlines at microsecond precision where possible.
+On a millisecond timer, use `at.total_micros().div_ceil(1000)` for the next
+deadline. `total_millis()` truncates. The pacer carries fractional transmission
+time between packets and limits catch-up after a late wake to one millisecond.
+TCP timestamp options keep their millisecond clock.
 
 Use `set_ecn` before opening to enable classic ECN. `set_pacing` and `set_max_pacing_rate` control timed data transmission. `set_buffer_autotune` allows each direction to grow within a caller-specified maximum. Repeated timeouts can trigger packetization-layer MTU discovery without ICMP. All deadlines use the interface clock.
 
 Select `tcp::CongestionControl::Bbr` for an experimental [BBRv1-style controller](https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control-00). It estimates [delivery rate](https://datatracker.ietf.org/doc/html/draft-cheng-iccrg-delivery-rate-estimation-02) from cumulative and selective ACKs. Only BBR sockets allocate sample history. `bbr_info()` returns the current phase, rate estimate, minimum RTT and round count. Pacing is always active in BBR and respects the application rate cap. CUBIC remains the default.
+
+In 0.7, `BbrInfo::minimum_rtt_us` reports the minimum RTT in microseconds and
+`minimum_rtt_ms` rounds up. ECN or loss with sustained queueing after a
+bandwidth plateau can limit bytes in flight. Competing flows on a long-RTT
+FIFO can still receive uneven shares. See the
+[measurements and limitations](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.7/README.md).
 
 ## Quick Start
 
@@ -54,7 +67,7 @@ Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.6"
+trames-tcpip-core = "0.7"
 ```
 
 Implement `Device` for your layer-3 packet link, then drive `Interface` on packet arrival, socket I/O, or timer expiry:
@@ -110,7 +123,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.6.0`. Routing, Ethernet switching, ARP/NDP, firewall policy, and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.7.0`. Routing, Ethernet switching, ARP/NDP, firewall policy, and host socket lifecycles belong to the embedding application.
 
 ## License
 

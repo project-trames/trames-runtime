@@ -414,11 +414,7 @@ impl Socket {
         if !exchange.valid(time) {
             return None;
         }
-        let now = Tick::from_millis(
-            time.saturating_duration_since(exchange.started)
-                .as_millis()
-                .min(u64::MAX as u128) as u64,
-        );
+        let now = Tick::from_duration(time.saturating_duration_since(exchange.started));
         let due = exchange.scheduled.is_some_and(|at| at <= now);
         if due {
             exchange.progress(now, time);

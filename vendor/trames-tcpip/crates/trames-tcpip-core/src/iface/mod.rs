@@ -157,6 +157,7 @@ impl Context {
     }
 }
 type Output = (Vec<u8>, PacketMeta);
+pub(crate) type Segments = (alloc::vec::IntoIter<Vec<u8>>, PacketMeta);
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Progress {
@@ -176,7 +177,7 @@ pub struct Interface {
     fragments: Option<fragment::Transmit>,
     // The interface retains the ordered suffix after a partial turn.
     ingress: Option<(alloc::vec::IntoIter<Vec<u8>>, PacketMeta)>,
-    segments: Option<(alloc::vec::IntoIter<Vec<u8>>, PacketMeta)>,
+    segments: Option<Segments>,
     reassembly: fragment::Reassembly,
     serial: u32,
     more: bool,
@@ -297,7 +298,7 @@ impl Interface {
         device: &mut impl Device,
         sockets: &mut SocketSet<'_>,
     ) -> Progress {
-        self.exchange(now, device, sockets, None, usize::MAX)
+        self.exchange(now, device, sockets, None, usize::MAX, 0)
     }
     /// Offer unmatched TCP SYNs and UDP datagrams to caller-controlled
     /// admission. Nonlocal destinations still require explicit set_any_ip.
@@ -308,7 +309,7 @@ impl Interface {
         sockets: &mut SocketSet<'_>,
         forwarder: &mut dyn Forwarder,
     ) -> Progress {
-        self.exchange(now, device, sockets, Some(forwarder), usize::MAX)
+        self.exchange(now, device, sockets, Some(forwarder), usize::MAX, 0)
     }
     fn queue_output(
         &mut self,
@@ -344,6 +345,7 @@ impl Interface {
         sockets: &mut SocketSet<'_>,
         mut forwarder: Option<&mut dyn Forwarder>,
         tx_credit: usize,
+        burst_room: usize,
     ) -> Progress {
         self.cx.now = now;
         self.cx.udp_pressure = false;
@@ -374,7 +376,7 @@ impl Interface {
         }
         // Alternate eligible egress with ingress. A perpetual receive
         // stream must not starve ACKs, retransmissions or another writer.
-        for _ in 0..limit {
+        for turn in 0..limit {
             let writable = progress.transmitted < tx_credit;
             if let Some((bytes, meta)) = self.retry.take() {
                 if !writable {
@@ -437,7 +439,12 @@ impl Interface {
                 return progress;
             } else if let Some((_handle, s)) = sockets.pop_due(now) {
                 match s {
-                    Socket::Tcp(s) => s.output(&mut self.cx, device),
+                    Socket::Tcp(s) => {
+                        let burst = burst_room
+                            .saturating_sub(progress.transmitted)
+                            .min((limit - turn) / 2);
+                        s.output(&mut self.cx, device, burst, &mut self.segments)
+                    }
                     Socket::Udp(u) => {
                         let output = u.output(&mut self.cx, &mut mtu, device.fragments_at_egress());
                         if let Some((packet, meta)) = &output

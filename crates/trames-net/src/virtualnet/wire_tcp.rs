@@ -77,7 +77,6 @@ struct Flow {
 
 struct Exchange {
     node: u64,
-    local: u8,
     peer: u8,
     started: Instant,
     switch: Arc<Switch>,
@@ -238,7 +237,6 @@ impl Inner {
             let channel = wire.take_channel(end.owner.key)?;
             *held = Some(Box::new(Exchange {
                 node: key,
-                local: node.id,
                 peer: remote,
                 started: self.started,
                 switch: self.ethernet_switch.clone(),
@@ -296,6 +294,7 @@ impl Inner {
     pub(super) fn wire_turn(
         &mut self,
         signal: &Arc<IoSignal>,
+        mut clock: impl FnMut() -> Instant,
     ) -> core::result::Result<Option<ProtocolSnapshot>, IoSubscription> {
         if self.wire_tcp.active.is_empty()
             || !self.active_tcp.is_empty()
@@ -307,11 +306,10 @@ impl Inner {
         let external = self.external.as_ref().unwrap().waiter();
         external.drain();
         let mut deadline = self.deadline();
-        let time = Instant::now();
+        let time = clock();
         if deadline.is_some_and(|d| d <= time) {
             return Ok(None);
         }
-        let now = self.now();
         // This event source covers every channel. Publish edges for the
         // other queues even if one application still owns its admission.
         // Retry after the first busy owner releases to rebuild the deadline.
@@ -329,6 +327,11 @@ impl Inner {
                 }
             };
             let data = held.as_mut().expect("registered Wire owner");
+            // An application can advance this queue between the shared
+            // readiness snapshot and admission. Sample under custody so the
+            // TCP timestamp and timer clock cannot move backwards.
+            let time = clock();
+            let now = data.tick(time);
             if !data.valid(time) {
                 return Ok(None);
             }
@@ -452,60 +455,46 @@ impl Exchange {
     }
 
     fn tick(&self, time: Instant) -> Tick {
-        Tick::from_millis(
-            time.saturating_duration_since(self.started)
-                .as_millis()
-                .min(u64::MAX as u128) as u64,
-        )
+        Tick::from_duration(time.saturating_duration_since(self.started))
     }
 
     fn ingress(&mut self, now: Tick, time: Instant) {
-        self.channel.receive(64, &mut self.rx);
-        let mut used = 0;
+        let before = self.stats.rx_packets;
         let mut traffic = Traffic::default();
-        for (peer, frame) in &self.rx {
-            if *peer != self.peer
-                || frame.source() != mac(self.peer)
-                || frame.destination() != mac(self.local)
-                || frame.0.len() > packet::MTU + 14
-                || !matches!(frame.outer_protocol(), 0x0800 | 0x86dd)
-            {
-                break;
-            }
-            let bytes = frame.payload();
-            let Some(h) = packet::header(bytes) else {
-                break;
-            };
-            if h.protocol != 6
-                || h.fragmented
-                || !packet::valid_transport_after_header(bytes, &h)
-                || (frame.outer_protocol() == 0x0800) != h.tuple.source.is_ipv4()
-            {
-                break;
-            }
-            let Some(flow) = self.flows.get(&Tuple {
-                source: h.tuple.destination,
-                destination: h.tuple.source,
-            }) else {
-                break;
-            };
-            let meta = PacketMeta {
-                ingress_index: 2,
-                ..Default::default()
-            };
-            if self.queue.receive(now, (bytes.to_vec(), meta)).is_err() {
-                break;
-            }
-            self.stats.rx_packets += 1;
-            self.stats.rx_bytes += bytes.len() as u64;
-            traffic.add(flow, bytes.len() as u64, time, false);
-            used += 1;
-        }
+        self.channel
+            .receive_ip(64, &mut self.rx, |protocol, bytes| {
+                let Some(h) = packet::header(bytes) else {
+                    return false;
+                };
+                if h.protocol != 6
+                    || h.fragmented
+                    || !packet::valid_transport_after_header(bytes, &h)
+                    || (protocol == 0x0800) != h.tuple.source.is_ipv4()
+                {
+                    return false;
+                }
+                let Some(flow) = self.flows.get(&Tuple {
+                    source: h.tuple.destination,
+                    destination: h.tuple.source,
+                }) else {
+                    return false;
+                };
+                let meta = PacketMeta {
+                    ingress_index: 2,
+                    ..Default::default()
+                };
+                if self.queue.receive(now, (bytes.to_vec(), meta)).is_err() {
+                    return false;
+                }
+                self.stats.rx_packets += 1;
+                self.stats.rx_bytes += bytes.len() as u64;
+                traffic.add(flow, bytes.len() as u64, time, false);
+                true
+            });
         traffic.flush(false);
-        if used != 0 {
+        if self.stats.rx_packets != before {
             self.switch
                 .learn(0, mac(self.peer), u32::from(self.peer), 30000);
-            self.rx.drain(..used);
         }
     }
 
@@ -518,16 +507,14 @@ impl Exchange {
         let single = (self.flows.len() == 1).then(|| self.flows.values().next().unwrap());
         for (mut bytes, _) in self.tx.drain(..) {
             packet::auto_flow_label(&mut bytes, self.settings.as_deref());
-            let protocol = if bytes[0] >> 4 == 4 { 0x0800 } else { 0x86dd };
             let len = bytes.len() as u64;
-            let frame = Frame::build(mac(self.local), mac(self.peer), protocol, &bytes);
-            if !self.channel.send(frame) {
+            let flow =
+                single.or_else(|| packet::header(&bytes).and_then(|h| self.flows.get(&h.tuple)));
+            if !self.channel.send_ip(bytes) {
                 self.stats.tx_dropped += 1;
             }
             self.stats.tx_packets += 1;
             self.stats.tx_bytes += len;
-            let flow =
-                single.or_else(|| packet::header(&bytes).and_then(|h| self.flows.get(&h.tuple)));
             traffic.add(
                 flow.expect("output from assigned TCP socket"),
                 len,

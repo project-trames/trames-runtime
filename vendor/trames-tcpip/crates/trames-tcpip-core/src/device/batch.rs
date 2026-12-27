@@ -32,6 +32,9 @@ impl Batch {
     pub fn receive_capacity(&self) -> usize {
         self.capacity - self.rx.len()
     }
+    pub(crate) fn transmit_capacity(&self) -> usize {
+        self.capacity - self.tx.len()
+    }
     /// Takes a prefix without touching the unaccepted suffix.
     pub fn receive_batch(&mut self, input: &mut VecDeque<Packet>) -> usize {
         let n = input.len().min(self.receive_capacity());

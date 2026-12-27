@@ -89,16 +89,45 @@ The runnable [UDP queue example](crates/trames-tcpip-core/examples/udp_queues.rs
 
 Run `cargo test -p trames-tcpip-core --test streams queues::` for [working examples](crates/trames-tcpip-core/tests/streams/queues.rs) covering concurrent workers, loss, short writes, slot reuse and FIN handoff.
 
+Each transmit credit buys one physical IP packet. A private queue can prepare
+up to 64 packets from one contiguous range of TCP sequence space, limited by
+the pacing budget, congestion and receive windows, ring capacity and remaining
+poll work. It reserves consecutive IPv4 IDs and computes individual checksums.
+Ordinary devices still receive MTU-sized packets unless they opt into offload.
+
 ## Loss recovery, congestion and scheduling
 
 The sender maintains a transmission history per outstanding byte range. Selective ACKs drive [RACK-TLP](https://www.rfc-editor.org/rfc/rfc8985) and duplicate reports adapt the reordering allowance. One tail probe can send fresh data within the advertised window or retransmit the last segment. The normal retransmission timeout remains armed. [PRR](https://www.rfc-editor.org/rfc/rfc9937) accounts for newly delivered bytes and charges repairs and new data to the same allowance. Reno and CUBIC use [HyStart++](https://www.rfc-editor.org/rfc/rfc9406) during initial slow start.
 
 Select `tcp::CongestionControl::Bbr` for an experimental [BBRv1-style controller](https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control-00). It estimates [delivery rate](https://datatracker.ietf.org/doc/html/draft-cheng-iccrg-delivery-rate-estimation-02) from cumulative and selective ACKs. Only BBR sockets allocate sample history. `bbr_info()` returns the current phase, rate estimate, minimum RTT and round count. Pacing is always active in BBR and respects the application rate cap. CUBIC remains the default.
 
-The controller uses integer gains, ten delivery rounds for bandwidth and ten seconds for minimum RTT. Startup, Drain, ProbeBW and ProbeRTT run on data and acknowledgements. It shares the stack’s loss recovery, classic ECN and millisecond clock. This is an experimental implementation of the original model. BBRv3, equivalence to Linux, fairness on mixed bottlenecks and sub-millisecond pacing are outside its claims. To exercise it in the Linux TUN fixture, add `env TRAMES_TCP_BBR=1` after `unshare -n` before Python.
+The model retains ten delivery rounds of bandwidth samples and a ten-second
+minimum RTT. Startup, Drain, ProbeBW and ProbeRTT advance on traffic. This
+stack adds a flight limit on ECN or loss with persistent queueing after growth
+stalls. The limit reopens on measured delivery rounds. The
+[0.7 measurements](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.7/README.md)
+include both start orders, short links and a long-RTT case where the first
+sender can still dominate. To run the Linux TUN fixture with BBR, add
+`env TRAMES_TCP_BBR=1` after `unshare -n` before Python.
+
+Use `time::Instant::from_duration(elapsed)` or `from_micros` with the same
+monotonic origin on every queue. Keep the instant returned by
+`Interface::poll_at` until a packet, application operation or deadline wakes
+the driver. Millisecond callers can still use `from_millis`. Convert an
+absolute deadline with `at.total_micros().div_ceil(1000)` so a fractional
+deadline cannot turn into a loop of early wakeups. `total_millis()` truncates.
+TCP timestamps retain their millisecond scale. `BbrInfo::minimum_rtt_us`
+gives the precise estimate and `minimum_rtt_ms` rounds it up.
+
+After a retransmission timeout the sender starts with one repair segment.
+Each advancing ACK can open at most one extra MSS during the restart, including
+when the ACK covers previously SACKed bytes. Without SACK, an ACK spanning
+more than the repair window triggers a single probe of the next hole.
+CUBIC applies [fast convergence](https://www.rfc-editor.org/rfc/rfc9438.html#section-4.7)
+and starts a new curve after a timeout.
 
 - Call `set_ecn(EcnMode::Active)` before opening to offer classic ECN. `Passive` only accepts offers. The default is `Disabled`. The transport owns the two ECN bits of the IP traffic class.
-- `set_pacing(true)` enables window/RTT pacing. `set_max_pacing_rate(Some(bytes_per_second))` also works independently. Budget is quantized to packets and millisecond clock ticks, with fractional carry. ACKs and timeout recovery can run before the next ordinary data send.
+- `set_pacing(true)` enables window/RTT pacing. `set_max_pacing_rate(Some(bytes_per_second))` also works independently. The pacer carries nanosecond debt between sends and rounds deadlines up to microseconds. A backlogged sender can catch up by at most one millisecond after a late wake. Idle time earns no credit. ACKs and timeout recovery can run before the next ordinary data send.
 - `set_buffer_autotune(receive, Some(max_bytes))` permits demand-driven growth up to an explicit ceiling. Set it before the first SYN for receive window scaling. Application reads drive receive growth, while send growth depends on write pressure and the congestion window. An explicit resize or budget change disables tuning on that side.
 - `MtuDiscovery::OnLoss` (default) falls back after repeated timeouts and probes upward using one data segment at a time. `Always` starts with a conservative packet size. `Disabled` leaves interface and ICMP MTU handling in place. Probes need enough data for a following ordinary segment. There is no background probe timer.
 
@@ -136,7 +165,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.6" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.7" }
 ```
 
 ### Driving an Interface
@@ -268,7 +297,7 @@ Because `trames-tcpip` is allocator-agnostic (`alloc`), embedding runtimes choos
 - **Single-fabric multi-flow scaling without `VirtualTcp`**: On standard frame-by-frame links (Unix stream, cross-process wire, or links with active BPF/`AF_PACKET` observers), one `Interface` transaction serializes protocol processing, so 4-stream TCP remains flat (`1,245 → 1,232 MB/s` on Unix link; `1,375 → 1,223 MB/s` cross-process).
 - **Inbound Host → Guest multi-stream saturation**: While Guest → Host scales cleanly to 4 streams (`7.93 Gbit/s` HVF / `4.63 Gbit/s` WHPX), Host → Guest peaks at 1 stream (`6.34` / `2.11 Gbit/s`) and does not scale across 4 concurrent streams yet.
 - **Raw wire bulk vs. host kernel loopback**: On standard 1500 B MTU wire paths, software framing and checksums remain below native kernel loopback (~7.6 GB/s single-stream TCP and ~6.1 GB/s 60 KB UDP on the same M6), even though `VirtualTcp` multi-stream TCP exceeds host BSD loopback.
-- **Early-stage protocol boundaries**: BBRv1-style pacing has millisecond granularity. BBR can take a disproportionate share of a shallow FIFO when competing with CUBIC. Keep the default CUBIC policy for general workloads. Sub-millisecond links need further measurement. Long-haul public-Internet middlebox exposure and hardware NIC offloads are not yet validated.
+- **Experimental BBR and pacing.** Shorter deadlines depend on the driver's wakeup accuracy. Results vary with FIFO depth, RTT and join time. CUBIC remains the general-purpose default. Long-haul Internet middleboxes and hardware NIC offloads still need validation.
 
 ---
 
@@ -279,9 +308,9 @@ Run unit tests, integration suites, and strict Clippy locally:
 ```sh
 cargo test --locked --workspace
 cargo test --locked --workspace --all-features
-TRAMES_TCP_SWEEP=50000 cargo test --locked --release --test streams extended_recovery_sweep -- --ignored
+TRAMES_TCP_SWEEP=50000 cargo test --locked --release --test streams recovery_sweep -- --ignored --nocapture
 cargo test --locked --release --test streams sequence_space_wrap_and_orderly_teardown -- --ignored
-cargo test --locked --release --test streams competing_congestion_controllers -- --ignored --nocapture
+cargo test --locked --release --test streams bottleneck:: -- --ignored --nocapture --test-threads=1
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 ```
 
@@ -293,16 +322,18 @@ numbers, acknowledgements, half-close and timer retirement. It uses bounded
 buffers. The elapsed test time does not represent days of real uptime.
 
 The [shared bottleneck fixture](crates/trames-tcpip-core/tests/streams/bottleneck.rs)
-runs two paced IPv4 senders with a 500 ms stagger. Packets share a byte-limited
+runs two paced IPv4 senders with a default 500 ms stagger. Packets share a byte-limited
 FIFO with tail drop. The reverse path has propagation delay and no queue limit.
 The test verifies the delivered stream and final ACKs, then prints per-flow
 goodput over seconds 3–15, Jain’s fairness index and drops over the full run.
-The index is 1 for equal shares. These are simulations with a 1 ms clock.
-In the 12 Mbit/s, 20 ms RTT, one bandwidth-delay product queue, the two CUBIC
-senders reached 5.47 and 6.09 Mbit/s. With BBR joining CUBIC, the rates were
-1.69 and 9.95 Mbit/s respectively for CUBIC and BBR. Reversing the start
-order yielded 2.79 and 8.76 Mbit/s in the same controller order. This
-difference is a limitation of the experimental policy.
+The index is 1 for equal shares. The reference cases run with a 1 ms clock
+and with microsecond arrivals and deadlines. On a 12 Mbit/s, 20 ms path with
+one bandwidth-delay product of queue and 1 ms scheduling, CUBIC followed by
+BBR delivered 5.68 and 5.96 Mbit/s in 0.7. The fairness index rose from 0.665
+in 0.6 to 0.999. With microsecond scheduling those flows delivered 4.95 and
+6.70 Mbit/s. At 48 Mbit/s and 80 ms, 80 additional cases vary the stagger
+and 32 longer runs track the shares over two minutes. See the
+[per-flow results, loss sweeps and Linux measurements](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.7/README.md).
 
 ### Linux Kernel TUN Interoperability
 
@@ -379,7 +410,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.6.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.7.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

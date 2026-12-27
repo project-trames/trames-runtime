@@ -86,13 +86,14 @@ impl Receive {
     pub fn limit(&self) -> usize {
         self.budget
     }
-    pub fn tune(&mut self, now: Instant, srtt: u64) {
+    pub fn tune(&mut self, now: Instant, srtt_us: u64) {
         let Some(limit) = self.autotune else {
             return;
         };
         let (at, head) = *self.read_sample.get_or_insert((now, self.head));
-        let rtt = srtt.max(1);
-        let elapsed = (now - at).as_millis();
+        // Allow a full millisecond of application scheduling on local links.
+        let rtt = srtt_us.max(1000);
+        let elapsed = (now - at).as_micros();
         if elapsed < u128::from(rtt) {
             return;
         }

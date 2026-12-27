@@ -12,6 +12,48 @@ struct Segment<'a> {
     tcp_segment_size: u16,
 }
 impl Segment<'_> {
+    // Segment directly from the two slices of the send queue. Only a
+    // private TCP queue with room for the complete run uses this path.
+    // Keep ordinary wire packets, including per-segment checksums, in
+    // the interface's existing ordered segmentation queue.
+    fn encode_run(self, pending: &mut Option<crate::iface::Segments>) -> Option<Output> {
+        debug_assert!(self.segments > 1 && pending.is_none());
+        let mss = usize::from(self.tcp_segment_size);
+        let mut frames = Vec::with_capacity(self.segments);
+        let a = self.tcp.payload;
+        let b = self.tail;
+        for i in 0..self.segments {
+            let start = i * mss;
+            let end = (start + mss).min(a.len() + b.len());
+            let mut tcp = self.tcp;
+            tcp.seq = tcp.seq.wrapping_add(start as u32);
+            if i + 1 != self.segments {
+                tcp.flags &= !PSH;
+            }
+            tcp.payload = &a[start.min(a.len())..end.min(a.len())];
+            let tail = &b[start.saturating_sub(a.len())..end.saturating_sub(a.len())];
+            let mut ip = self.ip;
+            ip.id = ip.id.wrapping_add(i as u16);
+            let part = Self {
+                ip,
+                tcp,
+                tail,
+                mark: self.mark,
+                segments: 1,
+                tcp_segment_size: 0,
+            };
+            frames.push(part.encode()?.0);
+        }
+        let meta = PacketMeta {
+            mark: self.mark,
+            ..Default::default()
+        };
+        let mut frames = frames.into_iter();
+        let first = frames.next()?;
+        *pending = Some((frames, meta));
+        Some((first, meta))
+    }
+
     fn encode(self) -> Option<Output> {
         let head = self.ip.size();
         let n = self.tcp.header_len() + self.tcp.payload.len() + self.tail.len();
@@ -57,7 +99,11 @@ impl Socket {
             || self.path.window().saturating_sub(self.tx.flight),
             |r| r.credit,
         );
-        self.tx.window.saturating_sub(self.tx.flight).min(credit)
+        self.tx
+            .window
+            .saturating_sub(self.tx.flight)
+            .min(credit)
+            .min(self.restart_room(self.tx.flight))
     }
     fn data_ready(&mut self, now: Instant) -> bool {
         let n = self.tx.pending().min(self.send_room());
@@ -105,7 +151,7 @@ impl Socket {
             }
             _ => {}
         }
-        self.rx.tune(now, self.path.srtt);
+        self.rx.tune(now, self.path.srtt_us);
         if self.immediate
             || self.window_to_update()
             || self.fin_needed() && self.tx.pending() == 0 && self.send_room() > 0
@@ -123,6 +169,9 @@ impl Socket {
         let ready = self.tx.resend || self.data_ready(now);
         if ready {
             earlier(&mut at, Some(self.pacer.at(now)));
+        } else if self.tx.window == 0 || self.tx.recovery.is_none() {
+            // A repair waiting for delivery credit still has a backlog.
+            self.pacer.idle();
         }
         earlier(&mut at, self.tx.rto);
         earlier(&mut at, self.tx.scoreboard.timer);
@@ -173,17 +222,30 @@ impl Socket {
         &mut self,
         cx: &mut Context,
         device: &impl crate::device::Device,
+        burst: usize,
+        pending: &mut Option<crate::iface::Segments>,
     ) -> Option<Output> {
         let old = self.readiness();
         let size =
             if self.can_aggregate() && self.tx.pending() > self.send_mss() && !self.fin_needed() {
-                self.local
-                    .zip(self.peer)
-                    .map_or(0, |(a, b)| device.tcp_gso_max_size(a, b))
+                if burst > 1 {
+                    65535
+                } else {
+                    self.local
+                        .zip(self.peer)
+                        .map_or(0, |(a, b)| device.tcp_gso_max_size(a, b))
+                }
             } else {
                 0
             };
-        let result = self.emit::<false>(cx, size).and_then(Segment::encode);
+        let limit = if burst > 1 { burst.min(64) } else { 64 };
+        let result = self.emit::<false>(cx, size, limit).and_then(|segment| {
+            if burst > 1 && segment.segments > 1 {
+                segment.encode_run(pending)
+            } else {
+                segment.encode()
+            }
+        });
         self.check_ready(old, cx);
         result
     }
@@ -218,7 +280,7 @@ impl Socket {
         rx: &mut Context,
     ) -> Option<crate::iface::VirtualTransfer> {
         let old = self.readiness();
-        let result = self.emit::<true>(cx, 65535).map(|output| {
+        let result = self.emit::<true>(cx, 65535, 64).map(|output| {
             let t = output.tcp;
             debug_assert!(output.tail.is_empty());
             let segments = output.segments;
@@ -242,6 +304,7 @@ impl Socket {
         &mut self,
         cx: &mut Context,
         gso_max_size: usize,
+        max_segments: usize,
     ) -> Option<Segment<'_>> {
         let local = self.local?;
         let peer = self.peer?;
@@ -293,7 +356,7 @@ impl Socket {
             seq = self.tx.una.wrapping_sub(1);
             if self.syn_count != 0 {
                 if rto {
-                    self.path.loss(0, true);
+                    self.path.reduce(0, CongestionEvent::Timeout);
                 }
                 cx.counters.syn_retrans += 1;
                 cx.counters.retrans_segs += 1;
@@ -314,7 +377,7 @@ impl Socket {
                 .saturating_sub(options.size())
                 .max(1);
             if rto && self.tx.outstanding() {
-                self.path.loss(self.tx.flight, true);
+                self.path.reduce(self.tx.flight, CongestionEvent::Timeout);
                 self.ecn.reduced(self.tx.next());
                 self.tx.dup = 0;
                 self.restart_repairs(now);
@@ -342,6 +405,7 @@ impl Socket {
                 seq = self.tx.una.wrapping_add(start as u32);
                 count = mss
                     .min(len)
+                    .min(self.restart_room(self.tx.flight))
                     .min(self.tx.window.max(1).saturating_sub(start));
                 if let Some(prr) = &mut self.tx.prr {
                     count = count.min(prr.credit);
@@ -360,7 +424,8 @@ impl Socket {
                 }
                 if tail {
                     self.tx.tail.sent(self.tx.next(), true);
-                } else if self.tx.prr.is_some() || self.tx.resegment {
+                } else if self.tx.prr.is_some() || self.tx.resegment || self.tx.restart_window != 0
+                {
                     self.queue_repair();
                 }
                 self.tx.rto = Some(now + self.path.rto());
@@ -381,17 +446,20 @@ impl Socket {
                     } else {
                         self.send_room()
                     });
-                    let available = available.min(self.pacer.budget(now, mss, rate));
-                    count = available.min(mss);
+                    let budget = available.min(self.pacer.budget(now, mss, rate));
+                    count = budget.min(mss);
+                    // A single larger MTU probe needs window space and a
+                    // queued witness. Charge its actual length and let the
+                    // witness wait for its own pacing deadline.
                     if !TYPED
                         && !new_probe
                         && let Some(payload) = self.probe_payload(now, options.size(), available)
                     {
                         count = payload;
-                    } else if gso_max_size != 0 && available > mss && self.ecn.aggregate() {
+                    } else if gso_max_size != 0 && budget > mss && self.ecn.aggregate() {
                         let headers = if local.is_ipv4() { 40 } else { 60 } + options.size();
                         let cap = gso_max_size.min(65535).saturating_sub(headers) / mss;
-                        count = available.min(mss * cap.clamp(1, 64));
+                        count = budget.min(mss * cap.clamp(1, max_segments));
                         if self.cork && !self.fin_needed() && self.tx.push.is_none() {
                             count -= count % mss;
                         }
@@ -456,6 +524,9 @@ impl Socket {
             }
             if count > 0 {
                 self.pacer.charge(now, count, rate);
+                if self.tx.pending() == 0 && self.tx.recovery.is_none() {
+                    self.pacer.idle();
+                }
             }
             if let Some(pos) = self.tx.urgent {
                 let mark = pos.wrapping_sub(seq) as usize;
@@ -514,5 +585,54 @@ impl Socket {
             segments,
             tcp_segment_size,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_segmentation_matches_gso_across_payload_and_sequence_wrap() {
+        let mss = 1439;
+        let data: Vec<u8> = (0..3 * mss + 17).map(|n| (n % 239) as u8).collect();
+        for (src, dst) in [("10.0.0.1", "10.0.0.2"), ("fd00::1", "fd00::2")] {
+            for split in [0, 1, mss, 2 * mss + 3, data.len() - 1, data.len()] {
+                let segment = || {
+                    let mut ip =
+                        ip::IpHeader::new(src.parse().unwrap(), dst.parse().unwrap(), ip::TCP);
+                    ip.id = u16::MAX - 1;
+                    let tcp = Tcp {
+                        src_port: 4000,
+                        dst_port: 5000,
+                        seq: u32::MAX - 1000,
+                        ack: 937,
+                        flags: ACK | PSH,
+                        options: Options {
+                            timestamp: Some((101, 102)),
+                            ..Default::default()
+                        },
+                        payload: &data[..split],
+                        ..Default::default()
+                    };
+                    Segment {
+                        ip,
+                        tcp,
+                        tail: &data[split..],
+                        mark: 0,
+                        segments: 4,
+                        tcp_segment_size: mss as u16,
+                    }
+                };
+                let (gso, meta) = segment().encode().unwrap();
+                let expected = crate::device::segment_tcp(&gso, meta.tcp_segment_size).unwrap();
+                let mut pending = None;
+                let (first, meta) = segment().encode_run(&mut pending).unwrap();
+                let (rest, more) = pending.unwrap();
+                assert_eq!(meta, PacketMeta::default());
+                assert_eq!(meta, more);
+                assert!(core::iter::once(first).chain(rest).eq(expected));
+            }
+        }
     }
 }

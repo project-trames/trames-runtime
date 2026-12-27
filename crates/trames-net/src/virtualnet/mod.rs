@@ -843,7 +843,7 @@ impl Fabric {
             // original sockets alive, and retry admission before mutating.
             let previous = {
                 let mut registry = self.0.borrow_registry_on(signal)?;
-                if let Some(snapshot) = registry.wire_turn(signal)? {
+                if let Some(snapshot) = registry.wire_turn(signal, Instant::now)? {
                     return Ok(snapshot);
                 }
                 registry.gateway.waiters()
@@ -1228,9 +1228,7 @@ impl Inner {
         self.driver_dirty = true;
     }
     fn now(&self) -> trames_tcpip_core::time::Instant {
-        trames_tcpip_core::time::Instant::from_millis(
-            self.started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-        )
+        trames_tcpip_core::time::Instant::from_duration(self.started.elapsed())
     }
     // Statistics only: live descriptors and protocol closing states have
     // independent lifetimes. Counting both must never gate a new connection.

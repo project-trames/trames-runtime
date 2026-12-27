@@ -26,13 +26,19 @@ use crate::{
 use alloc::{collections::VecDeque, vec, vec::Vec};
 pub use bbr::{BbrInfo, BbrPhase};
 pub use congestion::CongestionControl;
-use congestion::Path;
+use congestion::{CongestionEvent, Path};
 use core::net::{IpAddr, SocketAddr};
 pub use ecn::EcnMode;
 pub use mtu::MtuDiscovery;
 use receive::Receive;
 pub use sack::RackOptions;
 pub use timers::KeepAlive;
+
+fn sample_us(now: Instant, sent: Instant) -> u64 {
+    now.total_micros()
+        .saturating_sub(sent.total_micros())
+        .clamp(1, 120_000_000)
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -79,6 +85,8 @@ struct Transmit {
     last_window: Option<(u32, u32)>,
     dup: u8,
     recovery: Option<u32>,
+    /// After an RTO, bound repairs even for a controller without a cwnd.
+    restart_window: usize,
     scoreboard: sack::Scoreboard,
     prr: Option<recovery::Prr>,
     tail: recovery::TailProbe,
@@ -699,8 +707,8 @@ impl Socket {
     pub fn transport_info(&self) -> [u32; 6] {
         [
             self.path.rto().as_micros() as u32,
-            (self.path.srtt * 1000) as u32,
-            (self.path.variance * 1000) as u32,
+            self.path.srtt_us as u32,
+            self.path.variance_us as u32,
             self.send_mss() as u32,
             self.path.cwnd as u32,
             self.rx.credit as u32,

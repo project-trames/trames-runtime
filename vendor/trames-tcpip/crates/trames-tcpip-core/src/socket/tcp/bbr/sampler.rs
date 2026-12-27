@@ -26,7 +26,7 @@ pub(super) struct Sampler {
 }
 pub(super) struct Sample {
     pub rate: u64,
-    pub interval_ms: u64,
+    pub interval_us: u64,
     pub limited: bool,
     pub round_start: bool,
 }
@@ -74,15 +74,15 @@ impl Sampler {
         let elapsed = now
             .elapsed_since(m.delivered_at)
             .max(m.sent.elapsed_since(m.first));
-        let interval_ms = elapsed.as_millis().max(1) as u64;
-        let rate = (self.delivered - m.delivered).saturating_mul(1000) / interval_ms;
+        let interval_us = elapsed.as_micros().max(1) as u64;
+        let rate = (self.delivered - m.delivered).saturating_mul(1_000_000) / interval_us;
         let round_start = m.delivered >= self.round_end;
         if round_start {
             self.round_end = self.delivered;
         }
         Some(Sample {
             rate,
-            interval_ms,
+            interval_us,
             limited: m.limited,
             round_start,
         })

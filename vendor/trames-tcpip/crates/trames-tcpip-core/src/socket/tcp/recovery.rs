@@ -92,11 +92,11 @@ impl Socket {
         {
             return;
         }
-        let mut wait = 2 * self.path.srtt;
+        let mut wait = (2 * self.path.srtt_us).max(2_000);
         if tx.flight <= probe.last_size {
-            wait += 40;
+            wait += 40_000;
         }
-        let at = now + Duration::from_millis(wait.max(1));
+        let at = now + Duration::from_micros(wait);
         if tx.rto.is_some_and(|rto| at < rto) {
             probe.at = Some(at);
         }
@@ -104,6 +104,7 @@ impl Socket {
 
     pub(super) fn restart_repairs(&mut self, now: Instant) {
         self.tx.recovery = Some(self.tx.next());
+        self.tx.restart_window = self.send_mss();
         self.tx.resegment = false;
         self.tx.tail = TailProbe::default();
         self.tx.prr = None;
@@ -122,7 +123,7 @@ impl Socket {
             self.path.cancel_sample();
             return;
         }
-        self.path.loss(self.tx.flight, false);
+        self.path.reduce(self.tx.flight, CongestionEvent::Loss);
         self.ecn.reduced(self.tx.next());
         self.tx.prr = Some(Prr::new(base, self.send_mss()));
     }
@@ -131,7 +132,7 @@ impl Socket {
             && self.tx.scoreboard.detect(
                 now,
                 self.send_mss(),
-                self.path.srtt,
+                self.path.srtt_us,
                 self.tx.recovery.is_some(),
             )
         {
@@ -143,8 +144,21 @@ impl Socket {
             self.queue_repair();
         }
     }
+    pub(super) fn restart_room(&self, flight: usize) -> usize {
+        let tx = &self.tx;
+        if tx.restart_window == 0 {
+            return usize::MAX;
+        }
+        // Unsent holes still occupy the retransmission buffer, but only
+        // retransmitted bytes awaiting delivery consume the new window.
+        let pipe = flight.saturating_sub(tx.scoreboard.sacked + tx.scoreboard.lost);
+        tx.restart_window
+            .min(self.path.window())
+            .saturating_sub(pipe)
+    }
     pub(super) fn queue_repair(&mut self) {
-        self.tx.resend = self.tx.prr.as_ref().is_none_or(|r| r.credit != 0)
+        self.tx.resend = self.restart_room(self.tx.flight) != 0
+            && self.tx.prr.as_ref().is_none_or(|r| r.credit != 0)
             && self
                 .tx
                 .scoreboard
@@ -178,16 +192,17 @@ impl Socket {
             model.ack(now, t.ack, pipe, mss, &d, &mut self.path.cwnd);
         }
         if n > 0 && !recovering && self.tx.flight != 0 {
-            self.path.startup_sample(t.ack, self.tx.next(), d.rtt);
+            self.path.startup_sample(t.ack, self.tx.next(), d.rtt_us);
         }
         let mut delivered = d.bytes;
-        self.tx.tail.sampled |= d.rtt.is_some();
+        self.tx.tail.sampled |= d.rtt_us.is_some();
         if self
             .tx
             .tail
             .ack(t.ack, dup && sacks.iter().all(|&(a, b)| a == b), dsack)
         {
-            self.path.loss(self.tx.flight.max(self.path.cwnd), false);
+            self.path
+                .reduce(self.tx.flight.max(self.path.cwnd), CongestionEvent::Loss);
             self.ecn.reduced(self.tx.next());
             recovering = true;
         }
@@ -195,6 +210,7 @@ impl Socket {
             && !after(end, t.ack)
         {
             self.tx.recovery = None;
+            self.tx.restart_window = 0;
             self.tx.resegment = false;
             self.tx.prr = None;
             self.tx.resend = false;
@@ -208,7 +224,7 @@ impl Socket {
             && self
                 .tx
                 .scoreboard
-                .detect(now, mss, self.path.srtt, self.tx.recovery.is_some());
+                .detect(now, mss, self.path.srtt_us, self.tx.recovery.is_some());
         if dup && flight != 0 && dsack.is_none() {
             self.tx.dup = self.tx.dup.saturating_add(1);
             if self.tx.dup == 3
@@ -242,9 +258,16 @@ impl Socket {
             r.update(delivered, pipe, self.path.cwnd, n != 0 && !losses, mss);
         }
         if self.tx.recovery.is_some()
-            && (losses || self.tx.prr.is_some() || n != 0 || self.tx.window > old_window)
+            && (losses
+                || self.tx.prr.is_some()
+                || self.tx.restart_window != 0 && delivered != 0
+                || n != 0
+                || self.tx.window > old_window)
         {
-            self.tx.resend = self.tx.prr.as_ref().is_none_or(|r| r.credit > 0)
+            // The scoreboard has advanced to t.ack but tx.flight still
+            // includes the cumulative bytes until the caller drains them.
+            self.tx.resend = self.restart_room(flight) != 0
+                && self.tx.prr.as_ref().is_none_or(|r| r.credit > 0)
                 && (self
                     .tx
                     .scoreboard

@@ -187,9 +187,33 @@ impl TcpQueue {
     pub fn poll_with_credit(&mut self, now: Instant, packets: usize) -> super::Progress {
         self.iface
             .coalesce(now, &mut self.sockets, &mut self.link.rx);
-        let progress = self
+        // Reserve each pending input turn before granting a burst. Each
+        // output takes two turns (prepare, transmit). On very small rings
+        // retain the ordinary single-packet retry path.
+        let turns = self
             .iface
-            .exchange(now, &mut self.link, &mut self.sockets, None, packets);
+            .cx
+            .config
+            .batch
+            .saturating_sub(self.link.rx.len())
+            / 2;
+        let credit = if turns == 0 {
+            packets
+        } else {
+            packets.min(turns)
+        };
+        let room = self.link.transmit_capacity().min(turns).min(credit);
+        let mut progress =
+            self.iface
+                .exchange(now, &mut self.link, &mut self.sockets, None, credit, room);
+        if progress.blocked && progress.transmitted == credit && credit < packets {
+            // An odd turn budget can leave one preparation slot after the
+            // last full packet. The caller still has credit; do not wait
+            // for a writability edge that need never arrive.
+            progress.blocked = false;
+            progress.budget_exhausted = true;
+            self.iface.more = true;
+        }
         self.export_retry = progress.transmitted < packets;
         progress
     }

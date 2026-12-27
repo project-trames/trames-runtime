@@ -8,7 +8,7 @@ fn deliver(model: &mut Model, cwnd: &mut usize, at: u64, pipe: usize, limited: b
     model.send(ms(at - 20), end.wrapping_sub(n as u32), n, pipe, limited);
     let d = Delivery {
         bytes: n,
-        rtt: Some(20),
+        rtt_us: Some(20_000),
         latest: Some((end, ms(at - 20))),
     };
     model.ack(ms(at), end, pipe, 1000, &d, cwnd);
@@ -25,7 +25,7 @@ fn plateau_drains_cycles_and_refreshes_rtt_without_an_idle_timer() {
     deliver(&mut m, &mut cwnd, 80, 30_000, false, 10_000);
     assert_eq!(m.info.bandwidth_bytes_per_second, 500_000);
     assert_eq!(m.info.phase, BbrPhase::Drain);
-    assert_eq!(m.rate(cwnd, 20), 173_500);
+    assert_eq!(m.rate(cwnd, 20_000), 173_500);
     deliver(&mut m, &mut cwnd, 100, 5_000, false, 10_000);
     assert_eq!(m.info.phase, BbrPhase::ProbeBw);
     let mut observed = [false; GAINS.len()];
@@ -55,19 +55,22 @@ fn application_pauses_and_compressed_acks_do_not_replace_estimate() {
     for at in (200..=4000).step_by(100) {
         deliver(&mut m, &mut cwnd, at, 0, true, 1000);
     }
-    m.observe(sampler::Sample {
-        interval_ms: 5,
-        rate: 10_000_000,
-        limited: false,
-        round_start: true,
-    });
+    m.observe(
+        sampler::Sample {
+            interval_us: 5_000,
+            rate: 10_000_000,
+            limited: false,
+            round_start: true,
+        },
+        1000,
+    );
     assert_eq!(m.info.bandwidth_bytes_per_second, 500_000);
     assert_eq!(m.info.phase, BbrPhase::Startup);
     for at in (4100..=5200).step_by(100) {
         deliver(&mut m, &mut cwnd, at, 0, false, 1000);
     }
     assert_eq!(m.info.bandwidth_bytes_per_second, 50_000);
-    assert_eq!(m.loss(5000, 1000, cwnd, true), 1000);
+    assert_eq!(m.reduce(5000, 1000, cwnd, CongestionEvent::Timeout), 1000);
     deliver(&mut m, &mut cwnd, 5500, 0, false, 8000);
     assert_eq!(m.info.bandwidth_bytes_per_second, 400_000);
 }
@@ -78,7 +81,7 @@ fn selective_partial_delivery_across_wrap_counts_each_byte_once() {
     s.send(ms(1), 1000, 1000, 2000, false);
     let mut d = Delivery {
         bytes: 500,
-        rtt: Some(10),
+        rtt_us: Some(10_000),
         latest: Some((1500, ms(1))),
     };
     let first = s.acknowledge(ms(11), u32::MAX - 999, &d).unwrap();
@@ -102,9 +105,86 @@ fn selective_partial_delivery_across_wrap_counts_each_byte_once() {
 fn tiny_first_message_does_not_rate_limit_following_bulk_data() {
     let mut m = Model::default();
     let mut cwnd = 14_600;
-    let initial = m.rate(cwnd, 20);
+    let initial = m.rate(cwnd, 20_000);
     m.transmitting(Some(initial));
     deliver(&mut m, &mut cwnd, 20, 0, true, 1);
     assert_eq!(m.info.bandwidth_bytes_per_second, 50);
-    assert_eq!(m.rate(cwnd, 25), initial);
+    assert_eq!(m.rate(cwnd, 25_000), initial);
+}
+
+#[test]
+fn congestion_caps_a_plateau_until_new_delivery_rounds() {
+    let mut model = Model::default();
+    let mut cwnd = 10_000;
+    deliver(&mut model, &mut cwnd, 20, 0, false, 10_000);
+    assert_eq!(
+        model.reduce(10_000, 1000, cwnd, CongestionEvent::Loss),
+        9000
+    );
+    assert_eq!(model.info.phase, BbrPhase::Startup);
+    deliver(&mut model, &mut cwnd, 40, 0, false, 10_000);
+    assert_eq!(
+        model.reduce(20_000, 1000, cwnd, CongestionEvent::Loss),
+        19_000
+    );
+    assert_eq!(model.inflight_limit, None);
+    assert_eq!(
+        model.reduce(20_000, 1000, cwnd, CongestionEvent::Ecn),
+        14_000
+    );
+    assert_eq!(model.info.phase, BbrPhase::Drain);
+    for (limited, round_start) in [(true, true), (false, false)] {
+        model.observe(
+            sampler::Sample {
+                interval_us: 20_000,
+                rate: 500_000,
+                limited,
+                round_start,
+            },
+            1000,
+        );
+        assert_eq!(model.inflight_limit, Some(14_000));
+    }
+    deliver(&mut model, &mut cwnd, 60, 0, false, 10_000);
+    assert_eq!(cwnd, 15_000);
+    assert_eq!(model.info.bandwidth_bytes_per_second, 500_000);
+}
+
+#[test]
+fn loss_requires_queueing_over_a_whole_delivery_round() {
+    for low_sample in [true, false] {
+        let mut m = Model::default();
+        let mut cwnd = 10_000;
+        deliver(&mut m, &mut cwnd, 20, 0, false, 10_000);
+        // Two packets were in flight together. A delay spike on just
+        // the later ACK must not count as a whole congested round.
+        for seq in [1_000_000, 1_005_000] {
+            m.send(ms(20), seq, 5000, 10_000, false);
+        }
+        for (ack, at) in [
+            (1_005_000, if low_sample { 45 } else { 46 }),
+            (1_010_000, 50),
+        ] {
+            let d = Delivery {
+                bytes: 5000,
+                rtt_us: Some((at - 20) * 1000),
+                latest: Some((ack, ms(20))),
+            };
+            m.ack(ms(at), ack, 10_000, 1000, &d, &mut cwnd);
+        }
+        assert!(!m.queued);
+        deliver(&mut m, &mut cwnd, 70, 0, false, 10_000);
+        assert_eq!(m.queued, !low_sample);
+        let reduced = m.reduce(20_000, 1000, cwnd, CongestionEvent::Loss);
+        if low_sample {
+            assert_eq!(reduced, 19_000);
+            assert_eq!(m.inflight_limit, None);
+            assert_eq!(m.info.phase, BbrPhase::Startup);
+        } else {
+            assert_eq!(reduced, 14_000);
+            assert_eq!(m.inflight_limit, Some(14_000));
+            assert_eq!(m.info.phase, BbrPhase::Drain);
+        }
+        assert_eq!(m.reduce(20_000, 1000, cwnd, CongestionEvent::Timeout), 1000);
+    }
 }

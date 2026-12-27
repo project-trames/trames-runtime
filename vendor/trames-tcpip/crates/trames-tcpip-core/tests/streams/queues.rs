@@ -8,6 +8,77 @@ fn queue(side: &mut Side, capacity: usize) -> TcpQueue {
 }
 
 #[test]
+fn transmit_credit_counts_real_segments_even_across_batch_and_handoff() {
+    for v6 in [false, true] {
+        let (mut a, mut b) = connected(v6, 65536);
+        let now = Instant::from_millis(10);
+        let mss = a.socket().send_mss();
+        let payload: Vec<u8> = (0..9 * mss + 17).map(|n| (n % 251) as u8).collect();
+        let mut tx = queue(&mut a, 64);
+        let socket = tx.socket(a.h).unwrap();
+        socket.set_nagle_enabled(false);
+        assert_eq!(socket.send_slice(&payload), Ok(payload.len()));
+        for credit in [0, 3, 1, 2, 0, 4] {
+            let p = tx.poll_with_credit(now, credit);
+            assert_eq!(p.transmitted, credit);
+            assert_eq!(tx.transmit_batch(&mut b.link.rx), credit);
+        }
+        assert!(tx.restore(&mut a.iface, &mut a.set));
+        let first = segment(&b.link.rx[0]).seq;
+        for (i, f) in b.link.rx.iter().enumerate() {
+            let t = segment(f);
+            assert_eq!(f.1.tcp_segment_size, 0);
+            assert!(f.0.len() <= 1500);
+            assert_eq!(t.seq, first.wrapping_add((mss * i) as u32));
+            assert_eq!(t.payload.len(), if i == 9 { 17 } else { mss });
+            assert_eq!(t.has(trames_tcpip_core::wire::transport::PSH), i == 9);
+        }
+        b.socket().set_ack_delay(None);
+        b.send(&mut a, 11);
+        a.poll(12);
+        assert_eq!(b.socket().peek(payload.len()).unwrap(), payload);
+        assert_eq!(a.socket().send_queue(), 0);
+        assert_eq!(a.deadline(12), None);
+    }
+}
+
+#[test]
+fn odd_turn_budget_reschedules_without_an_external_write_edge() {
+    let peer: SocketAddr = "10.0.0.2:4000".parse().unwrap();
+    let mut a = Side::with_config(
+        "10.0.0.1:3000".parse().unwrap(),
+        Some(peer),
+        65536,
+        Config {
+            batch: 5,
+            ..Default::default()
+        },
+    );
+    let mut b = Side::new(peer, None, 65536);
+    a.send(&mut b, 0);
+    b.send(&mut a, 1);
+    a.send(&mut b, 2);
+    b.poll(3);
+    b.socket().leave_accept_queue();
+    let mss = a.socket().send_mss();
+    let mut q = queue(&mut a, 8);
+    let now = Instant::from_millis(10);
+    q.socket(a.h)
+        .unwrap()
+        .send_slice(&vec![1; 4 * mss])
+        .unwrap();
+    let progress = q.poll_with_credit(now, 4);
+    assert!(progress.budget_exhausted && !progress.blocked);
+    assert_eq!(q.transmit_batch(&mut b.link.rx), 2);
+    assert_eq!(q.poll_at(now), Some(now));
+    assert!(!q.poll_with_credit(now, 2).blocked);
+    assert_eq!(q.transmit_batch(&mut b.link.rx), 2);
+    assert!(q.restore(&mut a.iface, &mut a.set));
+    b.poll(11);
+    assert_eq!(b.socket().recv_queue(), 4 * mss);
+}
+
+#[test]
 fn queue_owns_the_original_generation_and_rejects_cross_table_returns() {
     let (mut a, mut b) = connected(false, 65536);
     let mut table = [SocketStorage::EMPTY];

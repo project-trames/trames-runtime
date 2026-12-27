@@ -65,7 +65,7 @@ impl Socket {
         self.ts_updated = cx.now;
         self.last_ack_sent = self.rx.ack();
         self.update_mtu(cx);
-        self.path.floor_ms = cx.config.tcp_min_rto.as_millis().clamp(1, 60_000) as u64;
+        self.path.floor_us = cx.config.tcp_min_rto.as_micros().clamp(1000, 60_000_000) as u64;
         self.pacer.reset();
         self.path.start(self.send_mss());
     }
@@ -76,7 +76,7 @@ impl Socket {
         self.tx.resend = false;
         self.last_rx = cx.now;
         self.path.ack(self.tx.una, 0, cx.now);
-        self.tx.tail.sampled = self.path.srtt != 0;
+        self.tx.tail.sampled = self.path.srtt_us != 0;
         self.start_search(cx);
         if self.queued {
             self.complete = true;
@@ -156,9 +156,10 @@ impl Socket {
                 dsack = Some(right);
             }
         }
-        if n > 0 && self.search.confirm(t.ack, cx.now, self.path.srtt) {
+        if n > 0 && self.search.confirm(t.ack, cx.now, self.path.srtt_us) {
             self.update_mtu(cx);
         }
+        let restart = self.tx.restart_window != 0;
         let recovering = self.recovery_ack(cx.now, t, old, dsack);
         let marked = self.congestion_echo(t);
         if n == 0 {
@@ -174,8 +175,30 @@ impl Socket {
         self.tx.una = t.ack;
         let bytes = n.min(self.tx.flight);
         self.tx.flight -= bytes;
-        self.path
-            .ack(t.ack, if recovering || marked { 0 } else { bytes }, cx.now);
+        // Slow start on cumulative progress after a timeout. A large
+        // cumulative ACK (including previously SACKed bytes) earns at
+        // most one MSS. Keep PRR and MTU repair on their own rules.
+        let growth = if marked {
+            0
+        } else if restart {
+            bytes.min(self.send_mss())
+        } else if recovering {
+            0
+        } else {
+            bytes
+        };
+        self.path.ack(t.ack, growth, cx.now);
+        if self.tx.restart_window != 0 && self.tx.flight != 0 {
+            // Without SACK, an ACK covering more than the entire repair
+            // window crossed data still buffered at the receiver. Probe
+            // the next hole before replaying another run of duplicates.
+            if !self.sack && bytes > self.tx.restart_window {
+                self.tx.restart_window = self.send_mss();
+            } else {
+                self.tx.restart_window = self.tx.restart_window.saturating_add(growth);
+            }
+            self.queue_repair();
+        }
         self.tune_send();
         self.tx.data.drain(..bytes);
         if n > bytes {

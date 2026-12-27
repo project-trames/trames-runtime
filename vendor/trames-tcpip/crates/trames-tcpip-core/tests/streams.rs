@@ -87,15 +87,16 @@ impl Side {
         self.set.get_mut::<Socket>(self.h)
     }
     fn poll(&mut self, ms: u64) {
-        let p = self
-            .iface
-            .poll(Instant::from_millis(ms), &mut self.link, &mut self.set);
+        self.poll_at(Instant::from_millis(ms));
+    }
+    fn poll_at(&mut self, now: Instant) {
+        let p = self.iface.poll(now, &mut self.link, &mut self.set);
         assert!(!p.budget_exhausted, "protocol work did not quiesce");
     }
     fn deadline(&mut self, ms: u64) -> Option<u64> {
         self.iface
             .poll_at(Instant::from_millis(ms), &mut self.set)
-            .map(Instant::total_millis)
+            .map(|at| at.total_micros().div_ceil(1000))
     }
     fn send(&mut self, other: &mut Self, ms: u64) {
         self.poll(ms);

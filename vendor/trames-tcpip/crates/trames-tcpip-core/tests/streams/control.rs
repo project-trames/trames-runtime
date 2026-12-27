@@ -292,6 +292,37 @@ fn silent_mtu_drop_recovers_without_icmp_and_revalidates_one_probe_at_a_time() {
 }
 
 #[test]
+fn a_paced_mtu_probe_charges_its_full_size_before_the_witness() {
+    use trames_tcpip_core::socket::tcp::MtuDiscovery;
+    for v6 in [false, true] {
+        let (mut a, mut b) = pair(v6, 65536);
+        a.socket().set_mtu_discovery(MtuDiscovery::Always);
+        a.socket().set_max_pacing_rate(Some(2_000_000));
+        a.send(&mut b, 0);
+        b.send(&mut a, 1);
+        a.send(&mut b, 2);
+        b.poll(3);
+        b.socket().leave_accept_queue();
+        let mss = a.socket().send_mss();
+        a.socket().send_slice(&[7; 4096]).unwrap();
+        let now = Instant::from_micros(10_001);
+        a.poll_at(now);
+        assert_eq!(a.link.tx.len(), 1);
+        let probe = segment(&a.link.tx[0]).payload.len();
+        assert!(probe > mss);
+        let due = now + Duration::from_micros((probe as u64).div_ceil(2));
+        assert_eq!(a.iface.poll_at(now, &mut a.set), Some(due));
+        a.poll_at(due);
+        assert_eq!(a.link.tx.len(), 2);
+        assert_eq!(segment(&a.link.tx[1]).payload.len(), mss);
+        b.link.rx.append(&mut a.link.tx);
+        b.send(&mut a, 12);
+        a.poll(13);
+        assert_eq!(a.socket().send_mss(), probe);
+    }
+}
+
+#[test]
 fn upward_search_without_sack_respects_the_peer_mss_and_finishes_idle() {
     use trames_tcpip_core::socket::tcp::MtuDiscovery;
     let (mut a, mut b) = pair(false, 256 * 1024);

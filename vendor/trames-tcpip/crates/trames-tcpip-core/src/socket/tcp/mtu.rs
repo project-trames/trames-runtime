@@ -48,14 +48,14 @@ impl Search {
         self.pending = None;
         self.failures = 0;
     }
-    pub fn confirm(&mut self, ack: u32, now: Instant, srtt: u64) -> bool {
+    pub fn confirm(&mut self, ack: u32, now: Instant, srtt_us: u64) -> bool {
         self.failures = 0;
         if let Some(p) = &self.pending
             && !after(p.end, ack)
         {
             self.low = Some(p.size);
             self.pending = None;
-            self.at = now + Duration::from_millis(srtt.max(1));
+            self.at = now + Duration::from_micros(srtt_us.max(1000));
             return true;
         }
         false

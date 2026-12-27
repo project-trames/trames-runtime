@@ -441,6 +441,37 @@ fn live_policy_edit_rechecks_the_route_before_the_next_send() {
 }
 
 #[test]
+fn driver_samples_each_queue_clock_under_custody() {
+    let lab = Lab::new(3, 3);
+    let (tx, _rx) = lab.open(false, 1).pop().unwrap();
+    let target: Arc<dyn trames_shared::IoWake> = Arc::new(Wake);
+    let driver = IoSignal::new(1, Arc::downgrade(&target));
+    let early = Instant::now();
+    assert_eq!(tx.send(b"cork", MSG_MORE, None), Ok(4));
+    let owner = &endpoint(&tx).unwrap().owner;
+    assert!(owner.data.borrow().is_some());
+    // The driver took its registry snapshot before the application
+    // write, then acquired the queue after the cork timer expired.
+    let late = Instant::now() + Duration::from_millis(205);
+    let mut samples = Vec::new();
+    {
+        let mut registry = lab.a.0.borrow_registry_on(&driver).ok().unwrap();
+        let turn = registry.wire_turn(&driver, || {
+            let held = owner.data.try_borrow_mut().is_none();
+            samples.push(held);
+            if held {
+                late
+            } else {
+                early
+            }
+        });
+        assert!(matches!(turn, Ok(Some(_))));
+    }
+    assert_eq!(samples, [false, true]);
+    assert_eq!(lab.a.wire_queue_stats().tx_packets, 1);
+}
+
+#[test]
 fn driver_arms_cork_deadline_and_delivers_data_edge_without_an_application_turn() {
     let lab = Lab::new(3, 3);
     let (tx, rx) = lab.open(false, 1).pop().unwrap();

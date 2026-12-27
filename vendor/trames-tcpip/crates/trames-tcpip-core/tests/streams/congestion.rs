@@ -139,10 +139,89 @@ fn fractional_pacing_debt_limits_gso_per_tick() {
     a.link.gso = 65535;
     a.socket().set_max_pacing_rate(Some(m as u64 * 2500));
     a.socket().send_slice(&vec![0; 10 * m]).unwrap();
-    for (i, n) in [3, 2, 3, 2].into_iter().enumerate() {
+    // The coarse driver wakes every ms. A 400 us spacing admits one
+    // segment immediately, then all starts through the current tick.
+    for (i, n) in [1, 2, 3, 2, 2].into_iter().enumerate() {
         a.poll(10 + i as u64);
         assert_eq!(a.link.tx.len(), i + 1);
         assert_eq!(segment(&a.link.tx[i]).payload.len(), n * m);
+    }
+}
+
+#[test]
+fn paced_microsecond_deadlines_carry_fractional_debt_and_preserve_tcp_time() {
+    for gso in [0, 65535] {
+        let (mut a, mut b) = pair(false, 65536);
+        a.socket().set_timestamps(true);
+        b.socket().set_timestamps(true);
+        a.send(&mut b, 0);
+        b.send(&mut a, 1);
+        a.send(&mut b, 2);
+        b.poll(3);
+        a.link.gso = gso;
+        let m = a.socket().send_mss();
+        // 312.5 us per segment. Rounding every interval independently
+        // would put the last send several microseconds behind schedule.
+        a.socket().set_max_pacing_rate(Some(m as u64 * 3200));
+        a.socket().send_slice(&vec![4; 10 * m]).unwrap();
+        let mut now = Instant::from_micros(10_111);
+        for i in 0u64..10 {
+            let at = Instant::from_micros(10_111 + (625 * i).div_ceil(2));
+            assert_eq!(a.iface.poll_at(now, &mut a.set), Some(at));
+            if i != 0 {
+                a.poll_at(Instant::from_micros(at.total_micros() - 1));
+                assert!(a.link.tx.is_empty());
+            }
+            a.poll_at(at);
+            assert_eq!(a.link.tx.len(), 1);
+            let f = a.link.tx.pop_front().unwrap();
+            let packet = segment(&f);
+            assert_eq!(packet.payload.len(), m);
+            assert_eq!(
+                packet.options.timestamp.unwrap().0,
+                at.total_millis() as u32
+            );
+            now = at;
+        }
+    }
+}
+
+#[test]
+fn submillisecond_rtt_reaches_transport_info_pacing_and_bbr() {
+    for mode in [CongestionControl::Cubic, CongestionControl::Bbr] {
+        let (mut a, mut b) = pair(true, 65536);
+        a.socket().set_congestion_control(mode);
+        a.socket().set_pacing(true);
+        for us in [0, 125, 250, 375] {
+            let (from, to) = if us % 250 == 0 {
+                (&mut a, &mut b)
+            } else {
+                (&mut b, &mut a)
+            };
+            from.poll_at(Instant::from_micros(us));
+            to.link.rx.append(&mut from.link.tx);
+        }
+        b.socket().leave_accept_queue();
+        b.socket().set_quick_ack(true);
+        assert_eq!(a.socket().transport_info()[1], 250);
+        let m = a.socket().send_mss();
+        if mode == CongestionControl::Cubic {
+            assert_eq!(a.socket().pacing_rate(), Some(10 * m as u64 * 8000));
+        }
+        a.socket().send_slice(&vec![5; m]).unwrap();
+        a.poll_at(Instant::from_micros(500));
+        b.link.rx.append(&mut a.link.tx);
+        b.poll_at(Instant::from_micros(625));
+        a.link.rx.append(&mut b.link.tx);
+        a.poll_at(Instant::from_micros(750));
+        assert_eq!(a.socket().send_queue(), 0);
+        assert_eq!(a.socket().transport_info()[1], 250);
+        if mode == CongestionControl::Bbr {
+            let info = a.socket().bbr_info().unwrap();
+            assert_eq!(info.minimum_rtt_us, Some(250));
+            assert_eq!(info.minimum_rtt_ms, Some(1));
+            assert_eq!(info.bandwidth_bytes_per_second, m as u64 * 4000);
+        }
     }
 }
 

@@ -233,21 +233,53 @@ fn listener_fd(s: &Arc<UnixListener>) -> io::Result<WaitFd> {
         observer: s.event_observer()?,
     })
 }
+// Both variants write the same TL2 record with at most two iovecs.
+// A private TCP queue already owns a complete IP packet. Prefix it in
+// place in the record descriptor and retain its allocation across EAGAIN.
+enum Record {
+    Ethernet([u8; 4], Arc<[u8]>),
+    Ip([u8; 18], Vec<u8>),
+}
 struct Message {
-    header: [u8; 4],
-    frame: Frame,
+    record: Record,
     offset: usize,
 }
 impl Message {
     fn new(frame: Frame) -> Self {
         Self {
-            header: (frame.0.len() as u32).to_le_bytes(),
-            frame,
+            record: Record::Ethernet((frame.0.len() as u32).to_le_bytes(), frame.0),
             offset: 0,
         }
     }
+    fn ip(local: u8, peer: u8, packet: Vec<u8>) -> Self {
+        let mut header = [0; 18];
+        let protocol: u16 = if packet[0] >> 4 == 4 { 0x0800 } else { 0x86dd };
+        header[..4].copy_from_slice(&((packet.len() + 14) as u32).to_le_bytes());
+        header[4..10].copy_from_slice(&mac(peer));
+        header[10..16].copy_from_slice(&mac(local));
+        header[16..].copy_from_slice(&protocol.to_be_bytes());
+        Self {
+            record: Record::Ip(header, packet),
+            offset: 0,
+        }
+    }
+    fn parts(&self) -> (&[u8], &[u8]) {
+        match &self.record {
+            Record::Ethernet(header, frame) => (header, frame),
+            Record::Ip(header, packet) => (header, packet),
+        }
+    }
     fn len(&self) -> usize {
-        4 + self.frame.0.len()
+        let (prefix, payload) = self.parts();
+        prefix.len() + payload.len()
+    }
+    fn remaining(&self) -> (&[u8], &[u8]) {
+        let (prefix, payload) = self.parts();
+        if self.offset < prefix.len() {
+            (&prefix[self.offset..], payload)
+        } else {
+            (&[], &payload[self.offset - prefix.len()..])
+        }
     }
 }
 struct Writable {
@@ -300,7 +332,9 @@ impl Outbound {
         })
     }
     fn enqueue(&mut self, frame: Frame) -> bool {
-        let m = Message::new(frame);
+        self.push(Message::new(frame))
+    }
+    fn push(&mut self, m: Message) -> bool {
         if self.bytes + m.len() > QUEUE_BYTES {
             return false;
         }
@@ -337,15 +371,13 @@ impl Outbound {
                 count += 1;
             }
             for m in self.queue.iter().take(15) {
-                if m.offset < 4 {
-                    vectors[count] = IoSlice::new(&m.header[m.offset..]);
-                    count += 1;
-                    vectors[count] = IoSlice::new(&m.frame.0);
-                    count += 1;
-                } else {
-                    vectors[count] = IoSlice::new(&m.frame.0[m.offset - 4..]);
+                let (prefix, payload) = m.remaining();
+                if !prefix.is_empty() {
+                    vectors[count] = IoSlice::new(prefix);
                     count += 1;
                 }
+                vectors[count] = IoSlice::new(payload);
+                count += 1;
             }
             #[cfg(any(target_vendor = "apple", windows))]
             let flags = 0;
@@ -424,6 +456,7 @@ impl Inbound {
         limit: usize,
         out: &mut Vec<(u8, Frame)>,
         scratch: &mut [u8],
+        mut accept: impl FnMut(u8, &[u8]) -> bool,
     ) -> io::Result<()> {
         if out.len() >= limit {
             return Ok(());
@@ -433,7 +466,8 @@ impl Inbound {
             self.read.signal.reset();
         }
         let mut reads = 0;
-        while out.len() < limit {
+        let mut left = limit - out.len();
+        while left != 0 {
             let bytes = &self.buffer[self.start..];
             if self.peer.is_none() && bytes.len() >= 8 {
                 if !(2..=254).contains(&bytes[4]) || bytes[4] == local {
@@ -459,9 +493,16 @@ impl Inbound {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
                     if bytes.len() >= 4 + n {
-                        let frame = Frame::new(&bytes[4..4 + n])
-                            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-                        out.push((peer, frame));
+                        let bytes = &bytes[4..4 + n];
+                        // Only an uninterrupted prefix can be borrowed by
+                        // an active TCP queue. After a control frame, keep
+                        // the whole suffix in order for the regular link.
+                        if !out.is_empty() || !accept(peer, bytes) {
+                            let frame = Frame::new(bytes)
+                                .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+                            out.push((peer, frame));
+                        }
+                        left -= 1;
                         self.start += 4 + n;
                         continue;
                     }
@@ -622,7 +663,14 @@ impl Wire {
             let mut rx = self.incoming.pop_front().unwrap();
             let unclassified = rx.queue.is_none();
             let keep = rx
-                .receive(self.id, width, limit, out, &mut self.read_scratch)
+                .receive(
+                    self.id,
+                    width,
+                    limit,
+                    out,
+                    &mut self.read_scratch,
+                    |_, _| false,
+                )
                 .is_ok();
             if unclassified && (!keep || rx.queue.is_some()) {
                 ordinary -= 1;
@@ -673,6 +721,24 @@ impl Drop for Wire {
 mod tests {
     use super::*;
     use core::time::Duration;
+    #[test]
+    fn owned_ip_records_match_ethernet_at_every_partial_write_offset() {
+        for (version, protocol, len) in [(4, 0x0800, 40), (6, 0x86dd, 1500)] {
+            let mut packet: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            packet[0] = version << 4;
+            let frame = Frame::build(mac(2), mac(3), protocol, &packet);
+            let mut expected = (frame.0.len() as u32).to_le_bytes().to_vec();
+            expected.extend_from_slice(&frame.0);
+            for mut message in [Message::new(frame), Message::ip(2, 3, packet)] {
+                for offset in 0..=expected.len() {
+                    message.offset = offset;
+                    assert_eq!(message.len(), expected.len());
+                    let (prefix, payload) = message.remaining();
+                    assert!(prefix.iter().chain(payload).eq(&expected[offset..]));
+                }
+            }
+        }
+    }
     #[test]
     fn blocked_stream_preserves_order_frames_and_actual_writable_wakeup() {
         let dir = std::env::temp_dir().join(format!("tn-wire-{}", std::process::id()));

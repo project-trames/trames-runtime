@@ -14,11 +14,11 @@ pub(super) struct HyStart {
 impl HyStart {
     /// One usable RTT per ACK, never one per byte or per logical GSO segment.
     /// Returns true at the transition into congestion avoidance.
-    pub fn observe(&mut self, ack: u32, next: u32, rtt: Option<u64>) -> bool {
+    pub fn observe(&mut self, ack: u32, next: u32, rtt_us: Option<u64>) -> bool {
         let end = *self.end.get_or_insert(next);
-        if let Some(ms) = rtt {
+        if let Some(us) = rtt_us {
             self.samples = self.samples.saturating_add(1);
-            let min = self.min.map_or(ms, |old| old.min(ms));
+            let min = self.min.map_or(us, |old| old.min(us));
             self.min = Some(min);
             if self.samples >= 8 {
                 if let Some(base) = self.baseline {
@@ -28,7 +28,7 @@ impl HyStart {
                         self.remainder = 0;
                     }
                 } else if let Some(prev) = self.last
-                    && min >= prev + (prev / 8).clamp(4, 16)
+                    && min >= prev + (prev / 8).clamp(4_000, 16_000)
                 {
                     self.baseline = Some(min);
                 }
@@ -62,7 +62,7 @@ mod tests {
         let next = seq.wrapping_add(count);
         for i in 0..count {
             *seq = seq.wrapping_add(1);
-            if h.observe(*seq, next, Some(ms)) {
+            if h.observe(*seq, next, Some(ms * 1000)) {
                 assert_eq!(i, count - 1);
                 return true;
             }

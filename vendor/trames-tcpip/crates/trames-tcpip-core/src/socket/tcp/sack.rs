@@ -32,7 +32,7 @@ impl Run {
 #[derive(Debug, Default)]
 pub(super) struct Delivery {
     pub bytes: usize,
-    pub rtt: Option<u64>,
+    pub rtt_us: Option<u64>,
     pub latest: Option<(u32, Instant)>,
 }
 
@@ -64,8 +64,8 @@ pub(super) struct Scoreboard {
     pub sacked: usize,
     pub lost: usize,
     recent: Option<Run>,
-    rtt: u64,
-    min_rtt: u64,
+    rtt_us: u64,
+    min_rtt_us: u64,
     reordered: bool,
     extra: u16,
     persist: u8,
@@ -204,22 +204,22 @@ impl Scoreboard {
             self.lost -= len;
         }
         d.bytes += len;
-        let ms = (now - r.sent).as_millis().clamp(1, 120_000) as u64;
+        let us = super::sample_us(now, r.sent);
         if !r.retried {
             if d.latest
                 .is_none_or(|(end, sent)| r.sent > sent || r.sent == sent && after(r.end, end))
             {
                 d.latest = Some((r.end, r.sent));
-                d.rtt = Some(ms);
+                d.rtt_us = Some(us);
             }
-            if self.min_rtt == 0 || ms < self.min_rtt {
-                self.min_rtt = ms;
+            if self.min_rtt_us == 0 || us < self.min_rtt_us {
+                self.min_rtt_us = us;
             }
-        } else if ms < self.min_rtt {
+        } else if us < self.min_rtt_us {
             // An implausibly quick ACK may refer to the original transmission.
             return;
         }
-        self.rtt = ms;
+        self.rtt_us = us;
         if self.recent.is_none_or(|old| r.newer(old)) {
             self.recent = Some(r);
         } else if !r.retried {
@@ -314,7 +314,7 @@ impl Scoreboard {
     }
     /// A retransmission can itself be lost. Only delivery of a later
     /// transmission can prove this, including when both share a clock tick.
-    pub fn detect(&mut self, now: Instant, mss: usize, srtt: u64, recovery: bool) -> bool {
+    pub fn detect(&mut self, now: Instant, mss: usize, srtt_us: u64, recovery: bool) -> bool {
         self.timer = None;
         let Some(latest) = self.recent else {
             return false;
@@ -328,9 +328,9 @@ impl Scoreboard {
             if !self.reordered && (recovery || !self.options.time_only && self.sacked >= 3 * mss) {
                 0
             } else {
-                (self.min_rtt * (1 + u64::from(extra)))
+                (self.min_rtt_us * (1 + u64::from(extra)))
                     .div_ceil(4)
-                    .clamp(1, srtt.max(1))
+                    .clamp(1, srtt_us.max(1))
             };
         let fast = self.allow_dup_ack();
         let mut changed = false;
@@ -345,7 +345,7 @@ impl Scoreboard {
             if r.status != Status::Sent || !latest.newer(*r) {
                 continue;
             }
-            let at = r.sent + Duration::from_millis(self.rtt + allowance);
+            let at = r.sent + Duration::from_micros(self.rtt_us + allowance);
             if at <= now || fast && !r.retried && (bytes > 2 * mss || blocks >= 3) {
                 r.status = Status::Lost;
                 self.lost += r.len();
@@ -423,7 +423,7 @@ mod tests {
         assert_eq!((d.bytes, s.sacked, s.blocks), (14, 14, 1));
         assert_eq!(s.update(now, a, 64, &[span(10, 24)]).bytes, 0);
         s.update(now, a, 64, &[span(28, 32), span(38, 42)]);
-        assert!(s.detect(Instant::from_millis(30), 12, 20, false));
+        assert!(s.detect(Instant::from_millis(30), 12, 20_000, false));
         assert_eq!(s.repair(a), Some((0, 10)));
         s.retransmit(a, 10, Instant::from_millis(31));
         assert_eq!(s.repair(a), Some((24, 4)));
@@ -443,16 +443,16 @@ mod tests {
             s.sent(seq, 1000, at(0));
         }
         s.update(at(20), 0, 3000, &[(2000, 3000)]);
-        assert!(!s.detect(at(20), 1000, 20, false));
+        assert!(!s.detect(at(20), 1000, 20_000, false));
         assert_eq!(s.timer, Some(at(25)));
-        assert!(s.detect(at(25), 1000, 20, false));
+        assert!(s.detect(at(25), 1000, 20_000, false));
         for seq in [0, 1000] {
             s.retransmit(seq, 1000, at(26));
         }
         assert_eq!(s.lost, 0);
-        assert!(!s.detect(at(30), 1000, 20, true));
+        assert!(!s.detect(at(30), 1000, 20_000, true));
         s.update(at(46), 0, 3000, &[(1000, 3000)]);
-        assert!(s.detect(at(46), 1000, 20, true));
+        assert!(s.detect(at(46), 1000, 20_000, true));
         assert_eq!(s.repair(0), Some((0, 1000)));
     }
 
@@ -464,12 +464,12 @@ mod tests {
         s.update(now, 0, 2000, &[(1000, 2000)]);
         s.duplicate(0, 2000);
         s.duplicate(0, 2000);
-        assert!(!s.detect(now, 1000, 20, false));
+        assert!(!s.detect(now, 1000, 20_000, false));
         assert_eq!(s.timer, Some(Instant::from_millis(30)));
         for _ in 0..16 {
             s.end_recovery();
         }
-        assert!(!s.detect(now, 1000, 20, false));
+        assert!(!s.detect(now, 1000, 20_000, false));
         assert_eq!(s.timer, Some(Instant::from_millis(25)));
     }
 
@@ -485,11 +485,11 @@ mod tests {
         s.sent(0, 5000, Instant::ZERO);
         let now = Instant::from_millis(20);
         s.update(now, 0, 5000, &[(1000, 5000)]);
-        assert!(!s.detect(now, 1000, 20, false));
+        assert!(!s.detect(now, 1000, 20_000, false));
         assert_eq!(s.timer, Some(Instant::from_millis(25)));
         s.duplicate(0, 5000);
-        assert!(!s.detect(now, 1000, 20, false));
+        assert!(!s.detect(now, 1000, 20_000, false));
         assert_eq!(s.timer, Some(Instant::from_millis(25)));
-        assert!(s.detect(Instant::from_millis(25), 1000, 20, false));
+        assert!(s.detect(Instant::from_millis(25), 1000, 20_000, false));
     }
 }

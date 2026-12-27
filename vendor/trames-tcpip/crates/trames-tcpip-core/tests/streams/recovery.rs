@@ -1,6 +1,102 @@
 use super::*;
 
 #[test]
+fn a_timeout_restarts_at_one_segment_then_grows_on_progress() {
+    for v6 in [false, true] {
+        for mode in [
+            CongestionControl::Reno,
+            CongestionControl::Cubic,
+            CongestionControl::Bbr,
+        ] {
+            let (mut a, mut b) = connected(v6, 65536);
+            a.socket().set_congestion_control(mode);
+            let m = a.socket().send_mss();
+            let payload: Vec<_> = (0..10 * m).map(|i| (i % 251) as u8).collect();
+            a.socket().send_slice(&payload).unwrap();
+            // Lose the entire initial window and its tail probe.
+            for t in 10..100 {
+                a.poll(t);
+                a.link.tx.clear();
+            }
+            let rto = a.deadline(99).unwrap();
+            assert!(rto >= 210);
+            let mut now = rto;
+            for (round, count) in [1, 2, 4, 3].into_iter().enumerate() {
+                a.poll(now);
+                // Drain pacing deadlines, retaining the whole round in the link.
+                for _ in 0..10 {
+                    let Some(due) = a.deadline(now) else { break };
+                    if due >= rto + 100 {
+                        break;
+                    }
+                    assert!(due > now);
+                    now = due;
+                    a.poll(now);
+                }
+                assert_eq!(a.link.tx.len(), count, "{mode:?} round {round}");
+                b.link.rx.append(&mut a.link.tx);
+                b.socket().set_ack_delay(None);
+                b.send(&mut a, now + 1);
+                now += 2;
+            }
+            a.poll(now);
+            assert_eq!(a.socket().send_queue(), 0);
+            assert_eq!(b.socket().peek(payload.len()).unwrap(), payload);
+            assert_eq!(a.deadline(now), None);
+        }
+    }
+}
+
+#[test]
+fn timeout_repairs_skip_buffered_data_and_resend_a_remaining_fin() {
+    for fin in [false, true] {
+        let (mut a, mut b) = pair(false, 65536);
+        b.iface.set_tcp_sack(false);
+        a.send(&mut b, 0);
+        b.send(&mut a, 1);
+        a.send(&mut b, 2);
+        b.poll(3);
+        b.socket().leave_accept_queue();
+        b.socket().set_ack_delay(None);
+        let m = a.socket().send_mss();
+        let len = if fin { 3 * m } else { 6 * m };
+        a.socket().send_slice(&vec![7; len]).unwrap();
+        a.poll(10);
+        if fin {
+            a.socket().close();
+            a.poll(11);
+            assert!(segment(a.link.tx.back().unwrap()).has(FIN));
+        }
+        // Only the second and third segments arrive. Lose their ACKs.
+        let seq = segment(&a.link.tx[0]).seq;
+        b.link.rx.extend(a.link.tx.drain(1..3));
+        a.link.tx.clear();
+        b.poll(12);
+        b.link.tx.clear();
+        let at = a.deadline(12).unwrap();
+        assert!(at >= 210);
+        a.send(&mut b, at);
+        assert_eq!(b.link.rx.len(), 1);
+        b.send(&mut a, at + 1);
+        a.send(&mut b, at + 2);
+        assert_eq!(b.link.rx.len(), 1);
+        let next = segment(&b.link.rx[0]);
+        assert_eq!(next.seq, seq.wrapping_add((3 * m) as u32));
+        assert_eq!(next.has(FIN), fin);
+        assert_eq!(next.payload.len(), if fin { 0 } else { m });
+        b.send(&mut a, at + 3);
+        a.send(&mut b, at + 4);
+        b.send(&mut a, at + 5);
+        a.poll(at + 6);
+        assert_eq!(a.socket().send_queue(), 0);
+        assert_eq!(b.socket().recv_queue(), len);
+        if fin {
+            assert_eq!(a.socket().state(), State::FinWait2);
+        }
+    }
+}
+
+#[test]
 fn one_sack_arms_a_reordering_timer_and_an_in_time_packet_cancels_it() {
     for reordered in [false, true] {
         let (mut a, mut b) = connected(false, 65536);

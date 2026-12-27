@@ -1,10 +1,11 @@
-//! Model-based controller following the original BBR design.
-//! Gains use thousandths, bandwidth uses payload bytes/s, time uses ms.
+//! Model-based controller following the original BBR design, with an
+//! additional loss/ECN limit on bytes in flight.
+//! Gains use thousandths, bandwidth uses payload bytes/s, RTT uses µs.
 //! RACK, PRR and ECN remain owned by this stack's recovery machinery.
 //! See draft-cardwell-iccrg-bbr-congestion-control-00 and
 //! draft-cheng-iccrg-delivery-rate-estimation-02.
 mod sampler;
-use super::{Instant, Socket, sack::Delivery};
+use super::{CongestionEvent, Instant, Socket, sack::Delivery};
 use sampler::Sampler;
 const HIGH: u64 = 2885;
 const DRAIN: u64 = 347;
@@ -28,7 +29,10 @@ pub enum BbrPhase {
 pub struct BbrInfo {
     pub phase: BbrPhase,
     pub bandwidth_bytes_per_second: u64,
+    /// Minimum unambiguous RTT, rounded up to a whole millisecond.
     pub minimum_rtt_ms: Option<u64>,
+    /// Same estimate at the native clock resolution.
+    pub minimum_rtt_us: Option<u64>,
     pub rounds: u64,
 }
 impl Socket {
@@ -55,6 +59,9 @@ pub(super) struct Model {
     idle_resume: bool,
     last_delivery: Option<Instant>,
     loss_in_cycle: bool,
+    inflight_limit: Option<usize>,
+    round_min_us: Option<u64>,
+    queued: bool,
 }
 fn scale(n: u64, gain: u64) -> u64 {
     (u128::from(n) * u128::from(gain) / 1000).min(u128::from(u64::MAX)) as u64
@@ -68,10 +75,11 @@ impl Model {
             _ => 1000,
         }
     }
-    pub fn rate(&self, cwnd: usize, srtt: u64) -> u64 {
+    pub fn rate(&self, cwnd: usize, srtt_us: u64) -> u64 {
         let bw = self.info.bandwidth_bytes_per_second;
         let rate = if bw == 0 {
-            (cwnd as u64) * 1000 / srtt.max(1)
+            let rtt = if srtt_us == 0 { 1000 } else { srtt_us };
+            (cwnd as u64) * 1_000_000 / rtt
         } else {
             bw
         };
@@ -91,15 +99,15 @@ impl Model {
     }
     fn target(&self, gain: u64, mss: usize) -> usize {
         let bw = self.info.bandwidth_bytes_per_second;
-        let Some(rtt) = self.info.minimum_rtt_ms else {
+        let Some(rtt) = self.info.minimum_rtt_us else {
             return MAX_CWND;
         };
         if bw == 0 {
             return MAX_CWND;
         }
-        let bdp = scale(bw, rtt);
+        let bdp = (u128::from(bw) * u128::from(rtt) / 1_000_000).min(MAX_CWND as u128) as u64;
         // Include three scheduling quanta for send, wire and receive.
-        let quantum = (scale(bw, self.gain()) / 1000).clamp(mss as u64, 65536);
+        let quantum = (scale(bw, self.gain()) / 1_000_000).clamp(mss as u64, 65536);
         scale(bdp, gain)
             .saturating_add(3 * quantum)
             .clamp((4 * mss) as u64, MAX_CWND as u64) as usize
@@ -110,21 +118,53 @@ impl Model {
         }
         if pipe == 0
             && self.last_delivery.is_some_and(|at| {
-                (now - at).as_millis() >= u128::from(self.info.minimum_rtt_ms.unwrap_or(1))
+                (now - at).as_micros() >= u128::from(self.info.minimum_rtt_us.unwrap_or(1))
             })
         {
             self.idle_resume = true;
         }
-        self.sampler.send(now, seq, len, pipe, limited);
+        self.sampler.send(
+            now,
+            seq,
+            len,
+            pipe,
+            limited || self.info.phase == BbrPhase::ProbeRtt,
+        );
     }
-    pub fn loss(&mut self, flight: usize, mss: usize, cwnd: usize, timeout: bool) -> usize {
+    pub fn reduce(
+        &mut self,
+        flight: usize,
+        mss: usize,
+        cwnd: usize,
+        event: CongestionEvent,
+    ) -> usize {
         self.loss_in_cycle = true;
-        if timeout {
+        // The ten-round maximum can keep a sender at the old bottleneck
+        // share long after another flow joins. After growth stalls, use a
+        // congestion event to leave Startup early and limit the flight.
+        // A single loss during initial growth still goes through PRR.
+        let pressure =
+            event == CongestionEvent::Ecn || self.queued && (self.filled || self.stagnant != 0);
+        if pressure
+            && self.info.phase != BbrPhase::ProbeRtt
+            && self.info.bandwidth_bytes_per_second != 0
+        {
+            if !self.filled {
+                self.filled = true;
+                self.info.phase = BbrPhase::Drain;
+            }
+            let reduced = scale(cwnd.min(flight) as u64, 700) as usize;
+            self.inflight_limit = Some(reduced.max(4 * mss));
+        }
+        if event == CongestionEvent::Timeout {
             self.sampler = Sampler::default();
             return mss;
         }
         // Leave packet conservation during repair to PRR.
-        cwnd.min(flight).saturating_sub(mss).max(2 * mss)
+        self.bound(cwnd.min(flight).saturating_sub(mss).max(2 * mss))
+    }
+    fn bound(&self, window: usize) -> usize {
+        window.min(self.inflight_limit.unwrap_or(MAX_CWND))
     }
     fn probe_bw(&mut self, now: Instant, ack: u32) {
         self.info.phase = BbrPhase::ProbeBw;
@@ -141,11 +181,11 @@ impl Model {
             return;
         }
         let elapsed = now
-            .total_millis()
-            .saturating_sub(self.cycle_start.total_millis());
-        let full = elapsed >= self.info.minimum_rtt_ms.unwrap_or(1);
+            .total_micros()
+            .saturating_sub(self.cycle_start.total_micros());
+        let full = elapsed >= self.info.minimum_rtt_us.unwrap_or(1);
         let due = match self.cycle {
-            0 => full && (self.loss_in_cycle || prior >= self.target(GAINS[0], mss)),
+            0 => full && (self.loss_in_cycle || prior >= self.bound(self.target(GAINS[0], mss))),
             1 => full || pipe <= self.target(1000, mss),
             _ => full,
         };
@@ -158,12 +198,12 @@ impl Model {
 }
 
 impl Model {
-    fn observe(&mut self, s: sampler::Sample) {
+    fn observe(&mut self, s: sampler::Sample, mss: usize) {
         if s.round_start {
             self.info.rounds = self.info.rounds.saturating_add(1);
         }
         let old = self.info.bandwidth_bytes_per_second;
-        if s.interval_ms < self.info.minimum_rtt_ms.unwrap_or(1)
+        if s.interval_us < self.info.minimum_rtt_us.unwrap_or(1)
             || s.rate == 0
             || s.limited && s.rate < old
         {
@@ -172,6 +212,11 @@ impl Model {
         // Don't expire a good estimate just because the application
         // offered less data for a while.
         if s.round_start && !s.limited {
+            // Reopen once per measured round, independent of ACK splitting.
+            // The fractional term lets large windows recover on high BDP paths.
+            if let Some(limit) = self.inflight_limit.as_mut() {
+                *limit = limit.saturating_add(mss.max(*limit / 64)).min(MAX_CWND);
+            }
             self.slot = (self.slot + 1) % WINDOW;
             self.rates[self.slot] = 0;
         }
@@ -207,22 +252,36 @@ impl Model {
             return;
         }
         self.last_delivery = Some(now);
-        let expired = self.info.minimum_rtt_ms.is_some()
-            && now
-                .total_millis()
-                .saturating_sub(self.min_at.total_millis())
-                >= MIN_RTT_MS;
-        if let Some(rtt) = d.rtt
-            && (expired || self.info.minimum_rtt_ms.is_none_or(|old| rtt < old))
+        // Require a whole round above the base RTT + 25% before treating
+        // loss as sustained queueing. An explicit ECN signal needs no delay
+        // evidence. Keep the round separate from the ten-second minimum.
+        if sample.as_ref().is_some_and(|s| s.round_start) {
+            self.queued = self
+                .round_min_us
+                .take()
+                .zip(self.info.minimum_rtt_us)
+                .is_some_and(|(min, base)| min > base + base / 4);
+        }
+        if let Some(rtt) = d.rtt_us {
+            self.round_min_us = Some(self.round_min_us.map_or(rtt, |min| min.min(rtt)));
+        }
+        let expired = self.info.minimum_rtt_us.is_some()
+            && now - self.min_at >= core::time::Duration::from_millis(MIN_RTT_MS);
+        if let Some(rtt) = d.rtt_us
+            && (expired || self.info.minimum_rtt_us.is_none_or(|old| rtt < old))
         {
-            self.info.minimum_rtt_ms = Some(rtt);
+            self.info.minimum_rtt_us = Some(rtt);
+            self.info.minimum_rtt_ms = Some(rtt.div_ceil(1000));
             self.min_at = now;
         }
         if let Some(s) = sample {
-            self.observe(s);
+            self.observe(s, mss);
         }
         self.advance(now, ack, pipe, pipe.saturating_add(d.bytes), mss);
-        if expired && d.rtt.is_some() && !self.idle_resume && self.info.phase != BbrPhase::ProbeRtt
+        if expired
+            && d.rtt_us.is_some()
+            && !self.idle_resume
+            && self.info.phase != BbrPhase::ProbeRtt
         {
             self.info.phase = BbrPhase::ProbeRtt;
             self.saved_cwnd = *cwnd;
@@ -234,7 +293,7 @@ impl Model {
             *cwnd = (*cwnd).min(floor);
             if pipe <= floor {
                 let (start, round) = *self.probe.get_or_insert((now, self.info.rounds));
-                if now.total_millis().saturating_sub(start.total_millis()) >= PROBE_MS
+                if now - start >= core::time::Duration::from_millis(PROBE_MS)
                     && self.info.rounds > round
                 {
                     self.min_at = now;
@@ -249,7 +308,7 @@ impl Model {
             }
             return;
         }
-        let target = self.target(if self.filled { 2000 } else { HIGH }, mss);
+        let target = self.bound(self.target(if self.filled { 2000 } else { HIGH }, mss));
         if self.filled || *cwnd < target {
             let increased = cwnd.saturating_add(d.bytes);
             *cwnd = if self.filled {

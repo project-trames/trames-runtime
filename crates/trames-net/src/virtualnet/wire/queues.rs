@@ -221,8 +221,10 @@ impl Channel {
             .saturating_sub(packet::QUEUE)
     }
 
-    pub(in crate::virtualnet) fn send(&mut self, frame: Frame) -> bool {
-        self.sender.tx.enqueue(frame)
+    pub(in crate::virtualnet) fn send_ip(&mut self, packet: Vec<u8>) -> bool {
+        self.sender
+            .tx
+            .push(Message::ip(self.local, self.key.peer, packet))
     }
 
     pub(in crate::virtualnet) fn flush(&mut self, driven: impl FnOnce() -> bool) {
@@ -253,10 +255,35 @@ impl Channel {
         core::mem::take(&mut self.sources_changed)
     }
 
-    pub(in crate::virtualnet) fn receive(&mut self, limit: usize, out: &mut Vec<(u8, Frame)>) {
+    pub(in crate::virtualnet) fn receive_ip(
+        &mut self,
+        limit: usize,
+        out: &mut Vec<(u8, Frame)>,
+        mut accept: impl FnMut(u16, &[u8]) -> bool,
+    ) {
+        let peer = self.key.peer;
+        let local = self.local;
         self.broken |= self
             .rx
-            .receive(self.local, 0, limit, out, &mut self.sender.scratch)
+            .receive(
+                local,
+                0,
+                limit,
+                out,
+                &mut self.sender.scratch,
+                |source, bytes| {
+                    // Inbound has checked the record length, including the
+                    // 14-byte Ethernet header. Only the exact negotiated
+                    // unicast pair and untagged IP may bypass Frame::new.
+                    let protocol = u16::from_be_bytes([bytes[12], bytes[13]]);
+                    source == peer
+                        && bytes.len() <= packet::MTU + 14
+                        && bytes[..6] == mac(local)
+                        && bytes[6..12] == mac(peer)
+                        && matches!(protocol, 0x0800 | 0x86dd)
+                        && accept(protocol, &bytes[14..])
+                },
+            )
             .is_err();
     }
 
@@ -297,12 +324,10 @@ mod tests {
         Frame::build(mac(a), mac(b), 0x0800, &bytes)
     }
 
-    #[test]
-    fn active_channel_hands_back_partial_writes_without_reordering_the_suffix() {
-        let dir = std::env::temp_dir().join(format!("tnq-bp-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let mut a = wire(&dir, 2, 4);
-        let mut b = wire(&dir, 3, 2);
+    fn connected(dir: &Path) -> (Wire, Wire, Channel) {
+        std::fs::create_dir(dir).unwrap();
+        let mut a = wire(dir, 2, 4);
+        let mut b = wire(dir, 3, 2);
         for (w, peer) in [(&mut a, 3), (&mut b, 2)] {
             assert!(w.enqueue(peer, frame(w.id, peer, 0)));
             assert_eq!(w.flush(), 0);
@@ -315,12 +340,65 @@ mod tests {
         }
         let tuple = packet::header(frame(2, 3, 0).payload()).unwrap().tuple;
         let key = a.queue_key(tuple).unwrap();
-        let mut channel = a.take_channel(key).unwrap();
+        let channel = a.take_channel(key).unwrap();
+        (a, b, channel)
+    }
+
+    #[test]
+    fn borrowed_prefix_counts_against_the_limit_and_stops_at_first_exception() {
+        let dir = std::env::temp_dir().join(format!("tnq-prefix-{}", std::process::id()));
+        let (a, b, mut channel) = connected(&dir);
+        for (exception, offered) in [
+            (frame(3, 2, 3), true),
+            (frame(4, 2, 3), false),
+            (frame(3, 4, 3), false),
+            (Frame::build(mac(3), mac(2), 0x0806, &[0; 28]), false),
+            (
+                Frame::build(mac(3), mac(2), 0x0800, &vec![0; packet::MTU + 1]),
+                false,
+            ),
+        ] {
+            let frames = [frame(3, 2, 1), frame(3, 2, 2), exception, frame(3, 2, 4)];
+            assert!(channel.rx.buffer.is_empty());
+            for f in &frames {
+                channel
+                    .rx
+                    .buffer
+                    .extend_from_slice(&(f.0.len() as u32).to_le_bytes());
+                channel.rx.buffer.extend_from_slice(&f.0);
+            }
+            let mut out = Vec::new();
+            let mut calls = 0;
+            let mut accept = |proto, bytes: &[u8]| {
+                assert_eq!(proto, 0x0800);
+                assert_eq!(bytes, frames[calls].payload());
+                calls += 1;
+                calls <= 2
+            };
+            channel.receive_ip(1, &mut out, &mut accept);
+            assert!(out.is_empty() && channel.runnable());
+            channel.receive_ip(3, &mut out, accept);
+            assert_eq!(calls, 2 + usize::from(offered));
+            assert_eq!(out.len(), 2);
+            assert_eq!(out[0].1 .0, frames[2].0);
+            assert_eq!(out[1].1 .0, frames[3].0);
+            assert!(!channel.broken());
+        }
+        drop((channel, a, b));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn active_channel_hands_back_partial_writes_without_reordering_the_suffix() {
+        let dir = std::env::temp_dir().join(format!("tnq-bp-{}", std::process::id()));
+        let (mut a, mut b, mut channel) = connected(&dir);
+        let key = channel.key;
+        let until = Instant::now() + Duration::from_secs(5);
         let initial = channel.tx_credit();
         let mut sent = 0;
         while channel.tx_credit() != 0 {
             sent += 1;
-            assert!(channel.send(frame(2, 3, sent)));
+            assert!(channel.send_ip(frame(2, 3, sent).payload().to_vec()));
         }
         assert!(initial > 0 && sent as usize >= initial);
         let left = QUEUE_BYTES - channel.sender.tx.bytes;
