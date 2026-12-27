@@ -156,3 +156,14 @@ UDP 64 B 出现 −6.6%，最终提交已合回函数主体。
   macOS 上 `trames-net` 通过 339 项，Linux 上通过 341 项，各有一项默认忽略。
   两端均验证 Guest 系统调用对选项名及长度的读写。另检查了 iOS、
   AArch64 和 x86-64 裸机的网络库构建。
+
+### 裸机镜像链接复核
+
+新增可选特性后的 `trames-tcpip-core` 声明了空的 `default` 组。
+常规库检查通过，但完整的 `kernel_inputs` 会拒绝 Guest 依赖图内的
+`default` 标记。现在由 `trames-net` 显式关闭默认特性，原链接检查保持不变。
+用 `python3 tests/abi/guest/arm_session.py <目录> --cpus 2 --memory-mib 1024 --product`
+以及带 `--amd64` 的同一命令构建两份独立产品镜像。
+AArch64 检查 4,269,391 条指令，x86-64 检查 4,611,954 条指令，两者均通过。
+此处 x86-64 的证据限于镜像构建和静态指令检查。
+显式关闭默认特性后，macOS 与 Linux 重新运行网络库测试，分别通过 339 与 341 项，各默认忽略一项。
