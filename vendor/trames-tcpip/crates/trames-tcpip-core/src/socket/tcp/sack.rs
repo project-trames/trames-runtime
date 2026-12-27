@@ -33,6 +33,7 @@ impl Run {
 pub(super) struct Delivery {
     pub bytes: usize,
     pub rtt: Option<u64>,
+    pub latest: Option<(u32, Instant)>,
 }
 
 /// RACK reordering policy. Both switches default to false.
@@ -176,7 +177,12 @@ impl Scoreboard {
         d.bytes += len;
         let ms = (now - r.sent).as_millis().clamp(1, 120_000) as u64;
         if !r.retried {
-            d.rtt = Some(ms);
+            if d.latest
+                .is_none_or(|(end, sent)| r.sent > sent || r.sent == sent && after(r.end, end))
+            {
+                d.latest = Some((r.end, r.sent));
+                d.rtt = Some(ms);
+            }
             if self.min_rtt == 0 || ms < self.min_rtt {
                 self.min_rtt = ms;
             }

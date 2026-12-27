@@ -51,3 +51,44 @@ impl<'a> Ethernet<'a> {
         Ok(n)
     }
 }
+
+/// ARP over Ethernet for IPv4 (RFC 826). The envelope may have link padding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Arp {
+    pub reply: bool,
+    pub sender_mac: [u8; 6],
+    pub sender_ip: core::net::Ipv4Addr,
+    pub target_mac: [u8; 6],
+    pub target_ip: core::net::Ipv4Addr,
+}
+
+impl Arp {
+    pub const LEN: usize = 28;
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let (p, _) = split(bytes, Self::LEN)?;
+        if p[..6] != [0, 1, 8, 0, 6, 4] {
+            return Err(Error::Unsupported);
+        }
+        let reply = match word(p, 6) {
+            1 => false,
+            2 => true,
+            _ => return Err(Error::Unsupported),
+        };
+        Ok(Self {
+            reply,
+            sender_mac: array(p, 8),
+            sender_ip: array::<4>(p, 14).into(),
+            target_mac: array(p, 18),
+            target_ip: array::<4>(p, 24).into(),
+        })
+    }
+    pub fn emit(&self, out: &mut [u8]) -> Result<usize> {
+        let p = out.get_mut(..Self::LEN).ok_or(Error::Short)?;
+        p[..8].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1 + u8::from(self.reply)]);
+        p[8..14].copy_from_slice(&self.sender_mac);
+        p[14..18].copy_from_slice(&self.sender_ip.octets());
+        p[18..24].copy_from_slice(&self.target_mac);
+        p[24..].copy_from_slice(&self.target_ip.octets());
+        Ok(Self::LEN)
+    }
+}

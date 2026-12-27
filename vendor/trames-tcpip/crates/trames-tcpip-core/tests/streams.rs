@@ -889,3 +889,36 @@ fn direct_send_commits_only_the_bytes_returned_by_the_callback() {
         assert_eq!(&data, b"beforeafter");
     }
 }
+
+#[test]
+fn bbr_paces_after_a_live_switch_and_honors_the_rate_cap() {
+    for v6 in [false, true] {
+        let (mut a, mut b) = connected(v6, 200_000);
+        assert_eq!(a.socket().bbr_info(), None);
+        a.socket().set_congestion_control(CongestionControl::Bbr);
+        a.socket().set_max_pacing_rate(Some(50_000));
+        assert_eq!(a.socket().pacing_rate(), Some(50_000));
+        let bytes = vec![42; 52_000];
+        a.socket().send_slice(&bytes).unwrap();
+        a.send(&mut b, 10);
+        assert_eq!(b.link.rx.len(), 1);
+        assert!(a.deadline(10).unwrap() > 10);
+        for tick in 11..2000 {
+            b.send(&mut a, tick);
+            a.send(&mut b, tick);
+            if a.socket().send_queue() == 0 {
+                break;
+            }
+        }
+        assert_eq!(a.socket().send_queue(), 0);
+        assert_eq!(b.socket().recv_queue(), bytes.len());
+        let info = a.socket().bbr_info().unwrap();
+        assert!(info.rounds > 5 && info.bandwidth_bytes_per_second > 0);
+        assert!(info.minimum_rtt_ms.is_some());
+        a.socket().set_max_pacing_rate(None);
+        assert!(a.socket().pacing_rate().is_some());
+        a.socket().set_congestion_control(CongestionControl::Cubic);
+        assert_eq!(a.socket().pacing_rate(), None);
+        assert_eq!(a.socket().bbr_info(), None);
+    }
+}

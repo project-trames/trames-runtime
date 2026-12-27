@@ -6,7 +6,7 @@
 
 <p align="center">
   <code>#![no_std]</code> + <code>alloc</code> · <code>#![forbid(unsafe_code)]</code> · Zero external dependencies · Zero idle wakeups<br>
-  IPv4 &amp; IPv6 · TCP (SACK, RACK-TLP, PRR, ECN, Reno/CUBIC) · UDP · ICMP · Raw IP · Flow Admission · Opt-in Private TCP Offloads
+  IPv4 &amp; IPv6 · TCP (SACK, RACK-TLP, PRR, ECN, Reno/CUBIC, experimental BBR) · UDP · ICMP · Raw IP · Flow Admission · Opt-in Private TCP Offloads
 </p>
 
 <p align="center">
@@ -41,6 +41,33 @@
 
 ---
 
+## Optional Ethernet endpoint
+
+Enable the `ethernet` feature on `trames-tcpip-core` to put a single-host [`ethernet::Port`](crates/trames-tcpip-core/src/ethernet/mod.rs) below an IP interface. Configure the port and interface together, then use `Port::advance`, `ingest`, `Interface::poll` and `Port::front` / `complete`. A short or failed driver write keeps the frame at the front. Honor both deadlines and keep passing in control frames on backpressure. See the [TAP example](crates/trames-tcpip-core/examples/ip_echo.rs).
+
+The port handles [ARP](https://www.rfc-editor.org/rfc/rfc826) and [IPv6 Neighbor Discovery](https://www.rfc-editor.org/rfc/rfc4861), IP multicast mapping, per-family default gateways, pending packets and unicast reachability probes. Unresolved destinations share a bounded pending budget and never hold up a resolved destination. Inspect `stats()` for eviction and expiry drops. Addresses age lazily without an idle wakeup. VLAN policy, FCS, routing between interfaces and switching stay with the caller. The default feature set keeps the IP-only endpoint.
+
+### Automatic address configuration
+
+Enable `autoconf` (includes `ethernet`) to wrap a port in `ethernet::autoconf::Client`. Supply a new random seed for each acquisition. IPv6 needs a caller-provided, nonzero 64-bit interface identifier. The client applies its configuration to one interface, preserves initial static addresses, and reports DNS servers to the caller. It never edits the host network. Call `advance` before processing frames and again after input. Combine its `poll_at` with the interface deadline. Use `restart` after a link change.
+
+- [DHCPv4](https://www.rfc-editor.org/rfc/rfc2131) selects an offer, requests the address, checks for [ARP conflicts](https://www.rfc-editor.org/rfc/rfc5227) and announces it before use. It handles renewal, rebinding, expiry and negative replies. Initial leases need a subnet mask, lease time and server identifier. Option overload, persistent lease storage and server operation are outside the client.
+- The [IPv6 client](https://www.rfc-editor.org/rfc/rfc4862) checks link-local and autonomous addresses for duplicates, solicits routers and tracks /64 addresses, on-link prefixes, default routers and [recursive DNS servers](https://www.rfc-editor.org/rfc/rfc8106) independently. Preferred addresses take priority over deprecated ones for new flows. It uses one interface identifier per link. It does not implement DHCPv6, temporary address rotation, router preference extensions or full RFC 6724 selection.
+
+For real interoperability, install iproute2 and dnsmasq in a disposable Linux environment. Build `cargo build --locked --release --features autoconf --example ip_echo`. Run the following from the workspace root. The fixture uses an isolated network namespace and stops its temporary DHCP/RA server when done.
+
+```sh
+sudo unshare -n sh tests/linux-autoconf.sh target/release/examples/ip_echo --loss --offload --concurrent --pmtu --ecn
+```
+
+The Rust peer starts with no addresses. The test checks the acquired IPv4 and IPv6 addresses, gateways, DNS and on-wire DHCP, RA, ARP and NDP replies before completing active and passive streams. Use `--tap` with `tests/linux-interop.py` and the `ethernet` feature to test static Ethernet with no DHCP server.
+
+## Async adapters
+
+The optional `async` feature provides [`asynchronous::Driver`](crates/trames-tcpip-core/src/asynchronous.rs). Implement `AsyncDevice` over a device with a monotonic clock, a replaceable readiness registration and cancellation. Register the waker and recheck the condition so that an event arriving during registration is observed. Merge link timers into the requested deadline. A retained transmission waits for writable readiness. No polling task is spawned.
+
+One owner drives all sockets. The driver supports opening, accepting, reading, writing and draining TCP, UDP send and receive, and multiplexed `until` operations. A write accepts a prefix into the socket queue. Keep driving until the data is acknowledged. A cancelled pending read leaves the data available and cancels the wait. For custom operations, defer consuming data until returning `Ready`. The [tests](crates/trames-tcpip-core/tests/async.rs) exercise cancellation, racing readiness, slot reuse, deadlines, backpressure and half-close.
+
 ## Batch I/O and flow ownership
 
 Use [`device::Batch`](crates/trames-tcpip-core/src/device/batch.rs) to hand a bounded prefix of an input queue to the interface. A successful poll puts output in the transmit ring. Submit its two slices in order, then call `complete(n)` only for the prefix the backend accepted. Keep the queue across short writes. Use `transmit_batch` for an ownership transfer to another device.
@@ -55,6 +82,10 @@ The runnable [UDP queue example](crates/trames-tcpip-core/examples/udp_queues.rs
 ## Loss recovery, congestion and scheduling
 
 The sender maintains a transmission history per outstanding byte range. Selective ACKs drive [RACK-TLP](https://www.rfc-editor.org/rfc/rfc8985) and duplicate reports adapt the reordering allowance. One tail probe can send fresh data within the advertised window or retransmit the last segment. The normal retransmission timeout remains armed. [PRR](https://www.rfc-editor.org/rfc/rfc9937) accounts for newly delivered bytes and charges repairs and new data to the same allowance. Reno and CUBIC use [HyStart++](https://www.rfc-editor.org/rfc/rfc9406) during initial slow start.
+
+Select `tcp::CongestionControl::Bbr` for an experimental [BBRv1-style controller](https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control-00). It estimates [delivery rate](https://datatracker.ietf.org/doc/html/draft-cheng-iccrg-delivery-rate-estimation-02) from cumulative and selective ACKs. Only BBR sockets allocate sample history. `bbr_info()` returns the current phase, rate estimate, minimum RTT and round count. Pacing is always active in BBR and respects the application rate cap. CUBIC remains the default.
+
+The controller uses integer gains, ten delivery rounds for bandwidth and ten seconds for minimum RTT. Startup, Drain, ProbeBW and ProbeRTT run on data and acknowledgements. It shares the stack’s loss recovery, classic ECN and millisecond clock. This is an experimental implementation of the original model. BBRv3, equivalence to Linux, fairness on mixed bottlenecks and sub-millisecond pacing are outside its claims. To exercise it in the Linux TUN fixture, add `env TRAMES_TCP_BBR=1` after `unshare -n` before Python.
 
 - Call `set_ecn(EcnMode::Active)` before opening to offer classic ECN. `Passive` only accepts offers. The default is `Disabled`. The transport owns the two ECN bits of the IP traffic class.
 - `set_pacing(true)` enables window/RTT pacing. `set_max_pacing_rate(Some(bytes_per_second))` also works independently. Budget is quantized to packets and millisecond clock ticks, with fractional carry. ACKs and timeout recovery can run before the next ordinary data send.
@@ -91,7 +122,7 @@ Add `trames-tcpip-core` (which re-exports `trames_tcpip_wire` as `trames_tcpip_c
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.4"
+trames-tcpip-core = "0.5"
 ```
 
 ### Driving an Interface
@@ -223,7 +254,7 @@ Because `trames-tcpip` is allocator-agnostic (`alloc`), embedding runtimes choos
 - **Single-fabric multi-flow scaling without `VirtualTcp`**: On standard frame-by-frame links (Unix stream, cross-process wire, or links with active BPF/`AF_PACKET` observers), one `Interface` transaction serializes protocol processing, so 4-stream TCP remains flat (`1,245 → 1,232 MB/s` on Unix link; `1,375 → 1,223 MB/s` cross-process).
 - **Inbound Host → Guest multi-stream saturation**: While Guest → Host scales cleanly to 4 streams (`7.93 Gbit/s` HVF / `4.63 Gbit/s` WHPX), Host → Guest peaks at 1 stream (`6.34` / `2.11 Gbit/s`) and does not scale across 4 concurrent streams yet.
 - **Raw wire bulk vs. host kernel loopback**: On standard 1500 B MTU wire paths, software framing and checksums remain below native kernel loopback (~7.6 GB/s single-stream TCP and ~6.1 GB/s 60 KB UDP on the same M6), even though `VirtualTcp` multi-stream TCP exceeds host BSD loopback.
-- **Early-stage protocol boundaries**: Congestion control currently supports Reno and CUBIC (no BBR or pacing yet). Long-haul public-Internet middlebox exposure and hardware NIC offloads are not yet validated.
+- **Early-stage protocol boundaries**: BBRv1-style pacing has millisecond granularity. Mixed-flow fairness and sub-millisecond links need further measurement. Long-haul public-Internet middlebox exposure and hardware NIC offloads are not yet validated.
 
 ---
 
@@ -233,8 +264,9 @@ Run unit tests, integration suites, and strict Clippy locally:
 
 ```sh
 cargo test --locked --workspace
+cargo test --locked --workspace --all-features
 TRAMES_TCP_SWEEP=50000 cargo test --locked --release --test streams extended_recovery_sweep -- --ignored
-cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 ```
 
 ### Linux Kernel TUN Interoperability
@@ -250,7 +282,9 @@ unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo -
 
 Linux and `trames-tcpip` each initiate IPv4 and IPv6 TCP connections, verifying half-closes, byte-exact payloads (65,539 B and 524,313 B), UDP fragmentation (up to 60,000 B), closed-port RST/ICMP errors, recovery after two consecutive lost segments per IP family, and 8 waves of 24 simultaneous connections (192 total) reusing a fixed 32-slot table. The MTU fixtures cover both a 1280-byte limit with ICMP feedback and a silent 1320-byte limit. The ECN case requires a Linux peer that accepts ECN offers. It checks ECT, CE, ECE and CWR on the actual TUN packets.
 
-### External Conformance Summary (in Trames Runtime)
+### Earlier external conformance results in Trames Runtime
+
+These measurements predate the 0.5 workspace. They describe the integration at the time of the run.
 
 - **packetdrill**: 14/14 IPv4 & IPv6 cases passing across native Linux, Linux KVM, macOS Hosted, and macOS HVF Guest (plus 1 negative control failing as expected).
 - **gVisor ARM64 socket suite**: 3,562 / 3,652 passing (86 upstream skips; remaining 4 match native ARM64 Linux kernel behavior).
@@ -266,7 +300,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.4.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.5.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

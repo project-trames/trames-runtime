@@ -2846,6 +2846,7 @@ impl Socket {
         let name: &[u8] = match self.state.borrow().congestion {
             tcp::CongestionControl::Cubic => b"cubic",
             tcp::CongestionControl::Reno => b"reno",
+            tcp::CongestionControl::Bbr => b"bbr",
             tcp::CongestionControl::None => b"none",
         };
         let mut out = [0; 16];
@@ -3046,6 +3047,7 @@ impl Socket {
             let name = value.split(|b| *b == 0).next().unwrap_or_default();
             let selected = match name {
                 b"reno" => tcp::CongestionControl::Reno,
+                b"bbr" => tcp::CongestionControl::Bbr,
                 b"cubic" => tcp::CongestionControl::Cubic,
                 _ => return Err(NetError(2)),
             };

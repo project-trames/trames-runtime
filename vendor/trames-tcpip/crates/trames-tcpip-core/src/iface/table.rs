@@ -174,6 +174,30 @@ impl<'a> SocketSet<'a> {
         self.free.insert(h.0);
         entry.socket
     }
+    /// A fallible borrow for delayed work that may outlive its socket.
+    /// Both a changed generation and a mismatched transport return None.
+    pub fn try_get<T: TypedSocket>(&self, h: SocketHandle) -> Option<&T> {
+        let slot = self.slots.get(h.0)?;
+        if slot.1 != h.1 {
+            return None;
+        }
+        T::get(&slot.0.as_ref()?.socket)
+    }
+    /// Mutable counterpart of [`Self::try_get`]. Only successful borrows
+    /// enqueue work for index and deadline reconciliation.
+    pub fn try_get_mut<T: TypedSocket>(&mut self, h: SocketHandle) -> Option<&mut T> {
+        let slot = self.slots.get_mut(h.0)?;
+        if slot.1 != h.1 {
+            return None;
+        }
+        let entry = slot.0.as_mut()?;
+        let socket = T::get_mut(&mut entry.socket)?;
+        if entry.touched.is_none() {
+            entry.touched = Some(self.touched.len());
+            self.touched.push(h);
+        }
+        Some(socket)
+    }
     pub fn get<T: TypedSocket>(&self, h: SocketHandle) -> &T {
         assert_eq!(self.slots[h.0].1, h.1, "stale socket handle");
         T::get(

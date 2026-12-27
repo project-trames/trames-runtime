@@ -55,7 +55,7 @@ impl IpCidr {
     pub fn prefix_len(&self) -> u8 {
         self.prefix
     }
-    fn contains(self, ip: IpAddr) -> bool {
+    pub fn contains(self, ip: IpAddr) -> bool {
         let same = match (self.addr, ip) {
             (IpAddr::V4(a), IpAddr::V4(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros(),
             (IpAddr::V6(a), IpAddr::V6(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros(),
@@ -97,6 +97,8 @@ pub struct Context {
     next_id: u16,
     pub(crate) counters: TransportCounters,
     addresses: Vec<IpCidr>,
+    #[cfg(feature = "autoconf")]
+    pub(crate) deprecated: Vec<IpAddr>,
     pub(crate) udp_ready: Vec<u64>,
     udp_pressure: bool,
     tcp_ready: Vec<SocketHandle>,
@@ -130,11 +132,21 @@ impl Context {
                 c.addr.is_ipv4() == peer.is_ipv4() && c.addr.is_loopback() == peer.is_loopback()
             })
             .max_by_key(|c| {
-                if c.contains(peer) {
+                let prefix = if c.contains(peer) {
                     u16::from(c.prefix) + 1
                 } else {
                     0
+                };
+                #[cfg(feature = "autoconf")]
+                if let (IpAddr::V6(src), IpAddr::V6(dst)) = (c.addr, peer) {
+                    let link = dst.is_unicast_link_local()
+                        || dst.is_multicast() && dst.octets()[1] & 15 <= 2;
+                    let right_scope = src.is_unicast_link_local() == link;
+                    return prefix
+                        + u16::from(right_scope) * 1024
+                        + u16::from(!self.deprecated.contains(&c.addr)) * 256;
                 }
+                prefix
             })
             .map(|c| c.addr)
     }
@@ -183,6 +195,8 @@ impl Interface {
                 config,
                 counters: TransportCounters::default(),
                 addresses: Vec::new(),
+                #[cfg(feature = "autoconf")]
+                deprecated: Vec::new(),
                 udp_ready: Vec::new(),
                 udp_pressure: false,
                 tcp_ready: Vec::new(),
@@ -216,6 +230,10 @@ impl Interface {
     }
     pub fn update_ip_addrs(&mut self, f: impl FnOnce(&mut Vec<IpCidr>)) {
         f(&mut self.cx.addresses);
+        #[cfg(feature = "autoconf")]
+        self.cx
+            .deprecated
+            .retain(|ip| self.cx.addresses.iter().any(|a| a.address() == *ip));
     }
     /// Retire only the active open named by the failed neighbor probe.
     pub fn fail_unresolved_syn(

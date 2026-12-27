@@ -172,6 +172,10 @@ impl Socket {
             self.tx.scoreboard.duplicate(t.ack, self.tx.next());
         }
         let d = self.tx.scoreboard.update(now, t.ack, flight, sacks);
+        if let Some(model) = &mut self.path.bbr {
+            let pipe = flight.saturating_sub(self.tx.scoreboard.sacked + self.tx.scoreboard.lost);
+            model.ack(now, t.ack, pipe, mss, &d, &mut self.path.cwnd);
+        }
         if n > 0 && !recovering && self.tx.flight != 0 {
             self.path.startup_sample(t.ack, self.tx.next(), d.rtt);
         }
@@ -183,6 +187,7 @@ impl Socket {
             .ack(t.ack, dup && sacks.iter().all(|&(a, b)| a == b), dsack)
         {
             self.path.loss(self.tx.flight.max(self.path.cwnd), false);
+            self.ecn.reduced(self.tx.next());
             recovering = true;
         }
         if let Some(end) = self.tx.recovery

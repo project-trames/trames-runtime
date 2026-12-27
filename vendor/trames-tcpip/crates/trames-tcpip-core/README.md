@@ -18,6 +18,16 @@
 - **Opt-In Private TCP Offloads**: Control-plane owners managing both endpoints can enable [`iface::VirtualTcp`](https://docs.rs/trames-tcpip-core/latest/trames_tcpip_core/iface/index.html) (per-connection typed transfer without wire serialization) or [`Device::tcp_gso_max_size`](https://docs.rs/trames-tcpip-core/latest/trames_tcpip_core/device/trait.Device.html) (bounded 64 KiB GSO batches with `device::segment_tcp` fallback for wire/BPF observers), preserving MSS, congestion/receive windows, and timers.
 - **Generational Handles**: `SocketSet` operates over caller-bounded storage slices; reused slots bump their generation so stale events are discarded safely.
 
+## Optional Ethernet
+
+With `features = ["ethernet"]`, use `ethernet::Port` as a device for Ethernet II frames. It owns ARP, IPv6 neighbor discovery, default next hops, retry deadlines and bounded queues. The caller owns driver I/O, VLAN selection and the clock. See the module docs for the event loop order.
+
+The `autoconf` feature includes Ethernet. Wrap the port in `ethernet::autoconf::Client` for DHCPv4, IPv6 router discovery, duplicate address detection, /64 SLAAC and DNS server lifetimes. Use `advance` to publish changes to the interface and `poll_at` to schedule the next turn. The embedding application supplies a seed and interface identifier. See the [Linux TAP example](https://github.com/project-trames/trames-tcpip/blob/main/crates/trames-tcpip-core/examples/ip_echo.rs).
+
+## Optional async support
+
+The `async` feature exposes `asynchronous::Driver` and `AsyncDevice` without adding an executor dependency. Each owner combines device readiness with protocol and application deadlines. Cancelling a pending operation removes the wait registration and preserves queued data. `SocketSet::try_get` and `try_get_mut` check both the socket generation and transport.
+
 ## Batch I/O
 
 `device::Batch` takes and returns owned packet queues and supports partial writes. `Interface::coalesce` accepts TCP data and UDP datagrams with matching headers, valid checksums and a compatible destination socket. Set `udp::Socket::set_gro(true)` to receive UDP aggregates. Use `send_segmented_at` for outgoing datagrams and `device::segment_udp` on private links that need a wire representation. `tcp::Socket::send_with` fills a send queue directly.
@@ -28,13 +38,15 @@
 
 Use `set_ecn` before opening to enable classic ECN. `set_pacing` and `set_max_pacing_rate` control timed data transmission. `set_buffer_autotune` allows each direction to grow within a caller-specified maximum. Repeated timeouts can trigger packetization-layer MTU discovery without ICMP. All deadlines use the interface clock.
 
+Select `tcp::CongestionControl::Bbr` for an experimental [BBRv1-style controller](https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control-00). It estimates [delivery rate](https://datatracker.ietf.org/doc/html/draft-cheng-iccrg-delivery-rate-estimation-02) from cumulative and selective ACKs. Only BBR sockets allocate sample history. `bbr_info()` returns the current phase, rate estimate, minimum RTT and round count. Pacing is always active in BBR and respects the application rate cap. CUBIC remains the default.
+
 ## Quick Start
 
 Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported as `trames_tcpip_core::wire`):
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.4"
+trames-tcpip-core = "0.5"
 ```
 
 Implement `Device` for your layer-3 packet link, then drive `Interface` on packet arrival, socket I/O, or timer expiry:
@@ -90,7 +102,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.4.0`. Routing, Ethernet switching, ARP/NDP, firewall policy, and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.5.0`. Routing, Ethernet switching, ARP/NDP, firewall policy, and host socket lifecycles belong to the embedding application.
 
 ## License
 

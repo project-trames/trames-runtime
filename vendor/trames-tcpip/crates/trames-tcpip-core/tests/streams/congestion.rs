@@ -226,3 +226,35 @@ fn a_scaled_autotune_ceiling_cannot_strand_the_last_bytes_of_an_advertised_windo
         assert_eq!(b.socket().peek(3).unwrap(), b"end");
     }
 }
+#[test]
+fn ecn_feedback_during_mtu_repair_reduces_once_and_signals_before_the_gap_closes() {
+    for v6 in [false, true] {
+        let (mut a, mut b) = ecn_pair(v6, EcnMode::Passive);
+        let m = a.socket().send_mss();
+        a.socket().set_nagle_enabled(false);
+        a.socket().send_slice(&vec![0; 4 * m]).unwrap();
+        a.poll(10);
+        let error = super::control::too_big(&a.link.tx[0].0, 1280);
+        a.link.tx.clear();
+        a.link.rx.push_back(error);
+        let old = a.socket().transport_info()[4];
+        a.poll(11);
+        assert_eq!(a.socket().transport_info()[4], old);
+        let repair = a.link.tx.pop_front().unwrap();
+        assert_eq!(class(&repair) & 3, 0);
+        let smaller = a.socket().send_mss();
+        a.socket().send_slice(&vec![1; 2 * smaller]).unwrap();
+        a.send(&mut b, 12);
+        assert_eq!(b.link.rx.len(), 2);
+        for f in &mut b.link.rx {
+            mark_ce(f);
+        }
+        b.send(&mut a, 13);
+        assert!(a.link.rx.iter().any(|f| segment(f).has(ECE)));
+        a.poll(14);
+        assert_eq!(a.socket().transport_info()[4], old * 7 / 10);
+        a.socket().send_slice(&vec![2; smaller]).unwrap();
+        a.poll(15);
+        assert!(a.link.tx.iter().any(|f| segment(f).has(CWR)));
+    }
+}

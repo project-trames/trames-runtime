@@ -88,10 +88,19 @@ impl Socket {
         }
     }
     pub(super) fn congestion_echo(&mut self, t: Tcp<'_>) -> bool {
-        if !self.ecn.enabled || !t.has(ECE) || self.tx.flight == 0 {
+        if !self.ecn.enabled {
             return false;
         }
-        if self.ecn.reduced.is_none_or(|end| after(t.ack, end)) && self.tx.recovery.is_none() {
+        // Retire the marker on ordinary progress too, before the sequence
+        // space can wrap. MTU repacketization also uses the repair queue but
+        // has not cut the window. Only an actual reduction suppresses ECE.
+        if self.ecn.reduced.is_some_and(|end| after(t.ack, end)) {
+            self.ecn.reduced = None;
+        }
+        if !t.has(ECE) || self.tx.flight == 0 {
+            return false;
+        }
+        if self.ecn.reduced.is_none() {
             self.path.loss(self.path.cwnd, false);
             self.ecn.reduced(self.tx.next());
         }

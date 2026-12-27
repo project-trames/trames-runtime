@@ -215,3 +215,105 @@ fn checksum_carries_across_long_runs_and_odd_slices() {
         assert_eq!(sum.finish(), expected);
     }
 }
+
+#[test]
+fn arp_fields_and_option_chain_bounds() {
+    use trames_tcpip_wire::{link::Arp, ndp::Options};
+    let arp = Arp {
+        reply: false,
+        sender_mac: [2, 1, 2, 3, 4, 5],
+        sender_ip: "192.0.2.1".parse().unwrap(),
+        target_mac: [0; 6],
+        target_ip: "192.0.2.2".parse().unwrap(),
+    };
+    let mut buf = [0u8; 46];
+    assert_eq!(arp.emit(&mut buf), Ok(28));
+    for n in 0..28 {
+        assert!(Arp::parse(&buf[..n]).is_err());
+        assert!(arp.emit(&mut buf[..n]).is_err());
+    }
+    assert_eq!(Arp::parse(&buf), Ok(arp));
+    buf[5] = 16;
+    assert_eq!(Arp::parse(&buf), Err(Error::Unsupported));
+    let mut opts = [1, 1, 2, 1, 2, 3, 4, 5, 99, 1, 0, 0, 0, 0, 0, 0];
+    assert_eq!(
+        Options::parse(&opts).unwrap().source_mac(),
+        Some(arp.sender_mac)
+    );
+    for n in 1..16 {
+        assert_eq!(Options::parse(&opts[..n]).is_ok(), n == 8);
+    }
+    opts[9] = 0;
+    assert!(Options::parse(&opts).is_err());
+}
+
+#[test]
+fn neighbor_discovery_requires_local_scope_and_no_fragment_header() {
+    use trames_tcpip_wire::ndp::{Flags, Neighbor};
+    let src = "fe80::42".parse().unwrap();
+    let dst = "ff02::1".parse().unwrap();
+    let mut h = IpHeader::new(src, dst, ICMPV6);
+    h.hop_limit = 255;
+    let mut p = [0; 80];
+    let mut nd = Neighbor {
+        target: "2001:db8::42".parse().unwrap(),
+        mac: Some([2, 0, 0, 0, 0, 1]),
+        advertisement: Some(Flags {
+            solicited: true,
+            ..Default::default()
+        }),
+    };
+    let n = nd
+        .emit(
+            "fe80::42".parse().unwrap(),
+            "ff02::1".parse().unwrap(),
+            &mut p[40..],
+        )
+        .unwrap();
+    h.emit(&mut p, n).unwrap();
+    assert!(Neighbor::parse(&IpPacket::parse(&p).unwrap()).is_err());
+    nd.advertisement.as_mut().unwrap().solicited = false;
+    nd.emit(
+        "fe80::42".parse().unwrap(),
+        "ff02::1".parse().unwrap(),
+        &mut p[40..],
+    )
+    .unwrap();
+    assert_eq!(Neighbor::parse(&IpPacket::parse(&p).unwrap()), Ok(nd));
+    p.copy_within(40..72, 48);
+    p[40..48].copy_from_slice(&[58, 0, 0, 0, 0, 0, 0, 1]);
+    h.protocol = 44;
+    h.emit(&mut p, n + 8).unwrap();
+    assert!(Neighbor::parse(&IpPacket::parse(&p).unwrap()).is_err());
+}
+
+#[test]
+fn dhcpv4_round_trip_and_truncated_or_ambiguous_options() {
+    use trames_tcpip_wire::dhcpv4::{Message, REQUEST, Request};
+    let r = Request {
+        kind: REQUEST,
+        xid: 17,
+        seconds: 7,
+        mac: [2, 0, 0, 0, 0, 2],
+        client: "0.0.0.0".parse().unwrap(),
+        requested: Some("192.0.2.2".parse().unwrap()),
+        server: Some("192.0.2.1".parse().unwrap()),
+    };
+    let mut bytes = [0; Request::LEN];
+    assert_eq!(r.emit(&mut bytes), Ok(300));
+    let p = Message::parse(&bytes).unwrap();
+    assert_eq!(
+        (p.kind, p.xid, p.seconds, p.mac),
+        (REQUEST, r.xid, 7, r.mac)
+    );
+    assert_eq!(p.number(54), Some(r.server.unwrap().to_bits()));
+    assert_eq!(p.number(50), Some(r.requested.unwrap().to_bits()));
+    let end = bytes.iter().rposition(|b| *b == 255).unwrap();
+    for n in 0..=end {
+        assert!(Message::parse(&bytes[..n]).is_err());
+    }
+    bytes[end..end + 4].copy_from_slice(&[53, 1, REQUEST, 255]);
+    assert!(Message::parse(&bytes).is_err());
+    bytes[end..end + 4].copy_from_slice(&[6, 1, 1, 255]);
+    assert!(Message::parse(&bytes).is_err());
+}

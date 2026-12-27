@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Linux TCP/UDP against the Rust IP layer using a disposable TUN interface.
+"""Linux TCP/UDP against the Rust IP layer using a disposable TUN or TAP interface.
 
 Build with cargo build --example ip_echo --release --locked. Run inside a
 fresh network namespace, e.g. unshare -Urn python3 -I tests/linux-interop.py
-target/release/examples/ip_echo. Only the Python fixture configures TUN.
+target/release/examples/ip_echo. Only the Python fixture configures the interface. Build with --features ethernet for --tap.
 """
 import argparse
 from collections import deque
@@ -22,12 +22,15 @@ PAIRS = [(socket.AF_INET, "192.0.2.1", "192.0.2.2"),
          (socket.AF_INET6, "2001:db8:1::1", "2001:db8:1::2")]
 
 
-def setup(tun):
+def setup(tun, tap, autoconf):
     if os.stat("/proc/self/ns/net").st_ino == os.stat("/proc/1/ns/net").st_ino:
         raise RuntimeError("run in a disposable network namespace")
-    # TUNSETIFF, IFF_TUN | IFF_NO_PI. The final close removes the device.
-    fcntl.ioctl(tun, 0x400454ca, struct.pack("16sH22x", b"echo0", 0x1001))
-    for cmd in ["link set lo up", "link set echo0 mtu 1500 up",
+    # TUNSETIFF, (IFF_TAP or IFF_TUN) | IFF_NO_PI. The final close removes the device.
+    fcntl.ioctl(tun, 0x400454ca, struct.pack("16sH22x", b"echo0", 0x1002 if tap else 0x1001))
+    # Give the router a usable link-local address before its global prefix.
+    # Early RAs sent from a global source must be rejected by the host.
+    router = ["link set dev echo0 addrgenmode none", "-6 addr add fe80::1/64 dev echo0 nodad"] if autoconf else []
+    for cmd in ["link set lo up", *router, "link set echo0 mtu 1500 up",
                 "addr add 192.0.2.1/24 dev echo0",
                 "-6 addr add 2001:db8:1::1/64 dev echo0 nodad"]:
         subprocess.run(["ip", *cmd.split()], check=True)
@@ -167,8 +170,12 @@ def mark_congestion(p):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("example")
+    parser.add_argument("--autoconf", action="store_true",
+                        help="use DHCPv4 and SLAAC from the companion isolated Linux DHCP fixture")
+    parser.add_argument("--tap", action="store_true",
+                        help="use a real Ethernet TAP and require Linux ARP and NDP resolution")
     parser.add_argument("--offload", action="store_true",
-                        help="exercise UDP_SEGMENT in both directions over ordinary TUN")
+                        help="exercise UDP_SEGMENT in both directions over the ordinary wire path")
     parser.add_argument("--loss", action="store_true",
                         help="discard two adjacent TCP payloads per family")
     parser.add_argument("--concurrent", action="store_true",
@@ -181,16 +188,18 @@ def main():
     size.add_argument("--pmtu", action="store_true",
                         help="constrain each active TCP open to 1280 bytes after the handshake")
     args = parser.parse_args()
+    if args.autoconf and not args.tap:
+        parser.error("--autoconf requires --tap")
     with contextlib.ExitStack() as resources:
         tun = resources.enter_context(open("/dev/net/tun", "r+b", buffering=0))
-        setup(tun)
+        setup(tun, args.tap, args.autoconf)
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         resources.enter_context(parent)
         resources.enter_context(child)
         servers = {}
         for family, local, _ in PAIRS:
             server = resources.enter_context(socket.socket(family, socket.SOCK_STREAM))
-            server.settimeout(8)
+            server.settimeout(25 if args.autoconf else 8)
             server.bind((local, 4100))
             server.listen(1)
             servers[family] = server
@@ -199,7 +208,15 @@ def main():
         reports = {4: 0, 6: 0}
         resized = set()
         marked, echoed, reduced = set(), set(), set()
-        with subprocess.Popen([args.example], stdin=child) as stack:
+        args_env = os.environ.copy()
+        args_env.pop("TRAMES_TAP", None)
+        args_env.pop("TRAMES_AUTOCONF", None)
+        if args.autoconf:
+            args_env["TRAMES_AUTOCONF"] = "1"
+        resolution = set()
+        if args.tap:
+            args_env["TRAMES_TAP"] = "1"
+        with subprocess.Popen([args.example], stdin=child, env=args_env) as stack:
             child.close()
             try:
                 with concurrent.futures.ThreadPoolExecutor(1) as workers:
@@ -219,6 +236,15 @@ def main():
                             parent.send(queue.popleft())
                         if parent in ready:
                             p = parent.recv(65536)
+                            link = b""
+                            if args.tap:
+                                if p[12:14] == b"\x08\x06":
+                                    if tun.write(p) != len(p):
+                                        raise RuntimeError("partial ARP frame")
+                                    continue
+                                link, p = p[:14], p[14:]
+                                if link[12:] == b"\x08\x00":
+                                    p = p[:int.from_bytes(p[2:4], "big")]
                             version = p[0] >> 4
                             offset = 20 if version == 4 else 40
                             proto = p[9] if version == 4 else p[6]
@@ -228,7 +254,8 @@ def main():
                                     if version in resized:
                                         raise AssertionError(("oversized after feedback", version))
                                     if reports[version] == 0:
-                                        queue.append(packet_too_big(p, 1280))
+                                        header = link[6:12] + link[:6] + link[12:]
+                                        queue.append(header + packet_too_big(p, 1280))
                                     reports[version] += 1
                                     continue
                                 if len(p) == 1280 and reports[version]:
@@ -254,10 +281,26 @@ def main():
                                 if seen[version] in (4, 5):
                                     dropped += 1
                                     continue
+                            if link:
+                                p = (link + p).ljust(60, b"\x00")
                             if tun.write(p) != len(p):
                                 raise RuntimeError("partial IP packet")
                         if tun in ready:
                             incoming = tun.read(65536)
+                            queue.append(incoming)
+                            if args.tap:
+                                if incoming[12:14] == b"\x08\x06":
+                                    if incoming[20:22] == b"\x00\x02":
+                                        resolution.add("ARP")
+                                    continue
+                                incoming = incoming[14:]
+                                if args.autoconf:
+                                    if incoming[0] >> 4 == 6 and incoming[6] == 58 and incoming[40] == 134:
+                                        resolution.add("RA")
+                                    if incoming[0] >> 4 == 4 and incoming[9] == 17 and incoming[20:24] == struct.pack("!HH", 67, 68):
+                                        resolution.add("DHCP")
+                                if incoming[0] >> 4 == 6 and incoming[6] == 58 and incoming[40] == 136:
+                                    resolution.add("NDP")
                             if args.ecn:
                                 v = incoming[0] >> 4
                                 proto = incoming[9] if v == 4 else incoming[6]
@@ -265,7 +308,6 @@ def main():
                                 if (proto == 6 and v in marked and incoming[off+13] & 64
                                         and incoming[off+2:off+4] == struct.pack("!H", 4000)):
                                     echoed.add(v)
-                            queue.append(incoming)
                     run.result()
                 parent.settimeout(2)
                 parent.send(b"")
@@ -283,7 +325,11 @@ def main():
                     if resized != {4, 6}:
                         raise AssertionError((reports, resized))
                     print(f"PMTU 1500 -> 1280 recovered in both families, discarded {reports}")
-                print(f"TUN interop complete, dropped {dropped} TCP segments")
+                expected = {"ARP", "NDP", "RA", "DHCP"} if args.autoconf else {"ARP", "NDP"}
+                if args.tap and resolution != expected:
+                    raise AssertionError(("missing Linux replies", resolution))
+                kind = "TAP with ARP and NDP" if args.tap else "TUN"
+                print(f"{kind} interop complete, dropped {dropped} TCP segments")
             finally:
                 if stack.poll() is None:
                     stack.kill()

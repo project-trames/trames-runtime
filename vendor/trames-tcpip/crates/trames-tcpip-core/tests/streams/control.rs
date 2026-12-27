@@ -23,7 +23,7 @@ fn feedback(packet: &[u8], kind: u8, code: u8, info: u32) -> Frame {
     (bytes, PacketMeta::default())
 }
 
-fn too_big(packet: &[u8], mtu: u32) -> Frame {
+pub(super) fn too_big(packet: &[u8], mtu: u32) -> Frame {
     if packet[0] >> 4 == 6 {
         feedback(packet, 2, 0, mtu)
     } else {

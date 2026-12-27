@@ -1,5 +1,5 @@
 //! Echo fixture for tests/linux-interop.py. The parent forwards complete
-//! TUN packets on an inherited Unix datagram socket and controls packet loss.
+//! TUN packets or TAP frames on an inherited Unix datagram socket and controls packet loss.
 #[cfg(not(unix))]
 fn main() {}
 
@@ -22,15 +22,35 @@ fn main() {
     struct Link {
         pipe: UnixDatagram,
         pending: Option<Vec<u8>>,
+        #[cfg(feature = "ethernet")]
+        port: Option<trames_tcpip_core::ethernet::Port>,
+        #[cfg(feature = "autoconf")]
+        client: Option<trames_tcpip_core::ethernet::autoconf::Client>,
     }
     impl Device for Link {
         fn mtu(&self) -> usize {
             1500
         }
         fn receive(&mut self) -> Option<(Vec<u8>, PacketMeta)> {
+            #[cfg(feature = "ethernet")]
+            if let Some(port) = &mut self.port {
+                return port.receive();
+            }
+            #[cfg(feature = "autoconf")]
+            if let Some(client) = &mut self.client {
+                return client.receive();
+            }
             Some((self.pending.take()?, PacketMeta::default()))
         }
-        fn transmit(&mut self, p: Vec<u8>, _: PacketMeta) -> Result<(), Vec<u8>> {
+        fn transmit(&mut self, p: Vec<u8>, _meta: PacketMeta) -> Result<(), Vec<u8>> {
+            #[cfg(feature = "ethernet")]
+            if let Some(port) = &mut self.port {
+                return port.transmit(p, _meta);
+            }
+            #[cfg(feature = "autoconf")]
+            if let Some(client) = &mut self.client {
+                return client.transmit(p, _meta);
+            }
             // The parent continuously drains the link throughout the test.
             assert_eq!(self.pipe.send(&p).unwrap(), p.len());
             Ok(())
@@ -38,6 +58,9 @@ fn main() {
     }
     fn tcp_socket() -> tcp::Socket {
         let mut s = tcp::Socket::new(256 * 1024, 256 * 1024);
+        if std::env::var_os("TRAMES_TCP_BBR").is_some() {
+            s.set_congestion_control(tcp::CongestionControl::Bbr);
+        }
         s.set_nagle_enabled(false);
         s.set_timestamps(true);
         s.set_ecn(tcp::EcnMode::Active);
@@ -66,6 +89,10 @@ fn main() {
     let mut link = Link {
         pipe: UnixDatagram::from(io::stdin().as_fd().try_clone_to_owned().unwrap()),
         pending: None,
+        #[cfg(feature = "ethernet")]
+        port: None,
+        #[cfg(feature = "autoconf")]
+        client: None,
     };
     let mut iface = Interface::new(
         Config {
@@ -77,21 +104,100 @@ fn main() {
     let mut slots: [_; 32] =
         std::array::from_fn(|_| trames_tcpip_core::iface::SocketStorage::EMPTY);
     let mut sockets = SocketSet::new(&mut slots[..]);
-    for (local, peer, prefix) in [
+    let peers = [
         ("192.0.2.2", "192.0.2.1", 24),
         ("2001:db8:1::2", "2001:db8:1::1", 64),
-    ] {
-        let addr: IpAddr = local.parse().unwrap();
-        iface.update_ip_addrs(|ips| ips.push(IpCidr::new(addr, prefix)));
-        let mut active = tcp_socket();
-        let dest = SocketAddr::new(peer.parse().unwrap(), 4100);
-        active.connect(iface.context(), dest, (addr, 4000)).unwrap();
-        sockets.add(active);
+    ];
+    let automatic = std::env::var_os("TRAMES_AUTOCONF").is_some();
+    assert!(!automatic || cfg!(feature = "autoconf"));
+    if !automatic {
+        for (local, _, prefix) in peers {
+            iface.update_ip_addrs(|ips| ips.push(IpCidr::new(local.parse().unwrap(), prefix)));
+        }
     }
+    #[cfg(feature = "ethernet")]
+    if std::env::var_os("TRAMES_TAP").is_some() {
+        use trames_tcpip_core::ethernet::{Config as LinkConfig, Port};
+        let mut port = Port::new([2, 0, 0, 0, 0, 2], 1500, 256).unwrap();
+        let config = LinkConfig {
+            addresses: iface.ip_addrs().to_vec(),
+            ..LinkConfig::default()
+        };
+        port.configure(&mut iface, config).unwrap();
+        link.port = Some(port);
+    }
+    #[cfg(feature = "autoconf")]
+    if automatic {
+        use trames_tcpip_core::ethernet::autoconf::{Client, Settings};
+        let port = link.port.take().expect("autoconf requires TAP");
+        assert!(iface.ip_addrs().is_empty());
+        link.client = Some(
+            Client::new(
+                port,
+                Settings {
+                    dhcp_v4: true,
+                    interface_id: Some(2u64.to_be_bytes()),
+                    seed: 731,
+                },
+            )
+            .unwrap(),
+        );
+    }
+    let mut opened = false;
     let mut scratch = vec![0; 65536];
     let start = Clock::now();
     let clock = || Instant::from_millis(start.elapsed().as_millis() as u64);
     loop {
+        #[cfg(feature = "ethernet")]
+        if let Some(port) = &mut link.port {
+            port.advance(clock());
+            if let Some(frame) = link.pending.take() {
+                port.ingest(&frame, PacketMeta::default()).unwrap();
+            }
+        }
+        #[cfg(feature = "autoconf")]
+        if let Some(client) = &mut link.client {
+            client.advance(clock(), &mut iface);
+            if let Some(frame) = link.pending.take() {
+                client.ingest(&frame, PacketMeta::default()).unwrap();
+                client.advance(clock(), &mut iface);
+            }
+        }
+        if !opened
+            && peers.iter().all(|(local, _, _)| {
+                iface
+                    .ip_addrs()
+                    .iter()
+                    .any(|ip| ip.address() == local.parse::<IpAddr>().unwrap())
+            })
+        {
+            #[cfg(feature = "autoconf")]
+            if let Some(client) = &link.client {
+                assert_eq!(client.lease().unwrap().prefix, 24);
+                assert_eq!(client.conflicts(), 0);
+                assert!(client.port().config().gateway_v4.is_some());
+                assert!(client.port().config().gateway_v6.is_some());
+                assert!(client.dns_servers().contains(&"192.0.2.1".parse().unwrap()));
+                eprintln!(
+                    "DHCPv4, SLAAC, default routers and DNS ready at {:?}: {:?}",
+                    clock(),
+                    iface.ip_addrs()
+                );
+            }
+            for (local, peer, _) in peers {
+                let mut active = tcp_socket();
+                let dest = SocketAddr::new(peer.parse().unwrap(), 4100);
+                active
+                    .connect(
+                        iface.context(),
+                        dest,
+                        (local.parse::<IpAddr>().unwrap(), 4000),
+                    )
+                    .unwrap();
+                sockets.add(active);
+            }
+            opened = true;
+        }
         iface.poll_with_forwarder(clock(), &mut link, &mut sockets, &mut Echo);
         iface.drain_tcp_ready().for_each(drop);
         let mut closed = Vec::new();
@@ -128,11 +234,35 @@ fn main() {
         }
         let now = clock();
         let wait = iface.poll_at(now, &mut sockets).map(|t| t - now);
+        #[cfg(feature = "ethernet")]
+        let wait = if let Some(port) = &mut link.port {
+            while let Some(frame) = port.front() {
+                assert_eq!(link.pipe.send(frame).unwrap(), frame.len());
+                port.complete();
+            }
+            wait.into_iter()
+                .chain(port.poll_at().map(|t| t - now))
+                .min()
+        } else {
+            wait
+        };
+        #[cfg(feature = "autoconf")]
+        let wait = if let Some(client) = &mut link.client {
+            while let Some(frame) = client.front() {
+                assert_eq!(link.pipe.send(frame).unwrap(), frame.len());
+                client.complete();
+            }
+            wait.into_iter()
+                .chain(client.poll_at().map(|t| t - now))
+                .min()
+        } else {
+            wait
+        };
         if wait == Some(Duration::ZERO) {
             continue;
         }
         link.pipe.set_read_timeout(wait).unwrap();
-        let mut p = vec![0; 1500];
+        let mut p = vec![0; 1514];
         match link.pipe.recv(&mut p) {
             Ok(0) => return,
             Ok(n) => {

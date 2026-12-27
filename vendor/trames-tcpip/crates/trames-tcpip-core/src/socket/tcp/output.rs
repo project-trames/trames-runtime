@@ -398,6 +398,15 @@ impl Socket {
                         }
                     }
                     self.tx.scoreboard.sent(seq, count, now);
+                    if let Some(model) = &mut self.path.bbr {
+                        let pipe = self
+                            .tx
+                            .flight
+                            .saturating_sub(self.tx.scoreboard.sacked + self.tx.scoreboard.lost);
+                        let limited = self.tx.pending() == count && pipe + count < self.path.cwnd;
+                        model.transmitting(rate);
+                        model.send(now, seq, count, pipe, limited);
+                    }
                     self.tx.tail.last_size = if segments > 1 {
                         (count - 1) % mss + 1
                     } else {

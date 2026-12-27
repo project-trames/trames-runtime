@@ -64,7 +64,9 @@ fn trial(seed: u64, size: usize) {
         if seed & 32 != 0 {
             side.link.gso = 65535;
         }
-        if seed & 64 != 0 {
+        if seed & 256 != 0 {
+            side.socket().set_congestion_control(CongestionControl::Bbr);
+        } else if seed & 64 != 0 {
             side.socket()
                 .set_congestion_control(CongestionControl::Reno);
         }
@@ -130,7 +132,7 @@ fn trial(seed: u64, size: usize) {
 #[test]
 fn bidirectional_loss_jitter_duplication_ack_loss_and_gso() {
     for seed in [
-        0, 1, 2, 15, 19, 33, 62, 75, 90, 106, 135, 182, 205, 225, 254, 255,
+        0, 1, 2, 15, 19, 33, 62, 75, 90, 106, 135, 182, 205, 225, 254, 255, 256, 271, 309, 384, 511,
     ] {
         trial(seed, 65537);
     }

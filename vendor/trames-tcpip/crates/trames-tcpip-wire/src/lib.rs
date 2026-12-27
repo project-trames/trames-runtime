@@ -31,9 +31,11 @@
 extern crate alloc;
 pub mod buf;
 pub mod checksum;
+pub mod dhcpv4;
 pub mod icmp;
 pub mod ip;
 pub mod link;
+pub mod ndp;
 pub mod transport;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

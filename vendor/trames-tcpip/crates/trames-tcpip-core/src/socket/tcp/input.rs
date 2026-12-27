@@ -29,7 +29,7 @@ impl Socket {
             self.rx.credit = 0;
             let mode = self.path.mode;
             self.path = Path::default();
-            self.path.mode = mode;
+            self.path.set_mode(mode);
         } else {
             self.failure = Some(reason);
             self.state = State::Closed;
@@ -66,6 +66,7 @@ impl Socket {
         self.last_ack_sent = self.rx.ack();
         self.update_mtu(cx);
         self.path.floor_ms = cx.config.tcp_min_rto.as_millis().clamp(1, 60_000) as u64;
+        self.pacer.reset();
         self.path.start(self.send_mss());
     }
     fn establish(&mut self, cx: &Context) {

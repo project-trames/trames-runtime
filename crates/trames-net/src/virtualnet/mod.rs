@@ -3815,6 +3815,50 @@ mod shared_lifetime_tests {
     }
 
     #[test]
+    fn bbr_is_opt_in_inherited_and_switchable_after_data() {
+        for addr in ["127.0.0.1:35093", "[::1]:35093"] {
+            let family = if addr.starts_with('[') { 10 } else { 2 };
+            let address = addr.parse().unwrap();
+            let fabric = Fabric::new().unwrap();
+            let network = fabric.environment(2, NetworkMode::Full).unwrap();
+            let listener = network.socket(family, 1, 0).unwrap();
+            assert_eq!(&listener.congestion_name().unwrap()[..6], b"cubic\0");
+            listener.set_option_bytes(6, 13, b"bbr\0").unwrap();
+            listener.bind(address).unwrap();
+            listener.listen(1).unwrap();
+            let client = network.socket(family, 1, 0).unwrap();
+            assert_eq!(client.connect(address), Err(NetError(115)));
+            let (peer, _) = listener.accept().unwrap();
+            assert_eq!(&peer.congestion_name().unwrap()[..4], b"bbr\0");
+            assert_eq!(&client.congestion_name().unwrap()[..6], b"cubic\0");
+            peer.set_option_bytes(1, 47, &1_000_000u64.to_le_bytes())
+                .unwrap();
+            let h = peer.state.borrow().handles[0];
+            {
+                let inner = fabric.0.borrow();
+                let socket = inner.nodes[&network.0.key].sockets.get::<tcp::Socket>(h);
+                assert!(socket.bbr_info().is_some());
+                assert!(socket.pacing_rate().unwrap() <= 1_000_000);
+            }
+            assert_eq!(peer.send(b"first", 0, None), Ok(5));
+            assert_eq!(client.recv(5, 0).unwrap().data, b"first");
+            peer.set_option_bytes(6, 13, b"reno").unwrap();
+            client.set_option_bytes(6, 13, b"bbr").unwrap();
+            assert_eq!(&peer.congestion_name().unwrap()[..5], b"reno\0");
+            assert_eq!(&listener.congestion_name().unwrap()[..4], b"bbr\0");
+            assert_eq!(client.send(b"second", 0, None), Ok(6));
+            assert_eq!(peer.recv(6, 0).unwrap().data, b"second");
+            assert_eq!(peer.set_option_bytes(6, 13, b"bbr3"), Err(NetError(2)));
+            let inner = fabric.0.borrow();
+            assert!(inner.nodes[&network.0.key]
+                .sockets
+                .get::<tcp::Socket>(h)
+                .bbr_info()
+                .is_none());
+        }
+    }
+
+    #[test]
     fn accepted_transport_inherits_congestion_and_expires_only_after_last_close() {
         for seconds in [-1, 17] {
             let fabric = Fabric::new().unwrap();

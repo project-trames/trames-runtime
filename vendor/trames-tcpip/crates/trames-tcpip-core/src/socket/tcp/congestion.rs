@@ -8,10 +8,13 @@ pub enum CongestionControl {
     Reno,
     #[default]
     Cubic,
+    /// Experimental model-based controller with mandatory pacing (BBRv1 design).
+    Bbr,
 }
 #[derive(Debug)]
 pub(super) struct Path {
     pub mode: CongestionControl,
+    pub bbr: Option<alloc::boxed::Box<super::bbr::Model>>,
     pub cwnd: usize,
     pub mss: usize,
     threshold: usize,
@@ -31,6 +34,7 @@ impl Default for Path {
     fn default() -> Self {
         Self {
             mode: CongestionControl::Cubic,
+            bbr: None,
             cwnd: 14600,
             mss: 1460,
             threshold: usize::MAX,
@@ -67,10 +71,15 @@ impl Path {
             self.peak = 0;
             self.growth = 0;
             self.startup = Default::default();
+            self.threshold = usize::MAX;
             self.mode = mode;
+            self.bbr = (mode == CongestionControl::Bbr).then(Default::default);
         }
     }
     pub fn start(&mut self, mss: usize) {
+        if let Some(model) = self.bbr.as_deref_mut() {
+            *model = Default::default();
+        }
         self.mss = mss.max(1);
         self.cwnd = (10 * self.mss).min((2 * self.mss).max(14600));
     }
@@ -103,8 +112,10 @@ impl Path {
         }
     }
     pub fn startup_sample(&mut self, ack: u32, next: u32, rtt: Option<u64>) {
-        if self.mode != CongestionControl::None
-            && self.threshold == usize::MAX
+        if matches!(
+            self.mode,
+            CongestionControl::Reno | CongestionControl::Cubic
+        ) && self.threshold == usize::MAX
             && self.startup.observe(ack, next, rtt)
         {
             self.threshold = self.cwnd;
@@ -125,7 +136,7 @@ impl Path {
             }
             self.sample = None;
         }
-        if bytes == 0 || self.mode == CongestionControl::None {
+        if bytes == 0 || matches!(self.mode, CongestionControl::None | CongestionControl::Bbr) {
             return;
         }
         if self.cwnd < self.threshold {
@@ -160,6 +171,10 @@ impl Path {
             return;
         }
         self.startup = Default::default();
+        if let Some(model) = &mut self.bbr {
+            self.cwnd = model.loss(flight, self.mss, self.cwnd, timeout);
+            return;
+        }
         self.peak = self.cwnd;
         let reduced = if self.mode == CongestionControl::Reno {
             flight / 2

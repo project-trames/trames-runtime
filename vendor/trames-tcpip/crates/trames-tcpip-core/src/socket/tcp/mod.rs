@@ -1,4 +1,5 @@
 //! Reliable streams with caller-owned scheduling and lazy receive/send queues.
+mod bbr;
 mod congestion;
 mod control;
 mod ecn;
@@ -23,6 +24,7 @@ use crate::{
     },
 };
 use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
+pub use bbr::{BbrInfo, BbrPhase};
 pub use congestion::CongestionControl;
 use congestion::Path;
 use core::net::{IpAddr, SocketAddr};
@@ -470,7 +472,10 @@ impl Socket {
         self.sack && !matches!(self.state, State::SynSent | State::Listen)
     }
     pub fn set_congestion_control(&mut self, mode: CongestionControl) {
-        self.path.set_mode(mode);
+        if mode != self.path.mode {
+            self.pacer.reset();
+            self.path.set_mode(mode);
+        }
     }
     pub fn congestion_control(&self) -> CongestionControl {
         self.path.mode

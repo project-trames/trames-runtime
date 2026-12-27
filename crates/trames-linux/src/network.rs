@@ -1018,6 +1018,34 @@ mod tests {
         assert_eq!(linux.network_syscall(212, args, &mut m), Err(Errno(11)));
     }
     #[test]
+    fn guest_tcp_congestion_selects_bbr_and_preserves_the_previous_choice_on_error() {
+        let mut v = trames_vfs::Vfs::default();
+        v.configure_network(NetworkMode::Loopback).unwrap();
+        v.unshare_net().unwrap();
+        let fd = v.socket(2, 1, 0).unwrap() as u64;
+        let mut m = Memory::default();
+        m.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        for (name, result) in [(&b"bbr"[..], Ok(0)), (b"bbr3", Err(Errno(2)))] {
+            m.write(0x1000, name).unwrap();
+            assert_eq!(
+                Linux::network_vfs(
+                    &mut v,
+                    208,
+                    [fd, 6, 13, 0x1000, name.len() as u64, 0],
+                    &mut m
+                ),
+                result
+            );
+            m.write(0x1010, &24u32.to_le_bytes()).unwrap();
+            Linux::network_vfs(&mut v, 209, [fd, 6, 13, 0x1020, 0x1010, 0], &mut m).unwrap();
+            assert_eq!(u32_at(&m, 0x1010), Ok(16));
+            assert_eq!(
+                &m.read_array::<16>(0x1020).unwrap(),
+                b"bbr\0\0\0\0\0\0\0\0\0\0\0\0\0"
+            );
+        }
+    }
+    #[test]
     fn guest_pacing_rate_uses_the_callers_option_width() {
         let mut v = trames_vfs::Vfs::default();
         v.configure_network(NetworkMode::Loopback).unwrap();

@@ -12,6 +12,9 @@ pub(super) struct Pacer {
     next_ns: u128,
 }
 impl Pacer {
+    pub fn reset(&mut self) {
+        self.next_ns = 0;
+    }
     pub fn at(&self, now: Instant) -> Instant {
         now.max(Instant::from_millis(
             (self.next_ns / TICK).min(u128::from(u64::MAX)) as u64,
@@ -53,6 +56,10 @@ impl Socket {
     }
     /// Current effective pacing rate in bytes per second.
     pub fn pacing_rate(&self) -> Option<u64> {
+        if let Some(model) = &self.path.bbr {
+            let rate = model.rate(self.path.cwnd, self.path.srtt);
+            return Some(self.pacer.limit.map_or(rate, |cap| cap.min(rate)));
+        }
         if !self.pacer.adaptive || self.path.srtt == 0 {
             return self.pacer.limit;
         }
