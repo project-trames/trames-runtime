@@ -32,6 +32,40 @@ pub(super) fn too_big(packet: &[u8], mtu: u32) -> Frame {
 }
 
 #[test]
+fn mtu_feedback_resegments_one_write_before_any_new_ack() {
+    use trames_tcpip_core::wire::transport::PSH;
+    for v6 in [false, true] {
+        let (mut a, mut b) = connected(v6, 65536);
+        let data = (0..1400).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+        a.socket().send_slice(&data).unwrap();
+        a.poll(10);
+        let original = a.link.tx.pop_front().unwrap();
+        let seq = segment(&original).seq;
+        assert!(segment(&original).has(PSH));
+        let before = a.socket().transport_info()[4];
+        a.link.rx.push_back(too_big(&original.0, 1280));
+        a.poll(11);
+        a.poll(12);
+        assert_eq!(a.link.tx.len(), 2);
+        let first = segment(&a.link.tx[0]);
+        let tail = segment(&a.link.tx[1]);
+        assert_eq!(a.link.tx[0].0.len(), 1280);
+        assert_eq!(first.seq, seq);
+        assert!(!first.has(PSH));
+        assert_eq!(tail.seq, seq.wrapping_add(first.payload.len() as u32));
+        assert!(tail.has(PSH));
+        assert_eq!([first.payload, tail.payload].concat(), data);
+        assert_eq!(a.socket().transport_info()[4], before);
+        a.send(&mut b, 13);
+        b.send(&mut a, 14);
+        a.poll(15);
+        assert_eq!(b.socket().peek(data.len()).unwrap(), data);
+        assert_eq!(a.socket().send_queue(), 0);
+        assert!(a.link.tx.is_empty());
+    }
+}
+
+#[test]
 fn path_change_repairs_flight_without_waiting_for_rto_or_reducing_cwnd() {
     for v6 in [false, true] {
         let (mut a, mut b) = connected(v6, 65536);
@@ -187,6 +221,10 @@ fn old_router_plateau_and_established_soft_error() {
     a.link.rx.push_back(too_big(&p, 0));
     a.poll(11);
     assert_eq!(a.link.tx[0].0.len(), 1492);
+    // Lose the repacketized tail so there is still outstanding data
+    // when the user timeout is armed.
+    assert_eq!(a.link.tx.len(), 2);
+    a.link.tx.pop_back();
     a.link.rx.push_back(feedback(&a.link.tx[0].0, 11, 0, 0));
     a.poll(12);
     assert_eq!(a.socket().state(), State::Established);
@@ -194,7 +232,7 @@ fn old_router_plateau_and_established_soft_error() {
     b.send(&mut a, 14);
     b.send(&mut a, 25);
     a.poll(26);
-    assert!(a.socket().send_queue() < 1460);
+    assert!((1..1460).contains(&a.socket().send_queue()));
     a.socket().set_user_timeout(Some(Duration::from_millis(10)));
     a.poll(37);
     assert_eq!(a.socket().failure(), Some(Failure::TimedOut));

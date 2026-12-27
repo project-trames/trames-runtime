@@ -92,6 +92,23 @@ fn dual_stack_data_and_quotes() {
     }
 }
 #[test]
+fn sack_edges_in_an_ack_are_word_aligned() {
+    let mut bytes = [0; 64];
+    let (a, b) = peers()[0];
+    let ack = Tcp {
+        flags: ACK,
+        options: Options {
+            sack: [(9, 18), (0, 0), (0, 0), (0, 0)],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let len = ack.emit(a, b, &mut bytes).unwrap();
+    assert_eq!(&bytes[20..len], &[1, 1, 5, 10, 0, 0, 0, 9, 0, 0, 0, 18]);
+    assert_eq!(Tcp::parse(&bytes[..len]), Ok(ack));
+}
+
+#[test]
 fn tcp_options_and_sequence_wrap() {
     for (a, b) in peers() {
         let mut bytes = [0x55; 128];

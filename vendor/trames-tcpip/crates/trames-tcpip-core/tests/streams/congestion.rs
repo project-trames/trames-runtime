@@ -240,9 +240,22 @@ fn ecn_feedback_during_mtu_repair_reduces_once_and_signals_before_the_gap_closes
         let old = a.socket().transport_info()[4];
         a.poll(11);
         assert_eq!(a.socket().transport_info()[4], old);
-        let repair = a.link.tx.pop_front().unwrap();
-        assert_eq!(class(&repair) & 3, 0);
         let smaller = a.socket().send_mss();
+        // Withhold the complete resized flight to leave a gap. Only the
+        // following fresh data may carry ECN and receive a CE mark.
+        assert_eq!(a.link.tx.len(), (4 * m).div_ceil(smaller));
+        assert_eq!(
+            a.link
+                .tx
+                .iter()
+                .map(|f| segment(f).payload.len())
+                .sum::<usize>(),
+            4 * m
+        );
+        for repair in a.link.tx.drain(..) {
+            assert_eq!(class(&repair) & 3, 0);
+            assert!(repair.0.len() <= 1280);
+        }
         a.socket().send_slice(&vec![1; 2 * smaller]).unwrap();
         a.send(&mut b, 12);
         assert_eq!(b.link.rx.len(), 2);

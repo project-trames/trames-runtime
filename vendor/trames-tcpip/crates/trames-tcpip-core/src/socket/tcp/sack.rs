@@ -123,8 +123,37 @@ impl Scoreboard {
         }
     }
 
-    /// On RTO (possible reneging) or repacketization after an MTU change,
-    /// walk the original bytes again under the ACK clock.
+    /// A smaller path MTU invalidates oversized in-flight packets. Preserve
+    /// acknowledged ranges, fitting packets and any existing loss evidence.
+    pub fn resegment(&mut self, mss: usize) -> bool {
+        let old = self.lost;
+        let entries = self.runs.make_contiguous();
+        let mut keep = 0;
+        let mut adjacent = false;
+        for i in 0..entries.len() {
+            let mut run = entries[i];
+            if run.status == Status::Sent && run.len() > mss {
+                run.status = Status::Lost;
+                run.retried = true;
+                self.lost += run.len();
+                // Avoid one tiny fragment for each former MSS. A receiver
+                // may already have seen a fitting packet between two gaps.
+                if adjacent {
+                    entries[keep - 1].end = run.end;
+                    continue;
+                }
+                adjacent = true;
+            } else {
+                adjacent = false;
+            }
+            entries[keep] = run;
+            keep += 1;
+        }
+        self.runs.truncate(keep);
+        self.lost > old
+    }
+
+    /// On RTO (possible reneging), walk the original bytes under the ACK clock.
     pub fn restart(&mut self, una: u32, flight: usize, now: Instant) {
         self.runs.clear();
         self.sacked = 0;
@@ -349,6 +378,29 @@ impl Scoreboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mtu_change_keeps_fitting_and_sacked_runs_out_of_the_repair_queue() {
+        let mut s = Scoreboard::default();
+        let start = u32::MAX - 1000;
+        let seq = |offset| start.wrapping_add(offset);
+        s.sent(start, 1400, Instant::ZERO);
+        s.sent(seq(1400), 1400, Instant::ZERO);
+        s.sent(seq(2800), 300, Instant::ZERO);
+        let now = Instant::from_millis(3);
+        s.update(now, start, 3100, &[(seq(1400), seq(2800))]);
+        assert!(s.resegment(1220));
+        assert!(!s.resegment(1220));
+        assert_eq!((s.sacked, s.lost), (1400, 1400));
+        assert_eq!(s.repair(start), Some((0, 1400)));
+        s.retransmit(start, 1220, now);
+        assert_eq!(s.repair(start), Some((1220, 180)));
+        s.retransmit(seq(1220), 180, now);
+        assert_eq!(s.repair(start), None);
+        assert_eq!((s.sacked, s.lost), (1400, 0));
+        s.restart(start, 3100, now);
+        assert_eq!(s.repair(start), Some((0, 3100)));
+    }
+
     #[test]
     fn merge_validate_wrap_and_reneging() {
         let mut s = Scoreboard::default();

@@ -85,7 +85,7 @@ use trames_shared::io;
 use trames_shared::time::Instant;
 
 pub use trames_kernel_net::{
-    MAX_BUFFER, MAX_TRANSFER, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK, MSG_TRUNC,
+    MAX_BUFFER, MAX_TRANSFER, MSG_DONTWAIT, MSG_MORE, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK, MSG_TRUNC,
 };
 
 pub use trames_kernel_net::{decode_address, encode_address, NetError};
@@ -797,8 +797,8 @@ impl Socket {
         Ok(sent)
     }
     fn send_inner(&self, bytes: &[u8], flags: u32, address: Option<SocketAddr>) -> Result<usize> {
-        if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_OOB) != 0
-            || flags & MSG_OOB != 0 && self.kind != 1
+        if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_OOB | MSG_MORE) != 0
+            || flags & (MSG_OOB | MSG_MORE) != 0 && self.kind != 1
         {
             return Err(NetError(95));
         }
@@ -830,6 +830,12 @@ impl Socket {
         if let Some(peer) = address.filter(|_| !urgent) {
             self.check_address(peer)?;
             self.network.destination(peer)?;
+        }
+        // MSG_MORE is a per-write hint on TCP. Hosts without an equivalent
+        // still send the bytes, without toggling a shared socket option.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if flags & MSG_MORE != 0 && !urgent {
+            return self.native.send_tcp_more(bytes);
         }
         let result = self.native.send(bytes, urgent, address);
         if result.is_ok() {

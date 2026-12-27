@@ -176,6 +176,11 @@ impl Options {
         }
         let n = self.sack_count();
         if n != 0 {
+            // Move the necessary padding in front of the option. SACK block
+            // edges are then aligned without increasing the header length.
+            let padding = out.len() - i - (2 + 8 * n);
+            out[i..i + padding].fill(1);
+            i += padding;
             out[i..i + 2].copy_from_slice(&[5, (n * 8 + 2) as u8]);
             i += 2;
             for (a, b) in &self.sack[..n] {

@@ -1,6 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use trames_kernel_net::inet;
+
+// CORK is a socket option, MORE applies to the last successful nonempty
+// write only. The transport carries the combined value and the 200 ms
+// flush deadline even when ownership moves into or out of a local pair.
+fn enqueue_tcp(s: &mut tcp::Socket, bytes: &[u8], flags: u32, cork: bool) -> Result<usize> {
+    let count = s.send_slice(bytes).map_err(|_| NetError(32))?;
+    if count != 0 {
+        s.set_cork(cork || flags & MSG_MORE != 0);
+        if flags & MSG_OOB != 0 {
+            s.mark_last_sent_urgent();
+        }
+    } else if !bytes.is_empty() {
+        return Err(NetError(11));
+    }
+    Ok(count)
+}
+
+// Allocate only when an application splits a datagram across writes.
+// Its first fragment selects the entire datagram's peer and ancillary data.
+pub(super) struct PendingUdp {
+    destination: SocketAddr,
+    control: crate::DatagramControl,
+    data: Vec<u8>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PortUse {
     Ephemeral,
@@ -1055,6 +1080,7 @@ impl Socket {
             no_check: state.no_check,
             udp_gro: false,
             udp_segment: 0,
+            pending_udp: None,
             timestamp_option: state.timestamp_option,
             last_packet_ns: None,
             keepalive: state.keepalive,
@@ -1426,6 +1452,70 @@ impl Socket {
         }
         Ok(())
     }
+    fn append_udp(
+        &self,
+        bytes: &[u8],
+        destination: SocketAddr,
+        control: crate::DatagramControl,
+        more: bool,
+        first: bool,
+    ) -> Result<Option<Box<PendingUdp>>> {
+        if first {
+            if destination.port() == 0 {
+                return Err(NetError(22));
+            }
+            if self.udp_group(destination.ip()) {
+                self.group_source(destination, control.packet_info)?;
+            } else {
+                self.destination(destination)?;
+            }
+            self.ensure_bound()?;
+        }
+        let mut state = self.state.borrow_mut();
+        if state.write_closed {
+            return Err(NetError(32));
+        }
+        let mut message = state.pending_udp.take().unwrap_or_else(|| {
+            Box::new(PendingUdp {
+                destination,
+                control,
+                data: Vec::new(),
+            })
+        });
+        // A failed append discards the partial datagram. Even a zero-byte
+        // first fragment owns a destination until it is flushed.
+        let max = if message.destination.is_ipv4() {
+            65507
+        } else {
+            65527
+        };
+        if bytes.len() > max - message.data.len() {
+            return Err(NetError(90));
+        }
+        message.data.extend_from_slice(bytes);
+        if more || state.cork {
+            state.pending_udp = Some(message);
+            Ok(None)
+        } else {
+            Ok(Some(message))
+        }
+    }
+
+    fn set_udp_cork(&self, enabled: bool) -> Result<()> {
+        let message = {
+            let mut state = self.state.borrow_mut();
+            state.cork = enabled;
+            if enabled {
+                return Ok(());
+            }
+            state.pending_udp.take()
+        };
+        if let Some(message) = message {
+            self.send_control(&message.data, 0, Some(message.destination), message.control)?;
+        }
+        Ok(())
+    }
+
     pub fn send(&self, bytes: &[u8], flags: u32, destination: Option<SocketAddr>) -> Result<usize> {
         self.send_control(bytes, flags, destination, Default::default())
     }
@@ -1440,24 +1530,17 @@ impl Socket {
         // grant and all observers. Unpaired sends keep the regular checks.
         if self.kind == 1
             && control == Default::default()
-            && flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) == 0
+            && flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_MORE) == 0
             && bytes.len() <= MAX_TRANSFER
         {
-            if let Some(result) = self.local_io(false, |s, _| {
-                let count = s.send_slice(bytes).map_err(|_| NetError(32))?;
-                if count == 0 && !bytes.is_empty() {
-                    Err(NetError(11))
-                } else {
-                    Ok(count)
-                }
-            }) {
+            // A persistent TCP_CORK makes an endpoint ineligible for pairing.
+            if let Some(result) = self.local_io(false, |s, _| enqueue_tcp(s, bytes, flags, false)) {
                 return result;
             }
         }
         if control.udp_segment.is_some() && self.kind != 2 {
             return Err(NetError(95));
         }
-        let info = control.packet_info;
         if self.kind == 1 && self.network.0.managed_uplink {
             if let Some(peer) = self.state.borrow().peer {
                 self.destination(peer)?;
@@ -1474,8 +1557,9 @@ impl Socket {
         } else {
             flags
         };
-        if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_OOB) != 0
+        if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_OOB | MSG_MORE) != 0
             || flags & MSG_OOB != 0 && self.kind != 1
+            || flags & MSG_MORE != 0 && !matches!(self.kind, 1 | 2)
         {
             return Err(NetError(95));
         }
@@ -1492,13 +1576,39 @@ impl Socket {
             return self.send_raw(bytes, destination, control);
         }
         if self.kind == 2 {
-            let initial = self.state.borrow();
+            let mut initial = self.state.borrow();
             initial.udp_errors.as_ref().unwrap().check_pending()?;
-            let a = if let Some(a) = destination {
+            let a = if let Some(message) = &initial.pending_udp {
+                message.destination
+            } else if let Some(a) = destination {
                 inet::destination(self.udp_destination_address(a)?)
             } else {
                 initial.peer.ok_or(NetError(89))?
             };
+            let written = bytes.len();
+            let assembled;
+            let (a, bytes, control) =
+                if flags & MSG_MORE != 0 || initial.cork || initial.pending_udp.is_some() {
+                    let first = initial.pending_udp.is_none();
+                    let mut control = control;
+                    control.udp_segment.get_or_insert(initial.udp_segment);
+                    drop(initial);
+                    let Some(message) =
+                        self.append_udp(bytes, a, control, flags & MSG_MORE != 0, first)?
+                    else {
+                        return Ok(written);
+                    };
+                    assembled = message;
+                    initial = self.state.borrow();
+                    (
+                        assembled.destination,
+                        assembled.data.as_slice(),
+                        assembled.control,
+                    )
+                } else {
+                    (a, bytes, control)
+                };
+            let info = control.packet_info;
             let policy = if a.is_ipv4() {
                 initial.ipv4_pmtu
             } else {
@@ -1522,7 +1632,7 @@ impl Socket {
                     udp_segment: Some(segment),
                     ..control
                 };
-                return self.send_group(a, bytes, control);
+                return self.send_group(a, bytes, control).map(|_| written);
             }
             if a.port() == 0 {
                 return Err(NetError(22));
@@ -1675,7 +1785,7 @@ impl Socket {
                 i.handoff_udp();
             }
             sent?;
-            return Ok(bytes.len());
+            return Ok(written);
         }
         // Connected TCP always uses its established peer, including sendto().
         let mut i = self.network.0.fabric.0.borrow_mut();
@@ -1709,13 +1819,7 @@ impl Socket {
         if !s.may_send() {
             return Err(NetError(s.take_failure().map_or(32, tcp_errno)));
         }
-        let count = s.send_slice(bytes).map_err(|_| NetError(32))?;
-        if flags & MSG_OOB != 0 && count != 0 {
-            s.mark_last_sent_urgent();
-        }
-        if count == 0 {
-            return Err(NetError(11));
-        }
+        let count = enqueue_tcp(s, bytes, flags, state.cork)?;
         n.dirty = true;
         drop(state);
         i.tick();
@@ -2138,6 +2242,9 @@ impl Socket {
         Ok(self.state.borrow().max_pacing_rate)
     }
     pub fn set_option(&self, level: u32, name: u32, value: i32) -> Result<()> {
+        if (level, name) == (17, 1) && self.kind == 2 {
+            return self.set_udp_cork(value != 0);
+        }
         if (level, name) == (1, 47) {
             return self.set_pacing_rate(if value == -1 {
                 u64::MAX
@@ -2472,8 +2579,11 @@ impl Socket {
             _ => return Err(NetError(92)),
         }
         let transport_changed = self.kind == 1 && !state.handles.is_empty();
+        let mut push = false;
         if transport_changed {
-            let flush = ((level, name) == (6, 1) && state.nodelay && state.cork).then(|| i.now());
+            let flush = ((level, name) == (6, 1) && state.nodelay
+                || (level, name) == (6, 3) && !state.cork)
+                .then(|| i.now());
             let n = i.nodes.get_mut(&self.network.0.key).ok_or(NetError(100))?;
             n.dirty = true;
             for h in &state.handles {
@@ -2487,12 +2597,7 @@ impl Socket {
                             .unwrap_or(0),
                     ),
                     (0, 2) | (41, 16) => s.set_hop_limit(Some(state.hop_limit)),
-                    (6, 1) => {
-                        s.set_nagle_enabled(!state.nodelay);
-                        if let Some(now) = flush {
-                            s.push_corked(now);
-                        }
-                    }
+                    (6, 1) => s.set_nagle_enabled(!state.nodelay),
                     (1, 29 | 35 | 63 | 64) => {
                         s.enable_receive_timestamps(state.timestamp_option != 0)
                     }
@@ -2516,6 +2621,10 @@ impl Socket {
                     (1, 9) | (6, 4..=6) => s.set_keepalive(state.keepalive_policy()),
                     _ => {}
                 }
+                if let Some(now) = flush.filter(|_| s.send_queue() != 0) {
+                    s.push_corked(now);
+                    push = true;
+                }
             }
         }
         if matches!(self.kind, 2 | 3) {
@@ -2536,6 +2645,10 @@ impl Socket {
         }
         drop(state);
         i.driver_dirty |= transport_changed;
+        if push {
+            // Deliver the explicit flush before the next paired read.
+            i.tick();
+        }
         Ok(())
     }
     pub fn next_datagram_len(&self, peer: Option<SocketAddr>) -> Result<Option<usize>> {
@@ -2783,6 +2896,7 @@ impl Socket {
             (1, 29 | 35 | 63 | 64) if matches!(self.kind, 1..=4) => {
                 Ok(i32::from(state.timestamp_option == name))
             }
+            (17, 1) if self.kind == 2 => Ok(i32::from(state.cork)),
             (17, 103) if self.kind == 2 => Ok(i32::from(state.udp_segment)),
             (17, 104) if self.kind == 2 => Ok(i32::from(state.udp_gro)),
             (1, 11) if matches!(self.kind, 1 | 2) => Ok(i32::from(state.no_check)),

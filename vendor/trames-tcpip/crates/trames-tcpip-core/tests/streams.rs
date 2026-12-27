@@ -46,13 +46,23 @@ struct Side {
 }
 impl Side {
     fn new(addr: SocketAddr, dest: Option<SocketAddr>, window: usize) -> Self {
-        let mut iface = Interface::new(
+        Self::with_config(
+            addr,
+            dest,
+            window,
             Config {
                 receive_clock: || 77,
                 ..Default::default()
             },
-            Instant::ZERO,
-        );
+        )
+    }
+    fn with_config(
+        addr: SocketAddr,
+        dest: Option<SocketAddr>,
+        window: usize,
+        config: Config,
+    ) -> Self {
+        let mut iface = Interface::new(config, Instant::ZERO);
         iface.update_ip_addrs(|ips| {
             ips.push(IpCidr::new(addr.ip(), if addr.is_ipv4() { 24 } else { 64 }))
         });
@@ -922,3 +932,8 @@ fn bbr_paces_after_a_live_switch_and_honors_the_rate_cap() {
         assert_eq!(a.socket().bbr_info(), None);
     }
 }
+
+#[path = "streams/bottleneck.rs"]
+mod bottleneck;
+#[path = "streams/endurance.rs"]
+mod endurance;

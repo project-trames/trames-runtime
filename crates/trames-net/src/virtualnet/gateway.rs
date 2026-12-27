@@ -366,7 +366,9 @@ impl Gateway {
                         owner,
                         #[cfg(test)]
                         io_attempts: 0,
-                        ready: 5,
+                        // A read needs an actual level sample before checking
+                        // the urgent mark. Connect completion may be tried now.
+                        ready: 4,
                         native_eof: false,
                         write_shutdown: false,
                         last: Instant::now(),
@@ -570,7 +572,7 @@ impl Gateway {
                             owner,
                             #[cfg(test)]
                             io_attempts: 0,
-                            ready: 5,
+                            ready: 4,
                             native_eof: false,
                             write_shutdown: false,
                             last: Instant::now(),
@@ -761,6 +763,11 @@ impl Gateway {
             if !flow.native_eof && t.may_send() && room > 0 && flow.ready & (1 | 8 | 16 | 32) != 0 {
                 // The native endpoint reads urgent bytes inline. A normal read
                 // before a pending mark stops at it; relay the marked byte alone.
+                // This flow is the only reader. Consume POLLIN exactly once:
+                // reusing it in a later packet round could sample SIOCATMARK
+                // on an empty buffer, then receive a fresh urgent byte inline.
+                // The next fabric turn samples the remaining data or EOF.
+                flow.ready &= !1;
                 let at_mark = match flow.native.at_mark() {
                     Ok(mark) => mark,
                     #[cfg(windows)]
@@ -798,7 +805,7 @@ impl Gateway {
                         }
                         flow.last = Instant::now();
                     }
-                    Err(NetError(11)) => flow.ready &= !1,
+                    Err(NetError(11)) => {}
                     Err(_) => {
                         t.abort();
                         gone.push(index);
@@ -1692,6 +1699,36 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn a_short_gateway_read_consumes_the_native_readiness_sample() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ip = "198.18.0.1".parse().unwrap();
+        let fabric = Fabric::new().unwrap();
+        fabric
+            .map_host_ip(ip, "127.0.0.1".parse().unwrap())
+            .unwrap();
+        let network = crate::Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();
+        let client = network.socket(2, 1, 0).unwrap();
+        assert_eq!(
+            client.connect(SocketAddr::new(ip, listener.local_addr().unwrap().port())),
+            Err(NetError(115))
+        );
+        until(&client, || {
+            client.connect_complete()?.then_some(()).ok_or(NetError(11))
+        });
+        let (mut host, _) = listener.accept().unwrap();
+        let attempts = || fabric.0.borrow().gateway.tcp[0].io_attempts;
+        let before = attempts();
+        host.write_all(b"a").unwrap();
+        assert_eq!(until(&client, || client.recv(1, 0)).data, b"a");
+        // Another read with an empty host queue could miss a newly arriving
+        // urgent mark between SIOCATMARK and the nonblocking receive.
+        assert_eq!(attempts(), before + 1);
+        host.write_all(b"b").unwrap();
+        assert_eq!(until(&client, || client.recv(1, 0)).data, b"b");
+        assert_eq!(attempts(), before + 2);
+    }
+
     #[test]
     fn live_tcp_backpressure_survives_idle_sweep_and_orphan_is_reaped() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

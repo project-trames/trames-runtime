@@ -75,8 +75,8 @@ use core::{net::SocketAddr, time::Duration};
 pub use ethernet::Frame as EthernetFrame;
 pub use native::{
     decode_address, encode_address, DirectControl, DirectTcp, NetError, NetworkMode, Received,
-    TcpLease, TcpPoll, MAX_BUFFER, MAX_TRANSFER, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK,
-    MSG_TRUNC,
+    TcpLease, TcpPoll, MAX_BUFFER, MAX_TRANSFER, MSG_DONTWAIT, MSG_MORE, MSG_NOSIGNAL, MSG_OOB,
+    MSG_PEEK, MSG_TRUNC,
 };
 pub use trames_tcpip_core::iface::TransportCounters;
 #[cfg(not(target_os = "none"))]

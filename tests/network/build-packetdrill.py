@@ -21,7 +21,8 @@ def once(s,a,b):
 
 def adapt(s):
     marker='/* Internal private state for the netdev for purely local tests. */'
-    hook='''/* Explicit software-only test transport. No Runtime feature is fabricated. */
+    hook='''#include "packet_checksum.h"
+/* Explicit software-only test transport. No Runtime feature is fabricated. */
 static int software_tun(void) {
     const char *mode = getenv("PD_SOFTWARE_TUN");
     return mode && strcmp(mode, "1") == 0;
@@ -42,6 +43,48 @@ static void trace_packet(const char *direction, struct packet *packet) {
 
 '''
     s=once(s,marker,hook+marker)
+    # Upstream synthesizes ICMP quotes with a zero inner IPv4 checksum,
+    # no DF bit and a zero UDP length. Opt in only for scripts quoting
+    # the most recently observed packet. Keep upstream matching untouched.
+    # The embedded base netdev must be the first member (to_local_netdev).
+    tail='\tstruct packet_socket *psock;'
+    s=once(s,tail,'''
+    unsigned char quote[48];
+    size_t quote_size;
+'''+tail)
+    capture=r'''static void remember_observed(struct local_netdev *dev, struct packet *p) {
+    const unsigned char *ip = packet_start(p);
+    dev->quote_size = 0;
+    if (!p->ip_bytes || !getenv("PD_QUOTE_LAST")) return;
+    size_t n = ip[0] == 0x45 ? 28 : (ip[0] >> 4) == 6 ? 48 : 0;
+    if (n && p->ip_bytes >= n) {
+        memcpy(dev->quote, ip, n);
+        dev->quote_size = n;
+    }
+}
+static void quote_observed(struct local_netdev *dev, struct packet *p) {
+    if (!p->echoed_header || !getenv("PD_QUOTE_LAST")) return;
+    unsigned char *ip = packet_start(p);
+    size_t h = ip[0] == 0x45 ? 20 : (ip[0] >> 4) == 6 ? 40 : 0;
+    if (!h || dev->quote_size != h + 8 || p->ip_bytes != 2 * h + 16)
+        die("unexpected ICMP quote size\n");
+    unsigned char *q = ip + h + 8;
+    const unsigned char *sent = dev->quote;
+    size_t addr = h == 20 ? 12 : 8;
+    size_t proto = h == 20 ? 9 : 6;
+    size_t size = h == 20 ? 2 : 4;
+    if ((q[0] >> 4) != (sent[0] >> 4) ||
+        (q[proto] != IPPROTO_TCP && q[proto] != IPPROTO_UDP) ||
+        q[proto] != sent[proto] || memcmp(q + size, sent + size, 2) ||
+        memcmp(q + addr, sent + addr, h - addr) ||
+        memcmp(q + h, sent + h, q[proto] == IPPROTO_TCP ? 8 : 4))
+        die("ICMP script does not quote the last observed datagram\n");
+    memcpy(q, sent, dev->quote_size);
+    checksum_packet(p);
+}
+
+'''
+    s=once(s,'static void linux_tun_write(',capture+'static void linux_tun_write(')
     s=once(s,'ifr.ifr_flags = IFF_TUN | IFF_NO_PI | IFF_VNET_HDR;',
         'ifr.ifr_flags = IFF_TUN | IFF_NO_PI | (software_tun() ? 0 : IFF_VNET_HDR);')
     s=once(s,'TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN;',
@@ -56,9 +99,9 @@ static void trace_packet(const char *direction, struct packet *packet) {
     const int skip = software_tun() ? 1 : 0;
     if (writev(netdev->tun_fd, vector + skip, ARRAY_SIZE(vector) - skip) < 0)''')
     s=s[:begin]+part+s[end:]
-    s=once(s,'\tlinux_tun_write(netdev, packet);','\ttrace_packet("inject", packet);\n\tlinux_tun_write(netdev, packet);')
+    s=once(s,'\tlinux_tun_write(netdev, packet);','\tquote_observed(netdev, packet);\n\ttrace_packet("inject", packet);\n\tlinux_tun_write(netdev, packet);')
     s=once(s,'\tlocal_netdev_read_queue(netdev, num_packets);\n\treturn status;',
-        '\tif (status == STATUS_OK) trace_packet("observed", *packet);\n\tlocal_netdev_read_queue(netdev, num_packets);\n\treturn status;')
+        '\tif (status == STATUS_OK) {\n\t\tremember_observed(netdev, *packet);\n\t\ttrace_packet("observed", *packet);\n\t}\n\tlocal_netdev_read_queue(netdev, num_packets);\n\treturn status;')
     return s
 
 def main():
@@ -89,6 +132,7 @@ def main():
     if any(struct.unpack_from('<I',data,offset+i*size)[0]==3 for i in range(count)):p.error('Binary must be static')
     shutil.copy2(binary,out/'packetdrill')
     record=dict(upstream=pin,target=a.target,compiler_command=command,build_command=cmd,source_sha256=sha(source/'gtests/net/packetdrill/netdev.c'),adapter_sha256=sha(work/'netdev.c'),patch_sha256=sha(out/'software-tun.patch'),binary_sha256=sha(out/'packetdrill'),compiler=subprocess.check_output([a.cc,'--version'],text=True),adapter_enabled_by='PD_SOFTWARE_TUN=1',offload_coverage=False)
+    record['observed_icmp_quote'] = 'PD_QUOTE_LAST=1'
     (out/'build.json').write_text(json.dumps(record,indent=2)+'\n');print(out/'packetdrill')
 
 if __name__=='__main__':main()

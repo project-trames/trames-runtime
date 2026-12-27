@@ -315,3 +315,46 @@ fn paired_reads_reopen_a_full_window_without_unrelated_fabric_ticks() {
         assert_eq!(rx.recv(1, 0).unwrap().length, 0);
     }
 }
+
+#[test]
+fn per_write_corking_survives_control_and_preserves_tcp_cork() {
+    const MORE: u32 = 0x8000;
+    for addr in [
+        "127.0.0.1:44107",
+        "[::1]:44107",
+        "10.0.0.3:44107",
+        "[fd00::3]:44107",
+    ] {
+        let fabric = Fabric::new().unwrap();
+        let a = Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();
+        let b = Network::virtual_network(&fabric, 3, NetworkMode::Outbound).unwrap();
+        let remote = addr.contains(".3:") || addr.contains("::3");
+        let (tx, rx) = connect(&a, if remote { &b } else { &a }, addr);
+        tx.send(b"one", MORE, None).unwrap();
+        tx.send(b"two", MORE | MSG_DONTWAIT, None).unwrap();
+        assert!(matches!(rx.recv(6, MSG_DONTWAIT), Err(NetError(11))));
+        assert_eq!(tx.get_option(6, 3), Ok(0));
+        assert_eq!(tx.send(&[], 0, None), Ok(0));
+        assert!(matches!(rx.recv(6, MSG_DONTWAIT), Err(NetError(11))));
+        tx.send(b"three", 0, None).unwrap();
+        assert_eq!(rx.recv(32, 0).unwrap().data, b"onetwothree");
+
+        tx.set_option(6, 3, 1).unwrap();
+        tx.send(b"a", MORE, None).unwrap();
+        tx.send(b"b", 0, None).unwrap();
+        assert_eq!(tx.get_option(6, 3), Ok(1));
+        assert!(matches!(rx.recv(2, MSG_DONTWAIT), Err(NetError(11))));
+        tx.set_option(6, 1, 1).unwrap();
+        assert_eq!(rx.recv(2, 0).unwrap().data, b"ab");
+        assert_eq!(tx.get_option(6, 3), Ok(1));
+        tx.set_option(6, 3, 0).unwrap();
+        tx.send(b"c", MORE, None).unwrap();
+        tx.set_option(6, 1, 1).unwrap();
+        assert_eq!(rx.recv(1, 0).unwrap().data, b"c");
+
+        tx.send(b"last", MORE, None).unwrap();
+        tx.shutdown(1).unwrap();
+        assert_eq!(rx.recv(8, 0).unwrap().data, b"last");
+        assert!(rx.recv(1, 0).unwrap().data.is_empty());
+    }
+}

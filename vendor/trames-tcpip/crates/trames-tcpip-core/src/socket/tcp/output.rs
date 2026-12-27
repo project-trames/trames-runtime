@@ -117,7 +117,7 @@ impl Socket {
             && !self.tx.outstanding()
         {
             self.tx.stall.get_or_insert(now);
-            self.tx.blocked.get_or_insert(now + self.path.rto());
+            self.tx.blocked.get_or_insert(now + self.persist_interval());
         }
         let mut at = self.ack_due;
         let ready = self.tx.resend || self.data_ready(now);
@@ -350,12 +350,17 @@ impl Socket {
                 self.search.retransmit(seq, count, now);
                 self.tx.scoreboard.retransmit(seq, count, now);
                 self.path.cancel_sample();
-                if start + count == self.tx.flight && self.tx.fin {
-                    flags |= FIN;
+                if start + count == self.tx.flight {
+                    if self.tx.fin {
+                        flags |= FIN;
+                    }
+                    if count != 0 && self.tx.pending() == 0 {
+                        flags |= PSH;
+                    }
                 }
                 if tail {
                     self.tx.tail.sent(self.tx.next(), true);
-                } else if self.tx.prr.is_some() {
+                } else if self.tx.prr.is_some() || self.tx.resegment {
                     self.queue_repair();
                 }
                 self.tx.rto = Some(now + self.path.rto());
@@ -365,9 +370,7 @@ impl Socket {
                 // The peer's current ACK supplies a fresh advertised window.
                 seq = self.tx.una.wrapping_sub(1);
                 self.live.persist_backoff = (self.live.persist_backoff + 1).min(17);
-                let wait = (self.path.rto() * (1 << self.live.persist_backoff))
-                    .min(Duration::from_secs(120));
-                self.tx.blocked = Some(now + wait);
+                self.tx.blocked = Some(now + self.persist_interval());
             } else {
                 if paced && (new_probe || self.data_ready(now)) {
                     new_data = true;

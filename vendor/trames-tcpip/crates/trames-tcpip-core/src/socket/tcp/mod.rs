@@ -83,6 +83,7 @@ struct Transmit {
     prr: Option<recovery::Prr>,
     tail: recovery::TailProbe,
     resend: bool,
+    resegment: bool,
     rto: Option<Instant>,
     blocked: Option<Instant>,
     stall: Option<Instant>,

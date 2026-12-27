@@ -168,3 +168,46 @@ fn delayed_ack_echoes_the_first_unacknowledged_timestamp() {
     assert_eq!(b.socket().recv_queue(), 2);
     assert_eq!(segment(&b.link.tx[0]).options.timestamp, Some((7, 3)));
 }
+
+#[test]
+fn zero_window_probe_interval_is_independent_of_a_short_local_rto() {
+    for (floor, expected) in [(20, 200), (200, 200), (350, 350)] {
+        let local = "10.0.0.1:3000".parse().unwrap();
+        let remote = "10.0.0.2:4000".parse().unwrap();
+        let mut a = Side::with_config(
+            local,
+            Some(remote),
+            1024,
+            Config {
+                tcp_min_rto: Duration::from_millis(floor),
+                ..Default::default()
+            },
+        );
+        let mut b = Side::new(remote, None, 1024);
+        a.send(&mut b, 0);
+        b.send(&mut a, 1);
+        a.send(&mut b, 2);
+        b.poll(3);
+        b.socket().leave_accept_queue();
+        a.socket().send_slice(&[9; 1025]).unwrap();
+        a.send(&mut b, 10);
+        b.send(&mut a, 11);
+        a.poll(12);
+        assert_eq!(a.socket().transport_info()[0], (floor * 1000) as u32);
+        assert_eq!(a.socket().send_queue(), 1);
+        assert_eq!(a.deadline(12), Some(12 + expected));
+        a.poll(12 + expected - 1);
+        assert!(a.link.tx.is_empty());
+        a.send(&mut b, 12 + expected);
+        assert_eq!(b.link.rx.len(), 1);
+        assert!(segment(&b.link.rx[0]).payload.is_empty());
+        b.send(&mut a, 13 + expected);
+        a.poll(14 + expected);
+        assert_eq!(a.deadline(14 + expected), Some(12 + 3 * expected));
+        b.socket().discard_received(1024).unwrap();
+        b.send(&mut a, 15 + expected);
+        a.send(&mut b, 16 + expected);
+        b.poll(17 + expected);
+        assert_eq!(b.socket().peek(1).unwrap(), &[9]);
+    }
+}

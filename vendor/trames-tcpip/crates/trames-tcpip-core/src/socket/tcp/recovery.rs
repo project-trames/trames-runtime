@@ -104,6 +104,7 @@ impl Socket {
 
     pub(super) fn restart_repairs(&mut self, now: Instant) {
         self.tx.recovery = Some(self.tx.next());
+        self.tx.resegment = false;
         self.tx.tail = TailProbe::default();
         self.tx.prr = None;
         self.tx.scoreboard.restart(self.tx.una, self.tx.flight, now);
@@ -194,6 +195,7 @@ impl Socket {
             && !after(end, t.ack)
         {
             self.tx.recovery = None;
+            self.tx.resegment = false;
             self.tx.prr = None;
             self.tx.resend = false;
             self.tx.scoreboard.end_recovery();
@@ -239,7 +241,9 @@ impl Socket {
             }
             r.update(delivered, pipe, self.path.cwnd, n != 0 && !losses, mss);
         }
-        if self.tx.recovery.is_some() && (losses || self.tx.prr.is_some() || n != 0) {
+        if self.tx.recovery.is_some()
+            && (losses || self.tx.prr.is_some() || n != 0 || self.tx.window > old_window)
+        {
             self.tx.resend = self.tx.prr.as_ref().is_none_or(|r| r.credit > 0)
                 && (self
                     .tx

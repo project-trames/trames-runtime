@@ -32,8 +32,8 @@ mod raw_errors;
 mod sockets;
 mod udp_errors;
 use super::native::{
-    self, NetError, NetworkMode, Received, MAX_BUFFER, MAX_TRANSFER, MSG_DONTWAIT, MSG_NOSIGNAL,
-    MSG_OOB, MSG_PEEK, MSG_TRUNC,
+    self, NetError, NetworkMode, Received, MAX_BUFFER, MAX_TRANSFER, MSG_DONTWAIT, MSG_MORE,
+    MSG_NOSIGNAL, MSG_OOB, MSG_PEEK, MSG_TRUNC,
 };
 use crate::ethernet::PacketType;
 use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc, sync::Weak};
@@ -386,6 +386,7 @@ struct State {
     oob_inline: bool,
     no_check: bool,
     udp_segment: u16,
+    pending_udp: Option<Box<sockets::PendingUdp>>,
     udp_gro: bool,
     timestamp_option: u32,
     last_packet_ns: Option<u64>,
@@ -2279,6 +2280,7 @@ impl Network {
                 oob_inline: false,
                 no_check: false,
                 udp_segment: 0,
+                pending_udp: None,
                 udp_gro: false,
                 timestamp_option: 0,
                 last_packet_ns: None,
@@ -2778,6 +2780,58 @@ mod shared_lifetime_tests {
         }
         let ping = net.socket(2, 2, 1).unwrap();
         assert_eq!(ping.readable_bytes(), Err(NetError(25)));
+    }
+
+    #[test]
+    fn udp_cork_and_more_preserve_the_first_peer_and_discard_failed_assemblies() {
+        let fabric = Fabric::new().unwrap();
+        let net = crate::Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+        for (family, address) in [(2, "127.0.0.1:34118"), (10, "[::1]:34118")] {
+            let address: SocketAddr = address.parse().unwrap();
+            let other = SocketAddr::new(address.ip(), 34119);
+            let tx = net.socket(family, 2, 0).unwrap();
+            let first = net.socket(family, 2, 0).unwrap();
+            let second = net.socket(family, 2, 0).unwrap();
+            first.bind(address).unwrap();
+            second.bind(other).unwrap();
+            assert_eq!(tx.send(b"a", MSG_MORE, None), Err(NetError(89)));
+            assert_eq!(tx.send(b"first", MSG_MORE, Some(address)), Ok(5));
+            assert_ne!(tx.local_addr().unwrap().port(), 0);
+            assert_eq!(tx.get_option(17, 1), Ok(0));
+            assert!(matches!(first.recv(12, MSG_DONTWAIT), Err(NetError(11))));
+            assert_eq!(tx.send(b"second", 0, Some(other)), Ok(6));
+            assert_eq!(first.recv(12, 0).unwrap().data, b"firstsecond");
+            assert!(matches!(second.recv(12, MSG_DONTWAIT), Err(NetError(11))));
+            tx.send(b"", MSG_MORE, Some(other)).unwrap();
+            assert_eq!(tx.send(b"tail", 0, None), Ok(4));
+            assert_eq!(second.recv(12, 0).unwrap().data, b"tail");
+            tx.send(b"", MSG_MORE, Some(other)).unwrap();
+            tx.set_option(17, 1, 0).unwrap();
+            assert_eq!(second.recv(12, 0).unwrap().length, 0);
+
+            tx.set_option_bytes(17, 1, &1i32.to_le_bytes()).unwrap();
+            assert_eq!(tx.get_option(17, 1), Ok(1));
+            tx.send(b"x", 0, Some(address)).unwrap();
+            tx.send(b"y", 0, None).unwrap();
+            assert!(matches!(first.recv(8, MSG_DONTWAIT), Err(NetError(11))));
+            tx.set_option(17, 1, 0).unwrap();
+            assert_eq!(first.recv(8, 0).unwrap().data, b"xy");
+
+            tx.send(&vec![0; 60000], MSG_MORE, Some(address)).unwrap();
+            assert_eq!(tx.send(&[0; 6000], 0, None), Err(NetError(90)));
+            tx.send(b"new", 0, Some(address)).unwrap();
+            assert_eq!(first.recv(65535, 0).unwrap().data, b"new");
+
+            let c = crate::DatagramControl {
+                udp_segment: Some(3),
+                ..Default::default()
+            };
+            assert_eq!(tx.send_datagram(b"abcd", MSG_MORE, Some(address), c), Ok(4));
+            assert_eq!(tx.send(b"efg", 0, None), Ok(3));
+            for expected in [&b"abc"[..], b"def", b"g"] {
+                assert_eq!(first.recv(10, 0).unwrap().data, expected);
+            }
+        }
     }
 
     #[test]

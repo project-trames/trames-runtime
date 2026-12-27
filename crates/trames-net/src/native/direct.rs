@@ -123,7 +123,7 @@ impl DirectTcp {
     }
     pub fn send(&self, bytes: &[u8], flags: u32) -> Result<usize> {
         let socket = self.socket.upgrade().ok_or(NetError(9))?;
-        if flags & MSG_OOB != 0 || socket.filtered() {
+        if flags & (MSG_OOB | MSG_MORE) != 0 || socket.filtered() {
             return socket.send(bytes, flags, None);
         }
         if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {

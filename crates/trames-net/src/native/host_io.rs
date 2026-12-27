@@ -245,6 +245,13 @@ impl Endpoint {
         Ok(bytes.max(0) as usize)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn send_tcp_more(&self, bytes: &[u8]) -> Result<usize> {
+        self.control()?
+            .send_with_flags(bytes, send_flags() | libc::MSG_MORE)
+            .map_err(from_io)
+    }
+
     pub(super) fn send_connected(&self, bytes: &[u8]) -> Result<usize> {
         #[cfg(windows)]
         let bytes = if bytes.len() > 4096 {

@@ -52,10 +52,17 @@ impl Socket {
             self.search.icmp(mtu, cx.now);
             self.learned_mtu = Some((mtu, cx.now + super::super::PMTU_LIFETIME));
             self.update_mtu(cx);
-            if !syn && self.tx.flight > 0 {
-                // Repacketize from SND.UNA. Each partial ACK grants the next
-                // repair. A size error alone is not a congestion indication.
-                self.restart_repairs(cx.now);
+            if !syn && self.tx.scoreboard.resegment(self.send_mss()) {
+                // Replace invalidated bytes inside the existing flight
+                // without waiting for an ACK between the resulting pieces.
+                // Do not grant additional credit to ongoing loss recovery.
+                if self.tx.recovery.is_none() {
+                    self.tx.resegment = true;
+                    self.tx.recovery = Some(self.tx.next());
+                }
+                self.tx.tail = Default::default();
+                self.path.cancel_sample();
+                self.queue_repair();
             }
             return;
         }

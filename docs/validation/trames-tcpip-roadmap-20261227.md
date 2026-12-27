@@ -167,3 +167,148 @@ UDP 64 B 出现 −6.6%，最终提交已合回函数主体。
 AArch64 检查 4,269,391 条指令，x86-64 检查 4,611,954 条指令，两者均通过。
 此处 x86-64 的证据限于镜像构建和静态指令检查。
 显式关闭默认特性后，macOS 与 Linux 重新运行网络库测试，分别通过 339 与 341 项，各默认忽略一项。
+
+## 0.5 开发线的稳定性和互操作复核
+
+独立栈 [22c906f](https://github.com/project-trames/trames-tcpip/commit/22c906f9205b452e37d7e3128ae3027df1970474)
+与 Runtime 内置副本的 crates 和 tests 目录逐文件一致。以下记录沿用 0.5.0
+版本号。没有创建发布标签或上传包，也未承诺 1.0 兼容性。
+
+### 回绕、丢包和长连接
+
+- macOS 与 Linux ARM64 各通过全部特性的 118 项常规测试和两个文档示例。
+  另行运行三项默认忽略的长测。Linux 上复查 Rust 1.88、Clippy 和两种
+  裸机目标。[独立栈 CI](https://github.com/project-trames/trames-tcpip/actions/runs/52084617659)
+  通过。对两个 crate 执行发布演练，另用空的 Cargo 缓存从 GitHub 引用 main，
+  锁定上述提交。将 README 的驱动示例作为外部 no_std 库，以默认特性和
+  async + autoconf 各离线检查 aarch64-unknown-none-softfloat 和 x86_64-unknown-none。
+- 双向数据流模拟覆盖丢包、ACK 丢失、抖动、重复包和软件分段。优化构建中
+  从种子 0 至 999999 的 100 万组全部通过，用时 367.20 秒。CI 选取前 16384 组。
+  零窗口探测设 200 毫秒最小间隔，避免在短 RTT 路径上过于频繁地探测。
+- IPv4 CUBIC 和 IPv6 BBR 每个方向传输 4 GiB 加 196636 字节，分别使用普通包
+  与软件分段。校验字节、序号回绕、关闭、连接回收和最终定时器。macOS 与 Linux
+  分别用时 9.42 和 8.38 秒。时间戳测试在飞行数据尚未确认时将虚拟时钟推进到
+  32 位毫秒时间戳边界，另测 Reno 和不同分段模式。约 49.7 天是模拟时间。
+- [真实 Linux 对照，每 30 秒采样](trames-tcpip-roadmap-20261227/soak.csv)
+  在独立网络命名空间中各保留一个 Rust 进程。每个地址族有一条持久 TCP
+  连接和一个 UDP 套接字。每轮每族回显并校验 131089 字节，包括两端的地址族
+  和流位置标记。每 16 轮发 UDP，每 64 轮每族加一条短连接，最后半关闭并检查 EOF。
+  此外，两组都通过最初的 8 轮 24 并发连接、ECN、UDP 分段和丢包恢复检查。
+  下表的字节仅计持久 TCP 流，统计每个地址族的单向应用数据。内存为 Rust 进程，
+  不含 Python、内核和设备缓冲区。
+
+| 栈源码 | 策略及设备 | 真实时长 | 轮次 | 每族每方向字节 | 另建短连接 | 末次 RSS / 峰值 KiB |
+|---|---|---:|---:|---:|---:|---:|
+| b1d0a99 | BBR / TUN | 1800 秒 | 280432 | 36761550448 | 8764 | 4232 / 5692 |
+| 22c906f | CUBIC / TAP | 900 秒 | 112080 | 14692455120 | 3504 | 3144 / 3488 |
+
+两组均使用 22c906f 的持续测试脚本。首组收到 ICMP 后在 1500 → 1280 的路径上恢复，
+次组在无 ICMP 提示的 1500 → 1320 路径上恢复。两组都覆盖 IPv4 和 IPv6。
+在 22c906f 上还用 TUN 复测了显式 ICMP 通知。复测命令在独立栈根目录执行。
+
+```sh
+TRAMES_TCP_SWEEP=1000000 cargo test --release --locked --test streams extended_recovery_sweep -- --ignored
+cargo test --release --locked --test streams sequence_space_wrap_and_orderly_teardown -- --ignored
+cargo test --release --locked --test streams competing_congestion_controllers -- --ignored --nocapture
+cargo build --release --all-features --locked --example ip_echo
+TRAMES_TCP_BBR=1 unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo --loss --concurrent --ecn --pmtu --offload --soak-seconds 1800
+unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo --tap --loss --blackhole --ecn --offload --concurrent --soak-seconds 900
+```
+
+### 两条流共用瓶颈
+
+[12 组仿真](trames-tcpip-roadmap-20261227/flows.csv) 在 macOS 和 Linux 的输出一致。
+两台发送端相隔 500 毫秒启动，共用按字节计费、队尾丢弃的 FIFO。反向路径只有
+传播延迟，时钟精度 1 毫秒。吞吐取第 3 至 15 秒，丢包计整个测试。
+12 Mbit/s、20 毫秒 RTT、1 倍带宽时延积队列中，两条 CUBIC 流分别达到
+5.469 和 6.091 Mbit/s。BBR 后加入时，CUBIC 和 BBR 分别为 1.693 和
+9.950 Mbit/s，Jain 指数 0.665。BBR 先启动时两种算法各为 2.792 和 8.757 Mbit/s。
+浅队列中存在明显偏向。维持 CUBIC 默认策略和 BBR 实验状态。
+
+### TCP 和 UDP 套接字
+
+- 虚拟 TCP 把 MSG_MORE 作为本次写入提示，保留 TCP_CORK 和 TCP_NODELAY 的独立状态。
+  虚拟 UDP 支持 MSG_MORE 和 UDP_CORK，检查首段目的地址、空报文、超长时清理、
+  解开 UDP_CORK 时发送以及与 UDP_SEGMENT 配合。Linux 和 Android 原生 TCP
+  传递 MSG_MORE，其他宿主只接受提示。本轮没有补齐原生和混合 UDP 的聚合。
+- 收到有效的 Packet Too Big 后，按下降后的 MTU 重发尚未确认且过大的区间。
+  一次处理多个相邻区间，保留 SACK 和拥塞恢复时的 PRR 额度，避免完整尾段丢失 PSH。
+  SACK 选项用 NOP 对齐。修复前的回归用例分别暴露选项字节不一致和只修复首段。
+- [Ubuntu CI 的紧急数据测试](https://github.com/project-trames/trames-runtime/actions/runs/52080798820/job/161036803094)
+  在网关下行超时，本地 Linux 的第二次运行复现。网关取一次就绪快照后可能连续读多次，
+  在检查紧急标记和实际读取之间到达的紧急字节可能按普通数据交付。现在连接建立时
+  不推测可读，每次读取消费一次可读通知，下一次读取需要重新取样。
+  没有增加线程或忙等。确定性测试 a_short_gateway_read_consumes_the_native_readiness_sample
+  修复前失败，修复后通过。原有双向紧急数据集成测试在 Linux 连续通过 500 次，
+  macOS 连续通过 250 次。
+- [网关下载复核](trames-tcpip-roadmap-20261227/download05oob.csv) 固定其他代码，
+  仅替换 gateway.rs。12 轮交错测试，每轮 224 MiB 加 17 字节。两组中位数
+  1169.3 和 1201.6 MB/s，配对变化中位数 +1.71%，修复后 7 轮更快。
+  同机有其他任务，数据不足以证明加速。
+- 最后一次 trames-net 全特性测试，macOS 库内 342 项加集成 17 项，Linux
+  344 加 17 项，两边各默认忽略一项。iOS 和两种裸机网络库构建通过。
+  重新链接产品 Guest，AArch64 检查 4271066 条指令，x86-64 检查 4613650 条。
+  x86-64 仅检查构建和指令边界。
+
+### 逐包四端对照
+
+[执行与重建说明](../../tests/network/README.md)、
+[逐项记录](trames-tcpip-roadmap-20261227/packetdrill.csv)、
+[工具、运行器和抓包摘要](trames-tcpip-roadmap-20261227/packetdrill.json)。
+
+四个平台使用同一个 ARM64 packetdrill，源自
+[1658141](https://github.com/google/packetdrill/tree/165814187bf73e6ae8450f9adad1b5b50b2d9483)。
+全部采用软件 TUN 模式，逐包严格匹配，时间容差固定为 50000 微秒。
+原生 Linux 在测试 VM 中使用单用户映射的 unshare，替代默认的多 UID/GID 映射。
+用户、网络、挂载、PID、IPC 和 UTS 命名空间保持隔离。原生启动脚本还适配了
+临时路径，所以该端的 driver_sha256 单独列出。没有改动测试脚本和匹配器。
+
+| ARM64 平台 | TCP | UDP | 预期不匹配 | 注入 | 观察 |
+|---|---:|---:|---:|---:|---:|
+| 原生 Linux | 240 | 74 | 1 | 1242 | 845 |
+| Linux KVM | 240 | 74 | 1 | 1242 | 845 |
+| macOS Hosted | 240 | 74 | 1 | 1242 | 845 |
+| macOS HVF Guest | 240 | 74 | 1 | 1242 | 845 |
+
+每端的 314 个正例在 IPv4 和 IPv6 各有 157 项。负例发送 4 字节 UDP 载荷，
+脚本故意要求 5 字节，必须看到实际包及对应长度错误。表中包数包含负例及收尾报文。
+按脚本摘要复核 1260 份记录，每份由原始十六进制记录重建 PCAP 并与其存档逐字节比较。
+每项的收发方向和顺序均与原生 Linux 相同。四端连接的初始序号、时间和地址可不同。
+
+- 有 8 项 ICMP 场景会校验地址、协议、端口、长度及适用的序号后，从实际发送包中
+  取 IP 头与后 8 字节作为引用并重算外层校验和。上游合成的引用可能含零校验和
+  或零 UDP 长度。适配只用于这些明确标记的注入报文，保留协议栈的原有校验。
+- 首轮 Mac Guest 为 313 个正例、1 个预期不匹配、1 个时序失败。
+  tcp-active-mss-256-out-512-ipv6 正确发出两段，但 ACK 注入比目标晚
+  64.791 毫秒。上表采用最新 Guest 在相同容差下完整重跑的结果。
+- 探索性的单次写入 2 × MSS + 17 字节时，Linux 可能在第二个整段设置 PSH，
+  Trames 仅在尾段设置。正式用例先写两个整段，再于 ACK 前写入 17 字节。
+  两次写入的结果不能证明单次长写入的 PSH 完全一致。卸载由独立测试覆盖。
+
+### gVisor 回归和产品网络
+
+复用[上一轮](trames-tcpip-20261226.md)的 gVisor ARM64 二进制和 37 组
+传输及套接字用例。逐个核对二进制 SHA-256 和启用清单，确认 3614 项无重复或遗漏。
+macOS 内部网络使用两颗虚拟 CPU、新存储、原 Alpine 根文件系统、32 项分批和
+25 秒单项超时。[各组计数](trames-tcpip-roadmap-20261227/gvisor.csv) 的
+case_status_sha256 按计划顺序拼接首轮的用例名、制表符、状态和换行后计算。
+[跳过位置及复测](trames-tcpip-roadmap-20261227/gvisor-exceptions.csv) 同时保留首轮结果。
+
+- 首轮 3526 通过、86 跳过、2 超时。UdpPortReuseMultiThread 两个 IPv6 组合超时。
+  用最新 Mac 运行器、相同二进制和超时，逐个重跑五种地址组合，再将五种放入同一批。
+  两次均 5/5 通过。两项单独运行各约 1.5 秒，同批各约 1 秒。未确定首轮超时原因。
+  逐项合并复测后 3528 通过、86 跳过，与上轮同名用例的状态完全相同。
+  本次不重复累计前次的 38 项 TUN 和 PACKET_MMAP 设备用例。
+- 四端逐包的 KVM、Hosted 以及 gVisor 首轮使用最后一次原生网关读取调整前的构件。
+  这些测试使用独立虚拟网络。逐包 Guest、gVisor 复测和以下产品验收使用调整后的构件。
+  两个 Mac 运行器的 SHA-256 分别见 packetdrill.json 中的 mac-hosted 和 mac-guest。
+- [产品脚本和运行器摘要](trames-tcpip-roadmap-20261227/networks.csv)
+  包含 macOS 的 22 项操作，覆盖原生回环、跨进程桥接及隔离、端口复用、运行时
+  发布与挂载，20 成功、2 按预期拒绝。Linux 产品基于 0bb560ca 和相同的 Runtime
+  生产代码，在 ARM64 KVM 上运行 scripts/validate-networks.py。IPv4 和 IPv6 原生
+  TCP/UDP 四项对照通过。SMCCC 与 MMIO 各测 1 和 4 颗 CPU，包括双栈桥、NAT
+  和端口发布。每组 93 次操作，79 成功、14 按预期拒绝。四行使用同一份完整
+  operations.json 的摘要，合计 372 次。
+- 两轮 KVM 的各项退出码一致。验证程序返回 0，构建回执中的二进制摘要与实际一致。
+  测试机的登录 shell 在 set -eu 下显式 exit 0 仍会返回 1。用空命令复现并对比普通
+  shell 后单独记录了验证程序的退出码。没有调整用例断言。

@@ -35,20 +35,20 @@
     {
       "feature": "TCP",
       "implementation": "partial",
-      "scope": "IPv4/IPv6 streams, readiness, state, retransmission and selected socket options; not full Linux TCP implementation.",
+      "scope": "Dual-stack streams, readiness, PMTU and loss recovery, pacing, ECN, buffer tuning and selected options including TCP_CORK, TCP_NODELAY and MSG_MORE on virtual sockets.",
       "source": {
         "path": "crates/trames-net/src/virtualnet/sockets.rs",
-        "anchor": "pub fn connect("
+        "anchor": "fn enqueue_tcp("
       },
       "validation": "capability presence only; see case-level evidence"
     },
     {
       "feature": "UDP",
       "implementation": "partial",
-      "scope": "IPv4/IPv6 datagrams, buffering, multicast and error queues; packet-level scope tracked independently.",
+      "scope": "Dual-stack datagrams, buffering, multicast, error queues, MSG_MORE, UDP_CORK, UDP_SEGMENT and UDP_GRO on virtual sockets.",
       "source": {
         "path": "crates/trames-net/src/virtualnet/sockets.rs",
-        "anchor": "fn bind_locked("
+        "anchor": "fn set_udp_cork("
       },
       "validation": "capability presence only; see case-level evidence"
     },
@@ -65,10 +65,10 @@
     {
       "feature": "raw_IP",
       "implementation": "partial",
-      "scope": "Virtual raw endpoints admit selected protocols 1/6/17/58/255, not arbitrary protocol endpoint implementations.",
+      "scope": "Virtual raw endpoints admit TCP, UDP and IPPROTO_RAW on both families, ICMP on IPv4 and ICMPv6 on IPv6.",
       "source": {
-        "path": "crates/trames-net/src/virtualnet/mod.rs",
-        "anchor": "if kind == 3 && !matches!"
+        "path": "crates/trames-kernel-net/src/admission.rs",
+        "anchor": "(3, 6 | 17 | 255) => (Raw, protocol as u8)"
       },
       "validation": "capability presence only; see case-level evidence"
     },
@@ -77,7 +77,7 @@
       "implementation": "unsupported",
       "scope": "No virtual SCTP/DCCP/MPTCP transport endpoint implementation. Opaque forwarding is not endpoint support.",
       "source": {
-        "path": "crates/trames-net/src/virtualnet/mod.rs",
+        "path": "crates/trames-kernel-net/src/admission.rs",
         "anchor": "match (kind, protocol)"
       },
       "validation": "capability presence only; see case-level evidence"
@@ -97,7 +97,7 @@
       "implementation": "partial",
       "scope": "Protocols 0/12/15 accepted; only implemented message/attribute subsets are supported.",
       "source": {
-        "path": "crates/trames-net/src/netlink.rs",
+        "path": "crates/trames-kernel-net/src/admission.rs",
         "anchor": "if !matches!(protocol, 0 | 12 | 15)"
       },
       "validation": "capability presence only; see case-level evidence"
@@ -107,7 +107,7 @@
       "implementation": "unsupported",
       "scope": "NETLINK_GENERIC and NETLINK_SOCK_DIAG are rejected; /proc views are not diagnostic-netlink implementation.",
       "source": {
-        "path": "crates/trames-net/src/netlink.rs",
+        "path": "crates/trames-kernel-net/src/admission.rs",
         "anchor": "if !matches!(protocol, 0 | 12 | 15)"
       },
       "validation": "capability presence only; see case-level evidence"
@@ -205,10 +205,10 @@
     {
       "feature": "IPv6_RA_SLAAC",
       "implementation": "unsupported",
-      "scope": "Stored IPv6 knobs do not constitute an autonomous RA/SLAAC implementation.",
+      "scope": "Runtime stores IPv6 controls. It does not enable the standalone stack's optional RA/SLAAC client.",
       "source": {
         "path": "crates/trames-net/src/netdev_ipv6.rs",
-        "anchor": "does not advertise SLAAC support"
+        "anchor": "itself provide router advertisements or SLAAC."
       },
       "validation": "capability presence only; see case-level evidence"
     },

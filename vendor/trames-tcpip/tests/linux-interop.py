@@ -94,7 +94,65 @@ def udp_segmentation(family, peer):
     print(f"{peer} Linux and Rust UDP segmentation, 1200/1200/1200/5 passed", flush=True)
 
 
-def exercise(servers, run_concurrent, offload):
+def soak(seconds, pid):
+    """Keep one TCP and UDP socket per IP family open while recycling short flows."""
+    start = time.monotonic()
+    report_at = start + 30
+    rounds = short = total = 0
+    block = (bytes(range(251)) * 523)[:131071]
+
+    def report():
+        with open(f"/proc/{pid}/status", encoding="ascii") as status:
+            memory = {line.split(":")[0]: int(line.split()[1]) for line in status
+                      if line.startswith(("VmRSS:", "VmHWM:"))}
+        print(f"soak elapsed={time.monotonic() - start:.2f}s rounds={rounds} "
+              f"TCP_bytes_each_direction_per_family={total} short_connections={short} "
+              f"Rust_KiB={memory}", flush=True)
+
+    with contextlib.ExitStack() as sockets:
+        links = []
+        for family, _, peer in PAIRS:
+            tcp = sockets.enter_context(socket.create_connection((peer, 4200), timeout=10))
+            udp = sockets.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+            udp.settimeout(5)
+            udp.connect((peer, 4200))
+            links.append((peer, tcp, udp))
+        while time.monotonic() < start + seconds:
+            for index, (peer, tcp, udp) in enumerate(links):
+                # Include a position and family tag at both ends of each block.
+                tag = struct.pack("!BQ", index, total)
+                message = tag + block + tag
+                tcp.sendall(message)
+                received = bytearray()
+                while len(received) < len(message):
+                    part = tcp.recv(len(message) - len(received))
+                    if not part:
+                        raise AssertionError(("early EOF", peer, total + len(received)))
+                    received.extend(part)
+                if received != message:
+                    raise AssertionError(("stream data", peer, total))
+                if rounds % 16 == 0:
+                    if udp.send(tag) != len(tag) or udp.recv(65535) != tag:
+                        raise AssertionError(("datagram", peer, total))
+                if rounds % 64 == 0:
+                    with socket.create_connection((peer, 4200), timeout=5) as conn:
+                        stream(conn, 4097, short)
+                        short += 1
+            total += len(message)
+            rounds += 1
+            if time.monotonic() >= report_at:
+                report()
+                report_at = time.monotonic() + 30
+        if not rounds:
+            raise AssertionError("no complete dual-stack exchanges")
+        for peer, tcp, _ in links:
+            tcp.shutdown(socket.SHUT_WR)
+            if tcp.recv(1):
+                raise AssertionError(("trailing data", peer))
+        report()
+
+
+def exercise(servers, run_concurrent, offload, seconds, pid):
     for family, _, peer in PAIRS:
         server = servers[family]
         conn, address = server.accept()
@@ -131,6 +189,8 @@ def exercise(servers, run_concurrent, offload):
         print(f"{peer} active and passive TCP, half-close, reset, UDP, ICMP passed", flush=True)
     if run_concurrent:
         concurrent_streams()
+    if seconds:
+        soak(seconds, pid)
 
 
 def internet_checksum(data):
@@ -180,6 +240,8 @@ def main():
                         help="discard two adjacent TCP payloads per family")
     parser.add_argument("--concurrent", action="store_true",
                         help="reuse a bounded socket table across 192 dual-stack TCP streams")
+    parser.add_argument("--soak-seconds", type=int, default=0,
+                        help="sustain duplex echoes and short connections on the same IP stack")
     parser.add_argument("--ecn", action="store_true",
                         help="mark the first active ECT packet per family and check ECE/CWR")
     size = parser.add_mutually_exclusive_group()
@@ -188,6 +250,8 @@ def main():
     size.add_argument("--pmtu", action="store_true",
                         help="constrain each active TCP open to 1280 bytes after the handshake")
     args = parser.parse_args()
+    if args.soak_seconds < 0:
+        parser.error("--soak-seconds must be nonnegative")
     if args.autoconf and not args.tap:
         parser.error("--autoconf requires --tap")
     with contextlib.ExitStack() as resources:
@@ -220,8 +284,9 @@ def main():
             child.close()
             try:
                 with concurrent.futures.ThreadPoolExecutor(1) as workers:
-                    run = workers.submit(exercise, servers, args.concurrent, args.offload)
-                    end = time.monotonic() + 40
+                    run = workers.submit(exercise, servers, args.concurrent, args.offload,
+                                         args.soak_seconds, stack.pid)
+                    end = time.monotonic() + 40 + args.soak_seconds
                     queue = deque()
                     parent.setblocking(False)
                     while not run.done():

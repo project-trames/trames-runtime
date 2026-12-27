@@ -36,10 +36,21 @@ Upload the built directory and these test scripts; no remote build is needed.
 
 The explicit `PD_SOFTWARE_TUN=1` adapter uses ordinary TUN IP packets without
 virtio headers or offloads. It rejects GSO injection. Packetdrill's syscall,
-packet and checksum matchers are unchanged. Both platforms use the same tool
+packet and checksum matchers are unchanged. All four platforms use the same tool
 and scripts. `--mode upstream` retains the original vnet/offload request and
 currently fails Runtime setup; that is an unsupported-feature result, not a
 protocol pass. There is no `--non_fatal` matching.
+
+The ICMP scenarios opt into `PD_QUOTE_LAST=1`. Upstream generates a synthetic
+quotation with zero IPv4 checksum and UDP length, without the original DF bit.
+For these cases, the software TUN adapter checks the requested address pair,
+protocol, IP length, ports and TCP sequence against the last observed datagram.
+It copies the exact fixed IP header and first eight transport bytes into the
+ICMP error before recomputing the outer checksums. An unsupported header or
+mismatch aborts the case. The driver also verifies the quote against the saved
+wire record. This option is for responses to the most recent datagram only.
+See [RFC 792](https://www.rfc-editor.org/rfc/rfc792) and
+[RFC 4443](https://www.rfc-editor.org/rfc/rfc4443) for ICMP quotation rules.
 
 ## Execute on matching Linux hardware
 
@@ -90,6 +101,28 @@ the absence of eth0 before invoking packetdrill. TUN and routes belong to
 that temporary namespace. The CLI exports the resulting packet log from
 the stopped environment. Use a trusted rootfs archive and test build.
 
+## Extended scenarios
+
+Add `--extended` to any of the four commands to run the smoke suite plus 300
+generated cases. Use repeatable `--case` arguments for an exact subset, for
+example `--case tcp-active-pmtu-resegment-ipv6 --case control-udp-length-ipv4`.
+Unknown names fail before launch. Each invocation saves the materialized
+scripts in `scripts/`, their hashes and the generator hash in `plan.json`.
+Use a fresh output directory for each invocation. Temporary KVM rootfs copies
+are removed after each case, including failures, once the evidence is exported.
+
+- 68 dual-stack UDP cases exercise datagram boundaries, checksum lengths,
+  peeking, truncation, zero-length writes, `MSG_MORE`, `UDP_CORK`, connected
+  writes and consuming port errors through either receive or `SO_ERROR`.
+- 232 TCP cases exercise both active and passive opens on both families.
+  They cover reads, reordering, duplicates, half-closes, SYN and SYN-ACK
+  retries, Nagle, corking, opening a zero window before and after a probe,
+  exact SACK blocks, ICMP-driven resegmentation and four peer MSS values.
+- For the long-tail sizes the program writes two full segments, then the
+  tail before any ACK. A single longer write can place PSH on different
+  segments depending on the sender's GSO policy. That separate behavior
+  is not asserted by the two-write cases.
+
 ## Results
 
 Each result includes the exact command, exit code, script/tool/runner hashes,
@@ -101,11 +134,30 @@ satisfy it. The runner exits nonzero on any unexpected outcome.
 
 The initial scripts cover IPv4/IPv6 UDP send/receive, zero-length datagrams and
 peek/consume, TCP active/passive setup, payload receive, orderly close, refused
-connect and established reset. Timing tolerance is 50 ms; TCP option layout,
-advertised window and exact performance are not asserted. This is a foundation,
-not the entire upstream packetdrill suite or complete Linux network conformance.
+connect and established reset. Default timing tolerance is 50 ms. The scripts
+check only the explicit options and windows in each scenario. Exact throughput,
+general Linux protocol conformance and the complete upstream suite are outside
+this matrix. Count the negative control separately from the 314 positive cases.
 
-Next packet suites should cover loss/retransmission, reordering, malformed
-headers/checksums, ICMP errors/PMTU, fragmentation and IPv6 extension headers.
-Topology tests must separately cover veth/bridge/VLAN, routes/NAT, multicast
-and ARP/NDP; sustained traffic and teardown tests need their own stress budget.
+Additional coverage is needed for fragmented traffic and IPv6 extension
+headers in the syscall fixture. Test topology (veth, bridge, VLAN, routes, NAT,
+multicast, ARP and NDP), offloads and sustained traffic independently.
+
+After the runs, compare matching complete matrices with the same executable.
+Pass the four existing output directories and a new destination below.
+Omit `--extended` when comparing the smoke suite.
+
+```sh
+python3 -I tests/network/compare-packetdrill.py --extended \
+  --native "$OUT/native" --kvm "$OUT/kvm" \
+  --mac-hosted "$OUT/mac-hosted" --mac-guest "$OUT/mac-guest" \
+  --out "$OUT/comparison"
+```
+
+The comparison checks script bytes and hashes, the 50 ms tolerance, exit
+status, stderr, per-case log index and IP family. Each case must have the same
+sequence of injected and observed packets as the native Linux run, including
+any cleanup packets. It reconstructs each PCAP from its own hex log and
+checks it byte for byte. The report records the SHA-256
+of the concatenated raw PCAP digests in manifest order. The captures contain
+live addresses, ISNs and times, so different runs need not have equal digests.

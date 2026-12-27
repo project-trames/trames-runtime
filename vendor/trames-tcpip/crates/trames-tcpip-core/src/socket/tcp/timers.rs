@@ -58,6 +58,13 @@ impl Socket {
         self.live.keep
     }
 
+    // As in Linux tcp_probe0_base, a shorter per-path loss timer must not
+    // turn a reader with a full buffer into a high-frequency probe source.
+    pub(super) fn persist_interval(&self) -> Duration {
+        let base = self.path.rto().max(Duration::from_millis(200));
+        (base * (1 << self.live.persist_backoff)).min(Duration::from_secs(120))
+    }
+
     pub(super) fn probe_at(&self) -> Option<Instant> {
         let policy = self.live.keep?;
         if self.tx.outstanding()

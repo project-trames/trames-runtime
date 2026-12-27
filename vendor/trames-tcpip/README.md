@@ -34,7 +34,7 @@
 
 - **Pure Safe `#![no_std]` + `alloc`, Zero Dependencies**: Both [`trames-tcpip-wire`](crates/trames-tcpip-wire) and [`trames-tcpip-core`](crates/trames-tcpip-core) enforce `#![no_std]` and `#![forbid(unsafe_code)]`, open no host sockets, spawn no threads, and link cleanly into freestanding `aarch64-unknown-none-softfloat` and `x86_64-unknown-none` kernels.
 - **Event-Driven & Indexed**: `Interface` maintains ordered indexes for listeners, active tuples, dirty sockets, and deadlines. Idle interfaces arm no periodic timer (`poll_at` returns `None`), and application writes reconcile only borrowed sockets rather than scanning the entire socket table.
-- **Complete Core Transport Semantics**: IPv4/IPv6 with fragmentation and bounded reassembly; TCP active/passive opens, half-close, resets, receive reordering, window scaling, timestamps, SACK, Reno and CUBIC congestion control, and validated `TIME_WAIT` tuple reuse (stale SYNs or rejected handshakes preserve the existing `TIME_WAIT` entry).
+- **Core transport behavior**: IPv4/IPv6 with fragmentation and bounded reassembly; TCP active/passive opens, half-close, resets, receive reordering, window scaling, timestamps, SACK, Reno and CUBIC congestion control, and validated `TIME_WAIT` tuple reuse (stale SYNs or rejected handshakes preserve the existing `TIME_WAIT` entry).
 - **Linux-Friendly Datagram Budgets**: UDP and raw IP sockets enforce independent byte and record budgets, retain granted receive credit across buffer shrinks, and optionally allow a single oversized packet into an empty queue (`set_allow_oversized_receive(true)`) with full accounting across `MSG_PEEK`.
 - **Transparent Flow Admission (`Forwarder`)**: `poll_with_forwarder` exposes unmatched unicast TCP SYNs and UDP datagrams for explicit `Accept` / `Reject` / `Drop` decisions, enabling bounded TUN gateways and virtual NAT without baking host policy or sockets into the stack.
 - **Opt-In Private TCP Offloads**: Link owners controlling both endpoints can opt into [`iface::VirtualTcp`](crates/trames-tcpip-core/src/iface/virtual_tcp.rs) (typed peer transfer with per-connection lock isolation) or [`Device::tcp_gso_max_size`](crates/trames-tcpip-core/src/device.rs) (up to 64 logical segments / 65,535 IP bytes) while preserving MSS, congestion/receive windows, timers, and on-demand packet reconstruction for observers (`device::segment_tcp`).
@@ -94,9 +94,10 @@ The controller uses integer gains, ten delivery rounds for bandwidth and ten sec
 
 ## Path changes and connection lifetime
 
-- TCP uses ICMPv4 Fragmentation Needed and ICMPv6 Packet Too Big quotes for the outstanding sequence space. A smaller valid MTU triggers immediate resegmentation without a congestion penalty. The flow rechecks the link limit after ten minutes, on use. A matching error can fail a pending open. Established sockets retain transient errors until the next advancing ACK or timeout.
+- TCP uses ICMPv4 Fragmentation Needed and ICMPv6 Packet Too Big quotes for the outstanding sequence space. A smaller valid MTU triggers immediate resegmentation without a congestion penalty. Only oversized, unacknowledged ranges are rescheduled. The sender retains SACK evidence and can transmit the resized tail before a new ACK, subject to pacing, receive window and existing recovery credit. The flow rechecks the link limit after ten minutes, on use. A matching error can fail a pending open. Established sockets retain transient errors until the next advancing ACK or timeout.
 - UDP keeps the most recent destination MTU per socket. Use `send_slice_at` for a synchronous size check before enqueuing a DF datagram. On devices that own egress fragmentation the embedding router applies the MTU. Error observers receive the ICMP type, code, parameter and available quoted bytes.
 - `tcp::KeepAlive` configures idle time, probe interval and count separately. User timeouts bound blocked writes, and override the keepalive count at retry time. The default established data retry horizon is 924.6 seconds, checked on retransmission. A responding zero-window peer can stay blocked indefinitely without a user timeout. Idle sockets with no keepalive still require no timer.
+- Zero-window probes start at the greater of 200 ms and the path RTO. They back off to 120 seconds even when a controlled local link uses a shorter data retransmission timer. A smaller user timeout still bounds a blocked write.
 - Negotiated TCP timestamps provide PAWS and delayed ACK timestamp selection. IPv6 source fragmentation and reassembly support Hop-by-Hop, Destination Options and Routing headers with no segments left. Unknown mandatory options, active source routes and jumbograms are outside the supported set.
 
 ## Architecture
@@ -118,11 +119,14 @@ The controller uses integer gains, ten delivery rounds for bandwidth and ten sec
 
 ## Quick Start
 
-Add `trames-tcpip-core` (which re-exports `trames_tcpip_wire` as `trames_tcpip_core::wire`) to your `Cargo.toml`:
+For this development series, use the Git workspace and commit the resulting
+`Cargo.lock`. To pin a particular tested snapshot, use its full commit ID
+in `rev` in place of `branch`. The core crate re-exports
+`trames_tcpip_wire` as `trames_tcpip_core::wire`.
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.5"
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.5" }
 ```
 
 ### Driving an Interface
@@ -254,7 +258,7 @@ Because `trames-tcpip` is allocator-agnostic (`alloc`), embedding runtimes choos
 - **Single-fabric multi-flow scaling without `VirtualTcp`**: On standard frame-by-frame links (Unix stream, cross-process wire, or links with active BPF/`AF_PACKET` observers), one `Interface` transaction serializes protocol processing, so 4-stream TCP remains flat (`1,245 → 1,232 MB/s` on Unix link; `1,375 → 1,223 MB/s` cross-process).
 - **Inbound Host → Guest multi-stream saturation**: While Guest → Host scales cleanly to 4 streams (`7.93 Gbit/s` HVF / `4.63 Gbit/s` WHPX), Host → Guest peaks at 1 stream (`6.34` / `2.11 Gbit/s`) and does not scale across 4 concurrent streams yet.
 - **Raw wire bulk vs. host kernel loopback**: On standard 1500 B MTU wire paths, software framing and checksums remain below native kernel loopback (~7.6 GB/s single-stream TCP and ~6.1 GB/s 60 KB UDP on the same M6), even though `VirtualTcp` multi-stream TCP exceeds host BSD loopback.
-- **Early-stage protocol boundaries**: BBRv1-style pacing has millisecond granularity. Mixed-flow fairness and sub-millisecond links need further measurement. Long-haul public-Internet middlebox exposure and hardware NIC offloads are not yet validated.
+- **Early-stage protocol boundaries**: BBRv1-style pacing has millisecond granularity. BBR can take a disproportionate share of a shallow FIFO when competing with CUBIC. Keep the default CUBIC policy for general workloads. Sub-millisecond links need further measurement. Long-haul public-Internet middlebox exposure and hardware NIC offloads are not yet validated.
 
 ---
 
@@ -266,8 +270,29 @@ Run unit tests, integration suites, and strict Clippy locally:
 cargo test --locked --workspace
 cargo test --locked --workspace --all-features
 TRAMES_TCP_SWEEP=50000 cargo test --locked --release --test streams extended_recovery_sweep -- --ignored
+cargo test --locked --release --test streams sequence_space_wrap_and_orderly_teardown -- --ignored
+cargo test --locked --release --test streams competing_congestion_controllers -- --ignored --nocapture
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 ```
+
+The [endurance fixture](crates/trames-tcpip-core/tests/streams/endurance.rs)
+advances a virtual clock past the PAWS idle interval and through a 32-bit
+timestamp rollover. The longer test transfers more than 4 GiB **each way**
+on both IPv4/CUBIC and IPv6/BBR connections, checking payloads, sequence
+numbers, acknowledgements, half-close and timer retirement. It uses bounded
+buffers. The elapsed test time does not represent days of real uptime.
+
+The [shared bottleneck fixture](crates/trames-tcpip-core/tests/streams/bottleneck.rs)
+runs two paced IPv4 senders with a 500 ms stagger. Packets share a byte-limited
+FIFO with tail drop. The reverse path has propagation delay and no queue limit.
+The test verifies the delivered stream and final ACKs, then prints per-flow
+goodput over seconds 3–15, Jain’s fairness index and drops over the full run.
+The index is 1 for equal shares. These are simulations with a 1 ms clock.
+In the 12 Mbit/s, 20 ms RTT, one bandwidth-delay product queue, the two CUBIC
+senders reached 5.47 and 6.09 Mbit/s. With BBR joining CUBIC, the rates were
+1.69 and 9.95 Mbit/s respectively for CUBIC and BBR. Reversing the start
+order yielded 2.79 and 8.76 Mbit/s in the same controller order. This
+difference is a limitation of the experimental policy.
 
 ### Linux Kernel TUN Interoperability
 
@@ -281,6 +306,22 @@ unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo -
 ```
 
 Linux and `trames-tcpip` each initiate IPv4 and IPv6 TCP connections, verifying half-closes, byte-exact payloads (65,539 B and 524,313 B), UDP fragmentation (up to 60,000 B), closed-port RST/ICMP errors, recovery after two consecutive lost segments per IP family, and 8 waves of 24 simultaneous connections (192 total) reusing a fixed 32-slot table. The MTU fixtures cover both a 1280-byte limit with ICMP feedback and a silent 1320-byte limit. The ECN case requires a Linux peer that accepts ECN offers. It checks ECT, CE, ECE and CWR on the actual TUN packets.
+
+For a sustained test, keep the same Rust process, two TCP connections and two
+UDP sockets alive. The optional duration starts after the initial exchanges.
+Each round checks an echo of 131,089 bytes on **each** TCP connection, with
+the family and stream offset at both ends. Every 16th round checks UDP and
+every 64th round adds two short TCP connections. The test logs per-family,
+per-direction bytes and the Rust process RSS and high-water mark every
+30 seconds. It finishes by shutting down write and checking EOF on both
+persistent connections. For example, to exercise the experimental BBR policy:
+
+```sh
+TRAMES_TCP_BBR=1 unshare -Urn python3 -I tests/linux-interop.py target/release/examples/ip_echo --loss --concurrent --ecn --pmtu --offload --soak-seconds 1800
+```
+
+Omit `TRAMES_TCP_BBR` for CUBIC. An isolated VM can also run this command
+inside a privileged network namespace when user namespaces are unavailable.
 
 ### Earlier external conformance results in Trames Runtime
 
