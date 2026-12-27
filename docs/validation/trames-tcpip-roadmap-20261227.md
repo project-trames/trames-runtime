@@ -340,3 +340,22 @@ case_status_sha256 按计划顺序拼接首轮的用例名、制表符、状态�
   Runtime 的 trames-net 全特性复测在 macOS 通过 359 项、Linux 通过 361 项，
   各保留一项忽略。两端网络 Clippy 通过，另检查 iOS 和两个裸机目标。
   上文的四端逐包、gVisor 及产品验收记录仍对应原先的构件。
+
+### 裸机回调可移植性
+
+[489f919](https://github.com/project-trames/trames-tcpip/commit/489f919d65ee7c9fb0802f32f0d4d42d83fb61bc)
+将过滤器和错误观察者的共享指针统一为 `socket::Shared`。原先在
+`thumbv6m-none-eabi` 上有四处无法导入 `alloc::sync`。在没有指针宽度
+原子操作的目标上使用 `Rc`，限定在同一执行上下文。Runtime 现有平台继续
+使用 `Arc`，无需新增锁或线程。所有目标仍需由调用方提供分配器。
+
+- 在五个 32 位目标上以全部特性构建两个库，另建独立的 no_std 调用方，
+  将同一回调绑定到 TCP、UDP、ICMP 和原始 IP。四类绑定在
+  `thumbv6m-none-eabi`、`thumbv7em-none-eabihf`、大端 `armebv7r-none-eabi`、
+  `riscv32imac-unknown-none-elf` 和 `wasm32v1-none` 均编译成功。
+  另要求 Socket 与 SocketSet 实现 Send 和 Sync，首个目标按预期拒绝，
+  其余四个目标通过。这些是编译检查，未在板上运行。
+- macOS 与 Linux ARM64 各通过 122 项常规测试和两个文档示例，WASI
+  通过 120 项常规测试及共享队列对照。trames-net 在 macOS 和 Linux 的
+  测试结果与上一节相同。另用 NDK 28.2 API 30 构建 Android ARM64 网络库，
+  用 MSVC 目标构建 Windows x86-64 网络库，检查 iOS 和两种裸机目标。

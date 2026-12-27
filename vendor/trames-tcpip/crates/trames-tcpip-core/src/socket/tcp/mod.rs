@@ -13,7 +13,7 @@ mod receive;
 mod recovery;
 mod sack;
 mod timers;
-use super::{Binding, ReceiveFilter};
+use super::{Binding, ReceiveFilter, Shared};
 use crate::{
     device::PacketMeta,
     iface::{Context, SocketHandle},
@@ -23,7 +23,7 @@ use crate::{
         transport::{ACK, FIN, Options, PSH, RST, SYN, Tcp, URG},
     },
 };
-use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
+use alloc::{collections::VecDeque, vec, vec::Vec};
 pub use bbr::{BbrInfo, BbrPhase};
 pub use congestion::CongestionControl;
 use congestion::Path;
@@ -121,7 +121,7 @@ pub struct Socket {
     accept_at: Option<Instant>,
     observer: Option<SocketHandle>,
     low_water: usize,
-    filter: Option<Arc<dyn ReceiveFilter>>,
+    filter: Option<Shared<dyn ReceiveFilter>>,
     mark: u32,
     hops: u8,
     class: [u8; 2],
@@ -481,10 +481,10 @@ impl Socket {
     pub fn congestion_control(&self) -> CongestionControl {
         self.path.mode
     }
-    pub fn set_receive_filter(&mut self, filter: Option<Arc<dyn ReceiveFilter>>) {
+    pub fn set_receive_filter(&mut self, filter: Option<Shared<dyn ReceiveFilter>>) {
         self.filter = filter;
     }
-    pub fn receive_filter(&self) -> Option<Arc<dyn ReceiveFilter>> {
+    pub fn receive_filter(&self) -> Option<Shared<dyn ReceiveFilter>> {
         self.filter.clone()
     }
     pub fn observe_io(&mut self, h: Option<SocketHandle>) {

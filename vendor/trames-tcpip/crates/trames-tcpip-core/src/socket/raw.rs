@@ -1,4 +1,5 @@
 //! Raw IP endpoints retain the original packet, including IP headers.
+use super::Shared;
 use crate::{
     storage::PacketQueue,
     wire::{
@@ -6,7 +7,7 @@ use crate::{
         ip::{self, IpHeader, IpPacket},
     },
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 
 pub trait ErrorReceiver: core::fmt::Debug + Send + Sync {
     fn report(
@@ -45,7 +46,7 @@ pub struct Socket {
     allow_oversized_receive: bool,
     filter: u32,
     filter_v6: [u8; 32],
-    pub(crate) errors: Option<Arc<dyn ErrorReceiver>>,
+    pub(crate) errors: Option<Shared<dyn ErrorReceiver>>,
 }
 impl Socket {
     pub fn new(ipv6: bool, protocol: u8, packets: usize, bytes: usize) -> Self {
@@ -73,7 +74,7 @@ impl Socket {
     pub fn set_allow_oversized_receive(&mut self, enabled: bool) {
         self.allow_oversized_receive = enabled;
     }
-    pub fn observe_errors(&mut self, observer: Arc<dyn ErrorReceiver>) {
+    pub fn observe_errors(&mut self, observer: Shared<dyn ErrorReceiver>) {
         self.errors = Some(observer)
     }
     pub fn set_mark(&mut self, mark: u32) {

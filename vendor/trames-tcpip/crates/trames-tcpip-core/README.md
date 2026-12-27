@@ -10,6 +10,12 @@
 
 `trames-tcpip-core` provides IPv4/IPv6 interfaces and TCP, UDP, ICMP, and raw IP sockets with `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, and zero external dependencies. The caller supplies packets and monotonic time; the crate opens no host sockets and spawns no threads.
 
+Use `socket::Shared::new` for portable receive filters and error observers.
+On targets with pointer-width atomics this is `alloc::sync::Arc`. On targets
+such as `thumbv6m-none-eabi` it is `alloc::rc::Rc`. Keep those sockets and
+callbacks in one execution context, including when using interrupts. Both
+configurations require an allocator supplied by the embedding program.
+
 ## Highlights
 
 - **Event-Driven & Indexed**: `Interface` maintains ordered listener, active-tuple, dirty-socket, and deadline indexes. Idle interfaces arm no periodic timer (`poll_at` returns `None`), avoiding full-table scans on application I/O.

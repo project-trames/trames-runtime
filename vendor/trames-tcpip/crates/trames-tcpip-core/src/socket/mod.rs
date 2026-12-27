@@ -8,6 +8,18 @@ pub mod raw;
 pub mod tcp;
 pub mod udp;
 
+/// Shared ownership for receive filters and error observers.
+///
+/// This is `Arc` where pointer-width atomic operations are available.
+/// On targets without them it is `Rc`, so a socket and all copies of its
+/// callbacks must remain on a single execution context.
+#[cfg(target_has_atomic = "ptr")]
+pub type Shared<T> = alloc::sync::Arc<T>;
+/// Single-context ownership of callbacks on targets without pointer atomics.
+/// Sockets containing these handles are neither `Send` nor `Sync`.
+#[cfg(not(target_has_atomic = "ptr"))]
+pub type Shared<T> = alloc::rc::Rc<T>;
+
 pub trait ReceiveFilter: Debug + Send + Sync {
     /// Return the retained prefix, including the transport header. Zero drops.
     fn keep(&self, packet: &[u8]) -> usize;

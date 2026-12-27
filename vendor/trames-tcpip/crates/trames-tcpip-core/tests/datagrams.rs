@@ -169,6 +169,29 @@ impl ReceiveFilter for First {
         }
     }
 }
+
+#[test]
+#[cfg(target_has_atomic = "ptr")]
+fn shared_filters_keep_the_native_arc_and_socket_traits() {
+    use trames_tcpip_core::socket::{Shared, Socket, tcp};
+
+    fn require_send_sync<T: Send + Sync>() {}
+    require_send_sync::<Socket>();
+    require_send_sync::<SocketSet<'static>>();
+
+    let filter: Arc<dyn ReceiveFilter> = Shared::new(First);
+    let mut tcp = tcp::Socket::new(1024, 1024);
+    tcp.set_receive_filter(Some(filter.clone()));
+    let inherited: Arc<dyn ReceiveFilter> = tcp.receive_filter().unwrap();
+    assert!(Arc::ptr_eq(&filter, &inherited));
+    let mut udp = udp(pairs()[0].1);
+    udp.set_receive_filter(Some(inherited));
+    tcp.set_receive_filter(None);
+    assert_eq!(Arc::strong_count(&filter), 2);
+    drop(udp);
+    assert_eq!(Arc::strong_count(&filter), 1);
+}
+
 #[test]
 fn oversized_receive_is_opt_in_and_keeps_the_queue_charged() {
     use trames_tcpip_core::wire::transport::Udp;

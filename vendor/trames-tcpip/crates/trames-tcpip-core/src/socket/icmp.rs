@@ -1,5 +1,5 @@
 //! ICMP echo sockets, keyed by identifier rather than port.
-use super::raw::ErrorReceiver;
+use super::{Shared, raw::ErrorReceiver};
 use crate::{
     device::PacketMeta,
     storage::PacketQueue,
@@ -8,7 +8,7 @@ use crate::{
         ip::{self, IpHeader},
     },
 };
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use core::net::IpAddr;
 #[derive(Debug, Clone, Copy)]
 pub struct MessageMetadata {
@@ -33,7 +33,7 @@ pub struct Socket {
     hops: u8,
     rx: PacketQueue<MessageMetadata>,
     tx: PacketQueue<MessageMetadata>,
-    pub(crate) errors: Option<Arc<dyn ErrorReceiver>>,
+    pub(crate) errors: Option<Shared<dyn ErrorReceiver>>,
 }
 impl Socket {
     pub fn new_owned(records: usize, bytes: usize) -> Self {
@@ -52,7 +52,7 @@ impl Socket {
         self.ident = Some(id);
         Ok(())
     }
-    pub fn observe_errors(&mut self, observer: Arc<dyn ErrorReceiver>) {
+    pub fn observe_errors(&mut self, observer: Shared<dyn ErrorReceiver>) {
         self.errors = Some(observer)
     }
     pub fn set_hop_limit(&mut self, hops: Option<u8>) {

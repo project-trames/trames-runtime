@@ -1,12 +1,12 @@
 //! Message-preserving UDP with peer filtering, shared binds and ancillary data.
-use super::{Binding, ReceiveFilter};
+use super::{Binding, ReceiveFilter, Shared};
 use crate::{
     device::PacketMeta,
     storage::PacketQueue,
     wire::{self, Error, Result, ip, transport::Udp},
 };
 use crate::{time::Instant, wire::icmp::Report};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,8 +71,8 @@ pub struct Socket {
     peer: Option<SocketAddr>,
     rx: PacketQueue<UdpMetadata>,
     tx: PacketQueue<UdpMetadata>,
-    filter: Option<Arc<dyn ReceiveFilter>>,
-    errors: Option<Arc<dyn ErrorReceiver>>,
+    filter: Option<Shared<dyn ReceiveFilter>>,
+    errors: Option<Shared<dyn ErrorReceiver>>,
     hops: u8,
     order: u64,
     specific: bool,
@@ -134,13 +134,13 @@ impl Socket {
     pub fn set_reuse_port_group(&mut self, g: Option<u64>) {
         self.group = g;
     }
-    pub fn observe_errors(&mut self, sink: Arc<dyn ErrorReceiver>) {
+    pub fn observe_errors(&mut self, sink: Shared<dyn ErrorReceiver>) {
         self.errors = Some(sink)
     }
     pub fn observe_readable(&mut self, id: u64) {
         self.reader = Some(id);
     }
-    pub fn set_receive_filter(&mut self, f: Option<Arc<dyn ReceiveFilter>>) {
+    pub fn set_receive_filter(&mut self, f: Option<Shared<dyn ReceiveFilter>>) {
         self.filter = f;
     }
     pub fn set_hop_limit(&mut self, hops: Option<u8>) {
