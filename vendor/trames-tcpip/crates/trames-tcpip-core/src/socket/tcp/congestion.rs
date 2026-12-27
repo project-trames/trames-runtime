@@ -157,10 +157,13 @@ impl Path {
             let delta = (target - self.cwnd as i128).clamp(0, self.cwnd as i128 / 2) as usize;
             increase = increase.max(delta);
         }
-        self.growth = self.growth.saturating_add(bytes.saturating_mul(increase));
-        let extra = self.growth / self.cwnd;
-        self.growth %= self.cwnd;
-        self.cwnd = (self.cwnd + extra).min(1 << 30);
+        // A cumulative ACK can earn more than 32 bits of credit. Only the
+        // remainder (less than one window) needs to fit in a usize.
+        let window = self.cwnd as u64;
+        let credit =
+            (self.growth as u64).saturating_add((bytes as u64).saturating_mul(increase as u64));
+        self.growth = (credit % window) as usize;
+        self.cwnd = (window + credit / window).min(1 << 30) as usize;
     }
     pub fn loss(&mut self, flight: usize, timeout: bool) {
         self.sample = None;
@@ -179,11 +182,53 @@ impl Path {
         let reduced = if self.mode == CongestionControl::Reno {
             flight / 2
         } else {
-            flight * 7 / 10
+            (flight as u64 * 7 / 10) as usize
         };
         self.threshold = reduced.max(2 * self.mss);
         self.cwnd = if timeout { self.mss } else { self.threshold };
         self.epoch = None;
         self.growth = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cubic_growth_keeps_fractional_credit_across_a_large_ack() {
+        let mut path = Path {
+            mss: 1000,
+            cwnd: 1_000_000,
+            threshold: 1_000_000,
+            ..Path::default()
+        };
+        path.ack(1, 1, Instant::ZERO);
+        // After four seconds the cubic target is 25,600 bytes above cwnd.
+        // The product exceeds 32 bits even though the window is only 1 MB.
+        path.ack(200_001, 200_000, Instant::from_millis(4000));
+        assert_eq!(path.cwnd, 1_005_120);
+        assert_eq!(path.growth, 1000);
+    }
+
+    #[test]
+    fn reno_counts_all_delivered_bytes_in_a_large_ack() {
+        let mut path = Path {
+            mode: CongestionControl::Reno,
+            cwnd: 4_000_000,
+            threshold: 4_000_000,
+            ..Path::default()
+        };
+        path.ack(3_700_000, 3_700_000, Instant::ZERO);
+        assert_eq!(path.cwnd, 4_001_350);
+        assert_eq!(path.growth, 2_000_000);
+    }
+
+    #[test]
+    fn cubic_reduces_large_flights_before_rounding() {
+        let mut path = Path::default();
+        path.loss(1_000_000_009, false);
+        assert_eq!(path.threshold, 700_000_006);
+        assert_eq!(path.cwnd, path.threshold);
     }
 }

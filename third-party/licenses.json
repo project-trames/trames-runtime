@@ -2868,12 +2868,12 @@
       "upstream": "https://github.com/project-trames/trames-tcpip",
       "license_texts": [
         {
-          "origin": "https://github.com/project-trames/trames-tcpip/blob/22c906f9205b452e37d7e3128ae3027df1970474/LICENSE-APACHE",
+          "origin": "https://github.com/project-trames/trames-tcpip/blob/b03826466eaa1bedd04c119f633817bbc2423639/LICENSE-APACHE",
           "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
           "local_path": "vendor/trames-tcpip/LICENSE-APACHE"
         },
         {
-          "origin": "https://github.com/project-trames/trames-tcpip/blob/22c906f9205b452e37d7e3128ae3027df1970474/LICENSE-MIT",
+          "origin": "https://github.com/project-trames/trames-tcpip/blob/b03826466eaa1bedd04c119f633817bbc2423639/LICENSE-MIT",
           "sha256": "72ac18427ab7b2a3df51282293581a7750ec4ef8b41cbbf04626518b28c38f4a",
           "local_path": "vendor/trames-tcpip/LICENSE-MIT"
         }
@@ -2889,12 +2889,12 @@
       "upstream": "https://github.com/project-trames/trames-tcpip",
       "license_texts": [
         {
-          "origin": "https://github.com/project-trames/trames-tcpip/blob/22c906f9205b452e37d7e3128ae3027df1970474/LICENSE-APACHE",
+          "origin": "https://github.com/project-trames/trames-tcpip/blob/b03826466eaa1bedd04c119f633817bbc2423639/LICENSE-APACHE",
           "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
           "local_path": "vendor/trames-tcpip/LICENSE-APACHE"
         },
         {
-          "origin": "https://github.com/project-trames/trames-tcpip/blob/22c906f9205b452e37d7e3128ae3027df1970474/LICENSE-MIT",
+          "origin": "https://github.com/project-trames/trames-tcpip/blob/b03826466eaa1bedd04c119f633817bbc2423639/LICENSE-MIT",
           "sha256": "72ac18427ab7b2a3df51282293581a7750ec4ef8b41cbbf04626518b28c38f4a",
           "local_path": "vendor/trames-tcpip/LICENSE-MIT"
         }

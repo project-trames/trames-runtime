@@ -171,7 +171,8 @@ AArch64 检查 4,269,391 条指令，x86-64 检查 4,611,954 条指令，两者�
 ## 0.5 开发线的稳定性和互操作复核
 
 独立栈 [22c906f](https://github.com/project-trames/trames-tcpip/commit/22c906f9205b452e37d7e3128ae3027df1970474)
-与 Runtime 内置副本的 crates 和 tests 目录逐文件一致。以下记录沿用 0.5.0
+与 [Runtime bc501b0](https://github.com/project-trames/trames-runtime/commit/bc501b009e396516cd6125ece72e3ee782d60981)
+内置副本的 crates 和 tests 目录逐文件一致。以下记录沿用 0.5.0
 版本号。没有创建发布标签或上传包，也未承诺 1.0 兼容性。
 
 ### 回绕、丢包和长连接
@@ -312,3 +313,30 @@ case_status_sha256 按计划顺序拼接首轮的用例名、制表符、状态�
 - 两轮 KVM 的各项退出码一致。验证程序返回 0，构建回执中的二进制摘要与实际一致。
   测试机的登录 shell 在 set -eu 下显式 exit 0 仍会返回 1。用空命令复现并对比普通
   shell 后单独记录了验证程序的退出码。没有调整用例断言。
+
+### 32 位窗口增长复核
+
+后续同步 [b038264](https://github.com/project-trames/trames-tcpip/commit/b03826466eaa1bedd04c119f633817bbc2423639)。
+协议实现只改动 congestion.rs。先在 wasm32-wasip1 复现三个问题，再用 64 位中间量
+计算累计确认产生的窗口增量和 CUBIC 丢包后的阈值。窗口余数仍以原来的字段保存。
+
+| 32 位用例 | 修复前 | 修复后及 ARM64 |
+|---|---:|---:|
+| CUBIC 一次确认 200000 字节后的窗口 | 1004294 | 1005120 |
+| Reno 一次确认 3700000 字节后的窗口 | 4001073 | 4001350 |
+| CUBIC 按 1000000009 在途字节计算阈值 | 调试构建乘法溢出 | 700000006 |
+
+- macOS 和 Linux ARM64 分别通过 121 项常规测试及两个文档示例。WASI 单线程运行
+  119 项常规测试、两个文档示例和三项长测，其中丢包扫描为默认 1024 组。
+  创建线程和捕获 panic 的两个测试仅在原生运行。另通过 wasm32-unknown-unknown
+  无标准库构建、两个裸机目标检查及两个 crate 的打包演练。
+- 12 组共享队列对照中，原先一组结果随位宽改变。在 48 Mbit/s、80 ms、
+  一倍带宽时延积的队列中，CUBIC 与 BBR 的吞吐从 WASI 的 20.045 和 26.530
+  变为 17.995 和 28.599 Mbit/s。修复后 12 组的吞吐、公平指数及丢包数输出
+  与两台 ARM64 主机逐行一致。独立栈 CI 运行
+  [跨位宽对照](https://github.com/project-trames/trames-tcpip/blob/b03826466eaa1bedd04c119f633817bbc2423639/validation/check-width.sh)。
+- Linux ARM64 的 TUN 复测覆盖双栈 1500 → 1280 显式通知及 1500 → 1320
+  无通知两种路径，均恢复。每轮同时验证 ECN、丢包、UDP 分段与 8 组各 24 条并发连接。
+  Runtime 的 trames-net 全特性复测在 macOS 通过 359 项、Linux 通过 361 项，
+  各保留一项忽略。两端网络 Clippy 通过，另检查 iOS 和两个裸机目标。
+  上文的四端逐包、gVisor 及产品验收记录仍对应原先的构件。
