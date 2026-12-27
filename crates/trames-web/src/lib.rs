@@ -5,7 +5,7 @@
 extern crate alloc;
 mod fs;
 #[allow(dead_code)]
-#[path = "../../crates/trames-shared/src/load.rs"]
+#[path = "../../trames-shared/src/load.rs"]
 mod load;
 mod memory;
 mod syscall;

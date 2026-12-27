@@ -12,9 +12,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 tar = { version = "=0.4.46", default-features = false }
-trames-kernel-files = { path = "../crates/trames-kernel-files" }
-trames-execution = { path = "../crates/trames-execution", features = ["elf-input"] }
-trames-interpreter = { path = "../crates/trames-interpreter" }
+trames-kernel-files = { path = "../trames-kernel-files" }
+trames-execution = { path = "../trames-execution", features = ["elf-input"] }
+trames-interpreter = { path = "../trames-interpreter" }
 
 [profile.release]
 lto = true

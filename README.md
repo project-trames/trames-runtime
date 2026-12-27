@@ -133,7 +133,7 @@ cargo test --workspace --all-features --locked
 | **Memory & Acceleration** | [Region Memory Model](docs/architecture/region-memory.md) · [Native Allocator](docs/architecture/native-allocator.md) |
 | **Storage & Resources** | [Native Resources](docs/architecture/native-resources.md) · [Private Storage Sync](docs/architecture/private-storage-sync.md) |
 | **Networking & Media** | [Packet Networking](docs/architecture/packet-networking.md) · [Display Lifecycle](docs/architecture/display-lifecycle.md) · [Audio](docs/architecture/audio.md) |
-| **Browser demo** | [Local AArch64 Alpine and BusyBox shells in WebAssembly](web/README.md) |
+| **Browser demo** | [Wasm engine](crates/trames-web/README.md) · [Trames Web SDK and browser demos](https://github.com/project-trames/trames-web) |
 | **Validation** | [Acceptance Framework](docs/architecture/acceptance.md) · [Validation Records](docs/validation/) |
 
 ---
