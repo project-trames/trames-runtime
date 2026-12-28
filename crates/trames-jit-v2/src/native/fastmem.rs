@@ -848,13 +848,22 @@ mod tests {
             let mut view = memory.parallel_view(&mut registry).unwrap();
             view.enable_fastmem();
             arena.sync(&mut view);
-            assert!(arena.project(&mut view, g, false));
-            assert!(view.instruction_sharing_identity(g).is_none());
-            assert!(!arena.shards[index(g)].lock().unwrap().resident[&g].write);
+            for _ in 1..PAGE_SIZE {
+                assert!(!arena.project(&mut view, g, false));
+                assert_eq!(view.read_array::<1>(g), Ok([42]));
+            }
+            if g == PAGE_SIZE {
+                assert!(arena.project(&mut view, g, false));
+                assert!(view.instruction_sharing_identity(g).is_none());
+                assert!(!arena.shards[index(g)].lock().unwrap().resident[&g].write);
+                // SAFETY: a current read-only alias covers the table.
+                let table = (arena.base().unwrap() + g as usize) as *const u8;
+                assert_eq!(unsafe { table.read_volatile() }, 42);
+            } else {
+                assert!(!arena.project(&mut view, g, false));
+                assert_eq!(resident_count(&arena), 0);
+            }
             assert!(!arena.project(&mut view, g, true));
-            // SAFETY: a current read-only alias covers the table.
-            let table = (arena.base().unwrap() + g as usize) as *const u8;
-            assert_eq!(unsafe { table.read_volatile() }, 42);
         }
         memory.publish_joined().unwrap();
         memory
@@ -892,10 +901,16 @@ mod tests {
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_fastmem();
         arena.sync(&mut view);
+        // The loader sees data first. A short scan must not prevent code
+        // on this page from acquiring its instruction proof later.
+        for _ in 0..256 {
+            assert!(!arena.project(&mut view, g + 8, false));
+            assert_eq!(view.read_array::<1>(g + 8), Ok([42]));
+        }
         assert_eq!(view.fetch_u32(g), Ok(0xb9400001));
         let token = view.instruction_sharing_identity(g).unwrap();
         let before = view.instruction_identity();
-        for _ in 0..31 {
+        for _ in 257..8 * PAGE_SIZE {
             assert!(!arena.project(&mut view, g + 8, false));
             assert_eq!(view.read_array::<1>(g + 8), Ok([42]));
         }

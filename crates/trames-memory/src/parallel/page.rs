@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Audited bytes: region locks, or proven exclusive/immutable epoch ownership.
 use crate::PAGE_SIZE;
+#[cfg(feature = "native-code")]
+use core::sync::atomic::AtomicU16;
 use core::{
     cell::UnsafeCell,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
@@ -192,7 +194,7 @@ struct Observation {
     code_readers: AtomicU32,
     enabled: AtomicBool,
     #[cfg(feature = "native-code")]
-    read_faults: AtomicU8,
+    read_faults: AtomicU16,
     dirty: AtomicBool,
     epoch: AtomicU64,
 }
@@ -972,21 +974,28 @@ impl MutablePage {
         }
     }
     #[cfg(feature = "native-code")]
-    pub(super) fn defer_observed_table(&self) -> bool {
+    pub(super) fn defer_executable_data(&self) -> bool {
         let seen = &self.observation;
-        if !seen.enabled.load(Ordering::Relaxed) {
-            return false;
-        }
-        // Do not evict neighbouring instruction proofs on a larger granule.
+        // A hot subpage must not cost its neighbours their future proofs.
         if crate::host_mapping_granule() != crate::PAGE_SIZE as usize {
             return true;
         }
-        // Occasional literal loads are cheaper than losing the observer.
-        // Repeated table reads can cost a signal per lookup. Lost updates
-        // only affect this hint. Export still withdraws the original proof.
-        const PROMOTE_AT: u8 = 32;
         let n = seen.read_faults.load(Ordering::Relaxed);
-        if n >= PROMOTE_AT - 1 {
+        if n == 0 && !self.owns_private_storage() {
+            // Already exported or externally owned: cannot issue a data_token.
+            return false;
+        }
+        // A loader may scan a page as data before its first instruction
+        // fetch. Exporting even then forces subsequent byte validation at
+        // every dispatch. Wait for a full page of lookups and require more
+        // reuse on known code. This is a hint: races can delay promotion,
+        // and export still withdraws any proof under the original protocol.
+        let threshold = if seen.enabled.load(Ordering::Relaxed) {
+            8 * PAGE as u16
+        } else {
+            PAGE as u16
+        };
+        if n >= threshold - 1 {
             return false;
         }
         seen.read_faults.store(n + 1, Ordering::Relaxed);
@@ -1152,7 +1161,7 @@ impl MutablePage {
                 code_readers: AtomicU32::new(0),
                 enabled: AtomicBool::new(false),
                 #[cfg(feature = "native-code")]
-                read_faults: AtomicU8::new(0),
+                read_faults: AtomicU16::new(0),
                 dirty: AtomicBool::new(false),
                 epoch: AtomicU64::new(0),
             },

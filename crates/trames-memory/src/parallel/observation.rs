@@ -65,6 +65,7 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::AtomicUsize;
     #[test]
     fn observations_skip_unreached_anonymous_ranges_and_inaccessible_reservations() {
         let mut memory = Memory::default();
@@ -131,12 +132,10 @@ mod tests {
         drop((first, second));
         assert_eq!(memory.resident(0x200000, 2 * PAGE_SIZE), Ok(vec![0, 1]));
     }
-    #[test]
-    fn descriptor_residency_observation_never_loads_deferred_backing_bytes() {
-        use core::sync::atomic::AtomicUsize;
+    fn deferred_source() -> (Arc<dyn PageBacking>, Arc<AtomicUsize>) {
         struct Source {
             page: Arc<SharedPage>,
-            loads: AtomicUsize,
+            loads: Arc<AtomicUsize>,
         }
         impl PageSource for Source {
             fn load(&self) -> Result<Arc<SharedPage>, MemoryError> {
@@ -176,17 +175,16 @@ mod tests {
         }
         let source = Arc::new(Source {
             page: Arc::new(SharedPage::zero()),
-            loads: AtomicUsize::new(0),
+            loads: Arc::default(),
         });
+        (Arc::new(Backing(source.clone())), source.loads.clone())
+    }
+    #[test]
+    fn descriptor_residency_observation_never_loads_deferred_backing_bytes() {
+        let (backing, loads) = deferred_source();
         let mut memory = Memory::default();
         memory
-            .map_backed(
-                0x1000,
-                vec![Arc::new(Backing(source.clone()))],
-                true,
-                Permissions::RW,
-                false,
-            )
+            .map_backed(0x1000, vec![backing], true, Permissions::RW, false)
             .unwrap();
         let view = memory.parallel_view(&mut Registry::default()).unwrap();
         for _ in 0..4 {
@@ -195,14 +193,48 @@ mod tests {
                 Some(Ok(vec![0]))
             );
         }
-        assert_eq!(source.loads.load(Ordering::Relaxed), 0);
+        assert_eq!(loads.load(Ordering::Relaxed), 0);
         let mut byte = [0];
         view.read(0x1000, &mut byte).unwrap();
-        assert_eq!(source.loads.load(Ordering::Relaxed), 1);
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
         assert_eq!(
             CpuMemory::resident(&view, 0x1000, PAGE_SIZE),
             Some(Ok(vec![1]))
         );
         assert_eq!(memory.resident(0x1000, PAGE_SIZE), Ok(vec![1]));
+    }
+
+    #[cfg(feature = "native-code")]
+    #[test]
+    fn first_rx_data_fault_preserves_the_deferred_instruction_source() {
+        let (backing, loads) = deferred_source();
+        let mut memory = Memory::default();
+        memory
+            .map_backed(0x10000, vec![backing], false, Permissions::RX, false)
+            .unwrap();
+        let mut registry = Registry::default();
+        registry.use_fastmem();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_fastmem();
+        let check = || {
+            // SAFETY: only this view can access the fixed mapping. Neither
+            // callback can publish storage or install an alias.
+            let grant = unsafe {
+                view.admit_fastmem_data(
+                    0x10008,
+                    Access::Read,
+                    |_| panic!("unexpected export"),
+                    |_| panic!("unexpected import"),
+                )
+            };
+            assert!(matches!(grant, Ok(None)));
+        };
+        check();
+        assert_eq!(loads.load(Ordering::Relaxed), 0);
+        assert_eq!(view.read_array::<1>(0x10008), Ok([0]));
+        check();
+        assert_eq!(view.fetch_u32(0x10000), Ok(0));
+        assert!(view.instruction_sharing_identity(0x10000).is_some());
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
     }
 }

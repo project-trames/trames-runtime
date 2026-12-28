@@ -455,7 +455,7 @@ impl View {
     }
 
     /// ELF images may place read-only tables in an RX segment. Preserve
-    /// byte observers for infrequent literal reads. A hot table or a race
+    /// current and future byte observers across cold data scans. A hot table or a race
     /// with a new observer uses the normal instruction-proof withdrawal
     /// protocol. Never alias writable code.
     ///
@@ -476,9 +476,15 @@ impl View {
         if permissions.execute
             && (permissions != Permissions::RX
                 || access != Access::Read
-                || source
-                    .mutable()
-                    .is_some_and(|page| page.defer_observed_table()))
+                || match &source {
+                    // A constant has a separate, immutable instruction identity.
+                    HardwarePage::Materialized(frame) if frame.bytes.constant.is_some() => false,
+                    // A deferred source gets its first read through load_frame on
+                    // the checked path. It has no page to count lookups on yet.
+                    _ => source
+                        .mutable()
+                        .is_none_or(|page| page.defer_executable_data()),
+                })
         {
             return Ok(None);
         }

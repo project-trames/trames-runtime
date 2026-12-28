@@ -781,7 +781,7 @@ fn a_hot_literal_read_observes_replaced_instructions_and_data() {
         assert_eq!(view.fetch_u32(0x10000), Ok(0xb9400001));
         let before = view.instruction_identity();
         assert!(view.instruction_sharing_identity(0x10000).is_some());
-        for _ in 0..96 {
+        for _ in 0..(8 * 4096 + 64) {
             cpu.set_pc(0x10000);
             cpu.set_x(1, 0);
             assert!(matches!(
@@ -789,6 +789,9 @@ fn a_hot_literal_read_observes_replaced_instructions_and_data() {
                 SliceOutcome::Syscall { .. }
             ));
             assert_eq!(cpu.x(1), 0x12345678);
+            if view.instruction_identity() != before {
+                break;
+            }
         }
         assert_ne!(view.instruction_identity(), before);
         assert!(view.instruction_sharing_identity(0x10000).is_none());
