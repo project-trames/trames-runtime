@@ -5,6 +5,43 @@ fn peers() -> [(IpAddr, IpAddr); 2] {
     [("192.0.2.1", "192.0.2.2"), ("2001:db8::1", "2001:db8::2")]
         .map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))
 }
+
+#[test]
+fn in_place_tcp_checksums_match_wrapped_and_contiguous_payloads() {
+    let payload: Vec<_> = (0..1459).map(|i| (i % 251) as u8).collect();
+    for (src, dst) in peers() {
+        for timestamp in [None, Some((u32::MAX, 1234))] {
+            let mut tcp = Tcp {
+                src_port: 1200,
+                dst_port: 2400,
+                seq: u32::MAX - 200,
+                ack: 0x12003456,
+                flags: ACK | PSH,
+                window: 8192,
+                payload: &payload,
+                ..Default::default()
+            };
+            tcp.options.timestamp = timestamp;
+            let head = tcp.header_len();
+            let mut expected = vec![0; head + payload.len()];
+            tcp.emit(src, dst, &mut expected).unwrap();
+            let mut packet = vec![0xa5; expected.len()];
+            tcp.payload = &payload[..17];
+            tcp.emit_with_tail(src, dst, &mut packet, &payload[17..])
+                .unwrap();
+            assert_eq!(packet, expected);
+            packet[..head].fill(0xff);
+            assert_eq!(
+                tcp.emit_in_place(src, dst, &mut packet[..head - 1]),
+                Err(Error::Short)
+            );
+            tcp.emit_in_place(src, dst, &mut packet).unwrap();
+            assert_eq!(packet, expected);
+            assert!(valid_checksum(src, dst, TCP, &packet));
+            assert_eq!(Tcp::parse(&packet).unwrap().payload, payload);
+        }
+    }
+}
 #[test]
 fn odd_boundaries_and_incremental_update() {
     let bytes: Vec<_> = (0..=255).chain([7]).collect();

@@ -83,12 +83,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("old", type=Path)
     parser.add_argument("new", type=Path)
+    parser.add_argument("--versions", nargs=2, default=VERSIONS, metavar=("OLD", "NEW"))
+    parser.add_argument("--pairs", type=int, default=8)
     args = parser.parse_args()
+    if args.pairs < 2 or args.pairs % 2 or args.versions[0] == args.versions[1]:
+        parser.error("use two different labels and an even number of pairs")
     with tempfile.TemporaryDirectory(prefix="tcp-retries-") as d:
-        binaries = {v: build(p.resolve(), Path(d) / v) for v, p in zip(VERSIONS, [args.old, args.new])}
+        binaries = {v: build(p.resolve(), Path(d) / str(i))
+                    for i, (v, p) in enumerate(zip(args.versions, [args.old, args.new]))}
         writer = None
-        for i in range(8):
-            for v in VERSIONS[::1 - 2 * (i % 2)]:
+        for i in range(args.pairs):
+            for v in args.versions[::1 - 2 * (i % 2)]:
                 row = dict(pair=i + 1, version=v, **test(binaries[v]))
                 if writer is None:
                     writer = csv.DictWriter(sys.stdout, fieldnames=list(row), lineterminator="\n")

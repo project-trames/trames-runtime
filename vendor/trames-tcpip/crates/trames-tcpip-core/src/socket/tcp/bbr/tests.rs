@@ -3,6 +3,67 @@ fn ms(n: u64) -> Instant {
     Instant::from_millis(n)
 }
 
+#[test]
+fn compressed_round_opener_does_not_pin_bandwidth_or_double_count_a_round() {
+    let mut m = Model::default();
+    m.info.minimum_rtt_us = Some(20_000);
+    let mut observe = |interval_us, rate, round_start, limited| {
+        let rotated = m.observe(
+            sampler::Sample {
+                rate,
+                interval_us,
+                limited,
+                round_start,
+            },
+            1000,
+        );
+        (rotated, m.info.bandwidth_bytes_per_second)
+    };
+    assert_eq!(observe(20_000, 500_000, true, false), (true, 500_000));
+    for _ in 0..WINDOW {
+        assert_eq!(observe(20_000, 25_000, true, true), (false, 500_000));
+    }
+    for i in 1..=WINDOW {
+        assert_eq!(observe(10_000, 900_000, true, false), (false, 500_000));
+        let best = if i == WINDOW { 50_000 } else { 500_000 };
+        assert_eq!(observe(20_000, 50_000, false, false), (true, best));
+        assert_eq!(observe(20_000, 50_000, false, false), (false, best));
+    }
+}
+
+#[test]
+fn a_drained_queue_allows_bounded_reprobing_without_restoring_the_old_rate() {
+    let mut m = Model {
+        filled: true,
+        ..Model::default()
+    };
+    m.probe_bw(ms(0), 0);
+    m.info.minimum_rtt_us = Some(20_000);
+    m.info.bandwidth_bytes_per_second = 200_000;
+    m.reprobe.observe(1, 1_000_000, 200_000, false);
+    assert!(!m.reprobe.begin(2, 200_000));
+    m.reprobe.observe(2, 1_000_000, 200_000, true);
+    assert!(m.reprobe.begin(3, 200_000));
+    m.cycle = 0;
+    assert_eq!(m.rate(65536, 20_000), 250_000);
+    m.info.rounds = 4;
+    m.advance(ms(20), 0, 0, 0, 1000);
+    assert_eq!(m.cycle, 1);
+    m.advance(ms(40), 0, 0, 0, 1000);
+    assert_eq!(m.cycle, 0);
+    m.info.bandwidth_bytes_per_second = 240_000;
+    m.advance(ms(60), 0, 0, 0, 1000);
+    assert_eq!(m.cycle, 0);
+    m.info.rounds = 15;
+    m.advance(ms(80), 0, 0, 0, 1000);
+    assert!(!m.reprobe.active());
+    assert!(!m.reprobe.begin(16, 240_000));
+    m.reprobe.observe(16, 1_000_000, 200_000, true);
+    assert!(m.reprobe.begin(17, 200_000));
+    m.reduce(4000, 1000, 10000, CongestionEvent::Ecn);
+    assert!(!m.reprobe.active());
+}
+
 fn deliver(model: &mut Model, cwnd: &mut usize, at: u64, pipe: usize, limited: bool, n: usize) {
     let end = (at as u32).wrapping_mul(50_000);
     model.send(ms(at - 20), end.wrapping_sub(n as u32), n, pipe, limited);

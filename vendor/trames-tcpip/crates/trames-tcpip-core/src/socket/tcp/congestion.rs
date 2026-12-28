@@ -88,7 +88,10 @@ impl Path {
             *model = Default::default();
         }
         self.mss = mss.max(1);
-        self.cwnd = (10 * self.mss).min((2 * self.mss).max(14600));
+        self.cwnd = self.initial_window();
+    }
+    pub fn initial_window(&self) -> usize {
+        (10 * self.mss).min((2 * self.mss).max(14600))
     }
     pub fn slow_start(&self) -> bool {
         self.cwnd < self.threshold
@@ -173,6 +176,25 @@ impl Path {
         self.growth = (credit % window) as usize;
         self.cwnd = (window + credit / window).min(1 << 30) as usize;
     }
+    // A delay budget can leave cwnd untested for many rounds. When that
+    // budget is released, allow at most one doubling of the validated
+    // flight. Do not mark a loss or let CUBIC race back to a stale peak.
+    pub fn validate_window(&mut self, flight: usize) {
+        let ceiling = flight.max(2 * self.mss).saturating_mul(2);
+        if self.cwnd > ceiling
+            && matches!(
+                self.mode,
+                CongestionControl::Cubic | CongestionControl::Reno
+            )
+        {
+            self.cwnd = ceiling;
+            self.threshold = self.threshold.min(ceiling);
+            self.epoch = None;
+            self.peak = 0;
+            self.growth = 0;
+        }
+    }
+
     pub fn reduce(&mut self, flight: usize, event: CongestionEvent) {
         let timeout = event == CongestionEvent::Timeout;
         self.sample = None;
@@ -212,6 +234,36 @@ impl Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn releasing_a_delay_limit_only_trims_stale_loss_based_windows() {
+        for mode in [
+            CongestionControl::Cubic,
+            CongestionControl::Reno,
+            CongestionControl::Bbr,
+            CongestionControl::None,
+        ] {
+            let mut path = Path {
+                mode,
+                mss: 1000,
+                cwnd: 500_000,
+                peak: 550_000,
+                growth: 400_000,
+                epoch: Some(Instant::ZERO),
+                ..Path::default()
+            };
+            path.validate_window(300_000);
+            assert_eq!((path.cwnd, path.peak), (500_000, 550_000));
+            path.validate_window(100_000);
+            if matches!(mode, CongestionControl::Cubic | CongestionControl::Reno) {
+                assert_eq!(path.cwnd, 200_000);
+                assert!(!path.slow_start());
+                assert_eq!((path.epoch, path.peak, path.growth), (None, 0, 0));
+            } else {
+                assert_eq!(path.cwnd, 500_000);
+            }
+        }
+    }
 
     #[test]
     fn cubic_growth_keeps_fractional_credit_across_a_large_ack() {

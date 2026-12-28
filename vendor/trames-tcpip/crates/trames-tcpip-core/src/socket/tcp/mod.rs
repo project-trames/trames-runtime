@@ -23,13 +23,14 @@ use crate::{
         transport::{ACK, FIN, Options, PSH, RST, SYN, Tcp, URG},
     },
 };
-use alloc::{collections::VecDeque, vec, vec::Vec};
+use alloc::{collections::VecDeque, vec::Vec};
 pub use bbr::{BbrInfo, BbrPhase};
 pub use congestion::CongestionControl;
 use congestion::{CongestionEvent, Path};
 use core::net::{IpAddr, SocketAddr};
 pub use ecn::EcnMode;
 pub use mtu::MtuDiscovery;
+pub use pacing::PacingMode;
 use receive::Receive;
 pub use sack::RackOptions;
 pub use timers::KeepAlive;
@@ -482,8 +483,8 @@ impl Socket {
     }
     pub fn set_congestion_control(&mut self, mode: CongestionControl) {
         if mode != self.path.mode {
-            self.pacer.reset();
             self.path.set_mode(mode);
+            self.pacer.reset(&self.path);
         }
     }
     pub fn congestion_control(&self) -> CongestionControl {
@@ -678,6 +679,10 @@ impl Socket {
     pub fn discard_received(&mut self, n: usize) -> Result<usize> {
         let count = n.min(self.recv_queue());
         self.rx.consume(count);
+        // A full receive buffer can stop arrivals while the application
+        // is still draining requests. Reads have no clock argument. Use
+        // the last accepted packet as a lower bound on the read time.
+        self.receive_progress(self.last_rx, count);
         Ok(count)
     }
     pub fn recv_slice(&mut self, out: &mut [u8]) -> Result<usize> {

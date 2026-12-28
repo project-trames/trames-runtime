@@ -1,6 +1,10 @@
 //! Byte-limited FIFO shared by the native and mixed-version experiments.
 use std::collections::VecDeque;
 use trames_tcpip_core::socket::tcp::CongestionControl;
+#[path = "service.rs"]
+mod service;
+pub(super) use service::Profile;
+use service::Service;
 
 pub(super) const MS: u64 = 1000;
 const START: u64 = 500 * MS;
@@ -41,8 +45,18 @@ impl Case {
 
     pub fn run(
         self,
+        flows: [&mut dyn Endpoint; 2],
+        window: impl FnMut(u64, f64),
+    ) -> (f64, f64, f64) {
+        self.run_profile(flows, Profile::Constant, window, |_, _, _, _| {})
+    }
+
+    pub fn run_profile(
+        self,
         mut flows: [&mut dyn Endpoint; 2],
+        profile: Profile,
         mut window: impl FnMut(u64, f64),
+        mut phase: impl FnMut(u64, f64, f64, f64),
     ) -> (f64, f64, f64) {
         let delay = self.delay();
         let Self {
@@ -54,12 +68,11 @@ impl Case {
             stagger,
             windows,
         } = self;
-        let mut drops = [0; 2];
         let stop = MEASURE + windows * WINDOW;
-        let bytes_per_ms = mbps * 125;
-        let capacity = bytes_per_ms * rtt * depth * MS;
+        let mut link = Service::<2>::new(mbps, rtt, depth, profile, MEASURE, stop);
+        let third = (stop - MEASURE) / 3;
+        let mut checkpoint = [0; 2];
         let mut pipe: VecDeque<(u64, usize, Vec<u8>)> = VecDeque::new();
-        let mut free_at = 0;
         let mut measured = [0; 2];
         let mut previous = [0; 2];
         let mut now = START;
@@ -73,9 +86,27 @@ impl Case {
                 if now == MEASURE {
                     measured[id] = flow.totals().1;
                     previous[id] = flow.totals().1;
+                    checkpoint[id] = measured[id];
                 } else if now == stop {
                     measured[id] = flow.totals().1 - measured[id];
                 }
+            }
+            if profile != Profile::Constant
+                && now > MEASURE
+                && now <= stop
+                && (now - MEASURE).is_multiple_of(third)
+            {
+                let n = (now - MEASURE) / third;
+                let bytes = core::array::from_fn(|i| {
+                    let received = flows[i].totals().1;
+                    received - core::mem::replace(&mut checkpoint[i], received)
+                });
+                let (a, b, jain) = rates(bytes, third);
+                println!(
+                    "profile={profile:?} phase={n} Mbps={a:.3},{b:.3} J={jain:.3} drops={:?} injected={:?}",
+                    link.drops, link.injected
+                );
+                phase(n, a, b, jain);
             }
             if windows > 1 && now > MEASURE && now <= stop && (now - MEASURE).is_multiple_of(WINDOW)
             {
@@ -93,8 +124,6 @@ impl Case {
             }
             // Rotate the tie-break each tick. Charge complete IP packets, with
             // fractional serialization time carried over between packets.
-            let ready = now * bytes_per_ms;
-            free_at = free_at.max(ready);
             let first = (now / tick) as usize & 1;
             loop {
                 let mut sent = false;
@@ -103,13 +132,9 @@ impl Case {
                         continue;
                     };
                     sent = true;
-                    let end = free_at + frame.len() as u64 * MS;
-                    if end - ready > capacity {
-                        drops[id] += 1;
-                    } else {
-                        let due = end.div_ceil(bytes_per_ms * tick) * tick;
+                    if let Some(end) = link.admit(now, id, frame.len()) {
+                        let due = end.div_ceil(tick) * tick;
                         pipe.push_back((due + delay, id, frame));
-                        free_at = end;
                     }
                 }
                 if !sent {
@@ -142,7 +167,7 @@ impl Case {
         let (a, b, jain) = rates(measured, stop - MEASURE);
         println!(
             "{mbps}Mbps {rtt}ms {depth}BDP {modes:?} tick={tick}us stagger={stagger}ms Mbps={a:.3},{b:.3} J={jain:.3} drops={},{} windows={windows}",
-            drops[0], drops[1]
+            link.drops[0], link.drops[1]
         );
         (a, b, jain)
     }

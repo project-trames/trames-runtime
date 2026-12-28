@@ -1,11 +1,18 @@
 //! Merge only *consecutive* packets whose original headers are recoverable.
 //! All constituent checksums are verified before any bytes are modified.
-use super::{Packet, UDP_MAX_SEGMENTS};
+use super::{Packet, PacketMeta, UDP_MAX_SEGMENTS};
 use crate::wire::{
     ip::{IpHeader, IpPacket, TCP, UDP},
     transport::{self, ACK, PSH, Tcp, Udp},
 };
 use alloc::collections::VecDeque;
+
+const TCP_MAX_SEGMENTS: usize = 64;
+const MAX_BYTES: usize = u16::MAX as usize;
+
+fn mergeable(t: Tcp<'_>, header: &[u8]) -> bool {
+    t.has(ACK) && t.flags & !(ACK | PSH) == 0 && t.urgent == 0 && header[12] & 15 == 0
+}
 
 struct Segment<'a> {
     ip: IpHeader,
@@ -47,11 +54,7 @@ impl<'a> Segment<'a> {
         let (data, seq, push) = match ip.protocol {
             TCP => {
                 let t = Tcp::parse(p.payload).ok()?;
-                if !t.has(ACK)
-                    || t.flags & !(ACK | PSH) != 0
-                    || t.urgent != 0
-                    || p.payload[12] & 15 != 0
-                {
+                if !mergeable(t, p.payload) {
                     return None;
                 }
                 (t.payload.len(), t.seq, t.has(PSH))
@@ -106,7 +109,7 @@ fn run(
     let limit = if first.ip.protocol == UDP {
         UDP_MAX_SEGMENTS
     } else {
-        64
+        TCP_MAX_SEGMENTS
     };
     let mut count = 1;
     let mut bytes = packets[0].0.len();
@@ -118,7 +121,7 @@ fn run(
         let Some(next) = Segment::parse(packet, |_, _, _, _| true) else {
             break;
         };
-        if !next.follows(&first, count) || bytes + next.data > 65535 {
+        if !next.follows(&first, count) || bytes + next.data > MAX_BYTES {
             break;
         }
         bytes += next.data;
@@ -129,6 +132,121 @@ fn run(
         }
     }
     (count > 1).then_some((first.ip, count, first.data, bytes, push))
+}
+
+fn finish(ip: IpHeader, bytes: &mut [u8], meta: &mut PacketMeta, size: usize, push: bool) {
+    let len = bytes.len() - ip.size();
+    ip.emit(bytes, len).expect("bounded IP aggregate");
+    let payload = &mut bytes[ip.size()..];
+    if ip.protocol == UDP {
+        payload[4..6].copy_from_slice(&(len as u16).to_be_bytes());
+        meta.udp_segment_size = size as u16;
+    } else {
+        if push {
+            payload[13] |= PSH;
+        }
+        meta.tcp_segment_size = size as u16;
+    }
+    transport::fill_checksum(ip.source, ip.destination, ip.protocol, payload)
+        .expect("validated transport header");
+}
+
+// Only the last entry of a private TCP ring can still grow. Its original
+// header remains intact until the run ends, so comparisons never use a
+// synthesized header. Seal it before the interface can see the ring.
+struct Run {
+    ip: IpHeader,
+    seq: u32,
+    offset: usize,
+    size: usize,
+    count: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct TcpGro {
+    run: Option<Run>,
+    // Charge every original packet against input capacity until poll.
+    pub extra: usize,
+}
+
+impl TcpGro {
+    pub fn seal(&mut self, packets: &mut VecDeque<Packet>, push: bool) {
+        if let Some(r) = self.run.take()
+            && r.count > 1
+        {
+            let (bytes, meta) = packets.back_mut().unwrap();
+            finish(r.ip, bytes, meta, r.size, push);
+        }
+    }
+
+    /// The queue has checked the complete plain IP/TCP packet, socket
+    /// ownership and both checksums. Keep only bytes owned by the queue.
+    pub fn append(
+        &mut self,
+        packets: &mut VecDeque<Packet>,
+        bytes: &[u8],
+        meta: PacketMeta,
+        p: IpPacket<'_>,
+        t: Tcp<'_>,
+    ) {
+        let ip = p.header;
+        let size = t.payload.len();
+        let eligible = size != 0
+            && !meta.omit_udp_checksum
+            && (ip.source.is_ipv6() || p.prefix[6] & 128 == 0)
+            && mergeable(t, p.payload);
+        let push = t.has(PSH);
+        if eligible && let Some(r) = &mut self.run {
+            let (buffer, tag) = packets.back_mut().unwrap();
+            let first = Segment {
+                ip: r.ip,
+                header: &buffer[r.ip.size()..r.offset],
+                data: r.size,
+                seq: r.seq,
+                push: false,
+            };
+            let next = Segment {
+                ip,
+                header: &p.payload[..p.payload.len() - size],
+                data: size,
+                seq: t.seq,
+                push,
+            };
+            let end = buffer.len() + size;
+            if meta == *tag && end <= MAX_BYTES && next.follows(&first, r.count) {
+                let last = push || size != r.size || r.count + 1 == TCP_MAX_SEGMENTS;
+                if end > buffer.capacity() {
+                    // Grow in whole payloads, with just one copy of the
+                    // headers. Never reserve past either aggregation limit.
+                    let target = if last {
+                        end
+                    } else {
+                        let count = (2 * r.count).min(TCP_MAX_SEGMENTS);
+                        (r.offset + count * r.size).min(MAX_BYTES)
+                    };
+                    buffer.reserve_exact(target - buffer.len());
+                }
+                buffer.extend_from_slice(t.payload);
+                r.count += 1;
+                self.extra += 1;
+                if last {
+                    self.seal(packets, push);
+                }
+                return;
+            }
+        }
+        self.seal(packets, false);
+        packets.push_back((bytes.to_vec(), meta));
+        if eligible && !push {
+            self.run = Some(Run {
+                ip,
+                seq: t.seq,
+                offset: bytes.len() - size,
+                size,
+                count: 1,
+            });
+        }
+    }
 }
 
 /// Coalesce ordinary wire packets in place. Returns the number of queue
@@ -161,20 +279,7 @@ pub(crate) fn coalesce_if(
                 bytes.extend_from_slice(&next[offset..]);
             }
             remaining -= count - 1;
-            let len = total - ip.size();
-            ip.emit(&mut bytes, len).expect("bounded IP aggregate");
-            let payload = &mut bytes[ip.size()..];
-            if ip.protocol == UDP {
-                payload[4..6].copy_from_slice(&(len as u16).to_be_bytes());
-                meta.udp_segment_size = size as u16;
-            } else {
-                if push {
-                    payload[13] |= PSH;
-                }
-                meta.tcp_segment_size = size as u16;
-            }
-            transport::fill_checksum(ip.source, ip.destination, ip.protocol, payload)
-                .expect("validated transport header");
+            finish(ip, &mut bytes, &mut meta, size, push);
         }
         packets.push_back((bytes, meta));
     }

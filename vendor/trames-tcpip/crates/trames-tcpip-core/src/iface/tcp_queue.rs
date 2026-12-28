@@ -2,7 +2,7 @@
 //! binding and connection admission remain on the original interface.
 use super::{Instant, Interface, SocketHandle, SocketSet};
 use crate::{
-    device::{Batch, Packet},
+    device::{Batch, Packet, PacketMeta, gro::TcpGro},
     socket::{Shared, tcp},
     wire::{ip, transport},
 };
@@ -77,6 +77,7 @@ pub struct TcpQueue {
     sockets: SocketSet<'static>,
     handles: BTreeMap<SocketHandle, SocketHandle>,
     link: Batch,
+    gro: TcpGro,
     export_retry: bool,
 }
 
@@ -103,6 +104,7 @@ impl TcpQueue {
             sockets: SocketSet::new(Vec::new()),
             handles: BTreeMap::new(),
             link: Batch::new(mtu, capacity),
+            gro: TcpGro::default(),
             export_retry: true,
         }
     }
@@ -136,17 +138,45 @@ impl TcpQueue {
     /// flow. An exception, including a FIN, returns the intact packet to the
     /// caller for ordered handoff. Poll still verifies the checksums.
     pub fn receive(&mut self, now: Instant, packet: Packet) -> Result<(), Packet> {
-        if self.link.receive_capacity() == 0 || !self.accepts(now, &packet) {
+        if self.accepts(now, &packet.0, packet.1).is_none() {
             return Err(packet);
         }
+        self.gro.seal(&mut self.link.rx, false);
         self.link.rx.push_back(packet);
         Ok(())
     }
 
-    fn accepts(&mut self, now: Instant, (bytes, meta): &Packet) -> bool {
-        let Ok(p) = ip::IpPacket::parse(bytes) else {
+    /// Receive a single borrowed, ordinary IP packet from a reusable
+    /// device buffer. Check both checksums before copying. Consecutive TCP
+    /// payloads with recoverable headers can share one allocation. Each
+    /// packet still consumes a slot until the next poll.
+    ///
+    /// On false the caller retains the packet for ordered handoff, as for
+    /// [`Self::receive`]. The queue never retains a reference to the slice.
+    pub fn receive_slice(&mut self, now: Instant, bytes: &[u8], meta: PacketMeta) -> bool {
+        let Some((p, t)) = self.accepts(now, bytes, meta) else {
             return false;
         };
+        let h = p.header;
+        if !p.valid_checksum()
+            || !transport::valid_checksum(h.source, h.destination, h.protocol, p.payload)
+        {
+            return false;
+        }
+        self.gro.append(&mut self.link.rx, bytes, meta, p, t);
+        true
+    }
+
+    fn accepts<'a>(
+        &mut self,
+        now: Instant,
+        bytes: &'a [u8],
+        meta: PacketMeta,
+    ) -> Option<(ip::IpPacket<'a>, transport::Tcp<'a>)> {
+        if self.link.receive_capacity() <= self.gro.extra {
+            return None;
+        }
+        let p = ip::IpPacket::parse(bytes).ok()?;
         let h = p.header;
         if h.protocol != ip::TCP
             || p.fragment.is_some()
@@ -155,22 +185,22 @@ impl TcpQueue {
             || meta.tcp_segment_size != 0
             || meta.udp_segment_size != 0
         {
-            return false;
+            return None;
         }
-        let Ok(t) = transport::Tcp::parse(p.payload) else {
-            return false;
-        };
+        let t = transport::Tcp::parse(p.payload).ok()?;
         if !t.has(transport::ACK)
             || t.has(transport::SYN | transport::FIN | transport::RST | transport::URG)
         {
-            return false;
+            return None;
         }
         let local = SocketAddr::new(h.destination, t.dst_port);
         let remote = SocketAddr::new(h.source, t.src_port);
         self.sockets.reconcile(now);
+        let id = self.sockets.stream(local, remote, meta.ingress_index)?;
         self.sockets
-            .stream(local, remote, meta.ingress_index)
-            .is_some_and(|id| self.sockets.get::<tcp::Socket>(id).can_aggregate())
+            .get::<tcp::Socket>(id)
+            .can_aggregate()
+            .then_some((p, t))
     }
 
     /// Run a bounded ordinary protocol turn. A blocked output remains in
@@ -185,6 +215,8 @@ impl TcpQueue {
     /// When blocked, resume on transmit capacity or new input. A due send in
     /// [Self::poll_at] alone cannot make progress without credit.
     pub fn poll_with_credit(&mut self, now: Instant, packets: usize) -> super::Progress {
+        self.gro.seal(&mut self.link.rx, false);
+        self.gro.extra = 0;
         self.iface
             .coalesce(now, &mut self.sockets, &mut self.link.rx);
         // Reserve each pending input turn before granting a burst. Each

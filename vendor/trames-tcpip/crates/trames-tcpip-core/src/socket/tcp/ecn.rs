@@ -101,9 +101,7 @@ impl Socket {
             return false;
         }
         if self.ecn.reduced.is_none() {
-            self.path
-                .reduce(self.path.cwnd, super::CongestionEvent::Ecn);
-            self.ecn.reduced(self.tx.next());
+            self.congestion_event(self.path.cwnd, CongestionEvent::Ecn);
         }
         true
     }

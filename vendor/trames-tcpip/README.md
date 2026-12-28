@@ -87,6 +87,12 @@ The runnable [UDP queue example](crates/trames-tcpip-core/examples/udp_queues.rs
 2. Route application I/O through `queue.socket(handle)`. Submit complete data and ACK packets with `receive`, poll on device and application events, and arm the timer from `poll_at`. Drain `transmit_batch` in wire order, keeping any unwritten suffix. If the device has limited space, pass the number of packets it can accept to `poll_with_credit`. With zero credit, continue to process input and wait for writable readiness before retrying a due send. Forward `drain_ready` events using the original observer handles.
 3. Keep the first rejected packet and the rest of its batch in order. Before handling control traffic, changing policy or closing, stop steering to that queue and drain outstanding packet work. Call `queue.restore(&mut iface, &mut sockets)`, then poll the parent with the retained input. A failed restore leaves ownership with the queue. Restore all sockets before dropping the queue.
 
+For a reusable device buffer, call `receive_slice(now, bytes, meta)`.
+The queue checks IP and TCP checksums before copying data into its own
+storage. Consecutive segments can share one allocation. Each accepted
+packet still occupies one input slot until poll. On `false`, keep the
+current packet and follow the same ordered handoff as for `receive`.
+
 Run `cargo test -p trames-tcpip-core --test streams queues::` for [working examples](crates/trames-tcpip-core/tests/streams/queues.rs) covering concurrent workers, loss, short writes, slot reuse and FIN handoff.
 
 Each transmit credit buys one physical IP packet. A private queue can prepare
@@ -99,22 +105,67 @@ Ordinary devices still receive MTU-sized packets unless they opt into offload.
 
 The sender maintains a transmission history per outstanding byte range. Selective ACKs drive [RACK-TLP](https://www.rfc-editor.org/rfc/rfc8985) and duplicate reports adapt the reordering allowance. One tail probe can send fresh data within the advertised window or retransmit the last segment. The normal retransmission timeout remains armed. [PRR](https://www.rfc-editor.org/rfc/rfc9937) accounts for newly delivered bytes and charges repairs and new data to the same allowance. Reno and CUBIC use [HyStart++](https://www.rfc-editor.org/rfc/rfc9406) during initial slow start.
 
+A duplicate SACK matching the end of a retransmitted tail tells the
+sender the receiver saw the same bytes twice. For the next second, the
+minimum probe delay for a flight of multiple segments rises from 2 to
+8 ms. The first probe, single-segment allowance for delayed ACKs, and
+retransmission timeout keep their usual timing.
+
 Select `tcp::CongestionControl::Bbr` for an experimental [BBRv1-style controller](https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control-00). It estimates [delivery rate](https://datatracker.ietf.org/doc/html/draft-cheng-iccrg-delivery-rate-estimation-02) from cumulative and selective ACKs. Only BBR sockets allocate sample history. `bbr_info()` returns the current phase, rate estimate, minimum RTT and round count. Pacing is always active in BBR and respects the application rate cap. CUBIC remains the default.
 
 The model retains ten delivery rounds of bandwidth samples and a ten-second
 minimum RTT. Startup, Drain, ProbeBW and ProbeRTT advance on traffic. This
 stack adds a flight limit on ECN or loss with persistent queueing after growth
-stalls. The limit reopens on measured delivery rounds. To run the Linux
+stalls. The limit reopens on measured delivery rounds. A short ACK interval
+at a round boundary no longer costs a full round of bandwidth history.
+If a queued link loses over half its estimated bandwidth and the delay
+later falls, BBR can spend up to twelve rounds probing for more capacity.
+Only measured deliveries can raise the rate estimate. To run the Linux
 TUN fixture with BBR, add
 `env TRAMES_TCP_BBR=1` after `unshare -n` before Python.
 
-With `set_pacing(true)` on Reno or CUBIC, and automatically on BBR, a
-backlogged sender can also limit outstanding payload when RTT rises.
-`pacing_window()` returns this additional limit in bytes or `None` when it
-is inactive. It releases the limit when bulk reverse traffic can account
-for the delay or a deep queue persists despite backing off. A fixed rate
-cap by itself does not enable delay control.
-Congestion recovery and receiver flow control still apply.
+### Choosing a pacing policy
+
+Starting with 0.9, a socket defaults to `tcp::PacingMode::Auto`. For CUBIC
+and Reno, a handshake RTT of at least 4 ms prepares the sender to pace a
+backlog of four or more maximum segments. After the handshake, both a fresh
+sample and the smoothed RTT must reach 4 ms for an unpaced socket to switch
+up. An RTT sample at or below 1 ms switches it back. Fully acknowledging
+the send buffer ends the bulk transfer. A short write or window stall
+alone does not reset it.
+
+Before automatic pacing starts, an arrival that makes at least one
+MSS readable or a read that consumes at least one MSS defers activation
+for four smoothed RTTs from the last accepted packet. This allows a
+stream of requests to clock replies even when the receive buffer fills.
+Peeking leaves the timer alone. An already paced transfer keeps its
+deadline. If the congestion window shrinks below the initial window,
+automatic pacing uses the initial window for packet spacing. The actual
+congestion window and recovery credit still limit how much data may be sent.
+
+- `set_pacing(true)` selects `Enabled` and starts pacing once RTT is known.
+- `set_pacing(false)` selects `Disabled`, restoring the 0.8 default for Reno
+  and CUBIC.
+- `set_pacing_mode(tcp::PacingMode::Auto)` restores automatic selection.
+  Read `pacing_mode()` for the configuration and `pacing_rate()` for the
+  effective rate in payload bytes per second.
+- A positive `set_max_pacing_rate(Some(rate))` selects fixed-rate pacing
+  in automatic or disabled mode. In enabled mode and on BBR it caps
+  the controller's rate. Clear it with `set_max_pacing_rate(None)`.
+  BBR always paces.
+
+A backlogged sender using window/RTT pacing or BBR can also limit
+outstanding payload when RTT rises. `pacing_window()` returns the extra
+limit in bytes or `None` when inactive. Bulk data on the return path
+releases this limit. A sustained queue after a capacity change can retain
+it while ACKs show continuing delivery. If a moderate queue persists after
+the budget falls by a third from its recent peak, the sender releases the
+limit until the delay subsides. Reno and CUBIC cap stale congestion
+windows at twice the larger of that budget and the current flight when
+they take over. A fixed rate alone leaves this mechanism off. Congestion
+recovery and receiver flow control still apply.
+
+### Driver deadlines
 
 Use `time::Instant::from_duration(elapsed)` or `from_micros` with the same
 monotonic origin on every queue. Keep the instant returned by
@@ -137,7 +188,7 @@ CUBIC applies [fast convergence](https://www.rfc-editor.org/rfc/rfc9438.html#sec
 and starts a new curve after a timeout.
 
 - Call `set_ecn(EcnMode::Active)` before opening to offer classic ECN. `Passive` only accepts offers. The default is `Disabled`. The transport owns the two ECN bits of the IP traffic class.
-- `set_pacing(true)` enables window/RTT pacing. `set_max_pacing_rate(Some(bytes_per_second))` also works independently. The pacer carries nanosecond debt between sends and rounds deadlines up to microseconds. A backlogged sender can catch up by at most one millisecond after a late wake. Idle time earns no credit. ACKs and timeout recovery can run before the next ordinary data send.
+- The pacer carries nanosecond debt between sends and rounds deadlines up to microseconds. A backlogged sender can catch up by at most one millisecond after a late wake. Idle time earns no credit. ACKs and timeout recovery can run before the next ordinary data send.
 - `set_buffer_autotune(receive, Some(max_bytes))` permits demand-driven growth up to an explicit ceiling. Set it before the first SYN for receive window scaling. Application reads drive receive growth, while send growth depends on write pressure and the congestion window. An explicit resize or budget change disables tuning on that side.
 - `MtuDiscovery::OnLoss` (default) falls back after repeated timeouts and probes upward using one data segment at a time. `Always` starts with a conservative packet size. `Disabled` leaves interface and ICMP MTU handling in place. Probes need enough data for a following ordinary segment. There is no background probe timer.
 
@@ -175,7 +226,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.8" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.9" }
 ```
 
 ### Driving an Interface
@@ -332,18 +383,21 @@ numbers, acknowledgements, half-close and timer retirement. It uses bounded
 buffers. The elapsed test time does not represent days of real uptime.
 
 The [shared bottleneck fixture](crates/trames-tcpip-core/tests/streams/bottleneck.rs)
-runs two paced IPv4 senders with a default 500 ms stagger. Packets share a byte-limited
-FIFO with tail drop. The reverse path has propagation delay and no queue limit.
-The test verifies the delivered stream and final ACKs, then prints per-flow
-goodput over seconds 3–15, Jain’s fairness index and drops over the full run.
-The index is 1 for equal shares. The reference cases run with a 1 ms clock
-and with microsecond arrivals and deadlines. Across the 108 cases shared
-with 0.7 the lowest index rose from 0.524 to 0.910. At 48 Mbit/s, 80 ms RTT
-and two bandwidth-delay products of queue, with BBR joining CUBIC 480 ms
-later, the split changed from 44.80/1.10 to 24.02/22.46 Mbit/s. A competing
-0.7 sender can still dominate. The suite also tests 84 more path and start
-combinations and 32 two-minute runs. See the
-[per-flow results, mixed versions, loss sweeps and Linux measurements](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.8/README.md).
+runs two IPv4 senders under their default pacing policies. They share a
+byte-limited FIFO with tail drop. Reverse paths have propagation delay
+and no queue limit. The fixture verifies the payload and final ACKs, then
+reports per-flow goodput, Jain’s fairness index (1 means equal shares)
+and drops. The short runs measure seconds 3–15. Longer runs also report
+each 12-second interval through second 123.
+
+With both senders on 0.9, the minimum fairness index across 192 constant
+paths and start orders rose from 0.510 to 0.910 compared with 0.8 defaults.
+At 48 Mbit/s, 80 ms RTT and two bandwidth-delay products of queue, two CUBIC
+flows starting 480 ms apart went from 43.08/2.82 to 24.07/22.45 Mbit/s.
+A competing 0.8 sender or native Linux flow can still dominate. See
+[0.9 measurements and limitations](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.9/README.md) for the
+mixed-version, rate-change, periodic-loss and Linux TUN comparisons and
+[0.8 measurements](https://github.com/project-trames/trames-tcpip/blob/v0.8.0/validation/0.8/README.md) for the earlier opt-in tests.
 
 ### Linux Kernel TUN Interoperability
 
@@ -420,7 +474,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.8.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.9.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

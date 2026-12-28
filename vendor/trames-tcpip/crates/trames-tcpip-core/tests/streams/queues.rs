@@ -8,6 +8,147 @@ fn queue(side: &mut Side, capacity: usize) -> TcpQueue {
 }
 
 #[test]
+fn borrowed_ingress_coalesces_only_checked_segments_and_preserves_capacity() {
+    for v6 in [false, true] {
+        let (mut a, mut b) = connected(v6, 65536);
+        let now = Instant::from_millis(10);
+        let mss = a.socket().send_mss();
+        let data: Vec<_> = (0..6 * mss + 37).map(|i| (i % 251) as u8).collect();
+        let before = b.iface.transport_counters().in_segs;
+        let mut rx = queue(&mut b, 4);
+        a.socket().set_nagle_enabled(false);
+        a.socket().send_slice(&data).unwrap();
+        a.send(&mut b, 10);
+        assert_eq!(b.link.rx.len(), 7);
+        for (bytes, meta) in b.link.rx.iter_mut().take(4) {
+            let last = bytes.len() - 1;
+            bytes[last] ^= 1;
+            assert!(!rx.receive_slice(now, bytes, *meta));
+            bytes[last] ^= 1;
+            if !v6 {
+                bytes[10] ^= 1;
+                assert!(!rx.receive_slice(now, bytes, *meta));
+                bytes[10] ^= 1;
+            }
+            assert!(rx.receive_slice(now, bytes, *meta));
+            bytes.fill(0);
+        }
+        let (next, meta) = &b.link.rx[4];
+        assert!(!rx.receive_slice(now, next, *meta));
+        assert_eq!(
+            rx.receive(now, b.link.rx[4].clone()),
+            Err(b.link.rx[4].clone())
+        );
+        assert!(!rx.restore(&mut b.iface, &mut b.set));
+        assert_eq!(rx.poll_at(now), Some(now));
+        assert_eq!(rx.poll_with_credit(now, 0).received, 1);
+        assert_eq!(rx.socket(b.h).unwrap().recv_queue(), 4 * mss);
+        for (bytes, meta) in b.link.rx.iter().skip(4) {
+            assert!(rx.receive_slice(now, bytes, *meta));
+        }
+        assert_eq!(rx.poll(now).received, 1);
+        rx.transmit_batch(&mut a.link.rx);
+        assert!(rx.restore(&mut b.iface, &mut b.set));
+        assert_eq!(b.iface.transport_counters().in_segs - before, 7);
+        assert_eq!(b.socket().peek(data.len()).unwrap(), data);
+        a.poll(11);
+        assert_eq!(a.socket().send_queue(), 0);
+    }
+}
+
+#[test]
+fn borrowed_runs_end_at_owned_packets_or_different_metadata() {
+    for v6 in [false, true] {
+        let (mut a, mut b) = connected(v6, 65536);
+        let now = Instant::from_millis(10);
+        let mss = a.socket().send_mss();
+        let mut rx = queue(&mut b, 8);
+        let data = vec![0x5a; 7 * mss];
+        a.socket().send_slice(&data).unwrap();
+        a.send(&mut b, 10);
+        for (i, (bytes, mut meta)) in b.link.rx.drain(..).enumerate() {
+            if i == 2 {
+                rx.receive(now, (bytes, meta)).unwrap();
+                continue;
+            }
+            if i >= 5 {
+                meta.mark = 1;
+            }
+            assert!(rx.receive_slice(now, &bytes, meta));
+        }
+        // Two segments, a single owned packet, then two pairs.
+        assert_eq!(rx.poll(now).received, 4);
+        assert_eq!(rx.socket(b.h).unwrap().peek(data.len()).unwrap(), data);
+        rx.transmit_batch(&mut a.link.rx);
+        assert!(rx.restore(&mut b.iface, &mut b.set));
+    }
+}
+
+#[test]
+fn borrowed_runs_respect_both_limits_and_recheck_new_filters() {
+    use std::sync::{Arc, Mutex};
+    use trames_tcpip_core::socket::ReceiveFilter;
+    #[derive(Debug, Default)]
+    struct Observe(Mutex<Vec<Vec<u8>>>);
+    impl ReceiveFilter for Observe {
+        fn keep(&self, bytes: &[u8]) -> usize {
+            self.0.lock().unwrap().push(bytes.to_vec());
+            bytes.len()
+        }
+    }
+    for v6 in [false, true] {
+        // Small packets hit the 64-segment limit. Full-size packets hit
+        // the IP length limit first. Both must preserve the short tail.
+        for (mss, observe) in [
+            (Some(128), false),
+            (Some(128), true),
+            (None, false),
+            (None, true),
+        ] {
+            let (mut a, mut b) = connected(v6, 256 * 1024);
+            let now = Instant::from_millis(10);
+            let mut rx = queue(&mut b, 65);
+            a.socket().set_max_segment(mss);
+            a.socket().set_nagle_enabled(false);
+            a.socket().set_congestion_control(CongestionControl::None);
+            let data: Vec<_> = (0..64 * a.socket().send_mss() + 37)
+                .map(|i| (i % 251) as u8)
+                .collect();
+            assert_eq!(a.socket().send_slice(&data), Ok(data.len()));
+            a.send(&mut b, 10);
+            assert_eq!(b.link.rx.len(), 65);
+            for (bytes, meta) in &b.link.rx {
+                assert!(rx.receive_slice(now, bytes, *meta));
+            }
+            let filter = Arc::new(Observe::default());
+            if observe {
+                rx.socket(b.h)
+                    .unwrap()
+                    .set_receive_filter(Some(filter.clone()));
+            }
+            let progress = rx.poll(now);
+            if observe {
+                // Installing a filter after enqueue must restore the
+                // original TCP headers, flags and checksums in order.
+                let seen = filter.0.lock().unwrap();
+                assert!(
+                    seen.iter().map(Vec::as_slice).eq(b
+                        .link
+                        .rx
+                        .iter()
+                        .map(|(bytes, _)| IpPacket::parse(bytes).unwrap().payload))
+                );
+            } else {
+                assert_eq!(progress.received, 2);
+            }
+            assert_eq!(rx.socket(b.h).unwrap().peek(data.len()).unwrap(), data);
+            rx.transmit_batch(&mut a.link.rx);
+            assert!(rx.restore(&mut b.iface, &mut b.set));
+        }
+    }
+}
+
+#[test]
 fn transmit_credit_counts_real_segments_even_across_batch_and_handoff() {
     for v6 in [false, true] {
         let (mut a, mut b) = connected(v6, 65536);
@@ -220,6 +361,7 @@ fn queue_rejects_foreign_control_and_fragment_traffic_and_validates_input() {
     a.send(&mut b, 11);
     let fin = b.link.rx.pop_front().unwrap();
     assert!(segment(&fin).has(FIN));
+    assert!(!rx.receive_slice(now, &fin.0, fin.1));
     assert_eq!(rx.receive(now, fin.clone()), Err(fin.clone()));
     assert!(rx.restore(&mut b.iface, &mut b.set));
     b.link.rx.push_back(fin);

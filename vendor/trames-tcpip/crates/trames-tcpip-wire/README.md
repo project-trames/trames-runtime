@@ -20,13 +20,19 @@ The `link` module includes Ethernet/IPv4 ARP. The `dhcpv4` module parses the pri
 - **Caller-Controlled Checksums**: Parsing validates packet framing without forcing checksum verification; validate or update IPv4/transport checksums explicitly (including incremental updates).
 - **Reusable Packet Buffers**: [`buf`](https://docs.rs/trames-tcpip-wire/latest/trames_tcpip_wire/buf/index.html) provides bounded, header-reserved packet storage for low-allocation transmit/receive loops.
 
+For TCP payloads already in the output buffer, reserve
+`Tcp::header_len()` bytes at the front and call `Tcp::emit_in_place`
+on the complete segment. It writes the header and covers the existing
+payload in the checksum. `Tcp::emit_with_tail` remains available when the
+payload wraps in a separate ring buffer.
+
 ## Quick Start
 
 Add `trames-tcpip-wire` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-trames-tcpip-wire = "0.8"
+trames-tcpip-wire = "0.9"
 ```
 
 Emit and parse an IPv4 UDP packet:

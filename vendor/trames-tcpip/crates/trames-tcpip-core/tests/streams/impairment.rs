@@ -51,7 +51,7 @@ impl Network {
     }
 }
 
-fn trial(seed: u64, size: usize, tick_us: u64) -> (u64, u64) {
+fn trial(seed: u64, size: usize, tick_us: u64, automatic: bool) -> (u64, u64) {
     let mut net = Network {
         sequence: seed,
         ticks_per_ms: 1000 / tick_us,
@@ -63,7 +63,9 @@ fn trial(seed: u64, size: usize, tick_us: u64) -> (u64, u64) {
         side.socket().set_timestamps(seed & 4 != 0);
         side.socket().set_nagle_enabled(seed & 8 != 0);
         side.socket().set_ecn(EcnMode::Active);
-        side.socket().set_pacing(seed & 16 != 0);
+        if !automatic {
+            side.socket().set_pacing(seed & 16 != 0);
+        }
         if seed & 32 != 0 {
             side.link.gso = 65535;
         }
@@ -147,27 +149,41 @@ fn bidirectional_loss_jitter_duplication_ack_loss_and_gso() {
     for seed in [
         0, 1, 2, 15, 19, 33, 62, 75, 90, 106, 135, 182, 205, 225, 254, 255, 256, 271, 309, 384, 511,
     ] {
-        trial(seed, 65537, 1000);
-        trial(seed, 65537, 1);
+        for automatic in [false, true] {
+            trial(seed, 65537, 1000, automatic);
+            trial(seed, 65537, 1, automatic);
+        }
     }
     // Repeated, unrelated losses used to ratchet an IPv4 flow without
     // SACK down to a 16-byte payload with no way to probe back up.
-    trial(2300, 128 * 1024 + 17, 1000);
+    trial(2300, 128 * 1024 + 17, 1000, false);
 }
 
 #[test]
 #[ignore = "extended loss and reordering sweep"]
 fn extended_recovery_sweep() {
-    sweep(1000);
+    sweep(1000, false);
 }
 
 #[test]
 #[ignore = "extended loss and reordering sweep with fractional arrivals"]
 fn extended_recovery_sweep_microseconds() {
-    sweep(1);
+    sweep(1, false);
 }
 
-fn sweep(tick_us: u64) {
+#[test]
+#[ignore = "loss and reordering with the default pacing policy"]
+fn extended_recovery_sweep_automatic() {
+    sweep(1000, true);
+}
+
+#[test]
+#[ignore = "fractional arrivals with the default pacing policy"]
+fn extended_recovery_sweep_automatic_microseconds() {
+    sweep(1, true);
+}
+
+fn sweep(tick_us: u64, automatic: bool) {
     let count = std::env::var("TRAMES_TCP_SWEEP")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -178,7 +194,7 @@ fn sweep(tick_us: u64) {
         .unwrap_or(0);
     let mut results = [(Vec::new(), 0u64), (Vec::new(), 0u64)];
     for seed in start..start + count {
-        let (elapsed, retransmitted) = trial(seed, 128 * 1024 + 17, tick_us);
+        let (elapsed, retransmitted) = trial(seed, 128 * 1024 + 17, tick_us, automatic);
         let (times, total) = &mut results[usize::from(seed & 2 != 0)];
         times.push(elapsed);
         *total += retransmitted;
@@ -191,7 +207,7 @@ fn sweep(tick_us: u64) {
         let n = times.len();
         let percentile = |p: usize| times[(n * p).div_ceil(100) - 1];
         println!(
-            "sack={sack} cases={n} tick={tick_us}us ticks_to_idle p50={} p95={} p99={} max={} retrans={total}",
+            "sack={sack} cases={n} tick={tick_us}us ticks_to_idle p50={} p95={} p99={} max={} retrans={total} automatic={automatic}",
             percentile(50),
             percentile(95),
             percentile(99),

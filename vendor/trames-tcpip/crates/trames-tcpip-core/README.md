@@ -42,6 +42,12 @@ The `async` feature exposes `asynchronous::Driver` and `AsyncDevice` without add
 
 For one shared listener, use `iface::TcpQueue` after accepting a connection. Each queue owns the original sockets, protocol deadlines and packet rings for its assigned flows. Keep routing and port allocation on the parent. Poll on I/O and timer events, pass on readiness with the original handles, and drain output in order. Use `poll_with_credit` to bound output to available device slots while continuing to process input. Before control changes or closing, restore the queue to its original interface and table. The application supplies workers and packet steering.
 
+`TcpQueue::receive_slice` accepts a borrowed IP packet from a reusable
+buffer. It verifies the IP and TCP checksums, copies into queue-owned
+storage, and can append consecutive data to the same allocation. On
+rejection, retain the packet for ordered handoff. Each accepted packet
+uses a slot until the next poll.
+
 ## TCP timers and options
 
 Use `time::Instant::from_duration` or `from_micros` with a common monotonic
@@ -59,13 +65,23 @@ Select `tcp::CongestionControl::Bbr` for an experimental [BBRv1-style controller
 `minimum_rtt_ms` rounds up. ECN or loss with sustained queueing after a
 bandwidth plateau can limit bytes in flight.
 
-In 0.8, Reno and CUBIC with `set_pacing(true)`, and BBR with its built-in
-pacing, also respond to queueing delay on a backlogged connection.
-`pacing_window()` reports the additional limit on outstanding payload
-in bytes or `None` when inactive. A fixed rate cap alone leaves this
-control off. The limit can relax under sustained cross traffic.
-Senders running different versions may still divide a shared FIFO
-unevenly. See the [measurements and limitations](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.8/README.md).
+Starting with 0.9, `tcp::PacingMode::Auto` is the default. CUBIC and Reno
+can pace a backlog of at least four maximum segments on paths with an RTT
+of at least 4 ms. An RTT sample at or below 1 ms switches automatic pacing
+off. An arrival that makes at least one MSS readable or a read that
+consumes at least one MSS defers activation for four smoothed RTTs from
+the last accepted packet. An already paced transfer keeps its deadline.
+Use `set_pacing(false)` to retain the 0.8 default, `set_pacing(true)`
+to enable window/RTT pacing, or `set_pacing_mode(tcp::PacingMode::Auto)`
+to restore automatic selection. `pacing_mode()` reports the policy and
+`pacing_rate()` the effective payload rate in bytes per second.
+
+A positive fixed rate in automatic or disabled mode takes precedence.
+On BBR or with explicit window/RTT pacing it caps the computed rate.
+`pacing_window()` reports the additional delay-based limit on outstanding
+payload in bytes or `None` when inactive. A fixed rate alone leaves this
+control off. Senders running different versions can still divide a FIFO
+unevenly. See the [measurements and limitations](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.9/README.md).
 
 ## Quick Start
 
@@ -73,7 +89,7 @@ Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.8"
+trames-tcpip-core = "0.9"
 ```
 
 Implement `Device` for your layer-3 packet link, then drive `Interface` on packet arrival, socket I/O, or timer expiry:
@@ -129,7 +145,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.8.0`. Routing, Ethernet switching, ARP/NDP, firewall policy, and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.9.0`. Routing, Ethernet switching, ARP/NDP, firewall policy, and host socket lifecycles belong to the embedding application.
 
 ## License
 

@@ -468,7 +468,6 @@ impl Exchange {
                 };
                 if h.protocol != 6
                     || h.fragmented
-                    || !packet::valid_transport_after_header(bytes, &h)
                     || (protocol == 0x0800) != h.tuple.source.is_ipv4()
                 {
                     return false;
@@ -483,7 +482,9 @@ impl Exchange {
                     ingress_index: 2,
                     ..Default::default()
                 };
-                if self.queue.receive(now, (bytes.to_vec(), meta)).is_err() {
+                // The queue validates both checksums before accepting the
+                // borrowed record, including every segment of a GRO run.
+                if !self.queue.receive_slice(now, bytes, meta) {
                     return false;
                 }
                 self.stats.rx_packets += 1;

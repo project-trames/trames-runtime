@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct TailProbe {
     pub at: Option<Instant>,
     end: Option<(u32, bool)>,
+    delayed_until: Instant,
     pub sampled: bool,
     pub last_size: usize,
 }
@@ -18,11 +19,17 @@ impl TailProbe {
     /// A plain ACK of the retransmitted tail cannot distinguish a delayed
     /// original from a repaired loss. Wait for a DSACK, duplicate or progress
     /// beyond the probe before reacting to congestion.
-    fn ack(&mut self, ack: u32, duplicate: bool, dsack: Option<u32>) -> bool {
+    fn ack(&mut self, now: Instant, ack: u32, duplicate: bool, dsack: Option<u32>) -> bool {
         if let Some((end, retried)) = self.end
             && !after(end, ack)
         {
-            if !retried || dsack == Some(end) {
+            if !retried {
+                self.end = None;
+            } else if dsack == Some(end) {
+                // Direct evidence of a redundant tail retransmission.
+                // Allow for short scheduling stalls on subsequent flights
+                // without delaying the first probe on a new path.
+                self.delayed_until = now + Duration::from_secs(1);
                 self.end = None;
             } else if after(ack, end) {
                 self.end = None;
@@ -78,6 +85,12 @@ impl Prr {
 }
 
 impl Socket {
+    pub(super) fn congestion_event(&mut self, flight: usize, event: CongestionEvent) {
+        self.queue_congestion();
+        self.path.reduce(flight, event);
+        self.ecn.reduced(self.tx.next());
+    }
+
     pub(super) fn schedule_tail(&mut self, now: Instant) {
         let tx = &mut self.tx;
         let probe = &mut tx.tail;
@@ -95,6 +108,8 @@ impl Socket {
         let mut wait = (2 * self.path.srtt_us).max(2_000);
         if tx.flight <= probe.last_size {
             wait += 40_000;
+        } else if now < probe.delayed_until {
+            wait = wait.max(8_000);
         }
         let at = now + Duration::from_micros(wait);
         if tx.rto.is_some_and(|rto| at < rto) {
@@ -130,8 +145,7 @@ impl Socket {
         } else {
             self.tx.flight.min(self.path.window())
         };
-        self.path.reduce(flight, CongestionEvent::Loss);
-        self.ecn.reduced(self.tx.next());
+        self.congestion_event(flight, CongestionEvent::Loss);
         self.tx.prr = Some(Prr::new(base, self.send_mss()));
     }
     pub(super) fn rack_expired(&mut self, now: Instant) {
@@ -194,7 +208,7 @@ impl Socket {
             self.tx.scoreboard.duplicate(t.ack, self.tx.next());
         }
         let d = self.tx.scoreboard.update(now, t.ack, flight, sacks);
-        self.sample_queue(now, d.rtt_us, mss);
+        self.sample_queue(now, &d, mss);
         let budget = self.pacing_window();
         if let Some(model) = &mut self.path.bbr {
             let pipe = flight.saturating_sub(self.tx.scoreboard.sacked + self.tx.scoreboard.lost);
@@ -211,11 +225,9 @@ impl Socket {
         if self
             .tx
             .tail
-            .ack(t.ack, dup && sacks.iter().all(|&(a, b)| a == b), dsack)
+            .ack(now, t.ack, dup && sacks.iter().all(|&(a, b)| a == b), dsack)
         {
-            self.path
-                .reduce(self.tx.flight.max(self.path.cwnd), CongestionEvent::Loss);
-            self.ecn.reduced(self.tx.next());
+            self.congestion_event(self.tx.flight.max(self.path.cwnd), CongestionEvent::Loss);
             recovering = true;
         }
         if let Some(end) = self.tx.recovery
@@ -297,6 +309,42 @@ impl Socket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_matching_dsack_temporarily_relaxes_the_short_probe_floor() {
+        let mut s = Socket::new(65_536, 65_536);
+        let now = Instant::from_millis(10);
+        s.sack = true;
+        s.path.srtt_us = 400;
+        s.tx.flight = 4000;
+        s.tx.window = 64000;
+        s.tx.tail.last_size = 1000;
+        s.tx.rto = Some(now + Duration::from_secs(2));
+        for (retried, right, floor) in [(false, 1, 2), (true, 0, 2), (true, 1, 8)] {
+            s.tx.tail.sent(1, retried);
+            assert!(!s.tx.tail.ack(now, u32::MAX, false, None));
+            assert!(!s.tx.tail.ack(now, 1, false, None));
+            assert!(!s.tx.tail.ack(now, 1, true, Some(right)));
+            s.tx.tail.sampled = true;
+            s.schedule_tail(now);
+            assert_eq!(s.tx.tail.at, Some(now + Duration::from_millis(floor)));
+        }
+        s.path.srtt_us = 25_000;
+        s.schedule_tail(now);
+        assert_eq!(s.tx.tail.at, Some(now + Duration::from_millis(50)));
+        s.path.srtt_us = 400;
+        s.tx.flight = 1000;
+        s.schedule_tail(now);
+        assert_eq!(s.tx.tail.at, Some(now + Duration::from_millis(42)));
+        s.tx.flight = 4000;
+        s.schedule_tail(now + Duration::from_secs(1));
+        assert_eq!(s.tx.tail.at, Some(now + Duration::from_millis(1002)));
+        s.tx.rto = Some(now + Duration::from_millis(6));
+        s.schedule_tail(now);
+        assert_eq!(s.tx.tail.at, None);
+        s.tx.tail.sent(4, true);
+        assert!(s.tx.tail.ack(now, 8, false, None));
+    }
 
     #[test]
     fn limited_transmit_bytes_count_towards_prr_but_do_not_raise_ssthresh() {

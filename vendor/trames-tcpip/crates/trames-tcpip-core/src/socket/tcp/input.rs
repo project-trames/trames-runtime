@@ -66,7 +66,6 @@ impl Socket {
         self.last_ack_sent = self.rx.ack();
         self.update_mtu(cx);
         self.path.floor_us = cx.config.tcp_min_rto.as_micros().clamp(1000, 60_000_000) as u64;
-        self.pacer.reset();
         self.path.start(self.send_mss());
     }
     fn establish(&mut self, cx: &Context) {
@@ -76,6 +75,7 @@ impl Socket {
         self.tx.resend = false;
         self.last_rx = cx.now;
         self.path.ack(self.tx.una, 0, cx.now);
+        self.pacer.reset(&self.path);
         self.tx.tail.sampled = self.path.srtt_us != 0;
         self.start_search(cx);
         if self.queued {
@@ -205,6 +205,9 @@ impl Socket {
         }
         self.tune_send();
         self.tx.data.drain(..bytes);
+        if self.tx.data.is_empty() {
+            self.pacer.drained();
+        }
         if n > bytes {
             self.tx.fin = false;
             match self.state {
@@ -408,7 +411,9 @@ impl Socket {
             0
         };
         let was_finished = self.rx.finished();
+        let queued = self.rx.data.len();
         let ack_now = self.rx.accept(t, stamp);
+        self.receive_progress(cx.now, self.rx.data.len() - queued);
         // QUICKACK covers a data arrival. Completing an active handshake
         // or sending an unrelated control segment does not spend it.
         let quick = core::mem::take(&mut self.quick);

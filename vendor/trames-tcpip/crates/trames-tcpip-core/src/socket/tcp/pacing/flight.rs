@@ -4,23 +4,49 @@
 use super::Instant;
 
 const QUEUE_SEGMENTS: usize = 16;
+const HISTORY_RTTS: u64 = 32;
 
 #[derive(Debug, Default)]
 pub(super) struct Flight {
     base_us: u64,
     sampled: Instant,
-    high_since: Option<Instant>,
+    high: Option<(Instant, usize)>,
+    clear_us: u64,
     bytes: usize,
+    recent_peak: usize,
     received: u32,
     samples: u8,
     suspended: bool,
 }
 
 impl Flight {
+    pub fn delivered(&mut self, bytes: usize) {
+        if let Some((_, progress)) = &mut self.high {
+            *progress = progress.saturating_add(bytes);
+        }
+    }
+
+    pub fn congestion(&mut self) {
+        self.clear_us = 0;
+        self.recent_peak = 0;
+        self.high = None;
+    }
+
     pub fn limit(&self) -> Option<usize> {
         (self.bytes != 0).then_some(self.bytes)
     }
 
+    fn suspend(&mut self) -> Option<usize> {
+        let released = self.limit();
+        self.bytes = 0;
+        self.recent_peak = 0;
+        self.high = None;
+        self.suspended = true;
+        released
+    }
+
+    // Return the last budget when yielding control to the congestion
+    // controller. It may have a stale, much larger congestion window.
     pub fn observe(
         &mut self,
         now: Instant,
@@ -29,7 +55,7 @@ impl Flight {
         flight: usize,
         mss: usize,
         receive_next: u32,
-    ) {
+    ) -> Option<usize> {
         if self.base_us == 0 {
             self.base_us = if initial == 0 { rtt } else { initial.min(rtt) };
             self.sampled = now;
@@ -47,7 +73,7 @@ impl Flight {
                 received: receive_next,
                 ..Self::default()
             };
-            return;
+            return None;
         }
         self.base_us = self.base_us.min(rtt);
         self.samples = self.samples.saturating_add(1);
@@ -55,7 +81,7 @@ impl Flight {
         // Several independent ACKs and a time interval are both necessary.
         // A compressed train cannot force multiple updates in one tick.
         if self.samples < 3 || elapsed < (base / 4).max(1000) {
-            return;
+            return None;
         }
         self.samples = 0;
         self.sampled = now;
@@ -67,31 +93,53 @@ impl Flight {
         self.received = receive_next;
         if received >= 2 * mss {
             self.bytes = 0;
-            self.high_since = None;
-            return;
+            self.congestion();
+            return None;
         }
         let delay = rtt - base;
         let slack = (base / 16).clamp(2000, 8000);
+        let high = delay > (base / 4).max(8000);
+        // A competing loss-based sender can fill every byte we yield
+        // without ever building a large queue. If repeated reductions
+        // cost a third of the recent budget and the queue persists, let
+        // loss control take over. Age the reference slowly (at most four
+        // samples per base RTT). An abrupt rate change uses the separate
+        // high-delay delivery test below.
+        if !high && self.bytes != 0 && self.clear_us >= HISTORY_RTTS * base {
+            self.recent_peak = self.bytes.max(self.recent_peak - self.recent_peak / 512);
+            if delay > slack && self.bytes < self.recent_peak - self.recent_peak / 3 {
+                return self.suspend();
+            }
+        } else {
+            self.recent_peak = 0;
+        }
+        if !high {
+            self.clear_us = self.clear_us.saturating_add(elapsed);
+        }
         if delay <= slack {
             self.suspended = false;
         }
         if self.bytes == 0
             && (self.suspended || delay <= slack || flight < 2 * QUEUE_SEGMENTS * mss)
         {
-            self.high_since = None;
-            return;
+            self.high = None;
+            return None;
         }
-        // A persistent queue despite backing off can belong to competing
-        // loss-based traffic. Defer to the controller until the path clears.
-        if delay > (base / 4).max(8000) {
-            let since = *self.high_since.get_or_insert(now);
+        // A newcomer to a standing queue must not yield indefinitely.
+        // An established stream on a suddenly slower link, however, can
+        // still deliver the queue allowance each round. Keep its budget
+        // while it does so, rechecking every three base RTTs. Count newly
+        // delivered bytes once, including SACK progress, not ACK packets.
+        if high {
+            let (since, delivered) = *self.high.get_or_insert((now, 0));
             if (now - since).as_micros() >= u128::from((3 * base).max(24_000)) {
-                self.suspended = true;
-                self.bytes = 0;
-                return;
+                self.high = None;
+                if self.clear_us < HISTORY_RTTS * base || delivered < 3 * QUEUE_SEGMENTS * mss {
+                    return self.suspend();
+                }
             }
         } else {
-            self.high_since = None;
+            self.high = None;
         }
         // The flight fits a scaled TCP window and sample_us caps the RTT
         // at 120 seconds. Widen the product before dividing on 32-bit hosts.
@@ -101,6 +149,7 @@ impl Flight {
         self.bytes = next
             .min(window.max(2 * flight))
             .max(QUEUE_SEGMENTS / 2 * mss);
+        None
     }
 }
 
@@ -175,6 +224,71 @@ mod tests {
         interval(&mut f, 2000, 120_000, 120_000);
         assert_eq!(f.limit(), None);
         assert_eq!(f.base_us, 120_000);
+    }
+
+    #[test]
+    fn a_slower_link_keeps_the_limit_only_with_sustained_delivery() {
+        for (delivered, event, active) in [
+            (48_000, false, true),
+            (47_999, false, false),
+            (48_000, true, false),
+        ] {
+            let mut f = Flight::default();
+            for t in (20..=2560).step_by(20) {
+                interval(&mut f, t, 80_000, 120_000);
+            }
+            if event {
+                f.congestion();
+            }
+            interval(&mut f, 2580, 120_000, 120_000);
+            f.delivered(delivered);
+            for t in (2600..=2820).step_by(20) {
+                interval(&mut f, t, 120_000, 80_000);
+            }
+            assert_eq!(f.limit().is_some(), active);
+            // Earlier delivery never counts towards a second high interval.
+            for t in (2840..=3080).step_by(20) {
+                interval(&mut f, t, 120_000, 80_000);
+            }
+            assert_eq!(f.limit(), None);
+        }
+    }
+
+    #[test]
+    fn gradual_queue_growth_cannot_drive_the_budget_to_the_floor() {
+        let mut f = Flight::default();
+        for t in (20..=2560).step_by(20) {
+            interval(&mut f, t, 80_000, 500_000);
+        }
+        // Delay stays below the high-queue threshold throughout. Sending
+        // less provides no relief as the other stream expands.
+        interval(&mut f, 2580, 86_000, 500_000);
+        let peak = f.limit().unwrap();
+        let mut released = None;
+        for i in 1..=24 {
+            let budget = f.limit().unwrap();
+            for dt in [0, 10, 20] {
+                released = f.observe(
+                    Instant::from_millis(2560 + 20 * i + dt),
+                    (86_000 + i * 1000).min(99_000),
+                    80_000,
+                    budget,
+                    1000,
+                    0,
+                );
+            }
+            if released.is_some() {
+                assert_eq!(released, Some(budget));
+                assert!((peak / 2..2 * peak / 3).contains(&budget));
+                break;
+            }
+        }
+        assert!(released.is_some());
+        interval(&mut f, 3100, 99_000, 300_000);
+        assert_eq!(f.limit(), None);
+        interval(&mut f, 3120, 80_000, 300_000);
+        interval(&mut f, 3140, 86_000, 300_000);
+        assert!(f.limit().is_some());
     }
 
     #[test]

@@ -1,8 +1,119 @@
 use super::*;
 use trames_tcpip_core::{
-    socket::tcp::EcnMode,
+    socket::tcp::{EcnMode, PacingMode},
     wire::transport::{CWR, ECE},
 };
+
+#[test]
+fn automatic_pacing_keeps_short_writes_and_low_latency_bulk_off_the_timer() {
+    use CongestionControl::{Cubic, Reno};
+    for cc in [Cubic, Reno] {
+        for (half_rtt, segments, paced) in [(1, 8, false), (40, 3, false), (40, 8, true)] {
+            let (mut a, mut b) = pair(false, 65536);
+            if cc == Reno {
+                a.socket().set_congestion_control(cc);
+            }
+            assert_eq!(a.socket().congestion_control(), cc);
+            assert_eq!(a.socket().pacing_mode(), PacingMode::Auto);
+            a.send(&mut b, 0);
+            b.send(&mut a, half_rtt);
+            a.send(&mut b, 2 * half_rtt);
+            b.poll(3 * half_rtt);
+            b.socket().leave_accept_queue();
+            assert_eq!(a.socket().pacing_rate(), None);
+            a.link.gso = 65535;
+            let mss = a.socket().send_mss();
+            let data = vec![0x9d; segments * mss];
+            assert_eq!(a.socket().send_slice(&data), Ok(data.len()));
+            let now = 4 * half_rtt;
+            a.poll(now);
+            assert_eq!(a.socket().pacing_rate().is_some(), paced);
+            assert_eq!(a.link.tx.len(), 1);
+            let first = &a.link.tx[0];
+            if paced {
+                assert_eq!(segment(first).payload.len(), mss);
+                assert_eq!(first.1.tcp_segment_size, 0);
+                let due = a.deadline(now).unwrap();
+                assert_eq!(due, now + 4);
+                a.poll(due - 1);
+                assert_eq!(a.link.tx.len(), 1);
+                a.poll(due);
+                assert_eq!(a.link.tx.len(), 2);
+                a.socket().set_pacing(false);
+                a.poll(due);
+                assert_eq!(a.socket().pacing_mode(), PacingMode::Disabled);
+                assert_eq!(a.socket().pacing_rate(), None);
+                assert_eq!(
+                    segment(a.link.tx.back().unwrap()).payload.len(),
+                    (segments - 2) * mss
+                );
+            } else {
+                assert_eq!(segment(first).payload, &data);
+                assert_eq!(usize::from(first.1.tcp_segment_size), mss);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_recent_full_request_clocks_the_response_but_a_duplicate_does_not() {
+    for (size_delta, wait, paced) in [(1, 0, true), (0, 319, false), (0, 320, true)] {
+        let (mut a, mut b) = pair(true, 65536);
+        a.send(&mut b, 0);
+        b.send(&mut a, 40);
+        a.send(&mut b, 80);
+        b.poll(120);
+        b.socket().leave_accept_queue();
+        let mss = a.socket().send_mss();
+        let request = vec![7; mss - size_delta];
+        b.socket().send_slice(&request).unwrap();
+        b.send(&mut a, 120);
+        let duplicate = a.link.rx.front().unwrap().clone();
+        a.poll(160);
+        assert_eq!(a.socket().recv_queue(), request.len());
+        if wait != 0 {
+            a.link.rx.push_back(duplicate);
+            a.poll(320);
+            assert_eq!(a.socket().recv_queue(), request.len());
+        }
+        a.socket().send_slice(&vec![1; 8 * mss]).unwrap();
+        a.poll(160 + wait);
+        assert_eq!(a.socket().pacing_rate().is_some(), paced);
+    }
+}
+
+#[test]
+fn reading_a_backlogged_request_keeps_clocking_replies_until_reads_stop() {
+    for (consume, now, paced) in [(false, 480, true), (true, 639, false), (true, 640, true)] {
+        let (mut a, mut b) = pair(false, 65536);
+        a.send(&mut b, 0);
+        b.send(&mut a, 40);
+        a.send(&mut b, 80);
+        b.poll(120);
+        b.socket().leave_accept_queue();
+        let mss = a.socket().send_mss();
+        b.socket().send_slice(&vec![7; mss]).unwrap();
+        b.send(&mut a, 120);
+        a.poll(160);
+        a.send(&mut b, 200);
+        b.poll(240);
+        // A single extra byte advances the packet clock, but cannot on
+        // its own defer activation past the original four RTTs.
+        b.socket().send_slice(&[9]).unwrap();
+        b.send(&mut a, 280);
+        a.poll(320);
+        assert_eq!(a.socket().recv_queue(), mss + 1);
+        if consume {
+            assert_eq!(a.socket().discard_received(mss), Ok(mss));
+        } else {
+            assert_eq!(a.socket().peek(mss).unwrap().len(), mss);
+            assert_eq!(a.socket().discard_received(mss - 1), Ok(mss - 1));
+        }
+        a.socket().send_slice(&vec![1; 8 * mss]).unwrap();
+        a.poll(now);
+        assert_eq!(a.socket().pacing_rate().is_some(), paced);
+    }
+}
 
 fn ecn_pair(v6: bool, mode: EcnMode) -> (Side, Side) {
     let (mut a, mut b) = pair(v6, 65536);

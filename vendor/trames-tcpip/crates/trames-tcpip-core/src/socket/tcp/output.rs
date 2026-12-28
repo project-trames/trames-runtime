@@ -56,16 +56,17 @@ impl Segment<'_> {
 
     fn encode(self) -> Option<Output> {
         let head = self.ip.size();
-        let n = self.tcp.header_len() + self.tcp.payload.len() + self.tail.len();
-        let mut packet = vec![0; head + n];
+        let header = self.tcp.header_len();
+        let n = header + self.tcp.payload.len() + self.tail.len();
+        // Initialize only the headers. Each run segment gets its payload
+        // directly from the two ring slices, including a wrapped MSS.
+        let mut packet = Vec::with_capacity(head + n);
+        packet.resize(head + header, 0);
+        packet.extend_from_slice(self.tcp.payload);
+        packet.extend_from_slice(self.tail);
         self.ip.emit(&mut packet, n).ok()?;
         self.tcp
-            .emit_with_tail(
-                self.ip.source,
-                self.ip.destination,
-                &mut packet[head..],
-                self.tail,
-            )
+            .emit_in_place(self.ip.source, self.ip.destination, &mut packet[head..])
             .ok()?;
         Some((
             packet,
@@ -410,13 +411,13 @@ impl Socket {
                 .saturating_sub(options.size())
                 .max(1);
             if rto && self.tx.outstanding() {
-                self.path.reduce(self.tx.flight, CongestionEvent::Timeout);
-                self.ecn.reduced(self.tx.next());
+                self.congestion_event(self.tx.flight, CongestionEvent::Timeout);
                 self.tx.dup = 0;
                 self.restart_repairs(now);
             } else {
                 self.rack_expired(now);
             }
+            self.pacer.prepare(now, &self.tx, mss);
             let paced = self.pacer.at(now) <= now;
             let rate = self.pacing_rate();
             let probe = self.tx.tail.at.is_some_and(|at| at <= now);

@@ -10,6 +10,20 @@ use fifo::{Case, Endpoint, MS};
 const LIMIT: usize = 2 * 1024 * 1024;
 const PAIRS: [[CongestionControl; 2]; 4] = [[Cubic, Cubic], [Bbr, Bbr], [Cubic, Bbr], [Bbr, Cubic]];
 
+// The unpaced baseline can emit more than one poll budget in a burst.
+// Service immediate work without advancing either stream's clock.
+fn drive(side: &mut Side, now: u64) {
+    for _ in 0..64 {
+        let poll = side
+            .iface
+            .poll(Instant::from_micros(now), &mut side.link, &mut side.set);
+        if !poll.budget_exhausted {
+            return;
+        }
+    }
+    panic!("protocol work did not quiesce at {now}");
+}
+
 struct Flow {
     sender: Side,
     receiver: Side,
@@ -25,7 +39,6 @@ impl Flow {
         let (mut sender, mut receiver) = pair(false, LIMIT);
         sender.socket().set_owned_buffer_budget(false, LIMIT);
         sender.socket().set_congestion_control(mode);
-        sender.socket().set_pacing(true);
         sender.poll_at(Instant::ZERO);
         receiver.link.rx.append(&mut sender.link.tx);
         receiver.poll_at(Instant::from_micros(delay));
@@ -80,8 +93,8 @@ impl Endpoint for Flow {
                 .send_slice(&self.pattern[offset..])
                 .unwrap();
         }
-        self.sender.poll_at(Instant::from_micros(now));
-        self.receiver.poll_at(Instant::from_micros(now));
+        drive(&mut self.sender, now);
+        drive(&mut self.receiver, now);
         assert_eq!(self.sender.socket().failure(), None, "at {now}");
         assert_eq!(self.receiver.socket().failure(), None, "at {now}");
         while self.receiver.socket().recv_queue() != 0 {
@@ -144,7 +157,7 @@ fn compete(
 }
 
 #[test]
-#[ignore = "paced senders sharing a simulated FIFO"]
+#[ignore = "default senders sharing a simulated FIFO"]
 fn competing_congestion_controllers() {
     for (mbps, rtt, depth) in [(12, 20, 1), (48, 80, 1), (48, 80, 2)] {
         for modes in PAIRS {
@@ -203,6 +216,53 @@ fn sustained_high_bdp() {
         for modes in PAIRS {
             for stagger in [0, 480, 500, 1800] {
                 compete(modes, 48, 80, depth, 1, stagger, 10);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "48→12→48 Mbps steps and independent post-serialization loss"]
+fn changing_high_bdp() {
+    use fifo::Profile;
+    for (profile, windows) in [(Profile::Step, 1), (Profile::Step, 10), (Profile::Loss, 1)] {
+        for depth in [1, 2] {
+            for modes in PAIRS {
+                for stagger in [0, 480, 500, 1800] {
+                    let case = Case {
+                        modes,
+                        mbps: 48,
+                        rtt: 80,
+                        depth,
+                        tick: 1,
+                        stagger,
+                        windows,
+                    };
+                    let delay = case.delay();
+                    let mut a = Flow::new(modes[0], 0, delay, delay);
+                    let mut b = Flow::new(modes[1], 1, delay, delay);
+                    let (a, b, jain) = case.run_profile(
+                        [&mut a, &mut b],
+                        profile,
+                        |_, _| {},
+                        |phase, a, b, index| {
+                            assert!(a > 0.0 && b > 0.0, "stalled in phase {phase}");
+                            if profile == Profile::Step && phase == 3 {
+                                assert!(index >= 0.90, "uneven after restoring capacity");
+                                assert!(a + b >= 0.75 * 48.0, "slow to regain capacity");
+                            }
+                        },
+                    );
+                    if profile == Profile::Step {
+                        assert!(jain >= if windows == 1 { 0.90 } else { 0.98 });
+                        assert!(a + b >= 0.85 * 36.0);
+                    } else if modes[0] == modes[1] {
+                        assert!(jain >= 0.90);
+                        if modes[0] == Bbr {
+                            assert!(a + b >= 0.80 * 48.0);
+                        }
+                    }
+                }
             }
         }
     }

@@ -4,6 +4,7 @@
 //! RACK, PRR and ECN remain owned by this stack's recovery machinery.
 //! See draft-cardwell-iccrg-bbr-congestion-control-00 and
 //! draft-cheng-iccrg-delivery-rate-estimation-02.
+mod reprobe;
 mod sampler;
 use super::{CongestionEvent, Instant, Socket, sack::Delivery};
 use sampler::Sampler;
@@ -46,8 +47,10 @@ impl Socket {
 pub(super) struct Model {
     info: BbrInfo,
     sampler: Sampler,
+    reprobe: reprobe::Reprobe,
     rates: [u64; WINDOW],
     slot: usize,
+    pending_sample: bool,
     filled: bool,
     full_bw: u64,
     startup_rate: u64,
@@ -134,6 +137,7 @@ impl Model {
             })
         {
             self.idle_resume = true;
+            self.reprobe.cancel();
         }
         self.sampler.send(
             now,
@@ -151,6 +155,7 @@ impl Model {
         event: CongestionEvent,
     ) -> usize {
         self.probe_limited = true;
+        self.reprobe.cancel();
         // The ten-round maximum can keep a sender at the old bottleneck
         // share long after another flow joins. After growth stalls, use a
         // congestion event to leave Startup early and limit the flight.
@@ -206,8 +211,16 @@ impl Model {
             1 => full || pipe <= self.target(1000, mss),
             _ => full,
         };
-        if due {
-            self.cycle = (self.cycle + 1) % GAINS.len();
+        if due || full && self.reprobe.active() {
+            self.cycle = self
+                .reprobe
+                .next(
+                    self.info.rounds,
+                    self.info.bandwidth_bytes_per_second,
+                    self.queued_rtt_us.is_some(),
+                    self.cycle,
+                )
+                .unwrap_or((self.cycle + 1) % GAINS.len());
             self.cycle_start = now;
             self.probe_limited = false;
         }
@@ -215,20 +228,24 @@ impl Model {
 }
 
 impl Model {
-    fn observe(&mut self, s: sampler::Sample, mss: usize) {
+    fn observe(&mut self, s: sampler::Sample, mss: usize) -> bool {
         if s.round_start {
             self.info.rounds = self.info.rounds.saturating_add(1);
+            self.pending_sample = !s.limited;
         }
         let old = self.info.bandwidth_bytes_per_second;
         if s.interval_us < self.info.minimum_rtt_us.unwrap_or(1)
             || s.rate == 0
             || s.limited && s.rate < old
         {
-            return;
+            return false;
         }
-        // Don't expire a good estimate just because the application
-        // offered less data for a while.
-        if s.round_start && !s.limited {
+        // If a compressed ACK starts a round, the first usable sample
+        // still ages the filter. Never rotate twice or age a good estimate
+        // merely because the application offered less data.
+        let measured = self.pending_sample && !s.limited;
+        if measured {
+            self.pending_sample = false;
             // Reopen once per measured round, independent of ACK splitting.
             // The fractional term lets large windows recover on high BDP paths.
             if let Some(limit) = self.inflight_limit.as_mut() {
@@ -240,7 +257,11 @@ impl Model {
         self.rates[self.slot] = self.rates[self.slot].max(s.rate);
         let best = self.rates.iter().copied().max().unwrap_or(0);
         self.info.bandwidth_bytes_per_second = best;
-        if !self.filled && s.round_start && !s.limited {
+        if self.info.phase == BbrPhase::ProbeBw && measured {
+            self.reprobe
+                .observe(self.info.rounds, old, best, self.queued_rtt_us.is_some());
+        }
+        if !self.filled && measured {
             if self.full_bw == 0 || best >= self.full_bw.saturating_add(self.full_bw.div_ceil(4)) {
                 self.full_bw = best;
                 self.stagnant = 0;
@@ -254,6 +275,7 @@ impl Model {
                 }
             }
         }
+        measured
     }
     pub fn ack(
         &mut self,
@@ -272,7 +294,12 @@ impl Model {
         // Require a whole round above the base RTT + 25% before treating
         // loss as sustained queueing. An explicit ECN signal needs no delay
         // evidence. Keep the round separate from the ten-second minimum.
+        let mut clear = false;
         if sample.as_ref().is_some_and(|s| s.round_start) {
+            clear = self
+                .round_min_us
+                .zip(self.info.minimum_rtt_us)
+                .is_some_and(|(min, base)| min <= base + base / 16);
             self.queued_rtt_us = self.round_min_us.take().filter(|&min| {
                 self.info
                     .minimum_rtt_us
@@ -282,7 +309,10 @@ impl Model {
         if let Some(rtt) = d.rtt_us {
             self.round_min_us = Some(self.round_min_us.map_or(rtt, |min| min.min(rtt)));
         }
-        let expired = self.info.minimum_rtt_us.is_some()
+        // Postpone the periodic four-segment flight while reprobes are
+        // active. Leave the clock running, so expiry is still serviced.
+        let expired = !self.reprobe.active()
+            && self.info.minimum_rtt_us.is_some()
             && now - self.min_at >= core::time::Duration::from_millis(MIN_RTT_MS);
         if let Some(rtt) = d.rtt_us
             && (expired || self.info.minimum_rtt_us.is_none_or(|old| rtt < old))
@@ -291,8 +321,18 @@ impl Model {
             self.info.minimum_rtt_ms = Some(rtt.div_ceil(1000));
             self.min_at = now;
         }
-        if let Some(s) = sample {
-            self.observe(s, mss);
+        if let Some(s) = sample
+            && self.observe(s, mss)
+            && clear
+            && !expired
+            && self.info.phase == BbrPhase::ProbeBw
+            && self
+                .reprobe
+                .begin(self.info.rounds, self.info.bandwidth_bytes_per_second)
+        {
+            self.cycle = 0;
+            self.cycle_start = now;
+            self.probe_limited = false;
         }
         self.advance(now, ack, pipe, pipe.saturating_add(d.bytes), mss);
         if expired
