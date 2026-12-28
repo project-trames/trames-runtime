@@ -1038,6 +1038,17 @@ fn unaligned_cross_page_access_projects_actual_fault_page_once() {
 
 #[test]
 fn ic_ivau_invalidates_code_written_through_rw_alias() {
+    check_code_alias(false);
+}
+
+#[test]
+fn imported_rx_table_keeps_read_only_protection_and_observes_rw_code_updates() {
+    if trames_memory::host_mapping_granule() == trames_memory::PAGE_SIZE as usize {
+        check_code_alias(true);
+    }
+}
+
+fn check_code_alias(import: bool) {
     use trames_memory::{MemoryError, PageBacking, SharedPage, PAGE_SIZE};
     struct Alias(Arc<SharedPage>);
     impl PageBacking for Alias {
@@ -1076,12 +1087,27 @@ fn ic_ivau_invalidates_code_written_through_rw_alias() {
             self.0.revision()
         }
     }
-    let mut memory = memory(&[0xb9000001, 0xd4000001, 0xd50b7520, 0xd4000001]);
+    let mut memory = memory(&[
+        0xb9000001, 0xd4000001, 0xd50b7520, 0xd4000001, 0xb9400002, 0xd4000001,
+    ]);
     let mut code = [0; PAGE_SIZE as usize];
     code[..4].copy_from_slice(&0x910004a5u32.to_le_bytes());
     code[4..8].copy_from_slice(&0xd4000001u32.to_le_bytes());
     let pages: Vec<Arc<dyn PageBacking>> = (0..4)
-        .map(|_| Arc::new(Alias(Arc::new(SharedPage::new(code)))) as Arc<dyn PageBacking>)
+        .map(|_| {
+            let page = if import {
+                let file = trames_shared::SharedFile::anonymous().unwrap();
+                file.set_len(PAGE_SIZE as usize).unwrap();
+                let mapping = file.map(0, PAGE_SIZE as usize).unwrap();
+                // SAFETY: the mapping retains the file, which is never truncated.
+                let page = unsafe { SharedPage::from_file_mapping(mapping) };
+                page.with_write(0, code.len(), |bytes| bytes.copy_from_slice(&code));
+                page
+            } else {
+                Arc::new(SharedPage::new(code))
+            };
+            Arc::new(Alias(page)) as Arc<dyn PageBacking>
+        })
         .collect();
     memory
         .map_backed(0x30000, pages.clone(), true, Permissions::RW, false)
@@ -1100,6 +1126,25 @@ fn ic_ivau_invalidates_code_written_through_rw_alias() {
         SliceOutcome::Syscall { .. }
     ));
     assert_eq!(cpu.x(5), 1);
+    if import {
+        engine.set_statistics(true);
+        cpu.set_pc(0x10010); // ldr w2, [x0]
+        cpu.set_x(0, 0x40000);
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+            SliceOutcome::Syscall { .. }
+        ));
+        assert_eq!(cpu.x(2), 0x910004a5);
+        assert_eq!(engine.stats.fastmem_projections, 1);
+        assert_eq!(engine.stats.fastmem_projection_failures, 0);
+        cpu.set_pc(0x10000); // str w1, [x0] into the RX mapping
+        cpu.set_x(1, 0);
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+            SliceOutcome::Fault(CpuFault::Memory { pc: 0x10000, .. })
+        ));
+        assert_eq!(view.fetch_u32(0x40000), Ok(0x910004a5));
+    }
     cpu.set_pc(0x10000);
     cpu.set_x(0, 0x30000);
     cpu.set_x(1, 0x910008a5);

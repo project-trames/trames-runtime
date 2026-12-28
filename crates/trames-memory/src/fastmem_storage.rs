@@ -18,6 +18,43 @@ struct Allocation {
     pointer: usize,
     len: usize,
 }
+impl Allocation {
+    // Clone outside the CPU reservation first. A read grant must be
+    // read-only even at the instant mremap publishes it to other CPUs.
+    fn read_mirror(&self) -> Option<Self> {
+        // SAFETY: the original allocation stays live throughout the clone.
+        unsafe { Self::mirror(self.pointer, self.len) }
+    }
+
+    // SAFETY: source covers a retained, aligned host allocation for len bytes.
+    unsafe fn mirror(source: usize, len: usize) -> Option<Self> {
+        let p = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return None;
+        }
+        let mirror = Allocation {
+            pointer: p as usize,
+            len,
+        };
+        // SAFETY: the new reservation is ours alone. Nothing in a CPU
+        // window can access the intermediate mapping before protection.
+        if !unsafe { crate::mmu::host::clone_alias(source as *mut _, p, len) }
+            || unsafe { libc::mprotect(p, len, libc::PROT_READ) } != 0
+        {
+            return None;
+        }
+        Some(mirror)
+    }
+}
 impl Drop for Allocation {
     fn drop(&mut self) {
         unsafe {
@@ -111,29 +148,7 @@ impl Slab {
     // This second source view shares all bytes and faults in no new pages.
     fn read_source(&self) -> Option<usize> {
         self.read_only
-            .get_or_init(|| unsafe {
-                let p = libc::mmap(
-                    core::ptr::null_mut(),
-                    SLAB,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                );
-                if p == libc::MAP_FAILED {
-                    return None;
-                }
-                let mirror = Allocation {
-                    pointer: p as usize,
-                    len: SLAB,
-                };
-                if !crate::mmu::host::clone_alias(self.allocation.pointer as *mut _, p, SLAB)
-                    || libc::mprotect(p, SLAB, libc::PROT_READ) != 0
-                {
-                    return None;
-                }
-                Some(mirror)
-            })
+            .get_or_init(|| self.allocation.read_mirror())
             .as_ref()
             .map(|alias| alias.pointer)
     }
@@ -427,11 +442,6 @@ impl FastmemStorage {
     pub fn same_allocation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.gate, &other.gate)
     }
-    /// Only allocator-owned RAM has a mirror that is read-only even during
-    /// mremap. An imported mapping may start writable before mprotect.
-    pub fn has_read_only_source(&self) -> bool {
-        self.slab.is_some()
-    }
     pub fn import(mapping: SharedMapping) -> Result<Arc<dyn HardwareStorage>, MemoryError> {
         if !(mapping.pointer() as usize).is_multiple_of(crate::host_mapping_granule()) {
             return Err(MemoryError::BackingIo(95));
@@ -452,12 +462,11 @@ impl FastmemStorage {
     }
     fn source(&self, writable: bool) -> Option<usize> {
         let pointer = self.pointer() as usize;
-        if !writable {
-            if let Some(slab) = &self.slab {
-                return Some(slab.read_source()? + (pointer - slab.allocation.pointer));
-            }
+        if writable {
+            return Some(pointer);
         }
-        Some(pointer)
+        let slab = self.slab.as_ref()?;
+        Some(slab.read_source()? + (pointer - slab.allocation.pointer))
     }
     /// # Safety
     /// Owner is this storage; target is a host-granule-aligned reservation that
@@ -474,11 +483,21 @@ impl FastmemStorage {
             return None;
         }
         let len = crate::host_mapping_granule();
-        let source = self.source(writable)?;
+        // A slab keeps a read mirror for its entire lifetime. An import
+        // has no such mirror. Stage one granule only until the target
+        // holds its own alias. Never change the provider's protections.
+        let staged;
+        let source = if !writable && self.slab.is_none() {
+            // SAFETY: the import and its gate retain the complete granule.
+            staged = unsafe { Allocation::mirror(self.pointer() as usize, len) }?;
+            staged.pointer
+        } else {
+            self.source(writable)?
+        };
         if !unsafe { crate::mmu::host::clone_alias(source as *mut _, target as *mut _, len) } {
             return None;
         }
-        let alias = Alias::new(target, writable, self.slab.is_some());
+        let alias = Alias::new(target, writable, self.slab.is_some() || !writable);
         if !alias.protect(true) {
             alias.retire();
             return None;
@@ -934,6 +953,88 @@ mod tests {
         assert_eq!(FastmemMapping::retire_batch(&mappings), 1);
         assert!(!write(1, 29));
     }
+    fn perms(at: usize) -> String {
+        std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let (start, end) = fields.next()?.split_once('-')?;
+                let range =
+                    usize::from_str_radix(start, 16).ok()?..usize::from_str_radix(end, 16).ok()?;
+                range
+                    .contains(&at)
+                    .then(|| fields.next().unwrap()[..2].to_owned())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn imported_read_alias_is_read_only_and_revocable_without_protecting_the_provider() {
+        let g = crate::host_mapping_granule();
+        let arena = crate::FastmemReservation::new(33).unwrap();
+        let target = arena.base();
+        let file = trames_shared::SharedFile::anonymous().unwrap();
+        file.set_len(2 * g).unwrap();
+        // SAFETY: the file is never truncated and access uses the import gate.
+        let mapping = unsafe { SharedMapping::from_shared_file(file.map(g, g).unwrap()) };
+        let owner = FastmemStorage::import(mapping).unwrap();
+        let provider = owner.pointer();
+        let storage = owner.fastmem_storage().unwrap();
+        let bind = || unsafe { storage.bind(owner.clone(), target, false) };
+        owner.begin_host_access();
+        assert!(bind().is_none());
+        assert_eq!(perms(target), "--");
+        unsafe { provider.write_volatile(17) };
+        owner.end_host_access();
+        let grant = bind().unwrap();
+        assert_eq!(perms(target), "r-");
+        assert_eq!(perms(provider as usize), "rw");
+        assert_eq!(unsafe { (target as *const u8).read_volatile() }, 17);
+        owner.begin_host_access();
+        assert_eq!(perms(target), "--");
+        assert!(!grant.activate());
+        unsafe { provider.write_volatile(53) };
+        owner.end_host_access();
+        assert!(grant.activate());
+        assert_eq!(perms(target), "r-");
+        assert_eq!(unsafe { (target as *const u8).read_volatile() }, 53);
+        storage.use_software_exclusives();
+        assert_eq!(perms(target), "--");
+        assert!(!grant.activate());
+        drop(grant);
+        assert_eq!(perms(provider as usize), "rw");
+    }
+
+    #[test]
+    fn an_uncloneable_import_does_not_disturb_the_cpu_window() {
+        let len = crate::host_mapping_granule();
+        let arena = crate::FastmemReservation::new(33).unwrap();
+        let target = arena.base();
+        let p = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED);
+        let backing = Allocation {
+            pointer: p as usize,
+            len,
+        };
+        // SAFETY: this initialized mapping stays alive with its owner.
+        let mapping = unsafe { SharedMapping::from_allocation(p.cast(), len, backing) };
+        let owner = FastmemStorage::import(mapping).unwrap();
+        let storage = owner.fastmem_storage().unwrap();
+        assert!(unsafe { storage.bind(owner.clone(), target, false) }.is_none());
+        assert_eq!(perms(target), "--");
+        assert_eq!(perms(p as usize), "rw");
+    }
+
     #[test]
     fn adjacent_aliases_preserve_independent_gates_and_access_modes() {
         let g = crate::host_mapping_granule();
@@ -946,21 +1047,6 @@ mod tests {
             })
             .collect();
         let target = arena.base();
-        let perms = |at: usize| {
-            std::fs::read_to_string("/proc/self/maps")
-                .unwrap()
-                .lines()
-                .find_map(|line| {
-                    let mut fields = line.split_whitespace();
-                    let (start, end) = fields.next()?.split_once('-')?;
-                    let range = usize::from_str_radix(start, 16).ok()?
-                        ..usize::from_str_radix(end, 16).ok()?;
-                    range
-                        .contains(&at)
-                        .then(|| fields.next().unwrap()[..2].to_owned())
-                })
-                .unwrap()
-        };
         let bind = || unsafe { FastmemStorage::bind_batch(&owners, target, false) };
         owners[1].begin_host_access();
         assert!(bind().is_none());

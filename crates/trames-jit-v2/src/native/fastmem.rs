@@ -619,9 +619,6 @@ impl Shard {
             let Some(native) = storage.fastmem_storage() else {
                 return false;
             };
-            if info.permissions.execute && !native.has_read_only_source() {
-                return false;
-            }
             if let Some(first) = &first {
                 if storage.pointer() as usize != first.pointer() as usize + offset
                     || !native.same_allocation(first.fastmem_storage().unwrap())
