@@ -319,6 +319,7 @@ impl ConcurrentPage {
         offset: usize,
         len: usize,
         preserve_version: bool,
+        #[cfg(feature = "native-code")] code_stores: &Cell<u64>,
     ) {
         if len == 0 {
             return;
@@ -362,6 +363,8 @@ impl ConcurrentPage {
             }
         }
         if self.executable.load(Ordering::Relaxed) {
+            #[cfg(feature = "native-code")]
+            code_stores.set(code_stores.get().wrapping_add(1));
             self.code_epoch.fetch_add(1, Ordering::Release);
         }
     }
@@ -781,6 +784,8 @@ pub struct View {
     // Cold borrowed metadata survives row collisions until the mutable scope
     // boundary. Hot rows own their exact anonymous Frames, not the whole mm.
     scoped_frames: core::cell::RefCell<trames_shared::collections::HashMap<Pin, Arc<Frame>>>,
+    #[cfg(feature = "native-code")]
+    code_stores: Cell<u64>,
 }
 /// Clone a worker-local view over the same frozen address space, with its own
 /// translation cells. This is a shared-VM view, not a process fork.
@@ -859,6 +864,8 @@ impl View {
             #[cfg(target_arch = "aarch64")]
             failed_page: 0,
             scoped_frames: Default::default(),
+            #[cfg(feature = "native-code")]
+            code_stores: Cell::new(0),
         }
     }
     /// Bind layout-stop readiness before publishing this execution actor.

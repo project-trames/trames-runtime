@@ -984,13 +984,15 @@ impl MutablePage {
                 .ok()?;
             Regions::new(self, u64::MAX, false)
         };
-        let _guard = regions.into_bytes();
+        // The region lock protects the storage kind. Declining a hardware
+        // page needs no host byte access (which would revoke its aliases).
         if self.writers.load(Ordering::Acquire) != 0
             || self.has_external_revision()
             || !self.storage().private_ram()
         {
             return None;
         }
+        let _guard = regions.into_bytes();
         let observation = &self.observation;
         observation.enabled.store(true, Ordering::Relaxed);
         let mut epoch = observation.epoch.load(Ordering::Relaxed);

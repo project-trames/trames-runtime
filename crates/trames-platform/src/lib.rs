@@ -38,6 +38,17 @@ pub fn page_size() -> usize {
     usize::try_from(unsafe { system_libc::sysconf(system_libc::_SC_PAGESIZE) })
         .expect("host page size")
 }
+
+/// Host-side capacity hint for native mapping caches. procfs may be
+/// unavailable to a sandboxed process. Guest VM policy lives in the kernel.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn host_max_map_count() -> Option<usize> {
+    std::fs::read_to_string("/proc/sys/vm/max_map_count")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
 #[cfg(unix)]
 pub fn file_key(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;

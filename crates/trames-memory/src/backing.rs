@@ -873,6 +873,31 @@ impl Clone for Backed {
     }
 }
 impl Backed {
+    /// Only providers that support clean eviction can recreate a leaf from
+    /// its original mapping. An existing private copy belongs to the parent
+    /// and child even if its current bytes happen to match the file.
+    pub(super) fn clean_file_extent(&self) -> Option<(u64, u64)> {
+        if self.shared || self.private_copy {
+            return None;
+        }
+        self.object.refault_extent()
+    }
+
+    pub(super) fn reconstructs(&self, base: u64, leaf: &Self) -> bool {
+        self.template
+            && !leaf.template
+            && self
+                .clean_file_extent()
+                .zip(leaf.clean_file_extent())
+                .is_some_and(|((owner, start), (other, offset))| {
+                    owner == other
+                        && base
+                            .checked_sub(self.base)
+                            .and_then(|n| start.checked_add(n))
+                            == Some(offset)
+                })
+    }
+
     pub(super) fn same_origin(&self, other: &Self) -> bool {
         self.base == other.base && Arc::ptr_eq(&self.object, &other.object)
     }
@@ -1612,8 +1637,10 @@ impl Memory {
         }
         self.invalidate_proc_reads(address, end);
         self.invalidate_sparse_translations();
+        // Discard replaces contents without changing permissions. Include
+        // executable templates even when the range has no resident pages.
+        self.advance_vma_code(address, end, None);
         self.retire_anonymous_range(address, end);
-        self.advance_code_revision();
         for (a, mut r) in self.owner.anonymous.extract(address, end) {
             let template = Arc::make_mut(&mut r.template);
             template.page.instruction_revision = self.owner.code_revision;

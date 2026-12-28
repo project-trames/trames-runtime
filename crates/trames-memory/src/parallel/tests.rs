@@ -676,6 +676,48 @@ fn shared_backing_aliases_are_one_transaction_domain_and_fork_cow_stays_private(
     assert_eq!(child.read_u64(0x2000).unwrap(), 4);
 }
 #[test]
+fn instruction_slot_is_only_a_hint_across_remap_and_protection_changes() {
+    let mut memory = Memory::default();
+    for base in [0x1000, 0x2000] {
+        memory.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+        memory
+            .write_array(base, (base as u32).to_le_bytes())
+            .unwrap();
+        memory.protect(base, PAGE_SIZE, Permissions::RX).unwrap();
+    }
+    let mut registry = Registry::default();
+    let mut slot = Some(usize::MAX);
+    let view = memory.parallel_view(&mut registry).unwrap();
+    let original = view.instruction_proof(0x1000, &mut slot).unwrap();
+    assert!(slot.is_some());
+    assert_eq!(original.0, view.instruction_page_identity(0x1000).unwrap());
+    assert_eq!(
+        original.1,
+        view.instruction_sharing_identity(0x1000).unwrap()
+    );
+    let first_slot = slot;
+    let other = view.instruction_proof(0x2000, &mut slot).unwrap();
+    assert_ne!(original, other);
+    assert_ne!(first_slot, slot);
+    assert!(view.instruction_proof(0x2001, &mut slot).is_none());
+    drop(view);
+    memory.protect(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+    memory.unmap(0x1000, PAGE_SIZE).unwrap();
+    let view = memory.parallel_view(&mut registry).unwrap();
+    assert!(view.instruction_proof(0x2000, &mut slot).is_none());
+    slot = first_slot;
+    assert!(view.instruction_proof(0x1000, &mut slot).is_none());
+    drop(view);
+    memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    memory
+        .write_array(0x1000, 0xd503201fu32.to_le_bytes())
+        .unwrap();
+    memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
+    let view = memory.parallel_view(&mut registry).unwrap();
+    assert_ne!(view.instruction_proof(0x1000, &mut slot).unwrap(), original);
+}
+
+#[test]
 fn acquire_release_publication_and_page_code_tokens_reach_peers() {
     let mut memory = Memory::default();
     memory
@@ -703,6 +745,8 @@ fn acquire_release_publication_and_page_code_tokens_reach_peers() {
             .unwrap();
         writer.fence(Ordering::Release);
         writer.write_array(0x2000, 1u64.to_le_bytes()).unwrap();
+        #[cfg(feature = "native-code")]
+        assert_eq!(writer.fastmem_code_stores(), 1);
     });
     started.wait();
     let deadline = trames_shared::time::Instant::now() + core::time::Duration::from_secs(10);
@@ -711,6 +755,8 @@ fn acquire_release_publication_and_page_code_tokens_reach_peers() {
         std::thread::yield_now();
     }
     reader.fence(Ordering::Acquire);
+    #[cfg(feature = "native-code")]
+    assert_eq!(reader.fastmem_code_stores(), 0);
     assert_eq!(reader.fetch_u32(0x1000).unwrap(), 0xd503201f);
     assert_ne!(reader.instruction_identity(), before);
     assert_ne!(

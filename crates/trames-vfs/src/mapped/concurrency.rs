@@ -86,6 +86,17 @@ fn executable_aliases_share_each_instruction_observer_once() {
         _ => panic!("expected a mapped file"),
     };
     let epochs = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
+    mapping.watch_instruction_epoch(&epochs[0]);
+    mapping
+        .next_page(1)
+        .unwrap()
+        .watch_instruction_epoch(&epochs[1]);
+    state.changed(Some(PAGE_SIZE..PAGE_SIZE + 1));
+    assert_eq!(epochs[0].load(Ordering::Relaxed), 0);
+    assert_eq!(epochs[1].load(Ordering::Relaxed), 1);
+    state.changed(Some(PAGE_SIZE - 1..PAGE_SIZE + 1));
+    assert_eq!(epochs[0].load(Ordering::Relaxed), 1);
+    assert_eq!(epochs[1].load(Ordering::Relaxed), 2);
     let barrier = Barrier::new(8);
     std::thread::scope(|scope| {
         for epoch in epochs.iter().cycle().take(8) {

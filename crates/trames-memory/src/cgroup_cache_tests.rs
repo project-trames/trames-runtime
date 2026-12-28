@@ -528,6 +528,101 @@ impl PageBacking for File {
 }
 
 #[test]
+fn fork_reloads_clean_private_file_pages_and_keeps_cow_and_shared_charges() {
+    let p = PAGE_SIZE;
+    for sparse in [false, true] {
+        let raw: Arc<Vec<_>> = Arc::new((0..5).map(|_| CachePage::new()).collect());
+        let mut parent = Memory::unprojected(1 << 24);
+        if sparse {
+            parent
+                .map_linear(
+                    BASE,
+                    2 * p,
+                    Arc::new(File(raw.clone(), 1)),
+                    false,
+                    Permissions::RW,
+                    false,
+                )
+                .unwrap();
+        } else {
+            parent
+                .map_backed(
+                    BASE,
+                    vec![
+                        Arc::new(File(raw.clone(), 1)),
+                        Arc::new(File(raw.clone(), 2)),
+                    ],
+                    false,
+                    Permissions::RW,
+                    false,
+                )
+                .unwrap();
+        }
+        parent
+            .map_backed(
+                BASE + 2 * p,
+                vec![Arc::new(File(raw.clone(), 3))],
+                true,
+                Permissions::RW,
+                false,
+            )
+            .unwrap();
+        parent
+            .map_backed(
+                BASE + 3 * p,
+                vec![raw[4].clone()],
+                false,
+                Permissions::R,
+                false,
+            )
+            .unwrap();
+        parent.write(BASE, &[33]).unwrap();
+        for i in 1..4 {
+            assert_eq!(parent.read_array::<1>(BASE + i * p), Ok([9]));
+        }
+        let mut child = parent.try_fork().unwrap();
+        assert_eq!(parent.resident_bytes(), (4 * p) as usize);
+        assert_eq!(child.resident_bytes(), (3 * p) as usize);
+        assert_eq!(raw[2].owners.resident_count(), 1);
+        parent.write(BASE, &[44]).unwrap();
+        parent.write(BASE + 2 * p, &[55]).unwrap();
+        raw[2].write(0, &[66]).unwrap();
+        assert_eq!(child.read_array::<1>(BASE), Ok([33]));
+        assert_eq!(child.read_array::<1>(BASE + 2 * p), Ok([55]));
+        assert_eq!(child.read_array::<1>(BASE + p), Ok([66]));
+        assert_eq!(child.resident_bytes(), (4 * p) as usize);
+        assert_eq!(raw[2].owners.resident_count(), 2);
+        child.write(BASE + p, &[77]).unwrap();
+        assert_eq!(parent.read_array::<1>(BASE + p), Ok([66]));
+        assert_eq!(child.read_array::<1>(BASE + p), Ok([77]));
+    }
+}
+
+#[test]
+fn forked_clean_file_fault_is_charged_against_the_original_budget() {
+    let p = PAGE_SIZE as usize;
+    let raw = Arc::new(vec![CachePage::new()]);
+    let mut parent = Memory::unprojected(1 << 24);
+    parent.set_total_limit(p).unwrap();
+    parent
+        .map_backed(
+            BASE,
+            vec![Arc::new(File(raw, 0))],
+            false,
+            Permissions::R,
+            false,
+        )
+        .unwrap();
+    assert_eq!(parent.read_array::<1>(BASE), Ok([9]));
+    let child = parent.try_fork().unwrap();
+    assert_eq!(child.resident_bytes(), 0);
+    assert_eq!(child.read_array::<1>(BASE), Err(MemoryError::Limit));
+    parent.unmap(BASE, PAGE_SIZE).unwrap();
+    assert_eq!(child.read_array::<1>(BASE), Ok([9]));
+    assert_eq!(child.resident_bytes(), p);
+}
+
+#[test]
 fn sparse_budget_rebind_commits_file_links_only_after_all_charges() {
     let p = PAGE_SIZE;
     for shared in [false, true] {

@@ -12,8 +12,48 @@ mod storage;
 pub use storage::{FastmemAllocation, FastmemAllocator, FastmemMapping, FastmemStorage};
 
 const GUARD: usize = 65536;
-const BUDGET: usize = 128 * 1024 * 1024 * 1024;
+const BASE_BUDGET: usize = 128 * 1024 * 1024 * 1024;
 static USED: AtomicUsize = AtomicUsize::new(0);
+static MAPPED_END: AtomicUsize = AtomicUsize::new(0);
+
+// A successful kernel-chosen user mapping gives a lower bound on the VA
+// range, independent of the build host and of the CPU's maximum VA width.
+// Keep the original budget on narrow or unknown hosts. For a 16 GiB
+// window allow 256 MiB of host RAM and 4096 VMA slots, including slack
+// over the observed fragmentation of a busy Android boot. These are
+// sizing hints for a cache, not a promise about individual mappings.
+fn expansion_capacity(physical: usize, map_count: Option<usize>) -> usize {
+    let by_maps = map_count.unwrap_or(0).saturating_mul(4 * 1024 * 1024);
+    physical.saturating_mul(64).min(by_maps)
+}
+
+fn budget(mapped_end: usize, limit: usize, capacity: usize) -> usize {
+    // A finite soft limit must not disable an otherwise viable first
+    // reservation. Limit expansion, preserving the old narrow-host cap.
+    let expansion = (mapped_end.min(limit) / 4).min(capacity);
+    BASE_BUDGET.max(expansion).min(limit)
+}
+
+fn reservation_budget() -> usize {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes one live rlimit on success.
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) } != 0 {
+        return BASE_BUDGET;
+    }
+    static CAPACITY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let capacity = *CAPACITY.get_or_init(|| {
+        let physical = trames_shared::memory::native_source().map_or(0, |read| read().total);
+        expansion_capacity(physical, trames_platform::host_max_map_count())
+    });
+    budget(
+        MAPPED_END.load(Ordering::Relaxed),
+        limit.rlim_cur as usize,
+        capacity,
+    )
+}
 
 pub struct FastmemReservation {
     pointer: NonNull<u8>,
@@ -40,10 +80,19 @@ impl FastmemReservation {
         let size = 1usize << bits;
         let length = size + 2 * GUARD;
         let reserved = length + size;
+        let budget = reservation_budget();
+        if reserved > budget {
+            return Err(trames_shared::io::Error::other("fastmem VA limit"));
+        }
         USED.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-            used.checked_add(reserved).filter(|&n| n <= BUDGET)
+            used.checked_add(reserved).filter(|&n| n <= budget)
         })
-        .map_err(|_| trames_shared::io::Error::other("fastmem VA budget"))?;
+        .map_err(|_| {
+            trames_shared::io::Error::new(
+                trames_shared::io::ErrorKind::WouldBlock,
+                "fastmem VA budget",
+            )
+        })?;
         let raw = unsafe {
             libc::mmap(
                 core::ptr::null_mut(),
@@ -84,6 +133,7 @@ impl FastmemReservation {
                 "fastmem signal registration",
             ));
         };
+        MAPPED_END.fetch_max(start + length, Ordering::Relaxed);
         Ok(Self {
             pointer: NonNull::new(raw.cast()).expect("non-null mmap"),
             length,
@@ -324,6 +374,21 @@ pub(crate) fn recovery(pc: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fastmem_budget_keeps_headroom_on_narrow_and_limited_hosts() {
+        let gib = 1usize << 30;
+        let wide = expansion_capacity(8 * gib, Some(1 << 20));
+        assert_eq!(expansion_capacity(8 * gib, None), 0);
+        assert_eq!(expansion_capacity(0, Some(1 << 20)), 0);
+        assert_eq!(expansion_capacity(8 * gib, Some(1 << 16)), 256 * gib);
+        assert_eq!(budget(0, usize::MAX, wide), 128 * gib);
+        assert_eq!(budget(1 << 39, usize::MAX, wide), 128 * gib);
+        assert_eq!(budget(1 << 47, usize::MAX, wide), 512 * gib);
+        assert_eq!(budget(1 << 47, usize::MAX, 0), 128 * gib);
+        assert_eq!(budget(1 << 47, usize::MAX, usize::MAX), 1 << 45);
+        assert_eq!(budget(1 << 47, 64 * gib, wide), 64 * gib);
+        assert_eq!(budget(1 << 47, 256 * gib, wide), 128 * gib);
+    }
     #[test]
     fn sparse_recovery_supports_concurrent_pools_beyond_old_global_slot_limit() {
         const WORKERS: usize = 4;

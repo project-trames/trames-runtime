@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#![recursion_limit = "512"]
+// Exercise the native Cpu's session and retirement types at the same
+// trait-solver depth as the library.
+#![recursion_limit = "1024"]
 extern crate alloc;
 #[path = "../src/run_queue/preemption.rs"]
 mod preemption;

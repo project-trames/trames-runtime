@@ -154,6 +154,15 @@ impl Arena {
         let base = self.membase.load(Ordering::Relaxed);
         (base != 0).then_some(base)
     }
+    // Move only the per-region weak slot hints across an idle eviction.
+    // Recreating them on every switch strands an entire sparse slab for
+    // each new granule. Exclusive ownership excludes concurrent installers.
+    pub(super) fn swap_allocators(&mut self, saved: &mut Vec<FastmemAllocator>) {
+        saved.resize_with(SHARDS, FastmemAllocator::default);
+        for (shard, saved) in self.shards.iter_mut().zip(saved) {
+            std::mem::swap(&mut shard.get_mut().unwrap().allocator, saved);
+        }
+    }
     pub fn project(&self, memory: &mut impl CpuMemory, address: u64, write: bool) -> bool {
         let Some(view) = memory.fastmem_view() else {
             return self.loans.lock().unwrap().project(memory, address, write);
@@ -353,10 +362,27 @@ impl Arena {
                 .unwrap_or_else(|e| e.into_inner())
                 .drain(&mut retired);
         }
-        self.retire(&retired);
+        if !retired.is_empty() {
+            let loans = self.loans.get_mut().unwrap_or_else(|e| e.into_inner());
+            // Persistent and entry-scoped arenas are disjoint. A unique
+            // Arena owns all the mappings drained above, including aliases
+            // whose handles may still be held by a retiring host borrower.
+            assert!(loans.projected.is_empty() && loans.writers.is_empty());
+            let reservation = loans.reservation.as_mut().expect("resident reservation");
+            // SAFETY: exclusive arena ownership excludes execution or new
+            // projections. No other loan can cover a hole in this window.
+            unsafe { FastmemMapping::retire_window(reservation, &retired) };
+            #[cfg(test)]
+            self.retire_ranges.store(1, Ordering::Relaxed);
+        }
         FastmemMapping::release_batch(retired);
         *self.writable.get_mut() = 0;
         *self.publishing.get_mut() = 0;
+    }
+    pub(super) fn recycle(&mut self) {
+        self.clear_resident();
+        self.stamp = Stamp::default();
+        *self.editor.get_mut().unwrap() = None;
     }
 }
 impl Drop for Arena {
@@ -542,8 +568,8 @@ impl Shard {
             };
             // SAFETY: sole installer for this region under the mapping read scope.
             // Every subpage must be admitted before binding the host alias.
-            let Ok(admission) = (unsafe {
-                view.admit_hardware_page(
+            let Ok(Some(admission)) = (unsafe {
+                view.admit_fastmem_data(
                     fault,
                     access,
                     |bytes| match allocation.get_or_init(|| self.allocator.allocate(guest)) {
@@ -772,6 +798,77 @@ impl Shard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recycled_arena_keeps_only_the_reservation_across_address_spaces() {
+        use trames_memory::{Memory, Permissions};
+        let mut arena = Arena::new().unwrap();
+        let window = arena.base().unwrap();
+        let g = trames_memory::host_mapping_granule() as u64;
+        let base = 1 << REGION_BITS;
+        let mut saved = Vec::new();
+        let mut previous = None;
+        for value in [37u8, 82] {
+            let mut memory = Memory::default();
+            memory.map(base, 3 * g, Permissions::RW).unwrap();
+            memory.write_array(base, [value]).unwrap();
+            let mut registry = trames_memory::parallel::Registry::default();
+            registry.use_fastmem();
+            let mut view = memory.parallel_view(&mut registry).unwrap();
+            view.enable_fastmem();
+            arena.sync(&mut view);
+            assert!(arena.project(&mut view, base, true));
+            assert!(arena.project(&mut view, base + 2 * g, true));
+            drop(previous.take());
+            // SAFETY: a live write grant covers this byte in the new mm.
+            assert_eq!(
+                unsafe { ((window + base as usize) as *const u8).read_volatile() },
+                value
+            );
+            let pinned = arena.shards[index(base)].lock().unwrap().resident[&base]
+                .mapping
+                .clone();
+            arena.swap_allocators(&mut saved);
+            arena.recycle();
+            assert_eq!(arena.base(), Some(window));
+            assert_eq!(resident_count(&arena), 0);
+            assert_eq!(arena.writable.load(Ordering::Relaxed), 0);
+            assert_eq!(arena.publishing.load(Ordering::Relaxed), 0);
+            assert!(!arena.stamp.matches(Version::read(&view)));
+            assert!(arena.editor.lock().unwrap().is_none());
+            assert!(!pinned.activate());
+            previous = Some(pinned);
+        }
+    }
+    #[test]
+    fn idle_arena_eviction_keeps_adjacent_pages_together_without_reusing_live_slots() {
+        let step = trames_memory::host_mapping_granule();
+        let mut saved = Vec::new();
+        let mut first = Arena::new().unwrap();
+        let a = first.shards[0]
+            .get_mut()
+            .unwrap()
+            .allocator
+            .allocate(0)
+            .unwrap();
+        // SAFETY: first subpage of this unpublished allocation.
+        let kept = unsafe { a.page(0, None) };
+        drop(a);
+        first.swap_allocators(&mut saved);
+        drop(first);
+
+        let mut next = Arena::new().unwrap();
+        next.swap_allocators(&mut saved);
+        let allocator = &mut next.shards[0].get_mut().unwrap().allocator;
+        let adjacent = allocator.allocate(step as u64).unwrap();
+        let replacement = allocator.allocate(0).unwrap();
+        // SAFETY: first subpage of each distinct, unpublished allocation.
+        let adjacent = unsafe { adjacent.page(0, None) };
+        let replacement = unsafe { replacement.page(0, None) };
+        assert_eq!(adjacent.pointer() as usize, kept.pointer() as usize + step);
+        assert_ne!(replacement.pointer(), kept.pointer());
+    }
+
     fn resident_count(arena: &Arena) -> usize {
         arena
             .shards

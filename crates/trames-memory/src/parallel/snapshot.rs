@@ -17,6 +17,10 @@ pub(super) struct BackingIndex {
 }
 struct BackingDomain {
     generation: u64,
+    // One live (base, root slot) from this snapshot. Remove before any
+    // slot reuse. Avoid walking the whole mm's page index for every file
+    // on unrelated backing notifications.
+    representative: Option<(u64, usize)>,
     pages: BTreeMap<u64, Option<u64>>,
     offsets: BTreeSet<(u64, u64)>,
     unindexed: BTreeSet<u64>,
@@ -59,6 +63,7 @@ impl BackingIndex {
                 .entry(identity)
                 .or_insert_with(|| BackingDomain {
                     generation,
+                    representative: None,
                     pages: BTreeMap::new(),
                     offsets: BTreeSet::new(),
                     unindexed: BTreeSet::new(),
@@ -88,6 +93,9 @@ impl BackingIndex {
         }
         if let Some((identity, _)) = domain {
             let group = self.domains.get_mut(&identity).expect("indexed domain");
+            if group.representative.is_some_and(|(a, _)| a == base) {
+                group.representative = None;
+            }
             if let Some(Some(offset)) = group.pages.remove(&base) {
                 group.offsets.remove(&(offset, base));
             } else {
@@ -248,11 +256,19 @@ impl Memory {
             // here; dropping/unmapping a file keeps its original lifetime.
             let mut candidates = snapshot.backings.unscoped.clone();
             for (&identity, group) in &mut snapshot.backings.domains {
-                let Some(base) = group.pages.keys().find(|base| !changed.contains(base)) else {
-                    // All old members are already being replaced or removed.
-                    continue;
+                let root = match group.representative {
+                    Some((base, slot)) if !changed.contains(&base) => slot,
+                    _ => {
+                        let Some(&base) = group.pages.keys().find(|base| !changed.contains(base))
+                        else {
+                            // All old members are being replaced or removed.
+                            continue;
+                        };
+                        let slot = snapshot.anonymous.index().pages[&base];
+                        group.representative = Some((base, slot));
+                        slot
+                    }
                 };
-                let root = snapshot.anonymous.index().pages[base];
                 let page = self.owner.frames[root].as_ref().expect("backed frame");
                 registry.metrics.backing_domain_checks += 1;
                 let mut ranges = None;
@@ -414,6 +430,7 @@ impl Memory {
             }
             let frame = prepare_frame(
                 original.code_identity,
+                &original.mm.file_code_epoch,
                 page,
                 base,
                 root_frame,

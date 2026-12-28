@@ -66,6 +66,9 @@ pub struct Mm {
     // installs this registry. A descriptor probe needs no fault service.
     pub(super) userfaults: Option<Arc<crate::userfault::Faults>>,
     pub(super) ic_epoch: Arc<AtomicU64>,
+    // File writes should invalidate only mms which admitted executable
+    // aliases. IC maintenance separately invalidates all page byte proofs.
+    pub(super) file_code_epoch: Arc<AtomicU64>,
     pub(super) layout_publication:
         trames_shared::state::Slot<Option<Arc<crate::layout::Publication>>>,
     pub(super) provider_domains: crate::providers::Domains,
@@ -112,6 +115,7 @@ impl Mm {
             userfaults: Default::default(),
             locks: Default::default(),
             ic_epoch: Arc::default(),
+            file_code_epoch: Arc::default(),
             layout_publication: Default::default(),
             provider_domains: Default::default(),
             file_mappings: Default::default(),

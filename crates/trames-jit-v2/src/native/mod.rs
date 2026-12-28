@@ -46,13 +46,13 @@ pub struct Engine {
     arena: Option<Arc<fastmem::Arena>>,
     shared: Option<shared::Binding>,
     local_stop: Option<Arc<Stop>>,
-    membase: Option<Arc<std::sync::atomic::AtomicUsize>>,
     // Dormant/private IBTC metadata must not retain an entire retired RX pool.
     // A strong generation owner exists only around an actual native entry.
     generation: Option<std::sync::Weak<code_cache::Generation>>,
     cache_epoch: usize,
     validation: code_cache::Validation,
     source_proof: Option<SourceProof>,
+    parked: std::collections::HashMap<u64, Parked>,
     wait: Option<Arc<trames_memory::HardwareWait>>,
     arena_attempted: bool,
     linked: bool,
@@ -62,14 +62,47 @@ pub struct Engine {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SourceProof {
     identity: (u64, u64, u64),
-    epochs: [Option<u64>; 3],
+    epochs: [Option<u64>; 4],
     cache_epoch: usize,
 }
+// A worker may alternate between many live mms. Keep its page proofs local
+// and weak, without pinning any mm, arena, code generation or worker slot.
+struct Parked {
+    owner: std::sync::Weak<shared::Vm>,
+    fast: bool,
+    validation: code_cache::Validation,
+    proof: Option<SourceProof>,
+}
 impl Engine {
+    fn rebind(&mut self, vm: u64, shared: &Arc<shared::Vm>, fast: bool) {
+        let restored = self
+            .parked
+            .remove(&vm)
+            .filter(|old| old.owner.as_ptr() == Arc::as_ptr(shared) && old.fast == fast);
+        if restored.is_none() {
+            self.parked.retain(|_, old| old.owner.strong_count() != 0);
+        }
+        if let Some(old) = self.shared.take().filter(|old| old.vm.strong_count() != 0) {
+            self.parked.insert(
+                old.id,
+                Parked {
+                    owner: old.vm,
+                    fast: self.fast,
+                    validation: std::mem::take(&mut self.validation),
+                    proof: self.source_proof,
+                },
+            );
+        }
+        // run_inner still checks the current generation and executable epochs,
+        // and rechecks all published pages without a byte observer.
+        self.source_proof = restored.as_ref().and_then(|old| old.proof);
+        self.validation = restored.map(|old| old.validation).unwrap_or_default();
+        self.shared = Some(shared.bind(vm));
+    }
+
     pub fn finish(&mut self) {
         self.cache = Arc::default();
         self.arena = None;
-        self.membase = None;
         self.arena_attempted = false;
     }
 
@@ -166,7 +199,7 @@ pub fn run(
     let persistent = memory.fastmem_view().is_some();
     let vm = memory.instruction_identity().0;
     let fast = budget == u64::MAX && engine.deadline.is_none();
-    let shared_owner = if persistent {
+    let _shared_owner = if persistent {
         let previous = engine
             .native
             .shared
@@ -178,16 +211,22 @@ pub fn run(
             .or_else(|| memory.fastmem_view()?.mm().execution_state::<shared::Vm>())
             .unwrap_or_else(|| shared::acquire(vm));
         if rebind {
-            engine.native.shared = Some(shared.bind(vm));
+            engine.native.rebind(vm, &shared, fast);
+        } else if engine.native.fast != fast {
+            engine.native.source_proof = None;
         }
         if rebind || engine.native.fast != fast {
             engine.native.ibtc.clear();
             engine.native.generation = None;
-            engine.native.source_proof = None;
         }
+        // Remember the selected proof domain even on an early/fallback exit.
+        engine.native.fast = fast;
         engine.native.cache = shared.caches[fast as usize].clone();
-        engine.native.arena = shared.arena.clone();
-        engine.native.membase = Some(shared.membase.clone());
+        if rebind || !engine.native.arena_attempted {
+            engine.native.arena = None;
+            engine.native.arena = shared.lease();
+            engine.native.arena_attempted = true;
+        }
         Some(shared)
     } else {
         if engine.native.shared.take().is_some() {
@@ -198,10 +237,7 @@ pub fn run(
         }
         if !engine.native.arena_attempted {
             engine.native.arena_attempted = true;
-            engine.native.arena = fastmem::Arena::new().ok().map(|a| {
-                engine.native.membase = Some(a.membase.clone());
-                Arc::new(a)
-            });
+            engine.native.arena = fastmem::Arena::new().ok().map(Arc::new);
         }
         None
     };
@@ -215,8 +251,8 @@ pub fn run(
             }
         }
     }
-    if let (Some(view), Some(vm)) = (memory.fastmem_view(), &shared_owner) {
-        vm.sync(view);
+    if let (Some(view), Some(arena)) = (memory.fastmem_view(), &engine.native.arena) {
+        arena.sync(view);
     }
     let _loans = Loans((!persistent).then(|| engine.native.arena.clone()).flatten());
     engine.native.wait = None;
@@ -288,11 +324,27 @@ fn run_inner(
         }
         let membase = engine
             .native
-            .membase
+            .arena
             .as_ref()
-            .map_or(0, |base| base.load(Ordering::Relaxed));
+            .map_or(0, |a| a.membase.load(Ordering::Relaxed));
         if membase == 0 {
             if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
+                return outcome;
+            }
+            continue;
+        }
+        // This path consumes no translated bytes. Leave cache validation
+        // until the next actual native dispatch. A stale IBTC hint can only
+        // bypass deferral, it cannot bypass that validation. Never defer a
+        // pending Fastmem retry or a precise/deadline-limited execution.
+        if persistent
+            && fast
+            && pending.is_none()
+            && engine.native.ibtc.get(pc).is_none()
+            && engine.native.cache.defer(pc)
+        {
+            validate = true;
+            if let Some(outcome) = fallback::prefix(cpu, engine, memory, &mut retired, &token) {
                 return outcome;
             }
             continue;
@@ -311,9 +363,8 @@ fn run_inner(
             let proof = current_epochs
                 .zip(executable)
                 .map(|(epochs, revision)| SourceProof {
-                    // Only cross-entry reuse on a frozen View excludes
-                    // data-only mapping edits. The running slice retains
-                    // its exact original identity checks.
+                    // Frozen Views carry a separate executable mapping stamp.
+                    // A live content epoch change still requires validation.
                     identity: (current.0, revision, current.2),
                     epochs,
                     cache_epoch: engine.native.cache.epoch(),
@@ -323,10 +374,19 @@ fn run_inner(
             } else {
                 identity.is_none()
             };
-            if (!persistent && fast != engine.native.fast)
-                || (!persistent && linked != engine.native.linked)
-                || identity.is_some_and(|old| old != current)
-                || epochs.is_some_and(|old| Some(old) != current_epochs)
+            // A content epoch may belong to an unrelated process. Validate
+            // the same sources as on reentry instead of discarding every
+            // translation in the middle of a frozen View. Custom providers
+            // keep the conservative reset on every identity change.
+            let reset = if persistent {
+                identity.is_some_and(|(id, revision, _)| id != current.0 || revision != current.1)
+            } else {
+                fast != engine.native.fast
+                    || linked != engine.native.linked
+                    || identity.is_some_and(|old| old != current)
+                    || epochs.is_some_and(|old| Some(old) != current_epochs)
+            };
+            if reset
                 || needs_validation
                     && !engine
                         .native
@@ -424,6 +484,20 @@ fn run_inner(
                 Ok(block) => block,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
                     validate = true;
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    // Another mm or a retiring generation can own the last
+                    // chunk. Execute this instruction without waiting for it
+                    // or making code-cache pressure a guest fault.
+                    pending = None;
+                    validate = true;
+                    if !persistent {
+                        engine.native.arena.as_ref().unwrap().clear();
+                    }
+                    if let Some(outcome) = fallback::step(cpu, engine, memory, &mut retired) {
+                        return outcome;
+                    }
                     continue;
                 }
                 Err(error) => {

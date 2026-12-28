@@ -652,9 +652,29 @@ impl FastmemMapping {
     /// target range. Retained handles cannot reactivate or later revoke a reused
     /// target. Returns the number of range mmap operations.
     pub fn retire_batch(mappings: &[Arc<Self>]) -> usize {
-        let mut mappings: Vec<_> = mappings.iter().map(Arc::as_ref).collect();
-        mappings.sort_unstable_by_key(|m| (m.alias.target, Arc::as_ptr(&m.alias) as usize));
-        mappings.dedup_by(|a, b| Arc::ptr_eq(&a.alias, &b.alias));
+        let mut sorted: Vec<_> = mappings.iter().map(Arc::as_ref).collect();
+        sorted.sort_unstable_by_key(|m| (m.alias.target, Arc::as_ptr(&m.alias) as usize));
+        sorted.dedup_by(|a, b| Arc::ptr_eq(&a.alias, &b.alias));
+        Self::retire_under_gates(mappings, || Self::retire_spans(&sorted))
+    }
+    /// Return a complete data window to its initial inaccessible state.
+    /// Holes already belong to the reservation and need no individual edits.
+    ///
+    /// # Safety
+    /// The caller has stopped all execution in this window and supplies all
+    /// and only its outstanding aliases. There are no other page loans.
+    pub unsafe fn retire_window(
+        reservation: &mut super::FastmemReservation,
+        mappings: &[Arc<Self>],
+    ) {
+        let base = reservation.base();
+        let size = reservation.size();
+        debug_assert!(mappings
+            .iter()
+            .all(|m| m.alias.target >= base && m.alias.target + m.alias.len <= base + size));
+        Self::retire_under_gates(mappings, || Alias::retire_range(base, size));
+    }
+    fn retire_under_gates<T>(mappings: &[Arc<Self>], unmap: impl FnOnce() -> T) -> T {
         let mut gates: Vec<_> = mappings
             .iter()
             .map(|m| m.owner.fastmem_storage().unwrap().gate.clone())
@@ -664,9 +684,23 @@ impl FastmemMapping {
         gates.sort_unstable_by_key(|gate| Arc::as_ptr(gate) as usize);
         gates.dedup_by(|a, b| Arc::ptr_eq(a, b));
         let mut guards: Vec<_> = gates.iter().map(|g| g.lock().unwrap()).collect();
+        let result = unmap();
+        // All original gates stay locked until the physical aliases are gone.
+        // A host borrower cannot miss an alias while its mmap is still pending.
+        for mapping in mappings {
+            mapping.alias.active.store(false, Ordering::Relaxed);
+            mapping.alias.retired.store(true, Ordering::Relaxed);
+        }
+        for gate in &mut guards {
+            gate.aliases
+                .retain(|alias| !alias.retired.load(Ordering::Relaxed));
+        }
+        result
+    }
+    fn retire_spans(mappings: &[&Self]) -> usize {
         let mut span = None;
         let mut ranges = 0;
-        for mapping in &mappings {
+        for mapping in mappings {
             let alias = &mapping.alias;
             if alias.retired.load(Ordering::Relaxed) {
                 continue;
@@ -684,16 +718,6 @@ impl FastmemMapping {
         if let Some((start, end)) = span {
             Alias::retire_range(start, end - start);
             ranges += 1;
-        }
-        // All original gates stay locked until the physical aliases are gone.
-        // A host borrower cannot miss an alias while its mmap is still pending.
-        for mapping in &mappings {
-            mapping.alias.active.store(false, Ordering::Relaxed);
-            mapping.alias.retired.store(true, Ordering::Relaxed);
-        }
-        for gate in &mut guards {
-            gate.aliases
-                .retain(|alias| !alias.retired.load(Ordering::Relaxed));
         }
         ranges
     }
@@ -996,8 +1020,16 @@ mod tests {
     }
     #[test]
     fn batched_retirement_coalesces_ranges_and_cannot_revoke_reused_targets() {
+        retire_then_rebind(false);
+    }
+    #[test]
+    fn recycled_window_rejects_retained_handles_across_gaps_and_repeated_gates() {
+        retire_then_rebind(true);
+    }
+    fn retire_then_rebind(whole_window: bool) {
         let granule = crate::host_mapping_granule();
-        let arena = crate::FastmemReservation::new(33).unwrap();
+        let mut arena = crate::FastmemReservation::new(33).unwrap();
+        let base = arena.base();
         let mut allocator = FastmemAllocator::default();
         let allocations: Vec<_> = (0..3)
             .map(|i| allocator.allocate((i * granule) as u64).unwrap())
@@ -1010,7 +1042,7 @@ mod tests {
             owner
                 .fastmem_storage()
                 .unwrap()
-                .bind(owner.clone(), arena.base() + index * granule, true)
+                .bind(owner.clone(), base + index * granule, true)
                 .unwrap()
         };
         // Two aliases of one storage share a gate. The gap must remain outside
@@ -1024,7 +1056,12 @@ mod tests {
         let mut batch = mappings.clone();
         batch.push(mappings[0].clone());
         batch.reverse();
-        assert_eq!(FastmemMapping::retire_batch(&batch), 2);
+        if whole_window {
+            // SAFETY: batch includes every alias of this test reservation.
+            unsafe { FastmemMapping::retire_window(&mut arena, &batch) };
+        } else {
+            assert_eq!(FastmemMapping::retire_batch(&batch), 2);
+        }
         assert_eq!(FastmemMapping::retire_batch(&batch), 0);
         for mapping in &mappings {
             assert!(!mapping.activate());

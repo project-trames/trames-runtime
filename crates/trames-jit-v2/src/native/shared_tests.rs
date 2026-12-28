@@ -479,6 +479,55 @@ fn invalidation_during_lock_free_compile_rejects_stale_publication() {
 }
 
 #[test]
+fn rotating_live_mms_keep_native_execution_and_private_data() {
+    // Run with a 512 GiB host AS limit to exercise the 39-bit budget on
+    // wide development machines. The alignment scratch makes six residents.
+    let mut registry = Cpu::memory_context();
+    let mut engine = super::super::Engine::default();
+    engine.set_statistics(true);
+    let mut spaces: Vec<_> = (0..12u64)
+        .map(|index| {
+            // ldr x1,[x0]; add x1,x1,#1; str x1,[x0]; svc #0
+            let mut mm = memory(&[0xf9400001, 0x91000421, 0xf9000001, 0xd4000001]);
+            mm.write_array(0x20000, index.to_le_bytes()).unwrap();
+            Cpu::initialize_mm(&mut mm).unwrap();
+            mm
+        })
+        .collect();
+    let first = spaces[0].execution_state::<shared::Vm>().unwrap();
+    let pinned = first.lease().unwrap();
+    for pass in 1..=3u64 {
+        for (i, mm) in spaces.iter_mut().enumerate() {
+            let mut view = mm.parallel_view(&mut registry).unwrap();
+            Cpu::bind_access(&mut view);
+            let mut cpu = Cpu::new(0x10000, 0x23ff0);
+            cpu.set_x(0, 0x20000);
+            assert!(matches!(
+                cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+                SliceOutcome::Syscall { .. }
+            ));
+            assert_eq!(engine.stats.fallback_instructions, 0, "mm {i}");
+            Cpu::finish_execution(&mut engine);
+            drop(view);
+            mm.publish_joined().unwrap();
+            assert_eq!(mm.read_array(0x20000), Ok((i as u64 + pass).to_le_bytes()));
+        }
+        assert!(Arc::ptr_eq(&pinned, &first.lease().unwrap()));
+        for (i, mm) in spaces.iter().enumerate() {
+            let owner = mm.execution_state::<shared::Vm>().unwrap();
+            assert_eq!(
+                owner.caches[1].validation_calls(),
+                1 + usize::from(i == 0 && pass == 3),
+                "mm {i} pass {pass}"
+            );
+        }
+        if pass == 2 {
+            first.caches[1].reset();
+        }
+    }
+}
+
+#[test]
 fn dormant_workers_release_exited_vms_but_live_memory_retains_code() {
     let mut dormant = Vec::new();
     for _ in 0..12 {
@@ -486,7 +535,7 @@ fn dormant_workers_release_exited_vms_but_live_memory_retains_code() {
         let mut registry = Cpu::memory_context();
         Cpu::initialize_mm(&mut memory).unwrap();
         let owner = memory.execution_state::<shared::Vm>().unwrap();
-        assert_ne!(owner.membase.load(Ordering::Relaxed), 0);
+        assert_ne!(owner.lease().unwrap().membase.load(Ordering::Relaxed), 0);
         let weak = Arc::downgrade(&owner);
         drop(owner);
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -530,13 +579,14 @@ fn unchanged_vm_sync_and_active_lookup_do_not_take_mutation_locks() {
     let mut view = memory.parallel_view(&mut registry).unwrap();
     Cpu::bind_access(&mut view);
     let vm = memory.execution_state::<shared::Vm>().unwrap();
-    vm.sync(&mut view);
-    let guard = vm.arena.as_ref().unwrap().editor.lock().unwrap();
+    vm.lease().unwrap().sync(&mut view);
+    let pinned = vm.lease().unwrap();
+    let guard = pinned.editor.lock().unwrap();
     let (send, recv) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let vm = vm.clone();
         let thread = scope.spawn(move || {
-            vm.sync(&mut view);
+            vm.lease().unwrap().sync(&mut view);
             send.send(()).unwrap();
         });
         let completed = recv.recv_timeout(std::time::Duration::from_secs(1)).is_ok();
@@ -552,14 +602,14 @@ fn persistent_writable_fastmem_renews_once_per_join_without_remapping() {
     let mut registry = Cpu::memory_context();
     Cpu::initialize_mm(&mut memory).unwrap();
     let vm = memory.execution_state::<shared::Vm>().unwrap();
-    let arena = vm.arena.as_ref().unwrap();
+    let arena = vm.lease().unwrap();
     let mut previous = None;
     for i in 1..=4 {
         let mut view = memory.parallel_view(&mut registry).unwrap();
         Cpu::bind_access(&mut view);
         let before = memory.revision();
-        vm.sync(&mut view);
-        vm.sync(&mut view);
+        vm.lease().unwrap().sync(&mut view);
+        vm.lease().unwrap().sync(&mut view);
         assert_eq!(arena.sync_calls.load(Ordering::Relaxed), i);
         if i == 1 {
             assert!(arena.project(&mut view, 0x20000, true));
@@ -600,7 +650,8 @@ fn concurrent_sync_rechecks_the_published_version_after_the_mutex() {
         })
         .collect();
     let vm = memory.execution_state::<shared::Vm>().unwrap();
-    let guard = vm.arena.as_ref().unwrap().editor.lock().unwrap();
+    let pinned = vm.lease().unwrap();
+    let guard = pinned.editor.lock().unwrap();
     let barrier = std::sync::Barrier::new(7);
     std::thread::scope(|scope| {
         let threads: Vec<_> = views
@@ -610,7 +661,7 @@ fn concurrent_sync_rechecks_the_published_version_after_the_mutex() {
                 let barrier = &barrier;
                 scope.spawn(move || {
                     barrier.wait();
-                    vm.sync(&mut view);
+                    vm.lease().unwrap().sync(&mut view);
                 })
             })
             .collect();
@@ -620,14 +671,85 @@ fn concurrent_sync_rechecks_the_published_version_after_the_mutex() {
             thread.join().unwrap();
         }
     });
-    assert_eq!(
-        vm.arena
-            .as_ref()
-            .unwrap()
-            .sync_calls
-            .load(Ordering::Relaxed),
-        1
-    );
+    assert_eq!(pinned.sync_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn data_load_from_code_keeps_the_instruction_observer() {
+    use trames_engine::Cpu as _;
+    // ldr w1,[x0] / svc #0 / literal in the same RX granule.
+    let mut memory = memory(&[0xb9400001, 0xd4000001, 0x12345678]);
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    Cpu::bind_access(&mut view);
+    assert_eq!(view.fetch_u32(0x10000).unwrap(), 0xb9400001);
+    let token = view.instruction_sharing_identity(0x10000).unwrap();
+    let mut engine = super::super::Engine::default();
+    let mut cpu = Cpu::new(0x10000, 0x23ff0);
+    cpu.set_x(0, 0x10008);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+        SliceOutcome::Syscall { .. }
+    ));
+    assert_eq!(cpu.x(1), 0x12345678);
+    assert_eq!(view.instruction_sharing_identity(0x10000), Some(token));
+    assert!(view.write_array(0x10008, [0u8; 4]).is_err());
+}
+
+#[test]
+fn deferred_execution_promotes_only_after_repeated_checked_visits() {
+    let mut memory = memory(&[0x91000421, 0x91000421, 0xd4000001]);
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
+    let cache = memory.execution_state::<shared::Vm>().unwrap().caches[1].clone();
+    for _ in 0..64 {
+        cache.reset();
+    }
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    Cpu::bind_access(&mut view);
+    let mut engine = super::super::Engine::default();
+    engine.set_statistics(true);
+    let mut cpu = Cpu::new(0x10000, 0x23ff0);
+    for visit in 1..=32 {
+        cpu.set_pc(0x10000);
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+            SliceOutcome::Syscall { instructions: 0 }
+        ));
+        assert_eq!(cpu.x(1), 2 * visit);
+        assert!(!cache.has_active(0x10000));
+    }
+    assert_eq!(engine.stats.fallback_instructions, 64);
+    assert_eq!(cache.validation_calls(), 0);
+    cpu.set_pc(0x10000);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+        SliceOutcome::Syscall { instructions: 0 }
+    ));
+    assert_eq!(cpu.x(1), 66);
+    assert_eq!(engine.stats.fallback_instructions, 64);
+    assert_eq!(cache.validation_calls(), 1);
+    assert!(cache.has_active(0x10000));
+
+    // A bounded cooperative call still executes whole blocks and reports
+    // their credit in its independent native cache.
+    let bounded = memory.execution_state::<shared::Vm>().unwrap().caches[0].clone();
+    cpu.set_pc(0x10000);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut view, 3),
+        SliceOutcome::Syscall { instructions: 3 }
+    ));
+    assert_eq!(cpu.x(1), 68);
+    assert!(bounded.has_active(0x10000));
+    cpu.single_step = true;
+    cpu.set_pc(0x10000);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut view, 1),
+        SliceOutcome::Yield { instructions: 1 }
+    ));
+    assert_eq!(cpu.x(1), 69);
+    assert_eq!(cpu.pc(), 0x10004);
 }
 
 #[test]
@@ -696,6 +818,8 @@ fn data_vmas_keep_code_proofs_but_execute_changes_and_ic_do_not() {
     assert_eq!(cache.validation_calls(), 1);
     let original = memory.instruction_revision();
     memory.map(0x40000, 16384, Permissions::RW).unwrap();
+    call(run(&mut memory), 1);
+    memory.discard(0x40000, 16384).unwrap();
     call(run(&mut memory), 1);
     memory.protect(0x40000, 16384, Permissions::NONE).unwrap();
     call(run(&mut memory), 1);

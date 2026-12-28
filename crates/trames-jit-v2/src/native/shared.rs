@@ -4,14 +4,29 @@ use super::{code_cache, fastmem, Stop};
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock, Weak,
     },
+    time::Instant,
 };
 
+static VMS: OnceLock<Mutex<HashMap<u64, Weak<Vm>>>> = OnceLock::new();
+
+struct Resident {
+    arena: Arc<fastmem::Arena>,
+    used: Instant,
+}
+
+#[derive(Default)]
+struct Residency {
+    current: Option<Resident>,
+    // Layout hints only. The mm's pages and active aliases remain the
+    // sole owners of the underlying slabs.
+    allocators: Vec<trames_memory::FastmemAllocator>,
+}
+
 pub struct Vm {
-    pub(super) membase: Arc<AtomicUsize>,
-    pub(super) arena: Option<Arc<fastmem::Arena>>,
+    resident: Mutex<Residency>,
     // Bounded diagnostic execution and cooperative execution have different
     // exits. Never link their blocks together, even on simultaneous workers.
     pub(super) caches: [Arc<code_cache::Cache>; 2],
@@ -65,10 +80,37 @@ impl Vm {
             .filter(|s| s.active.load(Ordering::Acquire))
             .count()
     }
-    pub fn sync(&self, view: &mut trames_memory::parallel::View) {
-        if let Some(arena) = &self.arena {
-            arena.sync(view);
+    // Pin for the entire worker assignment, including sync, faults and exits.
+    // A sleeping mm retains its code and canonical pages even if its aliases
+    // must be retired. Generated code takes membase from each new entry.
+    pub(super) fn lease(&self) -> Option<Arc<fastmem::Arena>> {
+        let mut slot = self.resident.lock().unwrap();
+        if let Some(resident) = slot.current.as_mut() {
+            resident.used = Instant::now();
+            return Some(resident.arena.clone());
         }
+        let mut arena = match fastmem::Arena::new() {
+            Ok(arena) => arena,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Reuse the aligned VA without dropping the reservation
+                // between owners. Never hold the registry or victim slot
+                // lock while revoking its old physical aliases.
+                let candidates: Vec<_> = VMS.get()?.lock().unwrap().values().cloned().collect();
+                let mut arena = take_idle(&candidates)?;
+                arena.recycle();
+                arena
+            }
+            Err(_) => return None,
+        };
+        if !slot.allocators.is_empty() {
+            arena.swap_allocators(&mut slot.allocators);
+        }
+        let arena = Arc::new(arena);
+        slot.current = Some(Resident {
+            arena: arena.clone(),
+            used: Instant::now(),
+        });
+        Some(arena)
     }
 
     pub(super) fn bind(self: &Arc<Self>, id: u64) -> Binding {
@@ -106,20 +148,46 @@ impl Vm {
         }
     }
 }
+// Only the slot can issue a new lease. Recheck the owner count under that
+// same lock after selection so a worker entering meanwhile always wins.
+fn take_idle(candidates: &[Weak<Vm>]) -> Option<fastmem::Arena> {
+    let (used, vm) = candidates
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter_map(|vm| {
+            let used = {
+                let slot = vm.resident.try_lock().ok()?;
+                let entry = slot.current.as_ref()?;
+                (Arc::strong_count(&entry.arena) == 1).then_some(entry.used)?
+            };
+            Some((used, vm))
+        })
+        .min_by_key(|(used, _)| *used)?;
+    let mut slot = vm.resident.try_lock().ok()?;
+    let entry = slot.current.as_ref()?;
+    if entry.used != used || Arc::strong_count(&entry.arena) != 1 {
+        return None;
+    }
+    let entry = slot.current.take()?;
+    let mut arena = match Arc::try_unwrap(entry.arena) {
+        Ok(arena) => arena,
+        Err(arena) => {
+            slot.current = Some(Resident { arena, used });
+            return None;
+        }
+    };
+    arena.swap_allocators(&mut slot.allocators);
+    Some(arena)
+}
+
 pub fn acquire(identity: u64) -> Arc<Vm> {
-    static VMS: OnceLock<Mutex<HashMap<u64, Weak<Vm>>>> = OnceLock::new();
     let mut vms = VMS.get_or_init(Mutex::default).lock().unwrap();
     if let Some(vm) = vms.get(&identity).and_then(Weak::upgrade) {
         return vm;
     }
     vms.retain(|_, vm| vm.strong_count() != 0);
-    let arena = fastmem::Arena::new().ok();
-    let membase = arena
-        .as_ref()
-        .map_or_else(|| Arc::new(AtomicUsize::new(0)), |a| a.membase.clone());
     let vm = Arc::new(Vm {
-        membase,
-        arena: arena.map(Arc::new),
+        resident: Mutex::default(),
         caches: Default::default(),
         workers: Mutex::default(),
     });
@@ -136,6 +204,24 @@ impl trames_memory::ExecutionState for Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_idle_mms_lose_aliases_and_reentry_preserves_the_code_cache() {
+        let vm = acquire(u64::MAX - 12);
+        let candidates = [Arc::downgrade(&vm)];
+        let first = vm.lease().unwrap();
+        let previous = Arc::downgrade(&first);
+        let second = vm.lease().unwrap();
+        let generation = vm.caches[1].generation();
+        assert!(Arc::ptr_eq(&first, &second));
+        drop(first);
+        assert!(take_idle(&candidates).is_none());
+        drop(second);
+        drop(take_idle(&candidates).unwrap());
+        assert!(previous.upgrade().is_none());
+        let _fresh = vm.lease().unwrap();
+        assert!(Arc::ptr_eq(&generation, &vm.caches[1].generation()));
+    }
+
     #[test]
     fn bound_worker_reuses_a_slot_and_replaces_only_the_assignment_token() {
         let vm = acquire(u64::MAX - 11);

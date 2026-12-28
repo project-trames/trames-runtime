@@ -158,7 +158,8 @@ pub use backing::{
 };
 use core::{cell::Cell, fmt, sync::atomic::AtomicU64, sync::atomic::Ordering};
 pub use cpu_memory::{
-    CpuMemory, CpuSlice, InstructionEpochs, InterpreterPage, InterpreterScope, PageWriter,
+    CpuMemory, CpuSlice, InstructionEpochs, InstructionProof, InterpreterPage, InterpreterScope,
+    PageWriter,
 };
 pub use native_access::{NativeAccessError, NativeMemory, Transfer};
 use residency::{Account, Charge};
@@ -1093,6 +1094,7 @@ impl Memory {
             self.owner.code_revision,
             self.backing_epoch()
                 .wrapping_add(self.owner.mm.ic_epoch.load(Ordering::Acquire))
+                .wrapping_add(self.owner.mm.file_code_epoch.load(Ordering::Acquire))
                 .wrapping_add({
                     #[cfg(any(feature = "software-execution", test))]
                     {
@@ -2013,6 +2015,23 @@ mod tests {
             ))
             .is_err());
         assert!(other.execution_state::<State>().is_none());
+    }
+
+    #[cfg(feature = "native-code")]
+    #[test]
+    fn discard_always_advances_mapping_tokens_but_only_code_ranges_expire_native_proofs() {
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.map(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
+        memory.write_array(0x1000, [42u8]).unwrap();
+        let code = memory.owner.executable_revision;
+        let before = memory.instruction_revision();
+        memory.discard(0x1000, PAGE_SIZE).unwrap();
+        assert_eq!(memory.read_array::<1>(0x1000).unwrap(), [0]);
+        assert_ne!(memory.instruction_revision(), before);
+        assert_eq!(memory.owner.executable_revision, code);
+        memory.discard(0x1000, 2 * PAGE_SIZE).unwrap();
+        assert_ne!(memory.owner.executable_revision, code);
     }
 
     #[cfg(feature = "native-code")]

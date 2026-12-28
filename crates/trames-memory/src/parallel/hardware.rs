@@ -128,6 +128,13 @@ impl View {
         self.snapshot.executable_revision
     }
 
+    /// Checked instruction stores by this worker only. The registry epoch
+    /// also sees concurrent writers in other address spaces.
+    #[cfg(feature = "native-code")]
+    pub fn fastmem_code_stores(&self) -> u64 {
+        self.code_stores.get()
+    }
+
     pub fn fastmem_write_round(&self) -> u64 {
         self.snapshot.dirty_pages.grant_round()
     }
@@ -442,6 +449,39 @@ impl View {
             crate::SharedMapping,
         ) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
     ) -> Result<HardwareAdmission, MemoryError> {
+        let source = self.admission_source(address, access)?;
+        // SAFETY: inherited hardware admission and storage contract.
+        unsafe { self.export_admitted(source, address, access, allocate, import) }
+    }
+
+    /// A JIT data alias would replace the executable page's observed bytes
+    /// with hardware storage. Leave these accesses on the checked path.
+    ///
+    /// # Safety
+    /// Same mapping and storage requirements as `admit_hardware_page`.
+    #[cfg(feature = "native-code")]
+    pub unsafe fn admit_fastmem_data(
+        &self,
+        address: u64,
+        access: Access,
+        allocate: impl FnOnce(Option<&[u8]>) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
+        import: impl FnOnce(
+            crate::SharedMapping,
+        ) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
+    ) -> Result<Option<HardwareAdmission>, MemoryError> {
+        let source = self.admission_source(address, access)?;
+        if source.permissions().execute {
+            return Ok(None);
+        }
+        // SAFETY: inherited hardware admission and storage contract.
+        unsafe { self.export_admitted(source, address, access, allocate, import) }.map(Some)
+    }
+
+    fn admission_source(
+        &self,
+        address: u64,
+        access: Access,
+    ) -> Result<HardwarePage<'_>, MemoryError> {
         assert!(self.fastmem);
         if !self.mm().mappings.with(|root| {
             root.as_ref()
@@ -450,9 +490,7 @@ impl View {
             return Err(MemoryError::InvalidRange);
         }
         Memory::end(address, 1)?;
-        let source = self.hardware_access(address, access)?;
-        // SAFETY: inherited hardware admission and storage contract.
-        unsafe { self.export_admitted(source, address, access, allocate, import) }
+        self.hardware_access(address, access)
     }
     unsafe fn export_admitted(
         &self,

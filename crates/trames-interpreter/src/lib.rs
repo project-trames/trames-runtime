@@ -360,6 +360,46 @@ impl Cpu {
         drop(scope);
         result
     }
+
+    /// Execute a short, checked prefix for a cooperative dispatcher. Return
+    /// the number of preceding Continue events and the last step's result.
+    /// Only the memory provider may offer side-effect-free lookahead. Leave
+    /// branches, interrupts, a new reservation and code changes to the caller.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn step_prefix(
+        &mut self,
+        memory: &mut impl CpuMemory,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> (u64, Result<Event, CpuFault>) {
+        let pc = self.pc;
+        let mut words = [0; 32];
+        let source = memory.instruction_identity();
+        let count = match memory.fetch_instruction_words(pc, &mut words) {
+            Ok(n) if (1..=words.len()).contains(&n) => n,
+            Ok(_) => return (0, self.step(memory)),
+            Err(error) => return (0, Err(CpuFault::Memory { pc, error })),
+        };
+        let scope = trames_compute::Scope::new(self.fpcr, self.fpsr);
+        let mut index = 0;
+        let last = loop {
+            let next = self.pc.wrapping_add(4);
+            let result = self.execute_instruction(words[index], memory);
+            if !matches!(result, Ok(Event::Continue))
+                || index + 1 == count
+                || self.pc != next
+                || self.has_exclusive()
+                || interrupted()
+                || memory.instruction_identity() != source
+            {
+                break result;
+            }
+            index += 1;
+        };
+        self.fpsr |= trames_compute::status();
+        drop(scope);
+        (index as u64, last)
+    }
+
     fn execute_instruction(
         &mut self,
         ins: u32,
@@ -786,6 +826,68 @@ mod tests {
         m.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         m
     }
+    #[test]
+    fn checked_prefix_preserves_pc_events_interrupts_and_faults() {
+        let mut m = code(&[0x91000400, 0x91000400, 0x14000002, 0x91000400, 0xd4000001]);
+        let mut view = m.parallel_view(&mut Default::default()).unwrap();
+        let mut c = Cpu::new(0x1000, 0x2000);
+        assert!(matches!(
+            c.step_prefix(&mut view, || true),
+            (0, Ok(Event::Continue))
+        ));
+        assert_eq!((c.pc, c.x(0)), (0x1004, 1));
+        assert!(matches!(
+            c.step_prefix(&mut view, || false),
+            (1, Ok(Event::Continue))
+        ));
+        assert_eq!((c.pc, c.x(0)), (0x1010, 2));
+        assert!(matches!(
+            c.step_prefix(&mut view, || false),
+            (0, Ok(Event::Syscall))
+        ));
+        assert_eq!(c.pc, 0x1014);
+
+        let mut m = code(&[0xd503201f, 0xf9400020, 0xd4000001]);
+        let mut view = m.parallel_view(&mut Default::default()).unwrap();
+        c.pc = 0x1000;
+        assert!(matches!(
+            c.step_prefix(&mut view, || false),
+            (1, Err(CpuFault::Memory { pc: 0x1004, .. }))
+        ));
+        assert_eq!(c.pc, 0x1004);
+        c.pc = 0x2000;
+        assert!(matches!(
+            c.step_prefix(&mut view, || false),
+            (0, Err(CpuFault::Memory { pc: 0x2000, .. }))
+        ));
+    }
+    #[test]
+    fn checked_prefix_returns_at_exclusive_load_and_instruction_invalidation() {
+        // LDAXR x8, [x0] must not consume the next instruction.
+        let mut m = code(&[0xd503201f, 0xc85ffc08, 0xd4000001]);
+        m.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut view = m.parallel_view(&mut Default::default()).unwrap();
+        let mut c = Cpu::new(0x1000, 0x3000);
+        c.set_x(0, 0x2000);
+        assert!(matches!(
+            c.step_prefix(&mut view, || false),
+            (1, Ok(Event::Continue))
+        ));
+        assert!(c.has_exclusive());
+        assert_eq!(c.pc, 0x1008);
+
+        // IC IVAU, x0 publishes code via the mm, including other aliases.
+        let mut m = code(&[0xd50b7520, 0xd4000001]);
+        let mut view = m.parallel_view(&mut Default::default()).unwrap();
+        let mut c = Cpu::new(0x1000, 0x2000);
+        c.set_x(0, 0x1000);
+        assert!(matches!(
+            c.step_prefix(&mut view, || false),
+            (0, Ok(Event::Continue))
+        ));
+        assert_eq!(c.pc, 0x1004);
+    }
+
     #[test]
     fn native_stub_reached_prefix_matches_exact_reference_and_smc() {
         let words = [0xd28000d0, 0xf2a00030, 0xd2824691, 0xd44a8a40, 0xd65f03c0];

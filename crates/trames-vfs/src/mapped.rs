@@ -365,7 +365,13 @@ struct RangeChange {
 #[derive(Default)]
 struct MappingHistory {
     ranges: VecDeque<RangeChange>,
-    code: Vec<alloc::sync::Weak<AtomicU64>>,
+    code: Vec<CodeObserver>,
+}
+struct CodeObserver {
+    epoch: alloc::sync::Weak<AtomicU64>,
+    // A conservative span per observer. Gaps or retired mappings may
+    // cause extra checks, but a known disjoint data write can be ignored.
+    span: Range<u64>,
 }
 pub(super) struct MappingState {
     shared_offsets: AtomicU64,
@@ -465,7 +471,8 @@ impl MappingState {
         let before = self.domain().1;
         self.generation.fetch_add(1, Ordering::Relaxed);
         let after = self.domain().1;
-        if let Some(bytes) = bytes.filter(|r| r.start < r.end) {
+        let changed = bytes.filter(|r| r.start < r.end);
+        if let Some(bytes) = changed.clone() {
             if let Some(last) = changes
                 .back_mut()
                 .filter(|last| last.after == before && bytes == last.bytes)
@@ -490,8 +497,13 @@ impl MappingState {
         // additional byte lock or per-access observer is needed.
         if code_changed {
             history.code.retain(|observer| {
-                if let Some(epoch) = observer.upgrade() {
-                    epoch.fetch_add(1, Ordering::Release);
+                if let Some(epoch) = observer.epoch.upgrade() {
+                    if changed
+                        .as_ref()
+                        .is_none_or(|r| r.start < observer.span.end && observer.span.start < r.end)
+                    {
+                        epoch.fetch_add(1, Ordering::Release);
+                    }
                     true
                 } else {
                     false
@@ -1629,13 +1641,20 @@ impl PageBacking for FileMapping {
     fn watch_instruction_epoch(&self, epoch: &Arc<AtomicU64>) {
         let observer = Arc::downgrade(epoch);
         let mut history = self.state.changes.borrow_mut();
-        history.code.retain(|observer| observer.strong_count() != 0);
-        if !history
+        history.code.retain(|entry| entry.epoch.strong_count() != 0);
+        let end = self.offset.saturating_add(PAGE_SIZE);
+        if let Some(entry) = history
             .code
-            .iter()
-            .any(|existing| existing.ptr_eq(&observer))
+            .iter_mut()
+            .find(|entry| entry.epoch.ptr_eq(&observer))
         {
-            history.code.push(observer);
+            entry.span.start = entry.span.start.min(self.offset);
+            entry.span.end = entry.span.end.max(end);
+        } else {
+            history.code.push(CodeObserver {
+                epoch: observer,
+                span: self.offset..end,
+            });
         }
     }
     fn refault_extent(&self) -> Option<(u64, u64)> {
@@ -3066,6 +3085,22 @@ mod tests {
         );
         let mut registry = Registry::default();
         let view = memory.parallel_view(&mut registry).unwrap();
+        // Another executable file on the same worker registry has an
+        // independent change stream, even while both Views are borrowed.
+        let other_fd = v.memfd_create(b"other-code", 0).unwrap();
+        v.truncate_fd(other_fd, PAGE_SIZE).unwrap();
+        let mut other = Memory::default();
+        mapped(
+            &v,
+            &mut other,
+            other_fd,
+            0x10000,
+            PAGE_SIZE,
+            true,
+            Permissions::RX,
+        );
+        let peer = other.parallel_view(&mut registry).unwrap();
+        let unrelated = peer.instruction_identity();
         let before = view.instruction_identity();
         assert_eq!(view.fetch_u32(0x10000).unwrap(), 0xd2800020);
         let page_before = view.instruction_page_identity(0x10000).unwrap();
@@ -3075,6 +3110,7 @@ mod tests {
         v.seek(fd, 0, 0).unwrap();
         v.write(fd, &0xd2800060u32.to_le_bytes()).unwrap();
         assert_eq!(view.fetch_u32(0x10000).unwrap(), 0xd2800060);
+        assert_eq!(peer.instruction_identity(), unrelated);
         assert_ne!(view.instruction_identity(), before);
         assert_ne!(
             view.instruction_page_identity(0x10000).unwrap(),

@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) fn prepare_frame(
     space: u64,
+    file_code_epoch: &Arc<AtomicU64>,
     page: &mut Page,
     base: u64,
     root_frame: usize,
@@ -228,7 +229,7 @@ pub(super) fn prepare_frame(
             .as_ref()
             .filter(|backing| !backing.private_copy)
         {
-            backing.object.watch_instruction_epoch(&registry.code_epoch);
+            backing.object.watch_instruction_epoch(file_code_epoch);
         }
         bytes.observe_code();
     }
@@ -581,6 +582,7 @@ impl Memory {
             let previous = old.as_ref().and_then(|c| c.snapshot.explicit(base));
             let frame = prepare_frame(
                 original.code_identity,
+                &original.mm.file_code_epoch,
                 page,
                 base,
                 root_frame,

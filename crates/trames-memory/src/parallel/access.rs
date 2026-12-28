@@ -527,6 +527,8 @@ impl View {
             offset,
             len,
             frame.has_backing || self.snapshot.fastmem() || self.fastmem,
+            #[cfg(feature = "native-code")]
+            &self.code_stores,
         );
         if len != 0 && frame.root_frame == usize::MAX {
             self.mm().mark_private_writes();
@@ -1572,13 +1574,38 @@ impl CpuMemory for View {
                 .then_some(self.snapshot.anonymous.code_epoch().as_ref()),
             Some(&self.mm().ic_epoch), // address-space-local IC publication
             self.snapshot.external_code.then(backing::external_epoch),
+            Some(&self.mm().file_code_epoch),
         ]))
     }
     fn instruction_sharing_identity(&self, address: u64) -> Option<(u64, u64, u64)> {
-        if self.userfaults_active() {
+        self.instruction_proof(address & !3, &mut None)
+            .map(|(_, shared)| shared)
+    }
+    fn instruction_proof(
+        &self,
+        address: u64,
+        slot: &mut Option<usize>,
+    ) -> Option<crate::InstructionProof> {
+        if self.userfaults_active() || !address.is_multiple_of(4) {
             return None;
         }
-        let frame = self.frame(address, Access::Execute).ok()?;
+        Memory::end(address, 4).ok()?;
+        // A published snapshot has exactly one explicit frame per live
+        // address. Its stable slot can be removed, reused or belong to an
+        // entirely different snapshot on the next call. Check both the page
+        // and the original access conditions before borrowing its bytes.
+        let base = address & !(PAGE_SIZE - 1);
+        let frame = match slot
+            .and_then(|i| self.snapshot.frames.get(i))
+            .filter(|f| f.base == base)
+        {
+            Some(frame) => self.explicit_access(frame, address, Access::Execute).ok()?,
+            None => {
+                let frame = self.frame(address, Access::Execute).ok()?;
+                *slot = (frame.root_frame != usize::MAX).then_some(frame.root_frame);
+                frame
+            }
+        };
         if frame.permissions.write {
             return None;
         }
@@ -1586,26 +1613,26 @@ impl CpuMemory for View {
             (frame.bytes.identity, 0)
         } else {
             let page = frame.bytes.mutable()?;
-            // Hardware mode describes the View, not every physical page. Code
-            // still in ordinary storage retains its original byte observer;
-            // actual hardware/external storage remains ineligible below.
-            if !page.owns_private_storage() {
-                return None;
-            }
             // Read-only is a property of this mapping, not a promise that its
             // storage will never be writable again. Ordinary RW epochs may
             // deliberately omit per-store version RMWs. The existing lazy byte
-            // observer also sees those writes and retired raw writer grants.
+            // observer sees those writes and retired raw writer grants. It
+            // checks private storage under its own guard and declines hardware.
             let (id, observed, _) = page.data_token()?;
             (id, observed)
         };
+        let version = frame.bytes.instruction_revision();
         Some((
-            id,
-            observed,
-            frame
-                .bytes
-                .instruction_revision()
-                .wrapping_add(self.mm().ic_epoch.load(Ordering::Acquire)),
+            (
+                self.snapshot.code_identity,
+                frame.bytes.identity,
+                frame.code_revision.wrapping_add(version),
+            ),
+            (
+                id,
+                observed,
+                version.wrapping_add(self.mm().ic_epoch.load(Ordering::Acquire)),
+            ),
         ))
     }
     fn instruction_identity(&self) -> (u64, u64, u64) {
@@ -1619,6 +1646,7 @@ impl CpuMemory for View {
             })
             .wrapping_add(self.mm().ic_epoch.load(Ordering::Acquire))
             .wrapping_add(self.snapshot.backing_revision)
+            .wrapping_add(self.mm().file_code_epoch.load(Ordering::Acquire))
             .wrapping_add(if self.snapshot.external_code {
                 backing::external_revision()
             } else {

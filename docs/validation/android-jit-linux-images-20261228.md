@@ -161,3 +161,7 @@ duration, concurrent build load and progress through boot. They provide
 no throughput estimate. Neither experimental change was adopted.
 Before increasing the number of resident arenas, bound aggregate code
 and mapping pressure across processes and repeat the input round trip.
+
+The [cold-launch follow-up](android-jit-cold-boot-20261228.md) covers
+the subsequent cache limits, idle window reuse, file refaults on fork,
+and frame and input measurements.

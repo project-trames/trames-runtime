@@ -98,11 +98,13 @@ impl<M> core::ops::DerefMut for CpuSlice<'_, M> {
     }
 }
 
-/// Existing live instruction-change counters, borrowed for one CPU entry.
-/// Counter 0 uses acquire ordering (parallel code publication); counters 1/2
-/// retain relaxed backing/external notifications. Mapping custody and immutable
-/// address-space identity stay with the borrowed Memory/View, not these counters.
-pub struct InstructionEpochs<'a>(pub [Option<&'a core::sync::atomic::AtomicU64>; 3]);
+/// Live instruction-change counters borrowed for one CPU entry. The last
+/// covers executable file providers registered by the current mm. Mapping
+/// custody and immutable space identity stay with the borrowed Memory/View.
+pub struct InstructionEpochs<'a>(pub [Option<&'a core::sync::atomic::AtomicU64>; 4]);
+
+/// Mapping and storage identities for a single observed instruction page.
+pub type InstructionProof = ((u64, u64, u64), (u64, u64, u64));
 
 #[cfg(feature = "native-code")]
 fn atomic_transport<M: CpuMemory + ?Sized, T>(
@@ -700,6 +702,18 @@ pub trait CpuMemory {
     /// whose ordinary stores may omit the executable byte-version counter.
     fn instruction_sharing_identity(&self, _address: u64) -> Option<(u64, u64, u64)> {
         None
+    }
+    /// Resolve both halves of a code proof together. The slot is an optional
+    /// lookup hint, never evidence of ownership, content or permissions.
+    /// Providers without stable slots retain the original pair of queries.
+    fn instruction_proof(
+        &self,
+        address: u64,
+        _slot: &mut Option<usize>,
+    ) -> Option<InstructionProof> {
+        self.instruction_page_identity(address)
+            .ok()
+            .zip(self.instruction_sharing_identity(address))
     }
     fn instruction_identity(&self) -> (u64, u64, u64);
     fn instruction_page_identity(&self, address: u64) -> Result<(u64, u64, u64), MemoryError>;
@@ -1423,6 +1437,7 @@ impl CpuMemory for Memory {
             self.owner
                 .has_external_code
                 .then(crate::backing::external_epoch),
+            Some(&self.owner.mm.file_code_epoch),
         ]))
     }
 

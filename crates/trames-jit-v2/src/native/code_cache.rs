@@ -6,8 +6,8 @@ use std::{
     collections::HashMap,
     ptr::NonNull,
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, RwLock, Weak,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, RwLock, Weak,
     },
 };
 
@@ -17,15 +17,56 @@ const CODE: usize = 768 * 1024;
 // ordinary compiler/browser text even before translation expands instructions.
 const LIMIT: usize = 256 * 1024 * 1024;
 
+// An inactive mm may still own translated code. Bound all live code and
+// link mappings together, including retired generations pinned by workers.
+// Preserve room for one full-size pool on small or unknown hosts.
+struct Capacity {
+    chunks: usize,
+    used: AtomicUsize,
+}
+impl Capacity {
+    const fn new(chunks: usize) -> Self {
+        Self {
+            chunks,
+            used: AtomicUsize::new(0),
+        }
+    }
+    fn host() -> &'static Self {
+        static CAPACITY: OnceLock<Capacity> = OnceLock::new();
+        CAPACITY.get_or_init(|| {
+            let physical = trames_shared::memory::native_source().map_or(0, |read| read().total);
+            Self::new((physical / 4).max(LIMIT) / CHUNK)
+        })
+    }
+    fn full(&self) -> bool {
+        self.used.load(Ordering::Relaxed) >= self.chunks
+    }
+    fn reserve(&'static self) -> std::io::Result<Claim> {
+        self.used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used < self.chunks).then_some(used + 1)
+            })
+            .map(|_| Claim(self))
+            .map_err(|_| std::io::ErrorKind::WouldBlock.into())
+    }
+}
+struct Claim(&'static Capacity);
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.0.used.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct Chunk {
     base: NonNull<u8>,
+    _claim: Claim,
 }
 // SAFETY: RX bytes are immutable after publication; RW slots are atomics. Pool
 // allocation is serialized, and each executing Block retains its Chunk owner.
 unsafe impl Send for Chunk {}
 unsafe impl Sync for Chunk {}
 impl Chunk {
-    fn new(granule: usize) -> std::io::Result<Self> {
+    fn new(granule: usize, claim: Claim) -> std::io::Result<Self> {
         let raw = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -51,6 +92,7 @@ impl Chunk {
         }
         let chunk = Self {
             base: NonNull::new(address as *mut u8).expect("non-null mmap"),
+            _claim: claim,
         };
         // Seed one anonymous ancestry while this entire chunk is unpublished.
         // On BTI kernels, first-writing separately split RW pages prevents
@@ -108,10 +150,11 @@ pub struct Compiled {
     pub source: Vec<u32>,
     pub translation: super::emit::Translation,
 }
-type PageIdentity = ((u64, u64, u64), (u64, u64, u64));
+type PageIdentity = trames_memory::InstructionProof;
 #[derive(Clone, Default)]
 struct CodePage {
     address: u64,
+    slot: OnceLock<usize>,
     // Keep raw instruction runs ready for repeated byte validation. An
     // unobserved hardware page must be compared at every cold boundary.
     offsets: Vec<u16>,
@@ -290,9 +333,11 @@ pub struct Cache {
     // or pool destruction. Only final publication takes this short write lock.
     active: RwLock<Active>,
     pool: Mutex<Pool>,
+    capacity: &'static Capacity,
     epoch: AtomicUsize,
     granule: usize,
     source_revision: AtomicUsize,
+    visits: OnceLock<Box<[AtomicU32]>>,
     #[cfg(test)]
     validations: AtomicUsize,
 }
@@ -304,8 +349,10 @@ impl Default for Cache {
             active: RwLock::default(),
             epoch: AtomicUsize::new(pool.generation.id),
             pool: Mutex::new(pool),
+            capacity: Capacity::host(),
             granule: trames_memory::host_mapping_granule(),
             source_revision: AtomicUsize::new(1),
+            visits: OnceLock::new(),
             #[cfg(test)]
             validations: AtomicUsize::new(0),
         }
@@ -315,6 +362,37 @@ pub fn aligned_bytes(words: &[u32]) -> usize {
     std::mem::size_of_val(words).div_ceil(16) * 16
 }
 impl Cache {
+    // Keep small programs and short loops eager. Once a cache has had
+    // sustained publication activity, a first encounter shouldn't reserve
+    // a whole RX granule and translate its speculative successors. Count
+    // misses by PC across workers, never instructions or native hits.
+    pub(super) fn defer(&self, pc: u64) -> bool {
+        const EAGER: usize = 64;
+        const PROMOTE: u32 = 32;
+        if self.capacity.full() {
+            return !self.has_active(pc);
+        }
+        if self.source_revision.load(Ordering::Relaxed) <= EAGER || self.has_active(pc) {
+            return false;
+        }
+        // 256 KiB per busy cache. Collisions and racing stores affect only
+        // when to compile. Even a promoted PC must be fetched and validated
+        // anew, so no code or permission state survives in these hints.
+        let table = self
+            .visits
+            .get_or_init(|| (0..1 << 16).map(|_| AtomicU32::new(0)).collect());
+        let hash = (pc >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let slot = &table[(hash >> 48) as usize];
+        let tag = hash as u32 & !0xff;
+        let old = slot.load(Ordering::Relaxed);
+        let count = if old & !0xff == tag { old & 0xff } else { 0 };
+        if count >= PROMOTE {
+            return false;
+        }
+        slot.store(tag | (count + 1), Ordering::Relaxed);
+        true
+    }
+
     pub fn reset(&self) {
         let mut pool = self.pool.lock().unwrap();
         *pool = Pool::default();
@@ -402,10 +480,11 @@ impl Cache {
         proof: &mut Option<PageIdentity>,
     ) -> bool {
         let page = code.address;
-        let observed = memory
-            .instruction_page_identity(page)
-            .ok()
-            .zip(memory.instruction_sharing_identity(page));
+        let mut slot = code.slot.get().copied();
+        let observed = memory.instruction_proof(page, &mut slot);
+        if let Some(index) = slot {
+            code.slot.get_or_init(|| index);
+        }
         if proof.is_some() && observed == *proof {
             return true;
         }
@@ -508,7 +587,10 @@ impl Cache {
                 drop(retired);
                 self.epoch.store(pool.generation.id, Ordering::Release);
             }
-            pool.tail = Some(Arc::new(Chunk::new(self.granule)?));
+            pool.tail = Some(Arc::new(Chunk::new(
+                self.granule,
+                self.capacity.reserve()?,
+            )?));
             pool.used = 0;
             pool.link_used = 0;
             pool.chunks += 1;
@@ -685,7 +767,9 @@ impl Cache {
                 });
             }
             entries.push((
-                (block.pc, block.source),
+                // Successor fetches reserve 80 words, including for tiny
+                // blocks. Retain only the actual source in long-lived keys.
+                (block.pc, block.source.into_boxed_slice().into_vec()),
                 target as usize + cursor + translation.body,
                 target as usize + cursor,
                 fallback,
@@ -996,6 +1080,100 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn exhausted_capacity_runs_checked_then_retries_publication_after_release() {
+        use trames_engine::{Cpu as _, SliceOutcome};
+        use trames_execution::Registers;
+        use trames_memory::{Memory, Permissions, PAGE_SIZE};
+
+        static ONE: Capacity = Capacity::new(1);
+        let busy = ONE.reserve().unwrap();
+        let mut memory = Memory::default();
+        memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory
+            .write_array(0x10000, 0x91000400u32.to_le_bytes())
+            .unwrap();
+        memory
+            .write_array(0x10004, 0xd4000001u32.to_le_bytes())
+            .unwrap();
+        memory.protect(0x10000, PAGE_SIZE, Permissions::RX).unwrap();
+        let mut cpu = crate::Cpu::new(0x10000, 0x20000);
+        let mut engine = crate::Engine::default();
+        engine.native.cache = Arc::new(Cache {
+            capacity: &ONE,
+            ..Default::default()
+        });
+        engine.set_statistics(true);
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut memory, 2),
+            SliceOutcome::Syscall { instructions: 2 }
+        ));
+        assert_eq!(cpu.x(0), 1);
+        assert_eq!(engine.stats.native_entries, 0);
+        assert!(!engine.native.cache.has_active(0x10000));
+        drop(busy);
+        cpu.set_pc(0x10000);
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, &mut memory, 2),
+            SliceOutcome::Syscall { instructions: 2 }
+        ));
+        assert_eq!(cpu.x(0), 2);
+        assert!(engine.stats.native_entries > 0);
+        assert!(engine.native.cache.has_active(0x10000));
+        drop(engine);
+        assert!(!ONE.full());
+    }
+
+    #[test]
+    fn shared_capacity_counts_a_retired_chunk_until_the_last_native_user_leaves() {
+        static ONE: Capacity = Capacity::new(1);
+        let cache = || Cache {
+            capacity: &ONE,
+            ..Default::default()
+        };
+        let a = cache();
+        let b = cache();
+        let first = a.publish_batch(vec![sample(1, false)]).unwrap();
+        assert!(!a.defer(4));
+        assert!(b.defer(8));
+        a.reset();
+        assert_eq!(
+            b.publish_batch(vec![sample(2, false)])
+                .err()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(!b.has_active(8));
+        drop(first);
+        assert!(!b.defer(8));
+        b.publish_batch(vec![sample(2, false)]).unwrap();
+        b.reset();
+        assert!(!ONE.full());
+    }
+
+    #[test]
+    fn only_unpublished_targets_in_busy_caches_defer_translation() {
+        let cache = Cache::default();
+        assert!(!cache.defer(0x1000));
+        assert!(cache.visits.get().is_none());
+        for id in 1..=64 {
+            cache.publish_batch(vec![sample(id, false)]).unwrap();
+        }
+        assert!(!cache.defer(4));
+        for _ in 0..32 {
+            assert!(cache.defer(0x1000));
+        }
+        assert!(!cache.defer(0x1000));
+        assert!(cache.defer(0x1004));
+        cache
+            .publish_batch(vec![sample(0x1004 / 4, false)])
+            .unwrap();
+        assert!(!cache.defer(0x1004));
+        cache.reset();
+        assert!(cache.active(0x1004).is_none());
+    }
+
     #[test]
     fn overlapping_sources_keep_unchanged_page_snapshots_and_conflicting_words() {
         let mut pool = Pool::default();

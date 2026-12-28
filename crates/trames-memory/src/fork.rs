@@ -53,18 +53,33 @@ fn inherit(
     cow_parents: &mut Slots<Arc<Charge>>,
 ) -> Result<Page, MemoryError> {
     let mut page = source.clone();
-    if isolate_bytes {
-        page.bytes = isolate(source)?;
-    }
-    page.charge = inherit_charge(
-        &source.charge,
-        account,
-        source
+    page.charge = if !isolate_bytes
+        && source
             .backing
             .as_ref()
-            .is_none_or(|b| !b.shared && b.private_copy),
-        cow_parents,
-    )?;
+            .and_then(Backed::clean_file_extent)
+            .is_some()
+    {
+        // Keep the explicit provider and permissions, with an absent child
+        // PTE. The first real access goes through normal file admission.
+        if !page.bytes.is_zero() {
+            page.bytes = try_arc(PageBytes::Zero)?;
+        }
+        Charge::try_new(account)?
+    } else {
+        if isolate_bytes {
+            page.bytes = isolate(source)?;
+        }
+        inherit_charge(
+            &source.charge,
+            account,
+            source
+                .backing
+                .as_ref()
+                .is_none_or(|b| !b.shared && b.private_copy),
+            cow_parents,
+        )?
+    };
     page.register_backing();
     #[cfg(any(feature = "software-execution", test))]
     {
@@ -298,6 +313,19 @@ impl Memory {
                 // Explicit file descriptors and isolated copies retain
                 // their original provider/immutable storage contract.
                 let owner = self.sparse_descriptor(base)?;
+                // The child's sparse VMA already names the exact provider.
+                // Avoid copying its clean leaf or retaining the parent's RSS.
+                if !isolate
+                    && !cloned.owner.has_arena()
+                    && source
+                        .page
+                        .backing
+                        .as_ref()
+                        .zip(owner.page.backing.as_ref())
+                        .is_some_and(|(template, leaf)| template.reconstructs(base, leaf))
+                {
+                    continue;
+                }
                 // An inherited private copy needs EOF notifications even
                 // before the child installs its first leaf. Register before
                 // sampling validity. The unpublished child has no active
