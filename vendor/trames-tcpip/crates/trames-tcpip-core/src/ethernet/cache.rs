@@ -39,6 +39,47 @@ impl Entry {
 }
 
 impl Port {
+    #[cfg(feature = "autoconf")]
+    pub(super) fn revalidate_neighbors(&mut self) {
+        // Recheck only queued packets. Do not lose reachability knowledge
+        // just because a different address or gateway was withdrawn.
+        let mut cache = core::mem::take(&mut self.cache);
+        cache.retain(|&ip, entry| {
+            if !ip.is_ipv6() {
+                return true;
+            }
+            let mut queue = core::mem::take(&mut entry.queue);
+            while let Some(bytes) = queue.pop_front() {
+                if let Ok(packet) = IpPacket::parse(&bytes)
+                    && self.local(packet.header.source)
+                    && bytes.len() <= self.link.mtu
+                    && let Some(next) =
+                        self.next_hop_from(packet.header.source, packet.header.destination)
+                {
+                    if next == ip {
+                        entry.queue.push_back(bytes);
+                    } else {
+                        self.link
+                            .retry
+                            .push_back((Ipv6Addr::UNSPECIFIED.into(), bytes));
+                    }
+                } else {
+                    self.pending -= 1;
+                    self.stats.pending_drops += 1;
+                }
+            }
+            if entry.queue.is_empty() && entry.mac.is_none() {
+                if let Some(at) = entry.due {
+                    self.deadlines.remove(&(at, ip));
+                }
+                return false;
+            }
+            true
+        });
+        self.cache = cache;
+        self.ready
+            .retain(|ip| self.cache.get(ip).is_some_and(|e| !e.queue.is_empty()));
+    }
     pub fn neighbor(&self, ip: IpAddr) -> Option<(NeighborState, Option<Mac>)> {
         self.cache.get(&ip).map(|e| (e.state(self.now), e.mac))
     }
@@ -52,7 +93,7 @@ impl Port {
             }
             e.used = self.now;
             e.probes = 0;
-            // Spread the 30 second base reachable interval across hosts.
+            // Spread the base reachable interval across hosts.
             let b = match ip {
                 IpAddr::V4(v) => v.to_bits(),
                 IpAddr::V6(v) => v.to_bits() as u32,
@@ -60,9 +101,26 @@ impl Port {
             let seed = u32::from_be_bytes(self.mac[2..].try_into().unwrap())
                 ^ b
                 ^ self.now.total_millis() as u32;
-            let delay = 15_000 + u64::from(seed.wrapping_mul(2654435761) % 30_001);
+            #[cfg(feature = "autoconf")]
+            let base = if let IpAddr::V6(router) = ip {
+                self.link.recover(router);
+                self.link.reachable_ms
+            } else {
+                30_000
+            };
+            #[cfg(not(feature = "autoconf"))]
+            let base = 30_000;
+            let delay = u64::from((base / 2 + seed.wrapping_mul(2654435761) % (base + 1)).max(1));
             e.confirmed_until = self.now + Duration::from_millis(delay);
         }
+    }
+    #[cfg(feature = "autoconf")]
+    pub(super) fn probe_router(&mut self, router: Ipv6Addr) {
+        let ip = IpAddr::V6(router);
+        if self.cache.get(&ip).is_some_and(|e| e.due.is_some()) || !self.reserve(ip) {
+            return;
+        }
+        let _ = self.solicit(ip, self.cache[&ip].mac);
     }
     fn reserve(&mut self, ip: IpAddr) -> bool {
         if self.cache.contains_key(&ip) {
@@ -192,11 +250,27 @@ impl Port {
             if entry.probes >= 3 || !self.solicit(ip, mac) {
                 let e = self.cache.remove(&ip).unwrap();
                 self.stats.resolution_failures += 1;
+                #[cfg(feature = "autoconf")]
+                if let IpAddr::V6(router) = ip
+                    && self.link.fail(router, self.now)
+                {
+                    self.link
+                        .retry
+                        .extend(e.queue.into_iter().map(|packet| (ip, packet)));
+                    continue;
+                }
                 self.stats.pending_drops += e.queue.len() as u64;
                 self.pending -= e.queue.len();
                 continue;
             }
-            let next = self.now + Duration::from_secs(1);
+            let interval = Duration::from_secs(1);
+            #[cfg(feature = "autoconf")]
+            let interval = if ip.is_ipv6() {
+                self.link.retransmit
+            } else {
+                interval
+            };
+            let next = self.now + interval;
             let e = self.cache.get_mut(&ip).unwrap();
             e.probes += 1;
             e.due = Some(next);

@@ -28,7 +28,9 @@ configurations require an allocator supplied by the embedding program.
 
 With `features = ["ethernet"]`, use `ethernet::Port` as a device for Ethernet II frames. It owns ARP, IPv6 neighbor discovery, default next hops, retry deadlines and bounded queues. The caller owns driver I/O, VLAN selection and the clock. See the module docs for the event loop order.
 
-The `autoconf` feature includes Ethernet. Wrap the port in `ethernet::autoconf::Client` for DHCPv4, IPv6 router discovery, duplicate address detection, /64 SLAAC and DNS server lifetimes. Use `advance` to publish changes to the interface and `poll_at` to schedule the next turn. The embedding application supplies a seed and interface identifier. See the [Linux TAP example](https://github.com/project-trames/trames-tcpip/blob/main/crates/trames-tcpip-core/examples/ip_echo.rs).
+The `autoconf` feature includes Ethernet. Wrap the port in `ethernet::autoconf::Client` for DHCPv4, IPv6 router discovery, duplicate detection, /64 SLAAC, router preferences, more-specific routes, and DNS server and search list lifetimes. Use `advance` to publish changes and `poll_at` to schedule the next turn. The caller supplies a seed and interface identifier. `Client::with_ipv6` optionally enables stateful or information-only DHCPv6 and temporary address rotation. See the [IPv6 guide](https://github.com/project-trames/trames-tcpip/blob/main/docs/ipv6.md) and the [Linux TAP example](https://github.com/project-trames/trames-tcpip/blob/main/crates/trames-tcpip-core/examples/ip_echo.rs).
+
+Without optional features, `iface::select_ipv6_source` ranks usable sources on the selected device. `Device::ipv6_mtu` defaults to `Device::mtu`. Forward it through device wrappers that support a lower IPv6 link MTU.
 
 ## Optional async support
 
@@ -89,7 +91,7 @@ Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.9"
+trames-tcpip-core = "0.10"
 ```
 
 Implement `Device` for your layer-3 packet link, then drive `Interface` on packet arrival, socket I/O, or timer expiry:
@@ -145,7 +147,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.9.0`. Routing, Ethernet switching, ARP/NDP, firewall policy, and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.10.0`. The optional Ethernet port handles ARP, NDP and local next hops. Inter-interface routing, Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
 
 ## License
 

@@ -52,15 +52,20 @@ The port handles [ARP](https://www.rfc-editor.org/rfc/rfc826) and [IPv6 Neighbor
 Enable `autoconf` (includes `ethernet`) to wrap a port in `ethernet::autoconf::Client`. Supply a new random seed for each acquisition. IPv6 needs a caller-provided, nonzero 64-bit interface identifier. The client applies its configuration to one interface, preserves initial static addresses, and reports DNS servers to the caller. It never edits the host network. Call `advance` before processing frames and again after input. Combine its `poll_at` with the interface deadline. Use `restart` after a link change.
 
 - [DHCPv4](https://www.rfc-editor.org/rfc/rfc2131) selects an offer, requests the address, checks for [ARP conflicts](https://www.rfc-editor.org/rfc/rfc5227) and announces it before use. It handles renewal, rebinding, expiry and negative replies. Initial leases need a subnet mask, lease time and server identifier. Option overload, persistent lease storage and server operation are outside the client.
-- The [IPv6 client](https://www.rfc-editor.org/rfc/rfc4862) checks link-local and autonomous addresses for duplicates, solicits routers and tracks /64 addresses, on-link prefixes, default routers and [recursive DNS servers](https://www.rfc-editor.org/rfc/rfc8106) independently. Preferred addresses take priority over deprecated ones for new flows. It uses one interface identifier per link. It does not implement DHCPv6, temporary address rotation, router preference extensions or full RFC 6724 selection.
+- The [IPv6 client](https://www.rfc-editor.org/rfc/rfc4862) checks addresses for duplicates and tracks /64 SLAAC addresses, on-link prefixes, default routers, [route preferences and more-specific routes](https://www.rfc-editor.org/rfc/rfc4191), and [DNS servers and search domains](https://www.rfc-editor.org/rfc/rfc8106) independently. The advertised MTU applies only to IPv6.
+- In 0.10, `Client::with_ipv6` can also run a stateful or information-only [DHCPv6 client](https://www.rfc-editor.org/rfc/rfc9915) and rotate [temporary SLAAC addresses](https://www.rfc-editor.org/rfc/rfc8981). Both are opt-in. The [IPv6 guide](docs/ipv6.md) covers caller-supplied identity and randomness, next-hop selection, lifetimes and scope.
+- Static interfaces also use the [RFC 6724](https://www.rfc-editor.org/rfc/rfc6724) source rules for one selected link. Use `iface::select_ipv6_source` when the caller owns routing and candidate metadata. With router discovery, `Port::next_hop_from` also selects an upstream for an already bound source.
 
 For real interoperability, install iproute2 and dnsmasq in a disposable Linux environment. Build `cargo build --locked --release --features autoconf --example ip_echo`. Run the following from the workspace root. The fixture uses an isolated network namespace and stops its temporary DHCP/RA server when done.
 
 ```sh
 sudo unshare -n sh tests/linux-autoconf.sh target/release/examples/ip_echo --loss --offload --concurrent --pmtu --ecn
+sudo unshare -n sh tests/linux-autoconf.sh target/release/examples/ip_echo --dhcpv6=stateful --ipv6-only --loss --offload
+sudo unshare -n sh tests/linux-autoconf.sh target/release/examples/ip_echo --dhcpv6=stateless --concurrent
+sudo unshare -n python3 -I tests/linux-sources.py
 ```
 
-The Rust peer starts with no addresses. The test checks the acquired IPv4 and IPv6 addresses, gateways, DNS and on-wire DHCP, RA, ARP and NDP replies before completing active and passive streams. Use `--tap` with `tests/linux-interop.py` and the `ethernet` feature to test static Ethernet with no DHCP server.
+The Rust peer starts with no addresses. The test checks the acquired addresses, gateways and DNS for the selected families, then runs active and passive streams. See the [0.10 IPv6 validation results](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.10/README.md) for Linux source selection, loss recovery, path MTU changes and renewals during traffic. Use `--tap` with `tests/linux-interop.py` and the `ethernet` feature to test static Ethernet with no DHCP server.
 
 ## Async adapters
 
@@ -226,7 +231,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.9" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.10" }
 ```
 
 ### Driving an Interface
@@ -474,7 +479,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.9.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.10.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

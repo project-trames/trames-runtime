@@ -73,6 +73,21 @@ pub struct Stats {
     pub control_drops: u64,
 }
 
+struct Frame {
+    bytes: Vec<u8>,
+    #[cfg(feature = "autoconf")]
+    completion: autoconf::Completion,
+}
+impl Frame {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            #[cfg(feature = "autoconf")]
+            completion: autoconf::Completion::None,
+        }
+    }
+}
+
 pub struct Port {
     now: Instant,
     mac: Mac,
@@ -81,11 +96,13 @@ pub struct Port {
     config: Config,
     stats: Stats,
     rx: VecDeque<Packet>,
-    tx: VecDeque<Vec<u8>>,
+    tx: VecDeque<Frame>,
     cache: BTreeMap<IpAddr, cache::Entry>,
     deadlines: BTreeSet<(Instant, IpAddr)>,
     ready: VecDeque<IpAddr>,
     pending: usize,
+    #[cfg(feature = "autoconf")]
+    link: autoconf::Link,
 }
 impl Port {
     /// MTU excludes Ethernet headers and FCS. The record limit bounds each
@@ -108,6 +125,8 @@ impl Port {
             deadlines: BTreeSet::new(),
             ready: VecDeque::new(),
             pending: 0,
+            #[cfg(feature = "autoconf")]
+            link: autoconf::Link::new(mtu),
         })
     }
     pub fn mac(&self) -> Mac {
@@ -139,6 +158,7 @@ impl Port {
         }
         if self.config != config {
             self.flush();
+            iface.reset_link();
             self.config = config;
         }
         iface.update_ip_addrs(|v| v.clone_from(&self.config.addresses));
@@ -146,6 +166,10 @@ impl Port {
     }
     /// Invalidate address resolution and queued frames after a link change.
     pub fn flush(&mut self) {
+        #[cfg(feature = "autoconf")]
+        {
+            self.link = autoconf::Link::new(self.mtu);
+        }
         self.cache.clear();
         self.deadlines.clear();
         self.ready.clear();
@@ -154,10 +178,13 @@ impl Port {
         self.tx.clear();
     }
     pub fn front(&self) -> Option<&[u8]> {
-        self.tx.front().map(Vec::as_slice)
+        self.tx.front().map(|f| f.bytes.as_slice())
     }
     /// Remove the first frame only after a complete write.
     pub fn complete(&mut self) -> Option<Vec<u8>> {
+        self.pop_frame().map(|f| f.bytes)
+    }
+    fn pop_frame(&mut self) -> Option<Frame> {
         let frame = self.tx.pop_front()?;
         self.service();
         Some(frame)
@@ -190,7 +217,30 @@ impl Port {
                 && addr.to_bits().trailing_ones() >= 32 - u32::from(a.prefix_len())
         })
     }
-    fn route(&self, addr: IpAddr) -> Option<IpAddr> {
+    /// Unicast neighbor selected for this destination. Multicast and
+    /// broadcast delivery do not use a gateway.
+    pub fn next_hop(&self, addr: IpAddr) -> Option<IpAddr> {
+        self.lookup(addr, None)
+    }
+    /// Resolve a packet with an already selected source. IPv6 can prefer
+    /// that source's upstream over an otherwise preferred default router.
+    pub fn next_hop_from(&self, source: IpAddr, addr: IpAddr) -> Option<IpAddr> {
+        match (source, addr) {
+            (IpAddr::V6(ip), IpAddr::V6(_)) => self.lookup(addr, Some(ip)),
+            (IpAddr::V4(_), IpAddr::V4(_)) => self.lookup(addr, None),
+            _ => None,
+        }
+    }
+    fn lookup(&self, addr: IpAddr, _source: Option<Ipv6Addr>) -> Option<IpAddr> {
+        if addr.is_multicast() || addr == IpAddr::V4(Ipv4Addr::BROADCAST) {
+            return None;
+        }
+        #[cfg(feature = "autoconf")]
+        if let IpAddr::V6(dst) = addr
+            && let Some(via) = self.link.policy.via(&self.config.addresses, _source, dst)
+        {
+            return Some(via.into());
+        }
         if self
             .config
             .addresses
@@ -209,13 +259,13 @@ impl Port {
     /// Driver supplies an Ethernet II frame without FCS. A filtered frame
     /// returns Ok(false). Errors never consume ingress record credit.
     pub fn ingest(&mut self, frame: &[u8], meta: PacketMeta) -> Result<bool> {
-        self.ingest_with(frame, meta, |_, _| Ok(false))
+        self.ingest_with(frame, meta, |_, _, _| Ok(false))
     }
     fn ingest_with(
         &mut self,
         frame: &[u8],
         meta: PacketMeta,
-        mut control: impl FnMut(Ethernet<'_>, Option<IpPacket<'_>>) -> Result<bool>,
+        mut control: impl FnMut(&mut Self, Ethernet<'_>, Option<IpPacket<'_>>) -> Result<bool>,
     ) -> Result<bool> {
         let f = Ethernet::parse(frame)?;
         if !f.tags.is_empty()
@@ -232,7 +282,7 @@ impl Port {
             if f.destination != self.mac && f.destination != BROADCAST {
                 return Ok(false);
             }
-            if control(f, None)? {
+            if control(self, f, None)? {
                 return Ok(true);
             }
             return self.arp_input(f);
@@ -256,7 +306,7 @@ impl Port {
         } else if f.destination != self.mac && !(f.destination == BROADCAST && dst.is_ipv4()) {
             return Ok(false);
         }
-        if control(f, Some(ip))? {
+        if control(self, f, Some(ip))? {
             return Ok(true);
         }
         if ip.header.protocol == ICMPV6
@@ -284,7 +334,7 @@ impl Port {
         }
         .emit(&mut out)
         .expect("sized Ethernet frame");
-        self.tx.push_back(out);
+        self.tx.push_back(Frame::new(out));
     }
 
     fn data(&mut self, dst: Mac, mut bytes: Vec<u8>) {
@@ -295,17 +345,31 @@ impl Port {
         bytes[..6].copy_from_slice(&dst);
         bytes[6..12].copy_from_slice(&self.mac);
         bytes[12..14].copy_from_slice(&kind.to_be_bytes());
-        self.tx.push_back(bytes);
+        self.tx.push_back(Frame::new(bytes));
     }
 }
 impl Device for Port {
     fn mtu(&self) -> usize {
         self.mtu
     }
+    #[cfg(feature = "autoconf")]
+    fn ipv6_mtu(&self) -> usize {
+        self.link.mtu
+    }
     fn receive(&mut self) -> Option<Packet> {
         self.rx.pop_front()
     }
     fn transmit(&mut self, bytes: Vec<u8>, meta: PacketMeta) -> core::result::Result<(), Vec<u8>> {
+        self.send_ip(bytes, meta, false)
+    }
+}
+impl Port {
+    fn send_ip(
+        &mut self,
+        bytes: Vec<u8>,
+        meta: PacketMeta,
+        managed_v6: bool,
+    ) -> core::result::Result<(), Vec<u8>> {
         if self.tx.len() >= self.limit {
             return Err(bytes);
         }
@@ -313,8 +377,11 @@ impl Device for Port {
             self.stats.no_route += 1;
             return Ok(());
         };
+        let source = ip.header.source;
         let destination = ip.header.destination;
         if bytes.len() > self.mtu
+            || destination.is_ipv6() && bytes.len() > self.ipv6_mtu()
+            || managed_v6 && destination.is_ipv6() && !self.local(ip.header.source)
             || meta.udp_segment_size != 0
             || meta.tcp_segment_size != 0
             || ip.prefix.len() + ip.payload.len() != bytes.len()
@@ -324,8 +391,15 @@ impl Device for Port {
             self.data(mac, bytes);
         } else if matches!(destination,IpAddr::V4(v) if self.broadcast(v)) {
             self.data(BROADCAST, bytes);
-        } else if let Some(next) = self.route(destination) {
+        } else if let Some(next) = self.next_hop_from(source, destination) {
             self.forward(next, bytes);
+            #[cfg(feature = "autoconf")]
+            if let IpAddr::V6(src) = source
+                && self.tx.len() < self.limit
+                && let Some(router) = self.link.probe(src, destination, next, self.now)
+            {
+                self.probe_router(router);
+            }
         } else {
             self.stats.no_route += 1;
         }

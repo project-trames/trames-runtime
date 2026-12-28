@@ -2,8 +2,10 @@
 mod forwarder;
 mod fragment;
 mod queues;
+mod source;
 pub use fragment::fragment_ip;
 pub use queues::{FragmentQueue, QueueMap};
+pub use source::{Ipv6Source, select_ipv6_source};
 mod tcp_queue;
 pub use tcp_queue::TcpQueue;
 mod virtual_tcp;
@@ -95,12 +97,13 @@ pub struct Context {
     pub(crate) config: Config,
     pub(crate) sack: bool,
     pub(crate) mtu: usize,
+    pub(crate) ipv6_mtu: usize,
     seq: u32,
     next_id: tcp_queue::IpIds,
     pub(crate) counters: TransportCounters,
     addresses: Vec<IpCidr>,
     #[cfg(feature = "autoconf")]
-    pub(crate) deprecated: Vec<IpAddr>,
+    pub(crate) ipv6: crate::ethernet::autoconf::Policy,
     pub(crate) udp_ready: Vec<u64>,
     udp_pressure: bool,
     tcp_ready: Vec<SocketHandle>,
@@ -126,27 +129,29 @@ impl Context {
         self.filled.push(local);
     }
     pub fn source_for(&self, peer: IpAddr) -> Option<IpAddr> {
+        if let IpAddr::V6(dst) = peer {
+            #[cfg(feature = "autoconf")]
+            return self.ipv6.source(&self.addresses, dst).map(IpAddr::V6);
+            #[cfg(not(feature = "autoconf"))]
+            {
+                let sources = self.addresses.iter().filter_map(|c| {
+                    let IpAddr::V6(ip) = c.addr else { return None };
+                    Some(Ipv6Source::new(ip, c.prefix))
+                });
+                return select_ipv6_source(dst, sources, true).map(IpAddr::V6);
+            }
+        }
         self.addresses
             .iter()
             .filter(|c| {
                 c.addr.is_ipv4() == peer.is_ipv4() && c.addr.is_loopback() == peer.is_loopback()
             })
             .max_by_key(|c| {
-                let prefix = if c.contains(peer) {
+                if c.contains(peer) {
                     u16::from(c.prefix) + 1
                 } else {
                     0
-                };
-                #[cfg(feature = "autoconf")]
-                if let (IpAddr::V6(src), IpAddr::V6(dst)) = (c.addr, peer) {
-                    let link = dst.is_unicast_link_local()
-                        || dst.is_multicast() && dst.octets()[1] & 15 <= 2;
-                    let right_scope = src.is_unicast_link_local() == link;
-                    return prefix
-                        + u16::from(right_scope) * 1024
-                        + u16::from(!self.deprecated.contains(&c.addr)) * 256;
                 }
-                prefix
             })
             .map(|c| c.addr)
     }
@@ -190,6 +195,7 @@ impl Interface {
             cx: Context {
                 sack: true,
                 mtu: 1500,
+                ipv6_mtu: 1500,
                 seq: 0,
                 next_id: tcp_queue::IpIds::Local(serial as u16),
                 now,
@@ -197,7 +203,7 @@ impl Interface {
                 counters: TransportCounters::default(),
                 addresses: Vec::new(),
                 #[cfg(feature = "autoconf")]
-                deprecated: Vec::new(),
+                ipv6: Default::default(),
                 udp_ready: Vec::new(),
                 udp_pressure: false,
                 tcp_ready: Vec::new(),
@@ -226,15 +232,28 @@ impl Interface {
     pub fn set_any_ip(&mut self, enabled: bool) {
         self.any_ip = enabled;
     }
+    /// Discard link-local queues without altering socket ownership. A
+    /// packet stalled at the device boundary must not cross onto a new
+    /// network, nor may fragments from different links be reassembled.
+    #[cfg(feature = "ethernet")]
+    pub(crate) fn reset_link(&mut self) {
+        self.retry = None;
+        self.fragments = None;
+        self.segments = None;
+        self.ingress = None;
+        self.reassembly = fragment::Reassembly::default();
+        self.more = false;
+        self.prefer_output = false;
+    }
     pub fn ip_addrs(&self) -> &[IpCidr] {
         &self.cx.addresses
     }
     pub fn update_ip_addrs(&mut self, f: impl FnOnce(&mut Vec<IpCidr>)) {
         f(&mut self.cx.addresses);
         #[cfg(feature = "autoconf")]
-        self.cx
-            .deprecated
-            .retain(|ip| self.cx.addresses.iter().any(|a| a.address() == *ip));
+        {
+            self.cx.ipv6 = Default::default();
+        }
     }
     /// Retire only the active open named by the failed neighbor probe.
     pub fn fail_unresolved_syn(
@@ -324,19 +343,51 @@ impl Interface {
             } else {
                 self.split_udp(packet, meta);
             }
-        } else if meta.tcp_segment_size == 0 && packet.len() > mtu && !device.fragments_at_egress()
-        {
-            self.serial = self.serial.wrapping_add(1);
-            self.fragments = fragment::Transmit::new(packet, meta, mtu, self.serial);
-        } else {
-            self.retry = Some((packet, meta));
+            return;
         }
+        // Only inspect the header when the packet exceeds a link limit.
+        // The common path includes transports with pre-segmented output.
+        if meta.tcp_segment_size == 0
+            && packet.len() > mtu.min(self.cx.ipv6_mtu)
+            && !device.fragments_at_egress()
+        {
+            let limit = if packet[0] >> 4 == 6 {
+                mtu.min(self.cx.ipv6_mtu)
+            } else {
+                mtu
+            };
+            if packet.len() > limit {
+                self.serial = self.serial.wrapping_add(1);
+                self.fragments = fragment::Transmit::new(packet, meta, limit, self.serial);
+                return;
+            }
+        }
+        self.retry = Some((packet, meta));
     }
     fn split_udp(&mut self, packet: Vec<u8>, mut meta: PacketMeta) {
         let size = core::mem::take(&mut meta.udp_segment_size);
         self.segments = crate::device::segment_udp(&packet, size)
             .ok()
             .map(|parts| (parts.into_iter(), meta));
+    }
+    fn reduce_ipv6_mtu(&mut self) {
+        let mtu = self.cx.ipv6_mtu;
+        if let Some(f) = &mut self.fragments {
+            if !f.reduce_ipv6(mtu, &mut self.retry) {
+                self.fragments = None;
+            }
+        } else if let Some((p, meta)) = &self.retry
+            && p.len() > mtu
+            && p.first().is_some_and(|b| b >> 4 == 6)
+            && meta.tcp_segment_size == 0
+            && meta.udp_segment_size == 0
+        {
+            let (p, meta) = self.retry.take().unwrap();
+            if !meta.dont_fragment {
+                self.serial = self.serial.wrapping_add(1);
+                self.fragments = fragment::Transmit::new(p, meta, mtu, self.serial);
+            }
+        }
     }
     fn exchange(
         &mut self,
@@ -350,6 +401,11 @@ impl Interface {
         self.cx.now = now;
         self.cx.udp_pressure = false;
         self.cx.mtu = device.mtu().min(65535);
+        let previous = self.cx.ipv6_mtu;
+        self.cx.ipv6_mtu = device.ipv6_mtu().min(self.cx.mtu);
+        if self.cx.ipv6_mtu < previous && !device.fragments_at_egress() {
+            self.reduce_ipv6_mtu();
+        }
         self.reassembly.expire(now);
         let mut progress = Progress::default();
         let limit = self.cx.config.batch.max(1);
@@ -395,12 +451,14 @@ impl Interface {
                 continue;
             }
             if let Some(f) = &mut self.fragments {
-                let (p, meta, more) = f.next();
-                if !more {
-                    self.fragments = None;
+                // No pending retry means the previous part reached the
+                // device. Keep the last part rewindable until then.
+                if !f.done() {
+                    let (p, meta, _) = f.next();
+                    self.retry = Some((p, meta));
+                    continue;
                 }
-                self.retry = Some((p, meta));
-                continue;
+                self.fragments = None;
             }
             if let Some((parts, meta)) = &mut self.segments {
                 let meta = *meta;
@@ -408,7 +466,7 @@ impl Interface {
                 if parts.len() == 0 {
                     self.segments = None;
                 }
-                self.queue_output(device, packet, meta, device.mtu());
+                self.queue_output(device, packet, meta, self.cx.mtu);
                 continue;
             }
             let from_device = self.ingress.is_none();
@@ -426,7 +484,7 @@ impl Interface {
                     device.receive()
                 };
             self.prefer_output = incoming.is_some();
-            let mut mtu = device.mtu();
+            let mut mtu = self.cx.mtu;
             let output = if let Some((p, meta)) = incoming {
                 progress.received += usize::from(from_device);
                 let result = self.input(sockets, p, meta, &mut forwarder);

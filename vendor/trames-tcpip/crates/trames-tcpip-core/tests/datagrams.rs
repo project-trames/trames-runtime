@@ -521,3 +521,61 @@ fn ipv6_extensions_before_and_after_fragment_reassemble_in_wire_order() {
 
 #[path = "datagrams/offload.rs"]
 mod offload;
+#[test]
+fn ipv6_mtu_changes_replan_only_unsent_bytes_and_preserve_ipv4() {
+    struct Shrinking {
+        link: Link,
+        mtu6: usize,
+    }
+    impl Device for Shrinking {
+        fn mtu(&self) -> usize {
+            1500
+        }
+        fn ipv6_mtu(&self) -> usize {
+            self.mtu6
+        }
+        fn transmit(&mut self, bytes: Vec<u8>, meta: PacketMeta) -> Result<(), Vec<u8>> {
+            self.link.transmit(bytes, meta)
+        }
+        fn receive(&mut self) -> Option<(Vec<u8>, PacketMeta)> {
+            self.link.receive()
+        }
+    }
+    for (a, b) in pairs() {
+        for (size, credit) in [(1400, 0), (2800, 1), (7000, 2)] {
+            let mut tx = iface(a.ip());
+            let mut rx = iface(b.ip());
+            let mut source = SocketSet::new(vec![]);
+            let mut sink = SocketSet::new(vec![]);
+            let key = sink.add(udp(b));
+            let bytes: Vec<_> = (0..size).map(|x| (x % 251) as u8).collect();
+            let mut sender = udp(a);
+            sender.send_slice(&bytes, b).unwrap();
+            source.add(sender);
+            let mut link = Shrinking {
+                link: Link {
+                    credit,
+                    ..Default::default()
+                },
+                mtu6: 1500,
+            };
+            assert!(tx.poll(NOW, &mut link, &mut source).blocked);
+            assert_eq!(link.link.tx.len(), credit);
+            link.mtu6 = 1280;
+            link.link.credit = 20;
+            assert!(!tx.poll(NOW, &mut link, &mut source).blocked);
+            let later = link.link.tx.iter().skip(credit);
+            if a.is_ipv6() {
+                assert!(later.clone().all(|(b, _)| b.len() <= 1280));
+                assert!(later.count() > 1);
+            } else {
+                assert!(later.clone().any(|(b, _)| b.len() > 1280));
+            }
+            link.link.rx = std::mem::take(&mut link.link.tx);
+            rx.poll(NOW, &mut link, &mut sink);
+            let (got, meta) = sink.get_mut::<udp::Socket>(key).recv().unwrap();
+            assert_eq!(got, bytes);
+            assert_eq!(meta.endpoint, a);
+        }
+    }
+}

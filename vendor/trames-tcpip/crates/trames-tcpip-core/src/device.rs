@@ -33,6 +33,10 @@ pub struct PacketMeta {
 pub trait Device {
     /// Path MTU used for transport sizing and IP fragmentation.
     fn mtu(&self) -> usize;
+    /// IPv6 may learn a smaller link MTU from router advertisements.
+    fn ipv6_mtu(&self) -> usize {
+        self.mtu()
+    }
     /// A router can accept whole datagrams and fragment them after selecting
     /// the actual egress link. Ordinary IP devices (including TUN) receive
     /// MTU-sized packets. This does not change MSS or clear IPv4 DF.

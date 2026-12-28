@@ -442,3 +442,12 @@ fn a_one_frame_driver_rechecks_deadlines_after_becoming_writable() {
     assert!(Neighbor::parse(&ip(&ns)).is_ok());
     assert_eq!(c.poll_at(), Some(ms(2000)));
 }
+
+#[path = "autoconf/routers.rs"]
+mod routers;
+
+#[path = "autoconf/privacy.rs"]
+mod privacy;
+
+#[path = "autoconf/dhcpv6.rs"]
+mod dhcpv6;

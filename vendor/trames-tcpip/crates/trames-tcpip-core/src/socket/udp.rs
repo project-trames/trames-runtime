@@ -407,6 +407,9 @@ impl Socket {
         let (m, mut packet, start) = self.tx.dequeue_packet().ok()?;
         let dst = m.endpoint.ip();
         if !egress {
+            if dst.is_ipv6() {
+                *mtu = (*mtu).min(cx.ipv6_mtu);
+            }
             if let Some(limit) = self.path_mtu(dst, cx.now) {
                 *mtu = (*mtu).min(limit);
             }

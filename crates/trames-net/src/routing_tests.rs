@@ -1230,3 +1230,137 @@ fn main_route_lookup_preserves_prefix_metric_and_device_order() {
     assert_eq!(lookup(dst, None).unwrap().1, second);
     assert_eq!(lookup(dst, Some(first)), Err(NetError(101)));
 }
+#[test]
+fn ipv6_source_selection_follows_the_selected_device_and_live_routes() {
+    use crate::netdev::{PolicyRoute, Route, RouteContext, Rule};
+    let root = Network::new(NetworkMode::Full);
+    let n = root.isolated().unwrap();
+    let id = n.namespace_id();
+    let first = bridge(&n, b"br6-a");
+    let second = bridge(&n, b"br6-b");
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    for address in ["fd00:1::5", "2001:db8:1::5", "2001:db8:3::5", "fe80::5"] {
+        assign(&n, first, address, 64);
+    }
+    assign(&n, second, "fd00:2::5", 64);
+    assign(&n, second, "2001:db8:2::5", 64);
+    let route = |device| Route {
+        destination: Address {
+            ip: ip("::"),
+            prefix: 0,
+        },
+        device,
+        gateway: None,
+        metric: 42,
+        protocol: 3,
+        onlink: false,
+    };
+    let lookup = |destination, device, mark| {
+        n.1.graph.read().unwrap().source_for(
+            id,
+            ip(destination),
+            RouteContext {
+                device,
+                mark,
+                ..Default::default()
+            },
+        )
+    };
+    {
+        let mut g = n.1.graph.write().unwrap();
+        g.route(id, route(first), true, false, false).unwrap();
+        g.route(id, route(second), true, false, false).unwrap();
+    }
+    let dest = "2001:db8:2ff::9";
+    assert_eq!(
+        lookup("2001:db8:3::8", None, 0),
+        Ok((ip("2001:db8:3::5"), first, None))
+    );
+    assert_eq!(
+        lookup("fd00:9::9", None, 0),
+        Ok((ip("fd00:1::5"), first, None))
+    );
+    assert_eq!(
+        lookup("fe80::9", Some(first), 0),
+        Ok((ip("fe80::5"), first, None))
+    );
+    assert_eq!(
+        lookup(dest, Some(second), 0),
+        Ok((ip("2001:db8:2::5"), second, None))
+    );
+    assert_eq!(
+        lookup("2001:db8:2::9", Some(first), 0),
+        Ok((ip("2001:db8:3::5"), first, None))
+    );
+    {
+        let mut g = n.1.graph.write().unwrap();
+        g.policy_route(
+            id,
+            1001,
+            PolicyRoute {
+                route: route(second),
+                kind: 1,
+            },
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        g.policy_rule(
+            id,
+            Rule {
+                family: 10,
+                destination: None,
+                priority: 10,
+                table: 1001,
+                action: 1,
+                mark: 9,
+                mask: u32::MAX,
+                input: None,
+                output: None,
+                uid: None,
+                invert: false,
+            },
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        lookup("2001:db8:3::8", None, 9),
+        Ok((ip("2001:db8:2::5"), second, None))
+    );
+    assert_eq!(
+        lookup("2001:db8:3::8", None, 0),
+        Ok((ip("2001:db8:3::5"), first, None))
+    );
+    assert_eq!(
+        lookup("fd00:9::9", None, 9),
+        Ok((ip("fd00:2::5"), second, None))
+    );
+    n.1.graph
+        .write()
+        .unwrap()
+        .address(
+            id,
+            first,
+            Address {
+                ip: ip("2001:db8:3::5"),
+                prefix: 64,
+            },
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        lookup("2001:db8:3::8", None, 0),
+        Ok((ip("2001:db8:1::5"), first, None))
+    );
+    n.set_device_up(first, false).unwrap();
+    assert_eq!(
+        lookup(dest, None, 0),
+        Ok((ip("2001:db8:2::5"), second, None))
+    );
+    assert!(lookup(dest, Some(first), 0).is_err());
+}

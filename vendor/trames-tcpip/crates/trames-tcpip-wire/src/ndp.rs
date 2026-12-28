@@ -156,6 +156,56 @@ impl Neighbor {
     }
 }
 
+/// RFC 4191 route preference. Reserved values have different meanings in
+/// the RA header and Route Information options.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Preference {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+impl Preference {
+    fn decode(flags: u8) -> Option<Self> {
+        match (flags >> 3) & 3 {
+            0 => Some(Self::Medium),
+            1 => Some(Self::High),
+            3 => Some(Self::Low),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RouteInformation {
+    pub prefix: Ipv6Addr,
+    pub prefix_len: u8,
+    pub preference: Preference,
+    pub lifetime_secs: u32,
+}
+impl RouteInformation {
+    /// Pass the complete option from [`Options`], including type and length.
+    pub fn parse(option: &[u8]) -> Result<Self> {
+        let (h, p) = crate::split(option, 8)?;
+        if h[0] != 24
+            || !(1..=3).contains(&h[1])
+            || usize::from(h[1]) * 8 != option.len()
+            || usize::from(h[2]) > p.len() * 8
+        {
+            return Err(Error::Invalid);
+        }
+        let mut bytes = [0; 16];
+        bytes[..p.len()].copy_from_slice(p);
+        let mask = u128::MAX.checked_shl(128 - u32::from(h[2])).unwrap_or(0);
+        Ok(Self {
+            prefix: Ipv6Addr::from_bits(u128::from_be_bytes(bytes) & mask),
+            prefix_len: h[2],
+            preference: Preference::decode(h[3]).ok_or(Error::Invalid)?,
+            lifetime_secs: long(h, 4),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RouterAdvertisement<'a> {
     pub router: Ipv6Addr,
@@ -167,6 +217,15 @@ pub struct RouterAdvertisement<'a> {
     pub options: Options<'a>,
 }
 impl<'a> RouterAdvertisement<'a> {
+    pub fn preference(&self) -> Preference {
+        Preference::decode(self.flags).unwrap_or_default()
+    }
+    pub fn managed(&self) -> bool {
+        self.flags & 0x80 != 0
+    }
+    pub fn other_config(&self) -> bool {
+        self.flags & 0x40 != 0
+    }
     pub fn parse(ip: &IpPacket<'a>) -> Result<Self> {
         let (router, _, p) = envelope(ip)?;
         if !router.is_unicast_link_local() || p.kind != 134 {

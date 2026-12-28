@@ -27,6 +27,7 @@ impl VirtualTcp {
     pub fn new(interface: &Interface) -> Self {
         let mut cx = Interface::new(interface.cx.config, interface.cx.now).cx;
         cx.mtu = interface.cx.mtu;
+        cx.ipv6_mtu = interface.cx.ipv6_mtu;
         Self(cx)
     }
 

@@ -3,14 +3,35 @@ pub(super) const ALL_NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1
 use ndp::{Flags, Neighbor, solicited_node};
 impl Port {
     pub(super) fn solicit(&mut self, ip: IpAddr, mac: Option<Mac>) -> bool {
-        let Some(src) = self
-            .config
-            .addresses
-            .iter()
-            .filter(|a| a.address().is_ipv4() == ip.is_ipv4())
-            .max_by_key(|a| (a.contains(ip), a.prefix_len()))
-            .map(IpCidr::address)
-        else {
+        let src = match ip {
+            IpAddr::V4(_) => self
+                .config
+                .addresses
+                .iter()
+                .filter(|a| a.address().is_ipv4())
+                .max_by_key(|a| (a.contains(ip), a.prefix_len()))
+                .map(IpCidr::address),
+            IpAddr::V6(dst) => {
+                #[cfg(feature = "autoconf")]
+                let source = self.link.policy.source(&self.config.addresses, dst);
+                #[cfg(not(feature = "autoconf"))]
+                let source = crate::iface::select_ipv6_source(
+                    dst,
+                    self.config
+                        .addresses
+                        .iter()
+                        .filter_map(|c| match c.address() {
+                            IpAddr::V6(ip) => {
+                                Some(crate::iface::Ipv6Source::new(ip, c.prefix_len()))
+                            }
+                            _ => None,
+                        }),
+                    true,
+                );
+                source.map(IpAddr::V6)
+            }
+        };
+        let Some(src) = src else {
             return false;
         };
         match (src, ip) {

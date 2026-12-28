@@ -353,8 +353,11 @@ fn wire_tap_raw_filter_and_link_faults_return_the_same_connection_to_routing() {
         capture
             .bind_bytes(&crate::packet_socket::address(2, 3, 0, [0; 6]))
             .unwrap();
+        let retrans = lab.na.transport_counters().unwrap().0.retrans_segs;
         transfer();
-        let mut payload = Vec::new();
+        let mut first_seq = None;
+        let mut covered = 0;
+        let mut overlap = false;
         while let Ok(read) = capture.recv(65536, MSG_DONTWAIT) {
             let frame = crate::ethernet::Frame::new(&read.data).unwrap();
             if !matches!(frame.protocol(), 0x0800 | 0x86dd) {
@@ -368,10 +371,26 @@ fn wire_tap_raw_filter_and_link_faults_return_the_same_connection_to_routing() {
                 && packet.header.source == endpoint(&tx).unwrap().tuple.source.ip()
             {
                 assert!(packet::valid_transport(bytes));
-                payload.extend_from_slice(Tcp::parse(packet.payload).unwrap().payload);
+                let tcp = Tcp::parse(packet.payload).unwrap();
+                if tcp.payload.is_empty() {
+                    continue;
+                }
+                // A descheduled receiver can trigger a tail probe. Verify
+                // every copy by sequence, including any overlapping bytes.
+                let first = *first_seq.get_or_insert(tcp.seq);
+                let start = tcp.seq.wrapping_sub(first) as usize;
+                assert!(start <= covered, "gap in outgoing TCP capture");
+                let end = start + tcp.payload.len();
+                assert_eq!(tcp.payload, &data[start..end]);
+                overlap |= start < covered;
+                covered = covered.max(end);
             }
         }
-        assert_eq!(payload, data);
+        assert_eq!(covered, data.len());
+        if overlap {
+            assert!(lab.na.transport_counters().unwrap().0.retrans_segs > retrans);
+        }
+        assert_eq!(rx.recv(1, MSG_DONTWAIT).err(), Some(NetError(11)));
         assert_eq!(lab.a.wire_queue_stats().tx_packets, before);
         drop(capture);
         let raw = lab.nb.socket(if v6 { 10 } else { 2 }, 3, 6).unwrap();

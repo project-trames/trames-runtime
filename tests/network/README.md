@@ -17,6 +17,29 @@ behavior are separate evidence. The inventory is an overlay of saved runs,
 not a fresh full-suite run. A changed upstream skip requires review; it does
 not silently become a pass or an implementation gap.
 
+## IPv6 source selection in Hosted and Guest
+
+On Linux with KVM, provide a matching `trames-run` binary and an unpacked
+Alpine root filesystem with BusyBox `ip` and `sh`. The same static program
+connects UDP sockets and reads `getsockname` on native Linux and both backends.
+No datagrams are sent. The native reference uses iproute2 in a disposable
+network namespace. In each temporary OCI bundle the test configures only
+the virtual network. The guest process needs `CAP_NET_ADMIN` for two dummy
+devices, address changes and routes.
+
+```sh
+work=$(mktemp -d)
+testdir=tests/network/ipv6-source
+cc -Wall -Wextra -Werror -O2 -static "$testdir/select.c" -o "$work/select"
+sudo unshare -n sh "$testdir/links.sh" "$work/select" linux > "$work/native.tsv"
+python3 -I "$testdir/compare.py" --binary "$TRAMES_RUN" --rootfs "$ALPINE" \
+  --probe "$work/select" --reference "$work/native.tsv"
+```
+
+The ten checks exercise global, unique-local and link-local scope, prefix
+matching, device binding, removing the selected address, and taking down
+the preferred link. The comparison fails on missing or differing rows.
+
 ## Build on the development machine
 
 Clone the official repository/revision in `packetdrill-source.json`. Use a

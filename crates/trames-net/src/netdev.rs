@@ -246,20 +246,17 @@ const LOOPBACK_V6: Address = Address {
 };
 
 pub(crate) fn source_address(addresses: &[Address], destination: IpAddr) -> Option<IpAddr> {
-    let link_local = |ip| matches!(ip, IpAddr::V6(v) if v.is_unicast_link_local());
-    let prefer_local = link_local(destination)
-        || matches!(destination, IpAddr::V6(ip) if ip.is_multicast() && ip.octets()[1] & 15 <= 2);
-    let mut fallback = None;
-    for a in addresses
-        .iter()
-        .filter(|a| a.ip.is_ipv4() == destination.is_ipv4())
-    {
-        if link_local(a.ip) == prefer_local {
-            return Some(a.ip);
-        }
-        fallback.get_or_insert(a.ip);
-    }
-    fallback
+    use trames_tcpip_core::iface::{select_ipv6_source, Ipv6Source};
+    // Main, policy and multicast lookups have already selected the egress
+    // device. Keep IPv4 primary-address order and respect explicit binds.
+    let IpAddr::V6(dst) = destination else {
+        return addresses.iter().find(|a| a.ip.is_ipv4()).map(|a| a.ip);
+    };
+    let candidates = addresses.iter().filter_map(|a| match a.ip {
+        IpAddr::V6(ip) => Some(Ipv6Source::new(ip, a.prefix)),
+        IpAddr::V4(_) => None,
+    });
+    select_ipv6_source(dst, candidates, true).map(IpAddr::V6)
 }
 
 impl Address {

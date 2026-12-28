@@ -31,6 +31,10 @@ fn main() {
         fn mtu(&self) -> usize {
             1500
         }
+        #[cfg(feature = "autoconf")]
+        fn ipv6_mtu(&self) -> usize {
+            self.client.as_ref().map_or(self.mtu(), Device::ipv6_mtu)
+        }
         fn receive(&mut self) -> Option<(Vec<u8>, PacketMeta)> {
             #[cfg(feature = "ethernet")]
             if let Some(port) = &mut self.port {
@@ -104,14 +108,23 @@ fn main() {
     let mut slots: [_; 32] =
         std::array::from_fn(|_| trames_tcpip_core::iface::SocketStorage::EMPTY);
     let mut sockets = SocketSet::new(&mut slots[..]);
-    let peers = [
+    let v6_only = std::env::var_os("TRAMES_IPV6_ONLY").is_some();
+    let dhcpv6 = std::env::var("TRAMES_DHCPV6").unwrap_or_default();
+    let managed = dhcpv6 == "stateful";
+    let local_v6 = if managed {
+        "2001:db8:1::a"
+    } else {
+        "2001:db8:1::2"
+    };
+    let pairs = [
         ("192.0.2.2", "192.0.2.1", 24),
-        ("2001:db8:1::2", "2001:db8:1::1", 64),
+        (local_v6, "2001:db8:1::1", 64),
     ];
+    let peers = &pairs[usize::from(v6_only)..];
     let automatic = std::env::var_os("TRAMES_AUTOCONF").is_some();
     assert!(!automatic || cfg!(feature = "autoconf"));
     if !automatic {
-        for (local, _, prefix) in peers {
+        for &(local, _, prefix) in peers {
             iface.update_ip_addrs(|ips| ips.push(IpCidr::new(local.parse().unwrap(), prefix)));
         }
     }
@@ -128,16 +141,36 @@ fn main() {
     }
     #[cfg(feature = "autoconf")]
     if automatic {
-        use trames_tcpip_core::ethernet::autoconf::{Client, Settings};
+        use trames_tcpip_core::ethernet::autoconf::{
+            Client, Dhcpv6Config, Dhcpv6Mode, Ipv6Options, Settings,
+        };
         let port = link.port.take().expect("autoconf requires TAP");
         assert!(iface.ip_addrs().is_empty());
         link.client = Some(
-            Client::new(
+            Client::with_ipv6(
                 port,
                 Settings {
-                    dhcp_v4: true,
+                    dhcp_v4: !v6_only,
                     interface_id: Some(2u64.to_be_bytes()),
                     seed: 731,
+                },
+                Ipv6Options {
+                    dhcp: (!dhcpv6.is_empty()).then(|| Dhcpv6Config {
+                        mode: Dhcpv6Mode::Auto,
+                        // Test DUID-LL for this isolated TAP only.
+                        duid: vec![0, 3, 0, 1, 2, 0, 0, 0, 0, 2],
+                        iaid: 1,
+                        transaction_id: || {
+                            use std::io::Read;
+                            let mut bytes = [0; 3];
+                            std::fs::File::open("/dev/urandom")
+                                .unwrap()
+                                .read_exact(&mut bytes)
+                                .unwrap();
+                            bytes
+                        },
+                    }),
+                    temporary: None,
                 },
             )
             .unwrap(),
@@ -163,7 +196,27 @@ fn main() {
                 client.advance(clock(), &mut iface);
             }
         }
+        #[cfg(feature = "autoconf")]
+        let ready = link.client.as_ref().is_none_or(|client| {
+            use trames_tcpip_core::ethernet::autoconf::Dhcpv6State;
+            match dhcpv6.as_str() {
+                "stateless" => client.dhcpv6_state() == Some(Dhcpv6State::Configured),
+                "stateful" => {
+                    client
+                        .dhcpv6_leases()
+                        .any(|l| l.address == local_v6.parse::<std::net::Ipv6Addr>().unwrap())
+                        && iface
+                            .ip_addrs()
+                            .iter()
+                            .any(|c| c.address() == "2001:db8:1::2".parse::<IpAddr>().unwrap())
+                }
+                _ => true,
+            }
+        });
+        #[cfg(not(feature = "autoconf"))]
+        let ready = true;
         if !opened
+            && ready
             && peers.iter().all(|(local, _, _)| {
                 iface
                     .ip_addrs()
@@ -173,18 +226,35 @@ fn main() {
         {
             #[cfg(feature = "autoconf")]
             if let Some(client) = &link.client {
-                assert_eq!(client.lease().unwrap().prefix, 24);
                 assert_eq!(client.conflicts(), 0);
-                assert!(client.port().config().gateway_v4.is_some());
                 assert!(client.port().config().gateway_v6.is_some());
-                assert!(client.dns_servers().contains(&"192.0.2.1".parse().unwrap()));
+                if v6_only {
+                    assert!(
+                        client.lease().is_none()
+                            && iface.ip_addrs().iter().all(|a| a.address().is_ipv6())
+                    );
+                } else {
+                    assert_eq!(client.lease().unwrap().prefix, 24);
+                    assert!(client.port().config().gateway_v4.is_some());
+                    assert!(client.dns_servers().contains(&"192.0.2.1".parse().unwrap()));
+                }
+                if !dhcpv6.is_empty() {
+                    assert!(
+                        client
+                            .dns_servers()
+                            .contains(&"2001:db8:1::53".parse().unwrap())
+                    );
+                    assert!(client.search_domains().iter().any(|d| d == "dev.example"));
+                    assert_eq!(client.dhcpv6_leases().count(), usize::from(managed));
+                }
                 eprintln!(
-                    "DHCPv4, SLAAC, default routers and DNS ready at {:?}: {:?}",
+                    "SLAAC, routes and DNS ready, DHCPv6 {:?}, IPv6-only {v6_only} at {:?}: {:?}",
+                    client.dhcpv6_state(),
                     clock(),
                     iface.ip_addrs()
                 );
             }
-            for (local, peer, _) in peers {
+            for &(local, peer, _) in peers {
                 let mut active = tcp_socket();
                 let dest = SocketAddr::new(peer.parse().unwrap(), 4100);
                 active

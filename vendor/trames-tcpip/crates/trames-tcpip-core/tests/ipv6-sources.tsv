@@ -1,0 +1,12 @@
+# case  destination  chosen-source  ordered candidates, /64, ! marks deprecated
+same-address	2001:db8:1::a	2001:db8:1::a	2001:db8:1::b !2001:db8:1::a
+link-only	fe80::99	fe80::5	fe80::5 2001:db8:1::5
+link-multicast	ff02::1	fe80::5	fd00:1::5 fe80::5
+global	2001:db8:8::9	2001:db8:1::5	fe80::5 2001:db8:1::5
+ula-label	fd00:2::5	fd00:1::5	2001:db8:1::5 fd00:1::5
+gua-label	2001:db8:8::9	2001:db8:1::5	fd00:1::5 2001:db8:1::5
+avoid-deprecated	2001:db8:1::7	2001:db8:2::5	!2001:db8:1::5 2001:db8:2::5
+on-link	2001:db8:2::7	2001:db8:2::5	2001:db8:1::5 2001:db8:2::5
+common-bits	2001:db8:2::7	2001:db8:3::5	2001:db8:1::5 2001:db8:3::5
+preferred-only	2001:db8:2::7	2001:db8:3::5	2001:db8:3::5 !2001:db8:2::5
+scope-first	fe80::99	fe80::5	!fe80::5 2001:db8:1::5

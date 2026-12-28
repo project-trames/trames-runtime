@@ -14,6 +14,8 @@ The `link` module includes Ethernet/IPv4 ARP. The `dhcpv4` module parses the pri
 
 ## Highlights
 
+As of 0.10, `dhcpv6` parses client and server messages, IA_NA and IAADDR options. `write_option` and `emit_option` build nested options in caller storage. `ndp::RouteInformation` decodes and normalizes route prefixes and preferences. `domain::SearchList` validates uncompressed DHCPv6 and DNSSL names before exposing the first label.
+
 - **Zero-Dependency `#![no_std]` Safe Rust**: Compiles cleanly for freestanding targets (`aarch64-unknown-none-softfloat`, `x86_64-unknown-none`) with `#![forbid(unsafe_code)]`.
 - **Borrowed Zero-Copy Views**: Parse Ethernet (with 802.1Q VLAN tags), IPv4, IPv6 (with extension/fragment headers), ICMP/ICMPv6, UDP, and TCP directly from `&[u8]` slices.
 - **Truncated ICMP Quotation Parser**: Dedicated `IpPacket::quoted` parser for ICMP error quotations whose inner payload is truncated below the original header length.
@@ -32,7 +34,7 @@ Add `trames-tcpip-wire` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-trames-tcpip-wire = "0.9"
+trames-tcpip-wire = "0.10"
 ```
 
 Emit and parse an IPv4 UDP packet:

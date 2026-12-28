@@ -50,6 +50,26 @@ impl Transmit {
             chunk,
         })
     }
+    pub fn done(&self) -> bool {
+        self.prefix + self.pos == self.packet.len()
+    }
+    /// A blocked fragment was prepared but never accepted. Rewind just
+    /// its payload, keeping the ID and all preceding fragment offsets.
+    pub fn reduce_ipv6(&mut self, mtu: usize, pending: &mut Option<(Vec<u8>, PacketMeta)>) -> bool {
+        if self.packet[0] >> 4 != 6 {
+            return true;
+        }
+        if let Some((part, _)) = pending.take() {
+            self.pos -= part.len() - self.prefix - 8;
+        }
+        self.chunk = self.chunk.min(mtu.saturating_sub(self.prefix + 8) & !7);
+        self.chunk != 0
+            && (self.pos != 0
+                || complete_first_fragment(
+                    self.packet[self.next_header],
+                    &self.packet[self.prefix..self.packet.len().min(self.prefix + self.chunk)],
+                ))
+    }
     pub fn next(&mut self) -> (Vec<u8>, PacketMeta, bool) {
         let start = self.prefix + self.pos;
         let end = (start + self.chunk).min(self.packet.len());

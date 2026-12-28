@@ -19,7 +19,11 @@ impl Socket {
     }
 
     pub(super) fn update_mtu(&mut self, cx: &Context) {
-        self.link_mtu = cx.mtu;
+        self.link_mtu = if self.peer.is_some_and(|peer| peer.is_ipv6()) {
+            cx.ipv6_mtu
+        } else {
+            cx.mtu
+        };
         let next = self.path_mtu(cx.now);
         if self.mtu != next {
             self.mtu = next;
