@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn private_gateway_transfers_batches_but_resegments_before_a_new_tap() {
         use std::net::TcpListener;
-        use trames_shared::io::{Read, Write};
+        use trames_shared::io::{ErrorKind, Read, Write};
         let state = Arc::new(parking_lot::Mutex::new(State {
             private: true,
             ..Default::default()
@@ -305,7 +305,7 @@ mod tests {
                 match host.read(&mut read[offset..]) {
                     Ok(0) => panic!("early EOF from the private gateway"),
                     Ok(n) => offset += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         std::thread::yield_now();
                     }
                     Err(e) => panic!("host read: {e:?}"),
