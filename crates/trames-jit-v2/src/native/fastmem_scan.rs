@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Sequential write misses on demand-zero anonymous memory. The hint never
+//! Sequential data misses on demand-zero anonymous memory. The hint never
 //! grants access. The original mm rechecks the VMA, ownership and budget.
 use super::*;
 use trames_memory::{FastmemBlock, FastmemWrite};
@@ -13,7 +13,7 @@ pub(super) struct Sequence {
     span: Range<u64>,
     reverse: Option<bool>,
     // Repeated short, separated bursts would otherwise pay for the
-    // entire first run at each gap. Require one more write in that case.
+    // entire first run at each gap. Require one more miss in that case.
     confirm: bool,
 }
 
@@ -30,7 +30,7 @@ impl Sequence {
 impl Arena {
     // At a stripe boundary the next region has a different installer.
     // Read only a hint, never hold both shards or wait for the other one.
-    pub(super) fn scan_frontier(&self, address: u64) -> Option<Sequence> {
+    pub(super) fn scan_frontier(&self, address: u64, write: bool) -> Option<Sequence> {
         if address >= 1 << ARENA_BITS {
             return None;
         }
@@ -41,7 +41,7 @@ impl Arena {
             _ => return None,
         };
         let shard = self.shards[index(adjacent)].try_lock().ok()?;
-        let last = shard.scan.as_ref()?;
+        let last = shard.scan[write as usize].as_ref()?;
         // A sparse stream need not finish on the very last page of its
         // region. Carry only the extra confirmation across a nearby gap.
         // This can delay a grant but can never extend one across the gap.
@@ -83,7 +83,7 @@ impl Shard {
     }
 
     pub(super) fn reconcile_blocks(&mut self, view: &View, ranges: Option<&[Range<u64>]>) {
-        self.scan = None;
+        self.scan = Default::default();
         let Some(ranges) = ranges else {
             self.blocks
                 .retain(|&at, block| view.retains_fastmem_block(at, block));
@@ -122,37 +122,38 @@ impl Shard {
             }
             self.blocks.remove(&at);
         }
-        if !write || self.resident.contains_key(&page) {
+        if self.resident.contains_key(&page) {
             return self.project_resident(view, base, address, write);
         }
-        // Only new write misses train the detector. A checked split store
-        // can miss on one or both sides. Existing grants are never counted.
+        // Track the two sides of a copy independently. Reusing a grant
+        // cannot train either stream. A read must first receive the mm's
+        // private, paid write-ready grant through ordinary read admission.
         let mut next = Sequence {
             span: page..page + PAGE_SIZE,
             reverse: None,
             confirm: false,
         };
         let crossing = previous.is_some();
-        if let Some(last) = previous.or(self.scan.take()) {
+        if let Some(last) = previous.or(self.scan[write as usize].take()) {
             let covered = last.span.end - last.span.start;
             if let Some(reverse) = last.step(page) {
                 // Pairs are common in sparse allocations. A third actual
-                // write starts a run unless the previous one hit a gap.
+                // miss starts a run unless the previous one hit a gap.
                 let threshold = if last.confirm { 3 } else { 2 } * PAGE_SIZE;
                 if covered < threshold {
                     next.span = page.min(last.span.start)..next.span.end.max(last.span.end);
                     next.reverse = Some(reverse);
                     next.confirm = last.confirm;
-                } else if self.project_scan(view, base, page, reverse, last) {
+                } else if self.project_scan(view, base, page, reverse, last, write) {
                     return true;
                 }
             } else if crossing || page / REGION == last.span.start / REGION {
                 next.confirm = last.confirm || covered == SHORT + 2 * PAGE_SIZE;
             }
         }
-        let ok = self.project_resident(view, base, address, true);
-        if ok {
-            self.scan = Some(next);
+        let ok = self.project_resident(view, base, address, write);
+        if ok && (write || self.resident.get(&page).is_some_and(|r| r.write)) {
+            self.scan[write as usize] = Some(next);
         }
         ok
     }
@@ -164,6 +165,7 @@ impl Shard {
         page: u64,
         reverse: bool,
         last: Sequence,
+        write: bool,
     ) -> bool {
         let region = page & !(REGION - 1);
         let covered = last.span.end - last.span.start;
@@ -207,7 +209,7 @@ impl Shard {
         else {
             return false;
         };
-        self.scan = Some(Sequence {
+        self.scan[write as usize] = Some(Sequence {
             span: start.min(last.span.start)..(start + block.byte_len() as u64).max(last.span.end),
             reverse: Some(reverse),
             confirm: false,
@@ -484,7 +486,7 @@ mod tests {
             assert!(arena.project(&mut v, B + i * P, true));
         }
         let edge = B + REGION;
-        assert!(arena.scan_frontier(edge).is_some());
+        assert!(arena.scan_frontier(edge, true).is_some());
         assert!(arena.project(&mut v, edge, true));
         assert!(arena.shards[index(edge)].lock().unwrap().blocks.is_empty());
     }
@@ -540,11 +542,74 @@ mod tests {
     }
 
     #[test]
-    fn sparse_misses_reads_and_shared_mappings_do_not_create_write_grants() {
+    fn interleaved_read_and_write_misses_train_separate_private_scans() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(256, 256);
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for i in [0, 1, 2, 18] {
+            assert!(arena.project(&mut v, B + i * P, false));
+            assert!(arena.project(&mut v, B + (128 + i) * P, true));
+            if i == 1 {
+                assert!(grants(&arena).is_empty());
+            }
+        }
+        assert_eq!(grants(&arena), [(2, 16), (18, 64), (130, 16), (146, 64)]);
+        let host = (arena.base().unwrap() + B as usize) as *mut u8;
+        for i in 0..82 {
+            // SAFETY: both paid ranges are active, private and write-ready.
+            unsafe {
+                let source = host.add(i * P as usize);
+                assert_eq!(source.read_volatile(), 0);
+                source.write_volatile(i as u8 + 1);
+                host.add((128 + i) * P as usize)
+                    .write_volatile(source.read_volatile());
+            }
+        }
+        drop(v);
+        memory.publish_joined().unwrap();
+        assert_eq!(memory.resident_bytes(), 164 * P as usize);
+        let child = memory.try_fork().unwrap();
+        memory.write_array(B + 81 * P, [7]).unwrap();
+        assert_eq!(child.read_array::<1>(B + 81 * P).unwrap(), [82]);
+        assert_eq!(child.read_array::<1>(B + 209 * P).unwrap(), [82]);
+        assert_eq!(memory.read_array::<1>(B + 81 * P).unwrap(), [7]);
+    }
+
+    #[test]
+    fn reverse_read_scan_stops_at_existing_cow_and_the_aggregate_limit() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(64, 64);
+        memory.write_array(B + 12 * P, [45]).unwrap();
+        let child = memory.try_fork().unwrap();
+        memory.set_total_limit(11 * P as usize).unwrap();
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for i in [18, 17, 16, 11, 10, 9] {
+            assert!(arena.project(&mut v, B + i * P, false));
+        }
+        assert_eq!(grants(&arena), [(8, 2), (13, 4)]);
+        assert!(!arena.project(&mut v, B + 7 * P, false));
+        // A checked, untouched zero still needs no physical page.
+        assert_eq!(v.read_array::<1>(B + 7 * P).unwrap(), [0]);
+        assert_eq!(v.read_array::<1>(B + 12 * P).unwrap(), [45]);
+        assert_eq!(child.read_array::<1>(B + 12 * P).unwrap(), [45]);
+        drop(v);
+        memory.publish_joined().unwrap();
+        assert_eq!(memory.resident_bytes(), 11 * P as usize);
+        memory.unmap(B, 64 * P).unwrap();
+        assert_eq!(memory.resident_bytes(), 0);
+    }
+
+    #[test]
+    fn sparse_misses_read_only_and_shared_mappings_do_not_create_write_grants() {
         if !supports_scan() {
             return;
         }
         let (mut memory, mut registry, arena) = fixture(120, 1024);
+        memory.protect(B + 41 * P, 9 * P, Permissions::R).unwrap();
         memory
             .map_shared_anonymous(B + 128 * P, 32 * P, Permissions::RW, false)
             .unwrap();
@@ -554,6 +619,7 @@ mod tests {
         }
         for i in 41..50 {
             assert!(arena.project(&mut v, B + i * P, false));
+            assert!(!arena.project(&mut v, B + i * P, true));
         }
         assert!(grants(&arena).is_empty());
         drop(v);
@@ -561,6 +627,10 @@ mod tests {
         assert!(memory.resident_bytes() <= 17 * P as usize);
         let mut v = view(&mut memory, &mut registry, &arena);
         for i in 128..131 {
+            let _ = arena.project(&mut v, B + i * P, false);
+        }
+        assert!(grants(&arena).is_empty());
+        for i in 140..143 {
             let _ = arena.project(&mut v, B + i * P, true);
         }
         assert!(grants(&arena).is_empty());
@@ -608,6 +678,7 @@ mod tests {
         let mut v = view(&mut memory, &mut registry, &arena);
         for i in 0..4 {
             assert!(arena.project(&mut v, B + i * P, true));
+            assert!(arena.project(&mut v, B + (8 + i) * P, false));
         }
         assert!(grants(&arena).is_empty());
         assert!(v.retained_hardware_page(B + 6 * P).is_none());

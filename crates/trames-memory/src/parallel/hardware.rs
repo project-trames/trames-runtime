@@ -550,7 +550,7 @@ impl View {
             && index.retains_fastmem_block(base, block)
     }
 
-    /// Install one contiguous grant for a sequential anonymous write. A
+    /// Install one contiguous grant for a sequential private RW scan. A
     /// refusal is retryable through normal per-page admission.
     ///
     /// # Safety

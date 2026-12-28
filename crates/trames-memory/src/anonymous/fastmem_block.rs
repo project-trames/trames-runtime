@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Bounded first-write admission. The lead fault is evidence of locality,
+//! Bounded first-touch admission. The lead fault is evidence of locality,
 //! never authority over an adjacent mapping or an existing physical owner.
 use super::*;
 use crate::fastmem::{Installation, RunStorage};

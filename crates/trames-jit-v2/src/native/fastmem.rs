@@ -120,7 +120,7 @@ struct Loans {
 struct Shard {
     resident: BTreeMap<u64, Resident>,
     blocks: BTreeMap<u64, trames_memory::FastmemBlock>,
-    scan: Option<scan::Sequence>,
+    scan: [Option<scan::Sequence>; 2],
     writable_granules: usize,
     publications: HardwareWrites,
     allocator: FastmemAllocator,
@@ -176,11 +176,7 @@ impl Arena {
         };
         view.with_mapping_read(|v| {
             let i = index(address);
-            let previous = if write {
-                self.scan_frontier(address)
-            } else {
-                None
-            };
+            let previous = self.scan_frontier(address, write);
             let mut shard = self.shards[i].lock().unwrap();
             let before = shard.membership();
             let result = shard.project_fault(v, base, address, write, previous);
@@ -216,7 +212,7 @@ impl Arena {
         view.with_mapping_read(|view| {
             let (i, j) = (index(address), index(end));
             let previous = if i != j {
-                self.scan_frontier(end)
+                self.scan_frontier(end, true)
             } else {
                 None
             };
@@ -520,7 +516,7 @@ impl Shard {
         )
     }
     fn drain(&mut self, retired: &mut Vec<Arc<FastmemMapping>>) {
-        self.scan = None;
+        self.scan = Default::default();
         self.blocks.clear();
         retired.extend(
             std::mem::take(&mut self.resident)

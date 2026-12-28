@@ -1137,8 +1137,9 @@ impl Drop for Charge {
     }
 }
 impl Memory {
-    /// Anonymous zero mappings are not resident until their first write. File
-    /// mappings are charged on access; fork still charges each VM.
+    /// A checked read of untouched anonymous zeroes needs no resident page.
+    /// Hardware exports pay for physical storage, including any write-ready
+    /// neighbours granted together. File access and fork also charge each VM.
     pub fn resident_bytes(&self) -> usize {
         if let Some(shared) = self.owner.shared() {
             return shared.borrow().resident_bytes();
