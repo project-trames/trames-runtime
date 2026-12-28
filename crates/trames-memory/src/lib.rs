@@ -79,7 +79,7 @@ mod native_code;
 ))]
 pub use fastmem::{
     FastmemAllocation, FastmemAllocator, FastmemBlock, FastmemCode, FastmemFault, FastmemMapping,
-    FastmemReservation, FastmemStorage,
+    FastmemReservation, FastmemStorage, FastmemWrite,
 };
 use mmu::PageBytes;
 #[cfg(feature = "native-code")]

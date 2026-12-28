@@ -2,29 +2,91 @@
 //! Sequential write misses on demand-zero anonymous memory. The hint never
 //! grants access. The original mm rechecks the VMA, ownership and budget.
 use super::*;
-use trames_memory::FastmemBlock;
+use trames_memory::{FastmemBlock, FastmemWrite};
 
+const REGION: u64 = 1 << REGION_BITS;
+const SHORT: u64 = 16 * PAGE_SIZE;
+const LONG: u64 = 64 * PAGE_SIZE;
+
+#[derive(Clone)]
 pub(super) struct Sequence {
     span: Range<u64>,
     reverse: Option<bool>,
+    // Repeated short, separated bursts would otherwise pay for the
+    // entire first run at each gap. Require one more write in that case.
+    confirm: bool,
+}
+
+impl Sequence {
+    fn step(&self, page: u64) -> Option<bool> {
+        let reverse = page + PAGE_SIZE == self.span.start;
+        if (!reverse && page != self.span.end) || self.reverse.is_some_and(|old| old != reverse) {
+            return None;
+        }
+        Some(reverse)
+    }
+}
+
+impl Arena {
+    // At a stripe boundary the next region has a different installer.
+    // Read only a hint, never hold both shards or wait for the other one.
+    pub(super) fn scan_frontier(&self, address: u64) -> Option<Sequence> {
+        if address >= 1 << ARENA_BITS {
+            return None;
+        }
+        let page = address & !(PAGE_SIZE - 1);
+        let (adjacent, reverse) = match page % REGION {
+            0 if page > 0 => (page - PAGE_SIZE, false),
+            offset if offset == REGION - PAGE_SIZE => (page + PAGE_SIZE, true),
+            _ => return None,
+        };
+        let shard = self.shards[index(adjacent)].try_lock().ok()?;
+        let last = shard.scan.as_ref()?;
+        if last.step(page) != Some(reverse)
+            || last.span.end - last.span.start < LONG
+            || !shard.block_at(adjacent)?.1.active()
+        {
+            return None;
+        }
+        Some(last.clone())
+    }
 }
 
 impl Shard {
+    pub(super) fn write_grant(&self, address: u64, mask: u64) -> Option<(usize, FastmemWrite<'_>)> {
+        if let Some(binding) = self.resident.get(&(address & !mask)) {
+            return binding.write.then_some((
+                (address & mask) as usize,
+                FastmemWrite::Page(&binding.mapping),
+            ));
+        }
+        let (start, block) = self.block_at(address)?;
+        Some(((address - start) as usize, FastmemWrite::Block(block)))
+    }
+
     pub(super) fn block_at(&self, address: u64) -> Option<(u64, &FastmemBlock)> {
         let (&start, block) = self.blocks.range(..=address).next_back()?;
         (address - start < block.byte_len() as u64).then_some((start, block))
     }
 
-    pub(super) fn retire_blocks(&mut self, ranges: Option<&[Range<u64>]>) {
+    pub(super) fn reconcile_blocks(&mut self, view: &View, ranges: Option<&[Range<u64>]>) {
         self.scan = None;
         let Some(ranges) = ranges else {
-            self.blocks.clear();
+            self.blocks
+                .retain(|&at, block| view.retains_fastmem_block(at, block));
             return;
         };
         for range in ranges {
             let start = self.block_at(range.start).map_or(range.start, |(at, _)| at);
-            while let Some((&at, _)) = self.blocks.range(start..range.end).next() {
-                self.blocks.remove(&at);
+            let mut from = start;
+            while let Some((&at, block)) = self.blocks.range(from..range.end).next() {
+                from = at + block.byte_len() as u64;
+                if !view.retains_fastmem_block(at, block) {
+                    self.blocks.remove(&at);
+                }
+                if from >= range.end {
+                    break;
+                }
             }
         }
     }
@@ -35,6 +97,7 @@ impl Shard {
         base: usize,
         address: u64,
         write: bool,
+        previous: Option<Sequence>,
     ) -> bool {
         let page = address & !(PAGE_SIZE - 1);
         if page >= 1 << ARENA_BITS || trames_memory::host_mapping_granule() != PAGE_SIZE as usize {
@@ -49,21 +112,28 @@ impl Shard {
         if !write || self.resident.contains_key(&page) {
             return self.project_resident(view, base, address, write);
         }
-        // Only actual write faults train the detector. A checked split store,
-        // reactivation or speculative neighbor is never a second observation.
+        // Only new write misses train the detector. A checked split store
+        // can miss on one or both sides. Existing grants are never counted.
         let mut next = Sequence {
             span: page..page + PAGE_SIZE,
             reverse: None,
+            confirm: false,
         };
-        if let Some(last) = self.scan.take() {
-            let reverse = page + PAGE_SIZE == last.span.start;
-            if last.reverse.is_none() && (reverse || page == last.span.end) {
-                // A pair is also common in sparse allocators. Wait for a
-                // third adjacent first write before paying for neighbors.
-                next.span = page.min(last.span.start)..next.span.end.max(last.span.end);
-                next.reverse = Some(reverse);
-            } else if last.reverse.is_some() && self.project_scan(view, base, page, last) {
-                return true;
+        if let Some(last) = previous.or(self.scan.take()) {
+            let covered = last.span.end - last.span.start;
+            if let Some(reverse) = last.step(page) {
+                // Pairs are common in sparse allocations. A third actual
+                // write starts a run unless the previous one hit a gap.
+                let threshold = if last.confirm { 3 } else { 2 } * PAGE_SIZE;
+                if covered < threshold {
+                    next.span = page.min(last.span.start)..next.span.end.max(last.span.end);
+                    next.reverse = Some(reverse);
+                    next.confirm = last.confirm;
+                } else if self.project_scan(view, base, page, reverse, last) {
+                    return true;
+                }
+            } else if page / REGION == last.span.start / REGION {
+                next.confirm = last.confirm || covered == SHORT + 2 * PAGE_SIZE;
             }
         }
         let ok = self.project_resident(view, base, address, true);
@@ -73,21 +143,27 @@ impl Shard {
         ok
     }
 
-    fn project_scan(&mut self, view: &View, base: usize, page: u64, last: Sequence) -> bool {
-        let reverse = page + PAGE_SIZE == last.span.start;
-        if !reverse && page != last.span.end || last.reverse.is_some_and(|d| d != reverse) {
-            return false;
-        }
-        let len = if last.span.end - last.span.start >= 16 * PAGE_SIZE {
-            64
+    fn project_scan(
+        &mut self,
+        view: &View,
+        base: usize,
+        page: u64,
+        reverse: bool,
+        last: Sequence,
+    ) -> bool {
+        let region = page & !(REGION - 1);
+        let covered = last.span.end - last.span.start;
+        let len = if covered >= LONG && (page == region || page + PAGE_SIZE == region + REGION) {
+            REGION
+        } else if covered >= SHORT {
+            LONG
         } else {
-            16
-        } * PAGE_SIZE;
-        let region = page & !((1 << REGION_BITS) - 1);
+            SHORT
+        };
         let mut request = if reverse {
             (page + PAGE_SIZE).saturating_sub(len).max(region)..page + PAGE_SIZE
         } else {
-            page..(page + len).min(region + (1 << REGION_BITS))
+            page..(page + len).min(region + REGION)
         };
         // Truncate at any existing target, including a revoked handle that
         // has not yet been pruned. The mm independently checks its own index.
@@ -118,8 +194,9 @@ impl Shard {
             return false;
         };
         self.scan = Some(Sequence {
-            span: start..start + block.byte_len() as u64,
+            span: start.min(last.span.start)..(start + block.byte_len() as u64).max(last.span.end),
             reverse: Some(reverse),
+            confirm: false,
         });
         self.blocks.insert(start, block);
         true
@@ -162,6 +239,184 @@ mod tests {
 
     fn supports_scan() -> bool {
         trames_memory::host_mapping_granule() == P as usize
+    }
+
+    #[test]
+    fn lost_mapping_history_rechecks_ownership_before_retiring_a_live_grant() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(120, 1024);
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for i in [0, 1, 2, 18] {
+            assert!(arena.project(&mut v, B + i * P, true));
+        }
+        let address = B + 27 * P;
+        let pointer = (arena.base().unwrap() + address as usize) as *mut u8;
+        // SAFETY: the original paid grant is still active.
+        unsafe { pointer.write_volatile(48) };
+        v.with_mapping_read(|view| {
+            let mut shard = arena.shards[index(B)].lock().unwrap();
+            shard.reconcile_blocks(view, None);
+            let changed = address..address + P;
+            shard.reconcile_blocks(view, Some(std::slice::from_ref(&changed)));
+        });
+        assert_eq!(grants(&arena), [(2, 16), (18, 64)]);
+        drop(v);
+        memory.publish_joined().unwrap();
+        memory.protect(address, P, Permissions::R).unwrap();
+        let mut v = view(&mut memory, &mut registry, &arena);
+        assert_eq!(grants(&arena), [(2, 16)]);
+        assert!(!arena.project(&mut v, address, true));
+        assert_eq!(v.read_array::<1>(address).unwrap(), [48]);
+    }
+
+    #[test]
+    fn short_repeated_bursts_wait_for_a_fourth_write_then_resume_scanning() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(256, 256);
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for start in [0, 32, 64, 96, 128] {
+            for i in start..start + 3 {
+                assert!(arena.project(&mut v, B + i * P, true));
+            }
+        }
+        assert_eq!(grants(&arena), [(2, 16)]);
+        for i in [131, 147] {
+            assert!(arena.project(&mut v, B + i * P, true));
+        }
+        assert_eq!(grants(&arena), [(2, 16), (131, 16), (147, 64)]);
+    }
+
+    #[test]
+    fn split_stores_pin_mixed_grants_and_preserve_both_sides_on_denial() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(128, 128);
+        memory.protect(B + 82 * P, P, Permissions::R).unwrap();
+        memory.write_array(B + 64 * P, [47]).unwrap();
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for i in [0, 1, 2, 18, 64] {
+            assert!(arena.project(&mut v, B + i * P, true));
+        }
+        let ptr = (arena.base().unwrap() + B as usize) as *mut u8;
+        for i in [2, 18, 64] {
+            let at = i * P - 8;
+            assert!(arena.write_split(&mut v, B + at, &[i as u8; 16]));
+            // SAFETY: no concurrent access, both grants are active.
+            assert_eq!(
+                unsafe { ptr.add(at as usize).cast::<[u8; 16]>().read() },
+                [i as u8; 16]
+            );
+        }
+        assert_eq!(grants(&arena), [(2, 16), (18, 46)]);
+        let (owner, _) = v.retained_hardware_page(B + 64 * P).unwrap();
+        owner.begin_host_access();
+        assert!(!arena.write_split(&mut v, B + 64 * P - 8, &[72; 16]));
+        owner.end_host_access();
+        assert_eq!(
+            unsafe { ptr.add((64 * P - 8) as usize).read_volatile() },
+            64
+        );
+        for i in [65, 66, 67] {
+            assert!(arena.project(&mut v, B + i * P, true));
+        }
+        assert!(!arena.write_split(&mut v, B + 82 * P - 8, &[42; 16]));
+        assert_eq!(v.read_array::<16>(B + 82 * P - 8).unwrap(), [0; 16]);
+    }
+
+    #[test]
+    fn checked_stores_train_the_frontier_without_materializing_active_blocks() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(1024, 1024);
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for i in 1..1024 {
+            assert!(arena.write_split(&mut v, B + i * P - 8, &[i as u8; 16]));
+        }
+        let at = B + REGION;
+        let shard = arena.shards[index(at)].lock().unwrap();
+        assert!(shard.resident.is_empty());
+        assert_eq!(shard.blocks.len(), 1);
+        assert_eq!(shard.block_at(at).unwrap().1.byte_len() as u64, REGION);
+        drop(shard);
+        for i in [1, 2, 18, 82, 511, 512, 513, 981, 1023] {
+            assert_eq!(v.read_array::<16>(B + i * P - 8).unwrap(), [i as u8; 16]);
+        }
+        drop(v);
+        memory.publish_joined().unwrap();
+        assert_eq!(memory.resident_bytes(), 1024 * P as usize);
+    }
+
+    #[test]
+    fn sustained_frontiers_cross_regions_in_both_directions_and_stop_at_existing_pages() {
+        if !supports_scan() {
+            return;
+        }
+        const COUNT: u64 = REGION / P;
+        for reverse in [false, true] {
+            let (mut memory, mut registry, arena) = fixture(COUNT * 3, COUNT * 4);
+            let page = |n| B + (if reverse { 3 * COUNT - 1 - n } else { n }) * P;
+            let old = page(2 * COUNT + 111);
+            memory.write_array(old, [91]).unwrap();
+            let mut v = view(&mut memory, &mut registry, &arena);
+            for i in [
+                0,
+                1,
+                2,
+                18,
+                82,
+                146,
+                210,
+                274,
+                338,
+                402,
+                466,
+                COUNT,
+                COUNT * 2,
+            ] {
+                assert!(arena.project(&mut v, page(i), true));
+            }
+            for (i, count) in [(COUNT, COUNT), (COUNT * 2, 111)] {
+                let shard = arena.shards[index(page(i))].lock().unwrap();
+                let (start, block) = shard.block_at(page(i)).unwrap();
+                assert_eq!(start, page(i).min(page(i + count - 1)));
+                assert_eq!(block.byte_len() as u64, count * P);
+                assert!(block.active());
+            }
+            let address = page(COUNT + 347);
+            // SAFETY: this is inside the full second grant, in both directions.
+            unsafe { ((arena.base().unwrap() + address as usize) as *mut u8).write_volatile(74) };
+            assert_eq!(v.read_array::<1>(address).unwrap(), [74]);
+            assert_eq!(v.read_array::<1>(old).unwrap(), [91]);
+            drop(v);
+            memory.publish_joined().unwrap();
+            assert_eq!(memory.resident_bytes(), ((COUNT * 2 + 112) * P) as usize);
+            memory.unmap(B, 3 * REGION).unwrap();
+            assert_eq!(memory.resident_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn crossing_a_region_never_grants_a_different_vma() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(512, 2048);
+        memory.map(B + REGION, REGION, Permissions::RW).unwrap();
+        let mut v = view(&mut memory, &mut registry, &arena);
+        assert!(!arena.project(&mut v, u64::MAX, true));
+        for i in [430, 431, 432, 448] {
+            assert!(arena.project(&mut v, B + i * P, true));
+        }
+        let edge = B + REGION;
+        assert!(arena.scan_frontier(edge).is_some());
+        assert!(arena.project(&mut v, edge, true));
+        assert!(arena.shards[index(edge)].lock().unwrap().blocks.is_empty());
     }
 
     #[test]

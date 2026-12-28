@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use trames_shared::prelude::*;
 #[path = "fastmem_run.rs"]
 mod run;
-pub use run::FastmemBlock;
+pub use run::{FastmemBlock, FastmemWrite};
 pub(crate) use run::{Installation, RunStorage};
 struct Allocation {
     pointer: usize,

@@ -71,6 +71,72 @@ fn concurrent_increment(words: &[u32], native: bool) {
     );
 }
 #[test]
+fn a_checked_peer_withdrawing_a_direct_window_preserves_native_updates() {
+    if trames_memory::host_mapping_granule() != 4096 {
+        return;
+    }
+    const BASE: u64 = 4 << 20;
+    const AT: u64 = BASE + (3 << 20);
+    const STEPS: u64 = 2_000_000;
+    let mut memory = memory(&[
+        // Fill two regions with str/add/subs/b.ne. The second is direct.
+        0xf9000001, 0x91400400, 0xf1000463, 0x54ffffa1, 0xd4000001,
+        // A sole writer increments one word while a checked peer takes
+        // a different page of the same extent through its ordinary View.
+        0xf9400002, 0x91000442, 0xf9000002, 0xf1000463, 0x54ffff81, 0xd4000001,
+    ]);
+    memory.map(BASE, 4 << 20, Permissions::RW).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
+    let vm = memory.execution_state::<shared::Vm>().unwrap();
+    let mut native = memory.parallel_view(&mut registry).unwrap();
+    Cpu::bind_access(&mut native);
+    let checked = memory.parallel_view(&mut registry).unwrap();
+    let mut engine = super::super::Engine::default();
+    engine.set_statistics(true);
+    let mut cpu = Cpu::new(0x10000, 0x23ff0);
+    cpu.set_x(0, BASE);
+    cpu.set_x(1, 17);
+    cpu.set_x(3, 1024);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut native, u64::MAX),
+        SliceOutcome::Syscall { .. }
+    ));
+    assert!(engine.stats.fastmem_projections < 32);
+    cpu.set_pc(0x10014);
+    cpu.set_x(0, AT);
+    cpu.set_x(3, STEPS);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            loop {
+                match cpu.run_cooperative(&mut engine, &mut native, u64::MAX) {
+                    SliceOutcome::Syscall { .. } => break,
+                    SliceOutcome::Yield { .. } => continue,
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(cpu.x(2), STEPS + 17);
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while vm.active_workers() == 0 && !worker.is_finished() && std::time::Instant::now() < until
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            checked.read_array::<8>(AT + 4096).unwrap(),
+            17u64.to_le_bytes()
+        );
+        worker.join().unwrap();
+    });
+    drop(checked);
+    memory.publish_joined().unwrap();
+    assert_eq!(
+        memory.read_array::<8>(AT).unwrap(),
+        (STEPS + 17).to_le_bytes()
+    );
+}
+
+#[test]
 fn four_workers_share_arena_and_code_with_native_llsc() {
     concurrent_increment(
         &[

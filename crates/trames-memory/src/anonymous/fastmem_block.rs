@@ -41,6 +41,33 @@ impl Shard {
 }
 
 impl Mappings {
+    // Losing a delta journal is not evidence that this interval changed.
+    // Compare the exact owner in the live root without materializing a page.
+    pub(crate) fn retains_fastmem_block(&self, base: u64, block: &FastmemBlock) -> bool {
+        let Some(range) = self.lookup(base) else {
+            return false;
+        };
+        let store = &range.template.store;
+        if range.end - base < block.byte_len() as u64
+            || range.template.page.permissions != Permissions::RW
+            || range.template.page.backing.is_some()
+            || !store.coarse
+            || !store.account.block_allowed()
+        {
+            return false;
+        }
+        store.shards.get(store.stripe(base)).is_some_and(|shard| {
+            shard.inspect(|s| {
+                s.ranges.get(&base).is_some_and(|r| {
+                    r.offset == 0
+                        && r.len == block.byte_len()
+                        && r.cow_epoch == store.account.cow_epoch()
+                        && matches!(&r.storage, RangeStorage::Fastmem(run) if block.owns(run))
+                })
+            })
+        })
+    }
+
     pub(crate) fn fastmem_block(
         &self,
         fault: u64,

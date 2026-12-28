@@ -176,9 +176,14 @@ impl Arena {
         };
         view.with_mapping_read(|v| {
             let i = index(address);
+            let previous = if write {
+                self.scan_frontier(address)
+            } else {
+                None
+            };
             let mut shard = self.shards[i].lock().unwrap();
             let before = shard.membership();
-            let result = shard.project_fault(v, base, address, write);
+            let result = shard.project_fault(v, base, address, write, previous);
             self.update(i, before, &shard);
             result
         })
@@ -204,62 +209,71 @@ impl Arena {
             return false;
         }
         let end = address + bytes.len() as u64 - 1;
-        if end >= 1 << ARENA_BITS
-            || address >> REGION_BITS != end >> REGION_BITS
-            || address / PAGE_SIZE == end / PAGE_SIZE
-        {
+        if end >= 1 << ARENA_BITS || address / PAGE_SIZE == end / PAGE_SIZE {
             return false;
         }
         let mask = trames_memory::host_mapping_granule() as u64 - 1;
         view.with_mapping_read(|view| {
-            let i = index(address);
+            let (i, j) = (index(address), index(end));
+            let previous = if i != j {
+                self.scan_frontier(end)
+            } else {
+                None
+            };
             let Ok(mut shard) = self.shards[i].try_lock() else {
                 return false;
+            };
+            let mut other = if i != j {
+                // At a region boundary take neither lock on contention.
+                let Ok(next) = self.shards[j].try_lock() else {
+                    return false;
+                };
+                Some(next)
+            } else {
+                None
             };
             if !self.stamp.matches(Version::read(view)) {
                 return false;
             }
-            let first_page = address & !mask;
-            let last_page = end & !mask;
-            if let Some((start, block)) = shard.block_at(address) {
-                if end < start + block.byte_len() as u64 {
-                    // SAFETY: the shard pins the complete RW interval in
-                    // the same current mapping and write publication round.
-                    return unsafe { block.try_write_split((address - start) as usize, bytes) };
-                }
-            }
-            // A failed gate check on existing grants must not be retried
-            // as a permission fault. Only missing write grants need admission.
-            let store = |shard: &Shard| {
-                let first = shard.resident.get(&first_page)?;
-                let last = shard.resident.get(&last_page)?;
-                if !first.write || !last.write {
-                    return None;
-                }
-                // SAFETY: the same View and write round own both grants and
-                // the shard pins both mappings through the complete store.
-                Some(unsafe {
-                    first
-                        .mapping
-                        .try_write_split(&last.mapping, (address & mask) as usize, bytes)
-                })
+            let store = |first: &Shard, last: &Shard| {
+                let (offset, left) = first.write_grant(address, mask)?;
+                let (_, right) = last.write_grant(end, mask)?;
+                // SAFETY: both shards pin their part of the same current
+                // mapping and write round. A lost gate fails the entire store.
+                Some(unsafe { left.try_write_split(right, offset, bytes) })
             };
-            if let Some(done) = store(&shard) {
+            let last = other.as_deref().unwrap_or(&shard);
+            if let Some(done) = store(&shard, last) {
                 return done;
             }
-            // Check the entire operand before exposing either write grant.
-            // Never fault in an extra 4 KiB subpage for this transfer.
             let Some(base) = self.base() else {
                 return false;
             };
-            if mask + 1 != PAGE_SIZE || view.check(address, bytes.len(), Access::Write).is_err() {
+            if mask + 1 != PAGE_SIZE {
                 return false;
             }
-            let before = shard.membership();
-            let granted = shard.project_resident(view, base, address, true)
-                && shard.project_resident(view, base, last_page, true);
-            self.update(i, before, &shard);
-            granted && store(&shard).unwrap_or(false)
+            let need_left = shard.write_grant(address, mask).is_none();
+            let need_right = last.write_grant(end, mask).is_none();
+            // With no grants, check the complete operand before exposing
+            // either side. Otherwise only the uncovered side needs admission.
+            // Asking the mm for an already granted page would needlessly
+            // split the entire run and copy its bytes out of the window.
+            if need_left && need_right && view.check(address, bytes.len(), Access::Write).is_err() {
+                return false;
+            }
+            let project = |part: &mut Shard, at, hint| {
+                let before = part.membership();
+                let ok = part.project_fault(view, base, at, true, hint);
+                self.update(index(at), before, part);
+                ok
+            };
+            if need_left && !project(&mut shard, address, None) {
+                return false;
+            }
+            if need_right && !project(other.as_deref_mut().unwrap_or(&mut shard), end, previous) {
+                return false;
+            }
+            store(&shard, other.as_deref().unwrap_or(&shard)).unwrap_or(false)
         })
     }
     pub fn wait_for_access(
@@ -522,7 +536,7 @@ impl Shard {
         ranges: Option<&[Range<u64>]>,
         retired: &mut Vec<Arc<FastmemMapping>>,
     ) -> usize {
-        self.retire_blocks(ranges);
+        self.reconcile_blocks(view, ranges);
         let mut revoked = Vec::new();
         let mut retained_writers = Vec::new();
         let mut checked = 0;

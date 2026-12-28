@@ -10,7 +10,7 @@ use trames_shared::prelude::*;
 #[path = "fastmem_storage.rs"]
 mod storage;
 pub use storage::{
-    FastmemAllocation, FastmemAllocator, FastmemBlock, FastmemMapping, FastmemStorage,
+    FastmemAllocation, FastmemAllocator, FastmemBlock, FastmemMapping, FastmemStorage, FastmemWrite,
 };
 pub(crate) use storage::{Installation, RunStorage};
 

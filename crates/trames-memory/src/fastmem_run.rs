@@ -138,6 +138,14 @@ impl RunStorage {
                 state.retire(true);
                 return Installation::Retained;
             }
+            // Only a sustained scan can earn a full aligned window. It is
+            // already charged in full. Allow the host to satisfy its first
+            // touch with a huge page, without touching or populating it here.
+            if self.len == WINDOW && target.is_multiple_of(WINDOW) {
+                // SAFETY: this grant still owns every byte of the window.
+                // Unsupported advice leaves the ordinary mapping usable.
+                unsafe { libc::madvise(target as *mut _, WINDOW, libc::MADV_HUGEPAGE) };
+            }
             return Installation::Granted(FastmemBlock(self.clone()));
         }
         let slot = state.slot.as_ref().unwrap();
@@ -192,6 +200,10 @@ impl RunStorage {
 }
 
 impl FastmemBlock {
+    pub(crate) fn owns(&self, run: &Arc<RunStorage>) -> bool {
+        Arc::ptr_eq(&self.0, run)
+    }
+
     pub fn byte_len(&self) -> usize {
         self.0.len
     }
@@ -199,23 +211,78 @@ impl FastmemBlock {
     pub fn active(&self) -> bool {
         self.0.state.lock().unwrap().phase.target().is_some()
     }
+}
+
+/// A checked store can straddle two different kinds of write grant.
+#[derive(Clone, Copy)]
+pub enum FastmemWrite<'a> {
+    Page(&'a FastmemMapping),
+    Block(&'a FastmemBlock),
+}
+
+impl FastmemWrite<'_> {
+    // Never wait on one grant while holding another. If a borrow or
+    // retirement wins, the caller retries the entire original instruction.
+    fn pinned(self, apply: impl FnOnce(usize, usize) -> bool) -> bool {
+        match self {
+            Self::Block(block) => {
+                let Ok(state) = block.0.state.try_lock() else {
+                    return false;
+                };
+                state
+                    .phase
+                    .target()
+                    .is_some_and(|at| apply(at, block.0.len))
+            }
+            Self::Page(mapping) => {
+                let storage = mapping.owner.fastmem_storage().unwrap();
+                let Ok(gate) = storage.gate.try_lock() else {
+                    return false;
+                };
+                // An imported file could be truncated asynchronously.
+                let alias = &mapping.alias;
+                storage.slab.is_some()
+                    && gate.borrows == 0
+                    && gate.software_exclusive == 0
+                    && alias.active.load(Ordering::Relaxed)
+                    && alias.writable.load(Ordering::Relaxed)
+                    && !alias.retired.load(Ordering::Relaxed)
+                    && apply(alias.target, alias.len)
+            }
+        }
+    }
 
     /// # Safety
-    /// The current mm read scope covers this RW grant. Source bytes are
-    /// disjoint from the reservation and any alias of the guest range.
-    pub unsafe fn try_write_split(&self, offset: usize, bytes: &[u8]) -> bool {
-        if bytes.is_empty() || bytes.len() > 64 || offset > self.0.len - bytes.len() {
+    /// Both grants belong to the same reservation, under the original mm
+    /// read scope and write round. The input bytes cannot alias either grant.
+    pub unsafe fn try_write_split(self, last: Self, offset: usize, bytes: &[u8]) -> bool {
+        if let (Self::Page(a), Self::Page(b)) = (self, last) {
+            // This path also handles two aliases sharing one gate.
+            return unsafe { a.try_write_split(b, offset, bytes) };
+        }
+        if bytes.is_empty() || bytes.len() > 64 {
             return false;
         }
-        let Ok(state) = self.0.state.try_lock() else {
-            return false;
-        };
-        let Some(target) = state.phase.target() else {
-            return false;
-        };
-        // SAFETY: the same grant pins both pages throughout the raw store.
-        unsafe { crate::raw::copy(bytes.as_ptr(), (target + offset) as *mut u8, bytes.len()) };
-        true
+        self.pinned(|at, len| {
+            if offset >= len {
+                return false;
+            }
+            let write = || {
+                // SAFETY: the complete operand is pinned before either half
+                // is written. No references to racing guest bytes escape.
+                unsafe { crate::raw::copy(bytes.as_ptr(), (at + offset) as *mut u8, bytes.len()) };
+                true
+            };
+            if matches!((self, last), (Self::Block(a), Self::Block(b)) if core::ptr::eq(a, b)) {
+                return offset + bytes.len() <= len && write();
+            }
+            last.pinned(|next, room| {
+                at + len == next
+                    && offset + bytes.len() > len
+                    && offset + bytes.len() <= len + room
+                    && write()
+            })
+        })
     }
 }
 

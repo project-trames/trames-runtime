@@ -486,6 +486,25 @@ impl View {
         unsafe { self.export_admitted(source, address, access, allocate, import) }.map(Some)
     }
 
+    /// Check an existing write grant during mapping reconciliation. An
+    /// active grant has no per-page owners, so avoid a hardware page lookup.
+    #[cfg(all(
+        feature = "native-code",
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    pub fn retains_fastmem_block(&self, base: u64, block: &crate::FastmemBlock) -> bool {
+        let index = self.snapshot.anonymous.index();
+        self.fastmem
+            && block.active()
+            && !self.mm().userfaults_active()
+            && self
+                .mm()
+                .mappings
+                .with(|r| r.as_ref().is_some_and(|m| Arc::ptr_eq(m, index)))
+            && index.retains_fastmem_block(base, block)
+    }
+
     /// Install one contiguous grant for a sequential anonymous write. A
     /// refusal is retryable through normal per-page admission.
     ///
