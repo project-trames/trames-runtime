@@ -764,6 +764,58 @@ fn data_load_from_code_keeps_the_instruction_observer() {
 }
 
 #[test]
+fn a_hot_literal_read_observes_replaced_instructions_and_data() {
+    if trames_memory::host_mapping_granule() != 4096 {
+        return;
+    }
+    use trames_engine::Cpu as _;
+    let mut memory = memory(&[0xb9400001, 0xd4000001, 0x12345678]);
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
+    let mut engine = super::super::Engine::default();
+    let mut cpu = Cpu::new(0x10000, 0x23ff0);
+    cpu.set_x(0, 0x10008);
+    {
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        Cpu::bind_access(&mut view);
+        assert_eq!(view.fetch_u32(0x10000), Ok(0xb9400001));
+        let before = view.instruction_identity();
+        assert!(view.instruction_sharing_identity(0x10000).is_some());
+        for _ in 0..96 {
+            cpu.set_pc(0x10000);
+            cpu.set_x(1, 0);
+            assert!(matches!(
+                cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+                SliceOutcome::Syscall { .. }
+            ));
+            assert_eq!(cpu.x(1), 0x12345678);
+        }
+        assert_ne!(view.instruction_identity(), before);
+        assert!(view.instruction_sharing_identity(0x10000).is_none());
+    }
+    memory.publish_joined().unwrap();
+    memory.protect(0x10000, 4096, Permissions::RW).unwrap();
+    // Change both the destination register and the literal in the old page.
+    memory
+        .write_array(0x10000, 0xb9400002u32.to_le_bytes())
+        .unwrap();
+    memory
+        .write_array(0x10008, 0xabcdef01u32.to_le_bytes())
+        .unwrap();
+    memory.protect(0x10000, 4096, Permissions::RX).unwrap();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    Cpu::bind_access(&mut view);
+    cpu.set_pc(0x10000);
+    cpu.set_x(1, 0);
+    assert!(matches!(
+        cpu.run_cooperative(&mut engine, &mut view, u64::MAX),
+        SliceOutcome::Syscall { .. }
+    ));
+    assert_eq!(cpu.x(1), 0);
+    assert_eq!(cpu.x(2), 0xabcdef01);
+}
+
+#[test]
 fn deferred_execution_promotes_only_after_repeated_checked_visits() {
     let mut memory = memory(&[0x91000421, 0x91000421, 0xd4000001]);
     let mut registry = Cpu::memory_context();

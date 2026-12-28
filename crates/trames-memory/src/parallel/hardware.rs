@@ -454,10 +454,10 @@ impl View {
         unsafe { self.export_admitted(source, address, access, allocate, import) }
     }
 
-    /// ELF images may place read-only tables in an RX segment. A data read
-    /// need not destroy an existing byte observer on a mixed code/data page.
-    /// This hint may race a new observer. Export still uses the normal
-    /// instruction-proof withdrawal protocol. Never alias writable code.
+    /// ELF images may place read-only tables in an RX segment. Preserve
+    /// byte observers for infrequent literal reads. A hot table or a race
+    /// with a new observer uses the normal instruction-proof withdrawal
+    /// protocol. Never alias writable code.
     ///
     /// # Safety
     /// Same mapping and storage requirements as `admit_hardware_page`.
@@ -478,7 +478,7 @@ impl View {
                 || access != Access::Read
                 || source
                     .mutable()
-                    .is_some_and(|page| page.has_data_observer()))
+                    .is_some_and(|page| page.defer_observed_table()))
         {
             return Ok(None);
         }

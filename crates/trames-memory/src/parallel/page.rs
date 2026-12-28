@@ -191,6 +191,8 @@ struct Observation {
     // this allocation for the lifetime of its instruction observation.
     code_readers: AtomicU32,
     enabled: AtomicBool,
+    #[cfg(feature = "native-code")]
+    read_faults: AtomicU8,
     dirty: AtomicBool,
     epoch: AtomicU64,
 }
@@ -970,8 +972,25 @@ impl MutablePage {
         }
     }
     #[cfg(feature = "native-code")]
-    pub(super) fn has_data_observer(&self) -> bool {
-        self.observation.enabled.load(Ordering::Relaxed)
+    pub(super) fn defer_observed_table(&self) -> bool {
+        let seen = &self.observation;
+        if !seen.enabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        // Do not evict neighbouring instruction proofs on a larger granule.
+        if crate::host_mapping_granule() != crate::PAGE_SIZE as usize {
+            return true;
+        }
+        // Occasional literal loads are cheaper than losing the observer.
+        // Repeated table reads can cost a signal per lookup. Lost updates
+        // only affect this hint. Export still withdraws the original proof.
+        const PROMOTE_AT: u8 = 32;
+        let n = seen.read_faults.load(Ordering::Relaxed);
+        if n >= PROMOTE_AT - 1 {
+            return false;
+        }
+        seen.read_faults.store(n + 1, Ordering::Relaxed);
+        true
     }
     pub(crate) fn data_token(&self) -> Option<(u64, u64, u64)> {
         // The full original guard serializes rearming with checked writers.
@@ -1004,6 +1023,8 @@ impl MutablePage {
             epoch = epoch.wrapping_add(1);
             observation.epoch.store(epoch, Ordering::Relaxed);
             observation.dirty.store(false, Ordering::Relaxed);
+            #[cfg(feature = "native-code")]
+            observation.read_faults.store(0, Ordering::Relaxed);
         }
         Some((self.identity, epoch, self.revision()))
     }
@@ -1130,6 +1151,8 @@ impl MutablePage {
             observation: Observation {
                 code_readers: AtomicU32::new(0),
                 enabled: AtomicBool::new(false),
+                #[cfg(feature = "native-code")]
+                read_faults: AtomicU8::new(0),
                 dirty: AtomicBool::new(false),
                 epoch: AtomicU64::new(0),
             },

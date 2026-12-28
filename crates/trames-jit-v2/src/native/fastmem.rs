@@ -871,8 +871,49 @@ mod tests {
         view.enable_fastmem();
         arena.sync(&mut view);
         assert_eq!(resident_count(&arena), 0);
-        assert!(!arena.project(&mut view, g, false));
+        for _ in 0..64 {
+            assert!(!arena.project(&mut view, g, false));
+        }
         assert!(!arena.project(&mut view, g, true));
+    }
+
+    #[test]
+    fn observed_rx_tables_withdraw_the_proof_only_for_hot_readers() {
+        use trames_memory::{Memory, Permissions};
+        let g = trames_memory::host_mapping_granule() as u64;
+        let mut memory = Memory::default();
+        memory.map(g, g, Permissions::RW).unwrap();
+        memory.write_array(g, 0xb9400001u32.to_le_bytes()).unwrap();
+        memory.write_array(g + 8, [42]).unwrap();
+        memory.protect(g, g, Permissions::RX).unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        registry.use_fastmem();
+        let arena = Arena::new().unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_fastmem();
+        arena.sync(&mut view);
+        assert_eq!(view.fetch_u32(g), Ok(0xb9400001));
+        let token = view.instruction_sharing_identity(g).unwrap();
+        let before = view.instruction_identity();
+        for _ in 0..31 {
+            assert!(!arena.project(&mut view, g + 8, false));
+            assert_eq!(view.read_array::<1>(g + 8), Ok([42]));
+        }
+        assert_eq!(view.instruction_sharing_identity(g), Some(token));
+        assert_eq!(view.instruction_identity(), before);
+        if g != PAGE_SIZE {
+            assert!(!arena.project(&mut view, g + 8, false));
+            assert_eq!(view.instruction_sharing_identity(g), Some(token));
+            return;
+        }
+        assert!(arena.project(&mut view, g + 8, false));
+        assert!(!arena.shards[index(g)].lock().unwrap().resident[&g].write);
+        assert_ne!(view.instruction_identity(), before);
+        assert_eq!(view.instruction_sharing_identity(g), None);
+        assert!(!arena.project(&mut view, g + 8, true));
+        assert!(view.write_array(g + 8, [7]).is_err());
+        assert!(view.instruction_words_equal(g, &[0xb9400001]).unwrap());
+        assert!(!view.instruction_words_equal(g, &[0xb9400002]).unwrap());
     }
 
     #[test]
