@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Sequential write misses on demand-zero anonymous memory. The hint never
+//! grants access. The original mm rechecks the VMA, ownership and budget.
+use super::*;
+use trames_memory::FastmemBlock;
+
+pub(super) struct Sequence {
+    span: Range<u64>,
+    reverse: Option<bool>,
+}
+
+impl Shard {
+    pub(super) fn block_at(&self, address: u64) -> Option<(u64, &FastmemBlock)> {
+        let (&start, block) = self.blocks.range(..=address).next_back()?;
+        (address - start < block.byte_len() as u64).then_some((start, block))
+    }
+
+    pub(super) fn retire_blocks(&mut self, ranges: Option<&[Range<u64>]>) {
+        self.scan = None;
+        let Some(ranges) = ranges else {
+            self.blocks.clear();
+            return;
+        };
+        for range in ranges {
+            let start = self.block_at(range.start).map_or(range.start, |(at, _)| at);
+            while let Some((&at, _)) = self.blocks.range(start..range.end).next() {
+                self.blocks.remove(&at);
+            }
+        }
+    }
+
+    pub(super) fn project_fault(
+        &mut self,
+        view: &View,
+        base: usize,
+        address: u64,
+        write: bool,
+    ) -> bool {
+        let page = address & !(PAGE_SIZE - 1);
+        if page >= 1 << ARENA_BITS || trames_memory::host_mapping_granule() != PAGE_SIZE as usize {
+            return self.project_resident(view, base, address, write);
+        }
+        if let Some((at, block)) = self.block_at(page) {
+            if block.active() {
+                return true;
+            }
+            self.blocks.remove(&at);
+        }
+        if !write || self.resident.contains_key(&page) {
+            return self.project_resident(view, base, address, write);
+        }
+        // Only actual write faults train the detector. A checked split store,
+        // reactivation or speculative neighbor is never a second observation.
+        let mut next = Sequence {
+            span: page..page + PAGE_SIZE,
+            reverse: None,
+        };
+        if let Some(last) = self.scan.take() {
+            let reverse = page + PAGE_SIZE == last.span.start;
+            if last.reverse.is_none() && (reverse || page == last.span.end) {
+                // A pair is also common in sparse allocators. Wait for a
+                // third adjacent first write before paying for neighbors.
+                next.span = page.min(last.span.start)..next.span.end.max(last.span.end);
+                next.reverse = Some(reverse);
+            } else if last.reverse.is_some() && self.project_scan(view, base, page, last) {
+                return true;
+            }
+        }
+        let ok = self.project_resident(view, base, address, true);
+        if ok {
+            self.scan = Some(next);
+        }
+        ok
+    }
+
+    fn project_scan(&mut self, view: &View, base: usize, page: u64, last: Sequence) -> bool {
+        let reverse = page + PAGE_SIZE == last.span.start;
+        if !reverse && page != last.span.end || last.reverse.is_some_and(|d| d != reverse) {
+            return false;
+        }
+        let len = if last.span.end - last.span.start >= 16 * PAGE_SIZE {
+            64
+        } else {
+            16
+        } * PAGE_SIZE;
+        let region = page & !((1 << REGION_BITS) - 1);
+        let mut request = if reverse {
+            (page + PAGE_SIZE).saturating_sub(len).max(region)..page + PAGE_SIZE
+        } else {
+            page..(page + len).min(region + (1 << REGION_BITS))
+        };
+        // Truncate at any existing target, including a revoked handle that
+        // has not yet been pruned. The mm independently checks its own index.
+        if reverse {
+            if let Some((&at, _)) = self.resident.range(request.clone()).next_back() {
+                request.start = at + PAGE_SIZE;
+            }
+            if let Some((&at, block)) = self.blocks.range(..page).next_back() {
+                request.start = request.start.max(at + block.byte_len() as u64);
+            }
+        } else {
+            if let Some((&at, _)) = self.resident.range(request.clone()).next() {
+                request.end = at;
+            }
+            if let Some((&at, _)) = self.blocks.range(request.clone()).next() {
+                request.end = at;
+            }
+        }
+        if request.end - request.start < 2 * PAGE_SIZE {
+            return false;
+        }
+        // SAFETY: one region, one installer under the mapping read gate.
+        // No resident target overlaps; the shard drops all grants before
+        // the reservation is recycled.
+        let Some((start, block)) =
+            (unsafe { view.admit_fastmem_block(page, request, base, &mut self.allocator) })
+        else {
+            return false;
+        };
+        self.scan = Some(Sequence {
+            span: start..start + block.byte_len() as u64,
+            reverse: Some(reverse),
+        });
+        self.blocks.insert(start, block);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trames_memory::{parallel::Registry, Memory, Permissions};
+
+    const P: u64 = PAGE_SIZE;
+    const B: u64 = 2 << REGION_BITS;
+
+    fn view(memory: &mut Memory, registry: &mut Registry, arena: &Arena) -> View {
+        let mut view = memory.parallel_view(registry).unwrap();
+        view.enable_fastmem();
+        arena.sync(&mut view);
+        view
+    }
+
+    fn fixture(pages: u64, capacity: u64) -> (Memory, Registry, Arena) {
+        let mut memory = Memory::new((capacity * P) as usize);
+        memory.map(B, pages * P, Permissions::RW).unwrap();
+        let mut registry = Registry::default();
+        registry.use_fastmem();
+        (memory, registry, Arena::new().unwrap())
+    }
+
+    fn grants(arena: &Arena) -> Vec<(u64, u64)> {
+        arena.shards[index(B)]
+            .lock()
+            .unwrap()
+            .blocks
+            .iter()
+            .filter(|(_, block)| block.active())
+            .map(|(&at, block)| ((at - B) / P, block.byte_len() as u64 / P))
+            .collect()
+    }
+
+    fn supports_scan() -> bool {
+        trames_memory::host_mapping_granule() == P as usize
+    }
+
+    #[test]
+    fn first_writes_grow_only_at_the_frontier_and_borrow_transfers_one_page() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(160, 1024);
+        let mut v = view(&mut memory, &mut registry, &arena);
+        assert!(arena.project(&mut v, B + 31, true));
+        assert!(grants(&arena).is_empty());
+        assert!(arena.project(&mut v, B + P + 27, true));
+        assert!(grants(&arena).is_empty());
+        assert!(arena.project(&mut v, B + 2 * P + 13, true));
+        assert_eq!(grants(&arena), [(2, 16)]);
+        assert!(arena.project(&mut v, B + 18 * P, true));
+        assert_eq!(grants(&arena), [(2, 16), (18, 64)]);
+        assert_eq!(arena.shards[index(B)].lock().unwrap().resident.len(), 2);
+        let address = B + 72 * P;
+        let guest = (arena.base().unwrap() + address as usize) as *mut u8;
+        // SAFETY: the second RW grant covers all these bytes, without a
+        // separate call to project the intervening 4 KiB pages.
+        unsafe { guest.write_volatile(53) };
+        assert!(arena.write_split(&mut v, address - 3, &[5; 8]));
+        assert_eq!(grants(&arena).len(), 2);
+        assert_eq!(v.read_array::<8>(address - 3).unwrap(), [5; 8]);
+        assert_eq!(grants(&arena), [(2, 16)]);
+        assert!(arena.project(&mut v, address, true));
+        let (owner, _) = v.retained_hardware_page(address).unwrap();
+        owner.begin_host_access();
+        assert!(!arena.project(&mut v, address, true));
+        let wait = arena.wait_for_access(&mut v, address).unwrap();
+        assert!(!wait.ready());
+        // SAFETY: ordinary strict host access after the transfer.
+        unsafe { owner.pointer().write(73) };
+        owner.end_host_access();
+        assert!(wait.ready());
+        assert!(arena.project(&mut v, address, true));
+        assert_eq!(unsafe { guest.read_volatile() }, 73);
+        drop(v);
+        memory.publish_joined().unwrap();
+        assert_eq!(memory.resident_bytes(), (82 * P) as usize);
+        memory.unmap(B, 160 * P).unwrap();
+        assert_eq!(memory.resident_bytes(), 0);
+    }
+
+    #[test]
+    fn sparse_misses_reads_and_shared_mappings_do_not_create_write_grants() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(120, 1024);
+        memory
+            .map_shared_anonymous(B + 128 * P, 32 * P, Permissions::RW, false)
+            .unwrap();
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for i in [0, 1, 9, 10, 96, 97, 19, 40] {
+            assert!(arena.project(&mut v, B + i * P, true));
+        }
+        for i in 41..50 {
+            assert!(arena.project(&mut v, B + i * P, false));
+        }
+        assert!(grants(&arena).is_empty());
+        drop(v);
+        memory.publish_joined().unwrap();
+        assert!(memory.resident_bytes() <= 17 * P as usize);
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for i in 128..131 {
+            let _ = arena.project(&mut v, B + i * P, true);
+        }
+        assert!(grants(&arena).is_empty());
+    }
+
+    #[test]
+    fn userfault_registration_blocks_unseen_neighbors() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(32, 128);
+        memory.memory_report().bind_read_waker(Arc::new(|_| {}));
+        let file = memory.userfaultfd(false);
+        file.initialize().unwrap();
+        let request = file.register(B + 6 * P, P).unwrap();
+        assert!(memory.activate_proc_reads());
+        request.result().unwrap().unwrap();
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for i in 0..4 {
+            assert!(arena.project(&mut v, B + i * P, true));
+        }
+        assert!(grants(&arena).is_empty());
+        assert!(v.retained_hardware_page(B + 6 * P).is_none());
+    }
+
+    #[test]
+    fn software_exclusive_observes_active_bytes_and_retires_the_write_grant() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(64, 1024);
+        let mut v = view(&mut memory, &mut registry, &arena);
+        assert!(arena.project(&mut v, B, true));
+        assert!(arena.project(&mut v, B + P, true));
+        assert!(arena.project(&mut v, B + 2 * P, true));
+        assert_eq!(grants(&arena), [(2, 16)]);
+        let address = B + 9 * P;
+        // SAFETY: covered by the current active grant.
+        unsafe { ((arena.base().unwrap() + address as usize) as *mut u64).write_volatile(47) };
+        let mut out = [0u8; 8];
+        let token = v.exclusive_read(address, &mut out).unwrap();
+        assert_eq!(u64::from_le_bytes(out), 47);
+        assert!(grants(&arena).is_empty());
+        assert!(v
+            .exclusive_write(address, &52u64.to_le_bytes(), Some(token))
+            .unwrap());
+        assert_eq!(v.read_array::<8>(address).unwrap(), 52u64.to_le_bytes());
+    }
+
+    #[test]
+    fn quota_is_clipped_before_publication_and_refunded_on_partial_discard() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(96, 6);
+        let mut v = view(&mut memory, &mut registry, &arena);
+        assert!(arena.project(&mut v, B, true));
+        assert!(arena.project(&mut v, B + P, true));
+        assert!(arena.project(&mut v, B + 2 * P, true));
+        assert_eq!(grants(&arena), [(2, 4)]);
+        assert!(!arena.project(&mut v, B + 6 * P, true));
+        let host = (arena.base().unwrap() + B as usize) as *mut u8;
+        // SAFETY: the full six-page paid prefix is writable.
+        for i in 0..6 {
+            unsafe { host.add(i * P as usize).write_volatile(i as u8 + 1) };
+        }
+        drop(v);
+        memory.publish_joined().unwrap();
+        assert_eq!(memory.resident_bytes(), (6 * P) as usize);
+        memory.discard(B + 2 * P, 2 * P).unwrap();
+        assert_eq!(memory.resident_bytes(), (4 * P) as usize);
+        let mut v = view(&mut memory, &mut registry, &arena);
+        assert!(grants(&arena).is_empty());
+        assert_eq!(v.read_array::<1>(B + P).unwrap(), [2]);
+        assert_eq!(v.read_array::<1>(B + 2 * P).unwrap(), [0]);
+        assert_eq!(v.read_array::<1>(B + 4 * P).unwrap(), [5]);
+        assert!(arena.project(&mut v, B + 6 * P, true));
+        drop(v);
+        memory.publish_joined().unwrap();
+        assert!(memory.resident_bytes() <= (6 * P) as usize);
+    }
+
+    #[test]
+    fn bidirectional_scans_stop_at_preexisting_cow_and_permission_boundaries() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(96, 1024);
+        memory.write_array(B + 9 * P, [71]).unwrap();
+        memory.protect(B + 19 * P, P, Permissions::R).unwrap();
+        memory.protect(B + 26 * P, P, Permissions::NONE).unwrap();
+        let child = memory.try_fork().unwrap();
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for i in [0, 1, 2, 18, 17, 16, 20, 21, 22] {
+            assert!(arena.project(&mut v, B + i * P, true));
+        }
+        assert_eq!(grants(&arena), [(2, 7), (10, 7), (22, 4)]);
+        assert!(!arena.project(&mut v, B + 19 * P, true));
+        assert!(!arena.project(&mut v, B + 26 * P, false));
+        assert_eq!(v.read_array::<1>(B + 9 * P).unwrap(), [71]);
+        v.write_array(B + 9 * P, [67]).unwrap();
+        assert_eq!(child.read_array::<1>(B + 9 * P).unwrap(), [71]);
+        assert_eq!(v.read_array::<1>(B + 9 * P).unwrap(), [67]);
+    }
+
+    #[test]
+    fn active_block_fork_move_protect_and_recycle_preserve_private_bytes() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, mut arena) = fixture(96, 1024);
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for i in [0, 1, 2, 18] {
+            assert!(arena.project(&mut v, B + i * P, true));
+        }
+        let pointer = (arena.base().unwrap() + B as usize) as *mut u8;
+        // SAFETY: current coarse grants include these pages.
+        for i in [4, 9, 27, 65, 80] {
+            unsafe { pointer.add(i * P as usize).write_volatile(i as u8) };
+        }
+        drop(v);
+        memory.publish_joined().unwrap();
+        memory.protect(B + 4 * P, P, Permissions::R).unwrap();
+        let mut v = view(&mut memory, &mut registry, &arena);
+        assert!(!arena.project(&mut v, B + 4 * P, true));
+        assert_eq!(v.read_array::<1>(B + 4 * P).unwrap(), [4]);
+        drop(v);
+        memory.publish_joined().unwrap();
+        let mut child = memory.try_fork().unwrap();
+        let mut v = view(&mut memory, &mut registry, &arena);
+        assert!(grants(&arena).is_empty());
+        assert!(arena.project(&mut v, B + 27 * P, true));
+        // SAFETY: the parent has a fresh private write grant after COW.
+        unsafe { pointer.add(27 * P as usize).write_volatile(91) };
+        assert_eq!(child.read_array::<1>(B + 27 * P).unwrap(), [27]);
+        child.write_array(B + 80 * P, [99]).unwrap();
+        assert_eq!(v.read_array::<1>(B + 80 * P).unwrap(), [80]);
+        drop(v);
+        memory.publish_joined().unwrap();
+        memory
+            .remap(B + 64 * P, 32 * P, B * 2, 32 * P, false)
+            .unwrap();
+        assert_eq!(memory.read_array::<1>(B * 2 + P).unwrap(), [65]);
+        arena.recycle();
+        assert_eq!(memory.read_array::<1>(B + 27 * P).unwrap(), [91]);
+        assert_eq!(memory.read_array::<1>(B + 9 * P).unwrap(), [9]);
+        let mut next = Memory::default();
+        next.map(B, 96 * P, Permissions::RW).unwrap();
+        let mut other = view(&mut next, &mut Registry::default(), &arena);
+        assert!(arena.project(&mut other, B, true));
+        assert!(arena.project(&mut other, B + P, true));
+        assert!(arena.project(&mut other, B + 2 * P, true));
+        // SAFETY: only the new mm owns the recycled window.
+        assert_eq!(unsafe { pointer.add(9 * P as usize).read_volatile() }, 0);
+    }
+}

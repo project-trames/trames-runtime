@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unreached anonymous addresses own range metadata, not page descriptors.
 use super::*;
+#[cfg(all(
+    feature = "native-code",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+mod fastmem_block;
 mod file_range;
 use crate::page_fault::Demand;
 use alloc::sync::Arc;
@@ -906,8 +912,33 @@ impl RangeCharge {
     }
 }
 #[derive(Clone)]
+enum RangeStorage {
+    Hardware(Arc<dyn crate::HardwareRange>),
+    // No physical address or stable pointer until the CPU window has
+    // withdrawn its grant. These extents must never reach a hardware PTE.
+    #[cfg(all(
+        feature = "native-code",
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    Fastmem(Arc<crate::fastmem::RunStorage>),
+}
+impl RangeStorage {
+    fn hardware(&self) -> Option<&Arc<dyn crate::HardwareRange>> {
+        match self {
+            Self::Hardware(range) => Some(range),
+            #[cfg(all(
+                feature = "native-code",
+                target_arch = "aarch64",
+                any(target_os = "linux", target_os = "android")
+            ))]
+            Self::Fastmem(_) => None,
+        }
+    }
+}
+#[derive(Clone)]
 struct NativeRange {
-    storage: Arc<dyn crate::HardwareRange>,
+    storage: RangeStorage,
     charge: RangeCharge,
     cow_epoch: u64,
     // A partial move retains the original provider and native charge.
@@ -916,8 +947,14 @@ struct NativeRange {
     len: usize,
 }
 impl NativeRange {
-    fn whole(&self, len: usize, epoch: u64) -> bool {
-        self.offset == 0 && self.len == len && self.storage.len() == len && self.cow_epoch == epoch
+    fn whole(&self, len: usize, epoch: u64) -> Option<Arc<dyn crate::HardwareRange>> {
+        let storage = self.storage.hardware()?;
+        (self.offset == 0
+            && self.len == len
+            && storage.len() == len
+            && self.cow_epoch == epoch
+            && storage.is_live())
+        .then(|| storage.clone())
     }
     fn residency(&self, offset: usize, pages: &mut [u8]) -> Result<(), MemoryError> {
         debug_assert!(offset + pages.len() * PAGE_SIZE as usize <= self.len);
@@ -925,14 +962,17 @@ impl NativeRange {
             pages.fill(1);
             return Ok(());
         }
-        self.storage.residency(self.offset + offset, pages)
+        self.storage
+            .hardware()
+            .unwrap()
+            .residency(self.offset + offset, pages)
     }
     fn populated_pages(&self) -> impl Iterator<Item = usize> + '_ {
         let native = matches!(self.charge, RangeCharge::Native(_));
         let paid = if native { 0 } else { self.len };
         (0..paid).step_by(PAGE_SIZE as usize).chain(
             native
-                .then(|| self.storage.populated_pages())
+                .then(|| self.storage.hardware().unwrap().populated_pages())
                 .into_iter()
                 .flatten()
                 .filter_map(|at| {
@@ -1180,21 +1220,29 @@ impl Store {
     pub fn get(&self, base: u64) -> Resident {
         self.get_or_create(base, || Arc::new(SharedPage::zero()))
     }
-    fn subpage(&self, r: &NativeRange, offset: usize) -> Resident {
+    fn subpage(&self, r: &NativeRange, offset: usize) -> Option<Resident> {
         debug_assert!(offset + PAGE_SIZE as usize <= r.len);
         let offset = r.offset + offset;
-        let storage = Arc::new(RangePage {
-            range: r.storage.clone(),
-            offset,
-            retired: false.into(),
-        });
-        Resident::new(Mutable {
+        let storage: Arc<dyn crate::HardwareStorage> = match &r.storage {
+            RangeStorage::Hardware(range) => Arc::new(RangePage {
+                range: range.clone(),
+                offset,
+                retired: false.into(),
+            }),
+            #[cfg(all(
+                feature = "native-code",
+                target_arch = "aarch64",
+                any(target_os = "linux", target_os = "android")
+            ))]
+            RangeStorage::Fastmem(run) => run.page(offset)?,
+        };
+        Some(Resident::new(Mutable {
             owner: Owner::Private(Arc::new(SharedPage::from_hardware(storage))).into(),
             charge: match &r.charge {
                 RangeCharge::Native(c) => Charge::native(&self.account, c, offset),
                 RangeCharge::Paid(_) => Charge::new(&self.account),
             },
-        })
+        }))
     }
     #[cfg(any(feature = "software-execution", test))]
     pub fn get_with_slot(
@@ -1222,7 +1270,13 @@ impl Store {
                 return page;
             }
             let prepared = match &range {
-                Some((start, r)) => self.subpage(r, (base - *start) as usize),
+                Some((start, r)) => {
+                    let Some(page) = self.subpage(r, (base - *start) as usize) else {
+                        // Another publication already transferred this slot.
+                        continue;
+                    };
+                    page
+                }
                 None => zero
                     .get_or_insert_with(|| {
                         Resident::new(Mutable {
@@ -1271,6 +1325,22 @@ impl Store {
                     },
                 );
                 if installed {
+                    #[cfg(all(
+                        feature = "native-code",
+                        target_arch = "aarch64",
+                        any(target_os = "linux", target_os = "android")
+                    ))]
+                    if let Some((
+                        start,
+                        NativeRange {
+                            storage: RangeStorage::Fastmem(run),
+                            offset,
+                            ..
+                        },
+                    )) = &range
+                    {
+                        run.release(*offset + (base - *start) as usize, PAGE_SIZE as usize);
+                    }
                     return prepared;
                 }
                 continue;
@@ -1375,7 +1445,7 @@ impl Store {
         };
         let charge = change.subpage(native, offset)?;
         let storage = crate::fork::try_arc(RangePage {
-            range: r.storage,
+            range: r.storage.hardware().unwrap().clone(),
             offset,
             retired: false.into(),
         })?;
@@ -1532,10 +1602,10 @@ impl Store {
             .shards
             .get(self.stripe(base))?
             .inspect(|s| s.ranges.get(&base).cloned())?;
-        (matches!(range.charge, RangeCharge::Native(_))
-            && range.whole(len, self.account.cow_epoch())
-            && range.storage.is_live())
-        .then_some(range.storage)
+        if !matches!(range.charge, RangeCharge::Native(_)) {
+            return None;
+        }
+        range.whole(len, self.account.cow_epoch())
     }
     // Keep one extent for sequential hardware writes. A descriptor is
     // needed only when a consumer asks for the identity of a subpage.
@@ -1556,10 +1626,9 @@ impl Store {
             .get(self.stripe(base))
             .and_then(|shard| shard.inspect(|s| s.ranges.get(&base).cloned()))
         {
-            return (matches!(r.charge, RangeCharge::Paid(_))
-                && r.whole(len, self.account.cow_epoch())
-                && r.storage.is_live())
-            .then_some(r.storage);
+            return r
+                .whole(len, self.account.cow_epoch())
+                .filter(|_| matches!(r.charge, RangeCharge::Paid(_)));
         }
         // Don't amplify an isolated fault into a 2 MiB commitment. Require
         // sequential activity in this same mapping leading up to the block.
@@ -1594,7 +1663,7 @@ impl Store {
             return None;
         }
         let candidate = NativeRange {
-            storage: range.clone(),
+            storage: RangeStorage::Hardware(range.clone()),
             charge: RangeCharge::Paid(ticket),
             cow_epoch: self.account.cow_epoch(),
             offset: 0,
@@ -1625,16 +1694,14 @@ impl Store {
             if matches!(r.charge, RangeCharge::Paid(_)) {
                 return Ok(None);
             }
-            if r.storage.is_live() {
-                return Ok(r
-                    .whole(len, self.account.cow_epoch())
-                    .then(|| r.storage.clone()));
+            if r.storage.hardware().unwrap().is_live() {
+                return Ok(r.whole(len, self.account.cow_epoch()));
             }
             // Preserve reached subpages of a departed VM before retiring its
             // range. Revalidate the owner after calling the provider.
             let pages: Vec<_> = r
                 .populated_pages()
-                .map(|offset| (base + offset as u64, self.subpage(r, offset)))
+                .map(|offset| (base + offset as u64, self.subpage(r, offset).unwrap()))
                 .collect();
             let removed = shard.edit(|s| {
                 if s.ranges
@@ -1692,7 +1759,7 @@ impl Store {
             return Ok(None);
         }
         let candidate = NativeRange {
-            storage: range.clone(),
+            storage: RangeStorage::Hardware(range.clone()),
             charge: RangeCharge::Native(self.account.register_native(&range)),
             cow_epoch: self.account.cow_epoch(),
             offset: 0,
@@ -2650,6 +2717,14 @@ impl Anonymous {
                 for extent in &extents {
                     if let RangeCharge::Paid(ticket) = &extent.charge {
                         ticket.release(extent.len);
+                        #[cfg(all(
+                            feature = "native-code",
+                            target_arch = "aarch64",
+                            any(target_os = "linux", target_os = "android")
+                        ))]
+                        if let RangeStorage::Fastmem(run) = &extent.storage {
+                            run.release(extent.offset, extent.len);
+                        }
                     } else if account.note_native_retire(extent.len)
                         && sampled_account != Some(Arc::as_ptr(account))
                     {

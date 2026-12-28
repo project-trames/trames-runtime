@@ -231,7 +231,7 @@ impl Account {
             .get()
             .map_or(0, |native| native.usage.resident_bytes())
     }
-    fn available(&self) -> usize {
+    pub(super) fn available(&self) -> usize {
         let local = self
             .local
             .limit

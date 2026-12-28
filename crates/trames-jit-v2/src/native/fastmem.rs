@@ -16,6 +16,8 @@ use trames_memory::{
     FastmemStorage, HardwarePageInfo, HardwareStorage, HardwareWriteFrame, HardwareWrites,
     PageWriter, PAGE_SIZE,
 };
+#[path = "fastmem_scan.rs"]
+mod scan;
 
 struct Resident {
     mapping: Arc<FastmemMapping>,
@@ -117,6 +119,8 @@ struct Loans {
 #[derive(Default)]
 struct Shard {
     resident: BTreeMap<u64, Resident>,
+    blocks: BTreeMap<u64, trames_memory::FastmemBlock>,
+    scan: Option<scan::Sequence>,
     writable_granules: usize,
     publications: HardwareWrites,
     allocator: FastmemAllocator,
@@ -174,7 +178,7 @@ impl Arena {
             let i = index(address);
             let mut shard = self.shards[i].lock().unwrap();
             let before = shard.membership();
-            let result = shard.project_resident(v, base, address, write);
+            let result = shard.project_fault(v, base, address, write);
             self.update(i, before, &shard);
             result
         })
@@ -217,6 +221,13 @@ impl Arena {
             }
             let first_page = address & !mask;
             let last_page = end & !mask;
+            if let Some((start, block)) = shard.block_at(address) {
+                if end < start + block.byte_len() as u64 {
+                    // SAFETY: the shard pins the complete RW interval in
+                    // the same current mapping and write publication round.
+                    return unsafe { block.try_write_split((address - start) as usize, bytes) };
+                }
+            }
             // A failed gate check on existing grants must not be retried
             // as a permission fault. Only missing write grants need admission.
             let store = |shard: &Shard| {
@@ -489,9 +500,14 @@ impl Loans {
 
 impl Shard {
     fn membership(&self) -> (bool, bool) {
-        (self.writable_granules != 0, !self.publications.is_empty())
+        (
+            self.writable_granules != 0 || !self.blocks.is_empty(),
+            !self.publications.is_empty(),
+        )
     }
     fn drain(&mut self, retired: &mut Vec<Arc<FastmemMapping>>) {
+        self.scan = None;
+        self.blocks.clear();
         retired.extend(
             std::mem::take(&mut self.resident)
                 .into_values()
@@ -506,6 +522,7 @@ impl Shard {
         ranges: Option<&[Range<u64>]>,
         retired: &mut Vec<Arc<FastmemMapping>>,
     ) -> usize {
+        self.retire_blocks(ranges);
         let mut revoked = Vec::new();
         let mut retained_writers = Vec::new();
         let mut checked = 0;
@@ -980,7 +997,8 @@ mod tests {
             view.enable_fastmem();
             arena.sync(&mut view);
             let host = (arena.base().unwrap() + base as usize) as *mut u8;
-            for i in (0..10).chain([11]) {
+            // Seed individual grants without creating a first-touch scan.
+            for i in (0..10).step_by(2).chain((1..10).step_by(2)).chain([11]) {
                 assert!(arena.project(&mut view, base + i * g, true));
                 unsafe {
                     host.add((i * g) as usize).write_volatile(i as u8);
@@ -1107,7 +1125,8 @@ mod tests {
             let mut view = memory.parallel_view(&mut registry).unwrap();
             view.enable_fastmem();
             arena.sync(&mut view);
-            for i in 0..64 {
+            // Exercise per-page journal retirement independently of scans.
+            for i in (0..64).step_by(2).chain((1..64).step_by(2)) {
                 assert!(arena.project(&mut view, base + i * granule, true));
             }
             arena.sync(&mut view);

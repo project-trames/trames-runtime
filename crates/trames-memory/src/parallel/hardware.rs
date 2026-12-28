@@ -476,12 +476,60 @@ impl View {
         if permissions.execute
             && (permissions != Permissions::RX
                 || access != Access::Read
-                || source.mutable().is_some_and(|page| page.has_data_observer()))
+                || source
+                    .mutable()
+                    .is_some_and(|page| page.has_data_observer()))
         {
             return Ok(None);
         }
         // SAFETY: inherited hardware admission and storage contract.
         unsafe { self.export_admitted(source, address, access, allocate, import) }.map(Some)
+    }
+
+    /// Install one contiguous grant for a sequential anonymous write. A
+    /// refusal is retryable through normal per-page admission.
+    ///
+    /// # Safety
+    /// The caller holds the original mm mapping read scope and exclusively
+    /// owns the fresh, inaccessible reservation interval at arena + request.
+    /// It must retire the handle before reusing the interval or the arena.
+    #[cfg(all(
+        feature = "native-code",
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    pub unsafe fn admit_fastmem_block(
+        &self,
+        fault: u64,
+        request: core::ops::Range<u64>,
+        arena: usize,
+        allocator: &mut crate::FastmemAllocator,
+    ) -> Option<(u64, crate::FastmemBlock)> {
+        if !self.fastmem
+            || crate::host_mapping_granule() != PAGE_SIZE as usize
+            || self.mm().userfaults_active()
+            || !request.start.is_multiple_of(PAGE_SIZE)
+            || !request.end.is_multiple_of(PAGE_SIZE)
+            || !request.contains(&fault)
+            || (request.start != fault && request.end - PAGE_SIZE != fault)
+        {
+            return None;
+        }
+        let index = self.snapshot.anonymous.index();
+        if !self
+            .mm()
+            .mappings
+            .with(|r| r.as_ref().is_some_and(|m| Arc::ptr_eq(m, index)))
+        {
+            return None;
+        }
+        let (base, run) = index.fastmem_block(fault, request, allocator)?;
+        self.mm().mark_private_writes();
+        crate::fault_accounting::fault(false);
+        // SAFETY: the mm now owns and has paid for the complete subset.
+        // A concurrent individual transfer permanently disarms this bind.
+        let handle = unsafe { run.bind(arena + base as usize) }?;
+        Some((base, handle))
     }
 
     fn admission_source(

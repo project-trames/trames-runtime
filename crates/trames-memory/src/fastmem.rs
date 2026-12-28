@@ -9,7 +9,10 @@ use trames_shared::prelude::*;
 
 #[path = "fastmem_storage.rs"]
 mod storage;
-pub use storage::{FastmemAllocation, FastmemAllocator, FastmemMapping, FastmemStorage};
+pub(crate) use storage::RunStorage;
+pub use storage::{
+    FastmemAllocation, FastmemAllocator, FastmemBlock, FastmemMapping, FastmemStorage,
+};
 
 const GUARD: usize = 65536;
 const BASE_BUDGET: usize = 128 * 1024 * 1024 * 1024;

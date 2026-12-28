@@ -10,6 +10,10 @@ use core::{
 };
 use std::sync::Mutex;
 use trames_shared::prelude::*;
+#[path = "fastmem_run.rs"]
+mod run;
+pub use run::FastmemBlock;
+pub(crate) use run::RunStorage;
 struct Allocation {
     pointer: usize,
     len: usize,
@@ -59,6 +63,19 @@ const SLAB: usize = 4 * WINDOW;
 #[derive(Default)]
 struct Slots {
     occupied: [u64; SLAB / crate::PAGE_SIZE as usize / 64],
+}
+impl Slots {
+    // Ranges need not start or end on a bitmap word boundary.
+    fn masks(offset: usize, len: usize) -> impl Iterator<Item = (usize, u64)> {
+        let g = crate::host_mapping_granule();
+        let first = offset / g;
+        let end = (offset + len) / g;
+        (first / 64..end.div_ceil(64)).map(move |i| {
+            let lo = first.saturating_sub(64 * i);
+            let hi = (end - 64 * i).min(64);
+            (i, (u64::MAX << lo) & (u64::MAX >> (64 - hi)))
+        })
+    }
 }
 struct Slab {
     allocation: Allocation,
@@ -122,13 +139,12 @@ impl Slab {
     }
     fn take_at(self: &Arc<Self>, offset: usize, len: usize) -> Option<Slot> {
         let mut slots = self.slots.lock().unwrap();
-        let index = offset / len;
-        let word = &mut slots.occupied[index / 64];
-        let bit = 1 << (index % 64);
-        if *word & bit != 0 {
+        if Slots::masks(offset, len).any(|(word, bits)| slots.occupied[word] & bits != 0) {
             return None;
         }
-        *word |= bit;
+        for (word, bits) in Slots::masks(offset, len) {
+            slots.occupied[word] |= bits;
+        }
         Some(Slot {
             slab: self.clone(),
             offset,
@@ -151,10 +167,9 @@ impl Slab {
                 core::ptr::write_bytes(pointer.cast::<u8>(), 0, len);
             }
         }
-        let g = crate::host_mapping_granule();
         let mut slots = self.slots.lock().unwrap();
-        for index in offset / g..(offset + len) / g {
-            slots.occupied[index / 64] &= !(1 << (index % 64));
+        for (word, bits) in Slots::masks(offset, len) {
+            slots.occupied[word] &= !bits;
         }
     }
 }
@@ -201,6 +216,9 @@ trames_shared::thread_local! {
 }
 impl Drop for Slot {
     fn drop(&mut self) {
+        if self.len == 0 {
+            return; // subdivided without giving up ownership
+        }
         let queued = RECLAIM
             .try_with(|current| {
                 let mut current = current.borrow_mut();
@@ -267,16 +285,21 @@ impl FastmemAllocator {
         self.next = Window::default();
     }
     pub fn allocate(&mut self, address: u64) -> Result<FastmemAllocation, MemoryError> {
-        let len = crate::host_mapping_granule();
-        assert!(address.is_multiple_of(len as u64));
+        self.allocate_slot(address, crate::host_mapping_granule())
+            .map(FastmemAllocation::from_slot)
+    }
+    fn allocate_slot(&mut self, address: u64, len: usize) -> Result<Slot, MemoryError> {
+        let g = crate::host_mapping_granule();
+        assert!(address.is_multiple_of(g as u64) && len > 0 && len.is_multiple_of(g));
         let window = address / WINDOW as u64;
         let offset = (address % WINDOW as u64) as usize;
+        assert!(len <= WINDOW - offset);
         if let Some(slot) = self
             .windows
             .get(&window)
             .and_then(|w| w.slab.upgrade()?.take_at(w.start + offset, len))
         {
-            return Ok(FastmemAllocation::from_slot(slot));
+            return Ok(slot);
         }
         // Only the allocator reserves whole windows. No allocator retains
         // storage after its last physical owner and alias have gone away.
@@ -301,7 +324,7 @@ impl FastmemAllocator {
                 start,
             },
         );
-        Ok(FastmemAllocation::from_slot(slot))
+        Ok(slot)
     }
 }
 impl FastmemStorage {
