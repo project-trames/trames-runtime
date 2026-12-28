@@ -290,17 +290,33 @@ mod tests {
             exchange();
         }
         let (mut host, _) = listener.accept().unwrap();
-        host.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let data: Vec<_> = (0..8192).map(|i| (i % 251) as u8).collect();
-        assert_eq!(client.send(&data, 0, None), Ok(data.len()));
-        let (sent, _) = exchange();
-        assert!(sent > 0, "no Guest TX batch: {:?}", f.offload_stats());
-        for _ in 0..3 {
-            exchange();
+        // A slow handshake can enable automatic pacing for a bulk write.
+        // Verify delivery with the normal pacing policy, then prove GSO
+        // on a multi-segment write below the four-MSS threshold.
+        host.set_nonblocking(true).unwrap();
+        for (payload, require_batch) in [(&data[..], false), (&data[..4096], true)] {
+            assert_eq!(client.send(payload, 0, None), Ok(payload.len()));
+            let mut sent = 0;
+            let mut read = vec![0; payload.len()];
+            let mut offset = 0;
+            while offset < read.len() {
+                sent += exchange().0;
+                match host.read(&mut read[offset..]) {
+                    Ok(0) => panic!("early EOF from the private gateway"),
+                    Ok(n) => offset += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::yield_now();
+                    }
+                    Err(e) => panic!("host read: {e:?}"),
+                }
+            }
+            assert_eq!(read, payload);
+            if require_batch {
+                assert!(sent > 0, "no Guest TX batch: {:?}", f.offload_stats());
+            }
         }
-        let mut read = vec![0; data.len()];
-        host.read_exact(&mut read).unwrap();
-        assert_eq!(read, data);
+        host.set_nonblocking(false).unwrap();
         for observe in [false, true] {
             host.write_all(&data).unwrap();
             while exchange().1 == 0 {
