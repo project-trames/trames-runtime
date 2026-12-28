@@ -91,3 +91,73 @@ The probe cancels the session at its time limit. Android's boot property
 and a resumed activity alone do not establish an interactive desktop.
 Recheck the host open-file requirement with production storage and
 investigate the ANRs before using this as a usability test.
+
+## Interactive follow-up
+
+Each follow-up boot used a fresh clone, the same four slots and 4 GiB
+guest limit, and the process-local FD adjustment above (1,048,576).
+The probe reused the interpreter embedding's per-boot property helper
+after Android display preparation. It appends `ro.hw_timeout_multiplier=5`
+only when absent. Android logged a 60,000 ms Watchdog timeout. Guest
+clocks, the installed store and the product launch defaults were unchanged.
+A changed window revision triggers presentation. The probe samples
+retained linear scene planes and uses the reported pitch and format to
+decode the output. Input goes through the Wayland server's Focus, Pointer
+and Button events, with button 272 pressed and released.
+
+### Control with the timeout property
+
+On e80c389c, Zygote (60) created system_server (302) around 206 s.
+The 455 s probe observed boot completion. Boot animation exited normally
+at 709.74 s and a sampled 1024×768 RGBA8 plane showed Launcher3. At
+725 s a click at (380, 694) opened Calendar. The week grid was visible
+and the focused window belonged to
+`org.lineageos.etar/com.android.calendar.AllInOneActivity`. At 775 s a
+click at (512, 742) returned to the launcher. Both its focused window and
+a desktop frame with the clock were observed before cancellation at 797 s.
+
+No Zygote restart or ANR was seen in the captured interval. Watchdog
+reported WAITED_HALF and several process starts failed with
+`ZygoteStartFailedEx: fork() failed` around the Calendar interaction.
+Guest MemAvailable samples fell to 58,080 KiB. This is a correlation.
+The failing fork's errno and the cause of the earlier SIGKILL remain open.
+
+### Multi-process JIT
+
+The control had six resident Fastmem arenas. Two short user-space CPU
+samples attributed 55.33% and 48.39% to interpreter stepping. A first
+experiment admitted arenas lazily, reclaimed idle aliases under pressure
+and allowed wider hosts a larger aggregate VA budget. All 597 observed
+address-space IDs acquired an arena on sampled binds. Nevertheless
+SystemUI reported an ImageWallpaper service ANR, NetworkPolicy timed out
+and the last boot sample before cancellation at 647 s still showed the
+animation. Profiles showed repeated instruction comparisons and page
+identity lookups. An arena on entry alone does not show that every
+instruction ran natively.
+
+A second experiment also kept worker-local page validation records for
+each live VM. It rechecked generation and instruction epochs on reentry
+and continued to compare bytes for unobserved pages. The JIT and memory
+library suites passed on Linux ARM64, including a 12-mm rotation with a
+512 GiB soft AS limit. Zygote created system_server around 30 s and
+boot animation exited at 221 s. At 245 s Android reported boot completion,
+but the pixels read "Phone is starting..." and Settings' FallbackHome
+held focus. Event logs recorded a SystemUI KeyguardService ANR. Launcher3
+later resumed with null window focus. A Linux VM memory guard requested
+cancellation at 738,876 KiB available. The probe stopped at 358 s without
+confirming a desktop.
+
+| Probe | Peak sampled host maps | Host VmHWM (KiB) | Peak sampled open FDs |
+| --- | ---: | ---: | ---: |
+| Control | 13,136 | 4,207,608 | 1,548 |
+| Experimental arena admission | 63,246 | 4,589,956 | 1,224 |
+| Plus per-VM validation records | 137,372 | 7,641,636 | 1,397 |
+
+Samples cover the entire Linux probe at roughly five-second intervals.
+The final experiment had about 1,626,100 KiB of proportional resident
+memory in anonymous RX mappings in one sample. The guest's 4 GiB limit
+does not bound host translations and metadata. These runs differed in
+duration, concurrent build load and progress through boot. They provide
+no throughput estimate. Neither experimental change was adopted.
+Before increasing the number of resident arenas, bound aggregate code
+and mapping pressure across processes and repeat the input round trip.
