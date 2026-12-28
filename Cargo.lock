@@ -1126,14 +1126,17 @@ dependencies = [
 name = "trames-session"
 version = "1.3.0"
 dependencies = [
+ "libc",
  "parking_lot",
  "serde_json",
  "trames-accel",
  "trames-audio",
+ "trames-distro",
  "trames-elf",
  "trames-engine",
  "trames-execution",
  "trames-graphics",
+ "trames-host",
  "trames-jit-v2",
  "trames-kernel",
  "trames-linux",

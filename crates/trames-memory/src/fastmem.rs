@@ -34,6 +34,17 @@ fn budget(mapped_end: usize, limit: usize, capacity: usize) -> usize {
     BASE_BUDGET.max(expansion).min(limit)
 }
 
+// Android may hide max_map_count from apps. Keep half of the observed
+// address range free and budget 512 MiB of RAM per 16 GiB window. Any
+// finite process limit still bounds cache expansion to a quarter of it.
+#[cfg(any(test, target_os = "android"))]
+fn mobile_budget(mapped_end: usize, limit: usize, physical: usize) -> usize {
+    let expansion = (mapped_end / 2)
+        .min(limit / 4)
+        .min(physical.saturating_mul(32));
+    BASE_BUDGET.max(expansion).min(limit)
+}
+
 fn reservation_budget() -> usize {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -43,16 +54,18 @@ fn reservation_budget() -> usize {
     if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) } != 0 {
         return BASE_BUDGET;
     }
-    static CAPACITY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let capacity = *CAPACITY.get_or_init(|| {
+    static HOST: std::sync::OnceLock<(usize, Option<usize>)> = std::sync::OnceLock::new();
+    let (physical, maps) = *HOST.get_or_init(|| {
         let physical = trames_shared::memory::native_source().map_or(0, |read| read().total);
-        expansion_capacity(physical, trames_platform::host_max_map_count())
+        (physical, trames_platform::host_max_map_count())
     });
-    budget(
-        MAPPED_END.load(Ordering::Relaxed),
-        limit.rlim_cur as usize,
-        capacity,
-    )
+    let mapped_end = MAPPED_END.load(Ordering::Relaxed);
+    let limit = limit.rlim_cur as usize;
+    #[cfg(target_os = "android")]
+    if maps.is_none() {
+        return mobile_budget(mapped_end, limit, physical);
+    }
+    budget(mapped_end, limit, expansion_capacity(physical, maps))
 }
 
 pub struct FastmemReservation {
@@ -389,6 +402,18 @@ mod tests {
         assert_eq!(budget(1 << 47, 64 * gib, wide), 64 * gib);
         assert_eq!(budget(1 << 47, 256 * gib, wide), 128 * gib);
     }
+    #[test]
+    fn mobile_windows_leave_space_for_host_mappings_and_alignment() {
+        let gib = 1usize << 30;
+        let ram = 12 * gib;
+        assert_eq!(mobile_budget(0, usize::MAX, ram), BASE_BUDGET);
+        assert_eq!(mobile_budget(416 * gib, usize::MAX, ram), 208 * gib);
+        assert_eq!(mobile_budget(416 * gib, usize::MAX, 0), BASE_BUDGET);
+        assert_eq!(mobile_budget(416 * gib, 64 * gib, ram), 64 * gib);
+        assert_eq!(mobile_budget(416 * gib, 512 * gib, ram), BASE_BUDGET);
+        assert_eq!(mobile_budget(1 << 47, usize::MAX, ram), 384 * gib);
+    }
+
     #[test]
     fn sparse_recovery_supports_concurrent_pools_beyond_old_global_slot_limit() {
         const WORKERS: usize = 4;

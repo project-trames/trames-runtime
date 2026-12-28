@@ -1612,6 +1612,8 @@ fn gralloc_clear(width: u64, height: u64) {
     b.authenticate_images(Some(files.clone()));
     let device = b.device_id;
     assert_ne!(b.capabilities.bits & external::CAPABILITY, 0);
+    #[cfg(target_os = "android")]
+    assert_eq!(b.capabilities.bits & zink::IMAGELESS, 0);
     for format in [37, 44] {
         ok(&mut b, &mut m, 272, &[format, width, height, OUT]);
         let plane = files.lookup(7).unwrap();

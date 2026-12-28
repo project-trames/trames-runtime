@@ -58,3 +58,13 @@ crate-type = ["lib"]
 name = "session_devices"
 path = "../../tests/abi/guest/session_devices.rs"
 crate-type = ["staticlib"]
+
+[target.'cfg(all(target_os = "android", target_arch = "aarch64"))'.dev-dependencies]
+trames-distro = { path = "../trames-distro" }
+trames-host = { path = "../trames-host" }
+libc = "=0.2.190"
+
+[[example]]
+name = "android-jit"
+path = "../../tests/android-jit/lib.rs"
+crate-type = ["cdylib"]

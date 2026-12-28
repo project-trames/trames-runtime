@@ -199,7 +199,11 @@ impl Capabilities {
             }
             result.point_clipping = clipping.point_clipping_behavior.as_raw() as u32;
         }
-        if result.bits & (MAINTENANCE2 | FORMAT_LIST) == MAINTENANCE2 | FORMAT_LIST
+        // On Android the ANGLE multisample path with imageless attachments
+        // faulted inside Adreno 740 vkCmdBeginRenderPass. Keep the Android
+        // profile on concrete framebuffers until that path is validated.
+        if !cfg!(target_os = "android")
+            && result.bits & (MAINTENANCE2 | FORMAT_LIST) == MAINTENANCE2 | FORMAT_LIST
             && has(ash::khr::imageless_framebuffer::NAME)
         {
             let mut imageless = vk::PhysicalDeviceImagelessFramebufferFeatures::default();

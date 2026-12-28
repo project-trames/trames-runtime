@@ -91,8 +91,12 @@ impl Vm {
         }
         let mut arena = match fastmem::Arena::new() {
             Ok(arena) => arena,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // Reuse the aligned VA without dropping the reservation
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::OutOfMemory =>
+            {
+                // Fragmentation can prevent a new aligned mmap before the
+                // budget is reached. Reuse the aligned VA without dropping it
                 // between owners. Never hold the registry or victim slot
                 // lock while revoking its old physical aliases.
                 let candidates: Vec<_> = VMS.get()?.lock().unwrap().values().cloned().collect();
