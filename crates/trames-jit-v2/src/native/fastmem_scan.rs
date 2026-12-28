@@ -336,6 +336,40 @@ mod tests {
     }
 
     #[test]
+    fn partial_unmap_and_replacement_do_not_lose_adjacent_direct_bytes() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(96, 1024);
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for i in [0, 1, 2, 18] {
+            assert!(arena.project(&mut v, B + i * P, true));
+        }
+        let address = B + 43 * P;
+        let host = (arena.base().unwrap() + address as usize) as *mut u8;
+        assert_eq!(grants(&arena), [(2, 16), (18, 64)]);
+        // SAFETY: the three pages are inside the paid grant.
+        unsafe {
+            host.sub(P as usize).write_volatile(33);
+            host.write_volatile(34);
+            host.add(P as usize).write_volatile(35);
+        }
+        drop(v);
+        memory.publish_joined().unwrap();
+        memory.unmap(address, P).unwrap();
+        assert_eq!(memory.resident_bytes(), 81 * P as usize);
+        memory.map(address, P, Permissions::RW).unwrap();
+        let mut v = view(&mut memory, &mut registry, &arena);
+        assert!(arena.project(&mut v, address, true));
+        // SAFETY: the new mapping owns this address and starts at zero.
+        assert_eq!(unsafe { host.read_volatile() }, 0);
+        unsafe { host.write_volatile(62) };
+        assert_eq!(v.read_array::<1>(address - P).unwrap(), [33]);
+        assert_eq!(v.read_array::<1>(address + P).unwrap(), [35]);
+        assert_eq!(v.read_array::<1>(address).unwrap(), [62]);
+    }
+
+    #[test]
     fn active_block_fork_move_protect_and_recycle_preserve_private_bytes() {
         if !supports_scan() {
             return;

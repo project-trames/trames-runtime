@@ -2,7 +2,7 @@
 //! Bounded first-write admission. The lead fault is evidence of locality,
 //! never authority over an adjacent mapping or an existing physical owner.
 use super::*;
-use crate::fastmem::RunStorage;
+use crate::fastmem::{Installation, RunStorage};
 use core::ops::Range as Span;
 
 impl Shard {
@@ -46,7 +46,8 @@ impl Mappings {
         fault: u64,
         request: Span<u64>,
         allocator: &mut FastmemAllocator,
-    ) -> Option<(u64, Arc<RunStorage>)> {
+        install: impl FnOnce(u64, &Arc<RunStorage>) -> Installation,
+    ) -> Option<(u64, FastmemBlock)> {
         let (start, range) = {
             let roots = self.read();
             let (start, range) = covering(&roots.ranges, fault)?;
@@ -102,14 +103,86 @@ impl Mappings {
         };
         // A competing ordinary fault may have won while preparing. Neither
         // a failed reservation nor a losing candidate publishes any mapping.
-        shard
-            .edit(|s| {
-                if !s.vacant(base, len) {
-                    return false;
-                }
-                s.ranges.insert(base, candidate.clone());
-                true
-            })
-            .then_some((base, run))
+        if !shard.edit(|s| {
+            if !s.vacant(base, len) {
+                return false;
+            }
+            s.ranges.insert(base, candidate.clone());
+            true
+        }) {
+            return None;
+        }
+        match install(base, &run) {
+            Installation::Granted(handle) => Some((base, handle)),
+            Installation::Retained => None,
+            Installation::Refused => {
+                // No callback under the shard lock. If a racing page won
+                // publication its ticket has split and must stay intact.
+                drop(shard.edit(|s| {
+                    let r = s.ranges.get(&base)?;
+                    (r.len == len && r.charge.same(&candidate.charge))
+                        .then(|| s.ranges.remove(&base))
+                        .flatten()
+                }));
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refused_projection_refunds_only_an_intact_ticket() {
+        if crate::host_mapping_granule() != PAGE_SIZE as usize {
+            return;
+        }
+        let at = HARDWARE_MAPPING_CHUNK_SIZE;
+        let mut memory = Memory::new(64 * PAGE_SIZE as usize);
+        memory.set_total_limit(12 * PAGE_SIZE as usize).unwrap();
+        memory.map(at, 64 * PAGE_SIZE, Permissions::RW).unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        registry.use_fastmem();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_fastmem();
+        let mut allocator = FastmemAllocator::default();
+        let base = at + 2 * PAGE_SIZE;
+        for split in [false, true] {
+            view.with_mapping_read(|view| {
+                let index = view.mm().mappings.load().unwrap();
+                let range = index.lookup(at).unwrap();
+                let store = &range.template.store;
+                assert_eq!(store.account.available(), 12 * PAGE_SIZE as usize);
+                let mut called = false;
+                assert!(index
+                    .fastmem_block(
+                        base,
+                        base..base + 16 * PAGE_SIZE,
+                        &mut allocator,
+                        |start, _| {
+                            called = true;
+                            assert_eq!(start, base);
+                            assert_eq!(store.account.available(), 0);
+                            if split {
+                                assert!(store.get(base + PAGE_SIZE).charge().resident());
+                            }
+                            Installation::Refused
+                        }
+                    )
+                    .is_none());
+                assert!(called);
+                assert_eq!(store.native_contains(base), split);
+                assert_eq!(
+                    store.account.available(),
+                    if split { 0 } else { 12 * PAGE_SIZE as usize }
+                );
+            });
+        }
+        drop(view);
+        memory.publish_joined().unwrap();
+        assert_eq!(memory.resident_bytes(), 12 * PAGE_SIZE as usize);
+        memory.unmap(at, 64 * PAGE_SIZE).unwrap();
+        assert_eq!(memory.resident_bytes(), 0);
     }
 }

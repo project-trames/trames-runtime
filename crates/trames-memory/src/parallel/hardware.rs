@@ -523,13 +523,14 @@ impl View {
         {
             return None;
         }
-        let (base, run) = index.fastmem_block(fault, request, allocator)?;
-        self.mm().mark_private_writes();
+        let grant = index.fastmem_block(fault, request, allocator, |base, run| {
+            self.mm().mark_private_writes();
+            // SAFETY: the mm now owns and has paid for the complete subset.
+            // A concurrent individual transfer permanently disarms this bind.
+            unsafe { run.bind(arena + base as usize) }
+        })?;
         crate::fault_accounting::fault(false);
-        // SAFETY: the mm now owns and has paid for the complete subset.
-        // A concurrent individual transfer permanently disarms this bind.
-        let handle = unsafe { run.bind(arena + base as usize) }?;
-        Some((base, handle))
+        Some(grant)
     }
 
     fn admission_source(

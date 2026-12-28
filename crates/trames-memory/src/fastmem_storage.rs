@@ -13,7 +13,7 @@ use trames_shared::prelude::*;
 #[path = "fastmem_run.rs"]
 mod run;
 pub use run::FastmemBlock;
-pub(crate) use run::RunStorage;
+pub(crate) use run::{Installation, RunStorage};
 struct Allocation {
     pointer: usize,
     len: usize,
@@ -167,6 +167,10 @@ impl Slab {
                 core::ptr::write_bytes(pointer.cast::<u8>(), 0, len);
             }
         }
+        self.unreserve(offset, len);
+    }
+    // Only after discard or if the slot has provably never been exposed.
+    fn unreserve(&self, offset: usize, len: usize) {
         let mut slots = self.slots.lock().unwrap();
         for (word, bits) in Slots::masks(offset, len) {
             slots.occupied[word] &= !bits;

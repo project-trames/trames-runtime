@@ -7,8 +7,17 @@ const PAGE: usize = crate::PAGE_SIZE as usize;
 
 enum Phase {
     Pending,
-    Bound(usize),
+    Alias(usize),
+    Direct(usize),
     Retired,
+}
+impl Phase {
+    fn target(&self) -> Option<usize> {
+        match *self {
+            Self::Alias(target) | Self::Direct(target) => Some(target),
+            _ => None,
+        }
+    }
 }
 
 struct State {
@@ -20,9 +29,33 @@ struct State {
 }
 
 impl State {
-    fn retire(&mut self) {
-        if let Phase::Bound(target) = self.phase {
-            Alias::retire_range(target, self.slot.as_ref().unwrap().len);
+    fn retire(&mut self, preserve: bool) {
+        if let Some(target) = self.phase.target() {
+            let slot = self.slot.as_mut().unwrap();
+            let direct = matches!(self.phase, Phase::Direct(_));
+            if direct && preserve {
+                // The state lock excludes installers, not native workers.
+                // Withdraw CPU writes and complete the host TLB shootdown
+                // before copying. Faulting writers retry through this same
+                // state. Readers may continue to see the frozen source.
+                let source = target as *mut libc::c_void;
+                assert_eq!(
+                    unsafe { libc::mprotect(source, slot.len, libc::PROT_READ) },
+                    0,
+                    "failed to drain fastmem writers"
+                );
+                let destination = slot.slab.allocation.pointer + slot.offset;
+                // SAFETY: no host pointer or page gate has escaped. The
+                // disjoint reserved slot is writable and still unexposed.
+                unsafe { crate::raw::copy(source.cast(), destination as *mut u8, slot.len) };
+            }
+            Alias::retire_range(target, slot.len);
+            if direct && !preserve {
+                // The whole anonymous mapping died without ever exporting
+                // a subpage. The standby slot still contains only zeroes.
+                slot.slab.unreserve(slot.offset, slot.len);
+                slot.len = 0;
+            }
         }
         self.phase = Phase::Retired;
     }
@@ -53,12 +86,22 @@ pub(crate) struct RunStorage {
 /// withdraws the interval before the arena can be reused.
 pub struct FastmemBlock(Arc<RunStorage>);
 
+pub(crate) enum Installation {
+    Granted(FastmemBlock),
+    // A subpage escaped or the target may already contain guest writes.
+    Retained,
+    // No guest bytes were ever exposed. An intact extent can be refunded.
+    Refused,
+}
+
 impl RunStorage {
     pub(crate) fn new(
         allocator: &mut FastmemAllocator,
         base: u64,
         len: usize,
     ) -> Option<Arc<Self>> {
+        // Reserve only virtual slab offsets. Even under pressure we must
+        // be able to retire a direct interval without allocating a new VMA.
         let slot = allocator.allocate_slot(base, len).ok()?;
         Some(Arc::new(Self {
             state: Mutex::new(State {
@@ -72,27 +115,49 @@ impl RunStorage {
 
     // SAFETY: the caller has published this exact storage in the mm, owns
     // a fresh reservation interval and keeps it alive until the handle drops.
-    pub(crate) unsafe fn bind(self: &Arc<Self>, target: usize) -> Option<FastmemBlock> {
+    pub(crate) unsafe fn bind(self: &Arc<Self>, target: usize) -> Installation {
         let mut state = self.state.lock().unwrap();
         if !matches!(state.phase, Phase::Pending) {
-            return None; // a host access won the race with the installer
+            return Installation::Retained; // a host access won the race with the installer
+        }
+        // A first short run uses the shared slab. After sustained scanning,
+        // make the original anonymous, zero-filled reservation the primary
+        // storage. No physical slab page is touched and no alias is cloned.
+        if self.len >= 256 * 1024 {
+            state.phase = Phase::Direct(target);
+            if unsafe {
+                libc::mprotect(
+                    target as *mut _,
+                    self.len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                )
+            } != 0
+            {
+                // A partial protection change could have let another worker
+                // write. Keep those bytes through the ordinary withdrawal.
+                state.retire(true);
+                return Installation::Retained;
+            }
+            return Installation::Granted(FastmemBlock(self.clone()));
         }
         let slot = state.slot.as_ref().unwrap();
         let source = slot.slab.allocation.pointer + slot.offset;
         // SAFETY: one contiguous shared slot, paid before installation.
         if !unsafe { crate::mmu::host::clone_alias(source as *mut _, target as *mut _, self.len) } {
+            // A failed mremap need not leave the reservation intact.
+            Alias::retire_range(target, self.len);
             state.phase = Phase::Retired;
-            return None;
+            return Installation::Refused;
         }
-        state.phase = Phase::Bound(target);
-        Some(FastmemBlock(self.clone()))
+        state.phase = Phase::Alias(target);
+        Installation::Granted(FastmemBlock(self.clone()))
     }
 
     pub(crate) fn page(&self, offset: usize) -> Option<Arc<dyn HardwareStorage>> {
         let mut state = self.state.lock().unwrap();
         // No raw pointer, COW source, exclusive or borrow can escape while
         // the coarse write grant is live. Retired runs never bind again.
-        state.retire();
+        state.retire(true);
         state.split();
         let piece = state.pieces.get(offset / PAGE)?.clone()?;
         drop(state);
@@ -111,7 +176,7 @@ impl RunStorage {
     // Only a committed detach or page transfer can release this ownership.
     pub(crate) fn release(&self, offset: usize, len: usize) {
         let mut state = self.state.lock().unwrap();
-        state.retire();
+        state.retire(len != self.len);
         if len == self.len {
             let slot = state.slot.take();
             let pieces = core::mem::take(&mut state.pieces);
@@ -132,7 +197,7 @@ impl FastmemBlock {
     }
 
     pub fn active(&self) -> bool {
-        matches!(self.0.state.lock().unwrap().phase, Phase::Bound(_))
+        self.0.state.lock().unwrap().phase.target().is_some()
     }
 
     /// # Safety
@@ -145,7 +210,7 @@ impl FastmemBlock {
         let Ok(state) = self.0.state.try_lock() else {
             return false;
         };
-        let Phase::Bound(target) = state.phase else {
+        let Some(target) = state.phase.target() else {
             return false;
         };
         // SAFETY: the same grant pins both pages throughout the raw store.
@@ -156,13 +221,70 @@ impl FastmemBlock {
 
 impl Drop for FastmemBlock {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap().retire();
+        // A live mm (or a concurrent consumer) still owns a strong reference.
+        if let Some(run) = Arc::get_mut(&mut self.0) {
+            run.state.get_mut().unwrap().retire(false);
+        } else {
+            self.0.state.lock().unwrap().retire(true);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_writes_do_not_touch_standby_storage_until_withdrawal() {
+        if crate::host_mapping_granule() != PAGE {
+            return;
+        }
+        let mut allocator = FastmemAllocator::default();
+        let window = crate::FastmemReservation::new(33).unwrap();
+        let target = window.base();
+        let len = 64 * PAGE;
+        for discard in [true, false] {
+            let run = RunStorage::new(&mut allocator, 0, len).unwrap();
+            let slab = allocator.next.slab.upgrade().unwrap();
+            // SAFETY: a unique, blank reservation, retained across retirement.
+            let Installation::Granted(handle) = (unsafe { run.bind(target) }) else {
+                panic!("bind")
+            };
+            assert!(matches!(run.state.lock().unwrap().phase, Phase::Direct(_)));
+            for i in 0..64 {
+                let address = (target + i * PAGE) as *mut u8;
+                assert_eq!(unsafe { address.read_volatile() }, 0);
+                unsafe { address.write_volatile(1 + i as u8) };
+            }
+            let mut present = [0u8; 64];
+            // SAFETY: the live, untouched slab is page aligned and the
+            // resident vector has one byte per host page.
+            assert_eq!(
+                unsafe {
+                    libc::mincore(
+                        slab.allocation.pointer as *mut _,
+                        len,
+                        present.as_mut_ptr().cast(),
+                    )
+                },
+                0
+            );
+            assert!(present.iter().all(|b| b & 1 == 0));
+            if discard {
+                run.release(0, len);
+                assert!(!handle.active());
+                assert!(slab.take_at(0, len).is_some());
+                drop(handle);
+            } else {
+                // Idle arena eviction must hand back the entire contents.
+                drop(handle);
+                for i in 0..64 {
+                    let owner = run.page(i * PAGE).unwrap();
+                    assert_eq!(unsafe { owner.pointer().read_volatile() }, 1 + i as u8);
+                }
+            }
+        }
+    }
 
     #[test]
     fn unaligned_slot_runs_cannot_overlap_and_split_pages_survive_reuse() {
@@ -220,10 +342,17 @@ mod tests {
                 // only this thread installs or recycles its arena alias.
                 let stale = unsafe { run.bind(target) };
                 let _page = peer.join().unwrap();
-                assert!(stale.as_ref().is_none_or(|h| !h.active()));
-                assert!(unsafe { run.bind(target) }.is_none());
+                if let Installation::Granted(h) = &stale {
+                    assert!(!h.active());
+                }
+                assert!(matches!(
+                    unsafe { run.bind(target) },
+                    Installation::Retained
+                ));
                 let next = RunStorage::new(&mut allocator, 0, 16 * PAGE).unwrap();
-                let live = unsafe { next.bind(target) }.unwrap();
+                let Installation::Granted(live) = (unsafe { next.bind(target) }) else {
+                    panic!("rebind")
+                };
                 drop(stale);
                 // SAFETY: stale teardown cannot affect the new grant.
                 unsafe { (target as *mut u8).write_volatile(84) };
