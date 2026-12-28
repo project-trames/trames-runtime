@@ -969,6 +969,10 @@ impl MutablePage {
             version: &self.version,
         }
     }
+    #[cfg(feature = "native-code")]
+    pub(super) fn has_data_observer(&self) -> bool {
+        self.observation.enabled.load(Ordering::Relaxed)
+    }
     pub(crate) fn data_token(&self) -> Option<(u64, u64, u64)> {
         // The full original guard serializes rearming with checked writers.
         // Live cached raw writers are represented by their slice-scoped grant.

@@ -454,8 +454,10 @@ impl View {
         unsafe { self.export_admitted(source, address, access, allocate, import) }
     }
 
-    /// A JIT data alias would replace the executable page's observed bytes
-    /// with hardware storage. Leave these accesses on the checked path.
+    /// ELF images may place read-only tables in an RX segment. A data read
+    /// need not destroy an existing byte observer on a mixed code/data page.
+    /// This hint may race a new observer. Export still uses the normal
+    /// instruction-proof withdrawal protocol. Never alias writable code.
     ///
     /// # Safety
     /// Same mapping and storage requirements as `admit_hardware_page`.
@@ -470,7 +472,12 @@ impl View {
         ) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
     ) -> Result<Option<HardwareAdmission>, MemoryError> {
         let source = self.admission_source(address, access)?;
-        if source.permissions().execute {
+        let permissions = source.permissions();
+        if permissions.execute
+            && (permissions != Permissions::RX
+                || access != Access::Read
+                || source.mutable().is_some_and(|page| page.has_data_observer()))
+        {
             return Ok(None);
         }
         // SAFETY: inherited hardware admission and storage contract.

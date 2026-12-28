@@ -592,6 +592,9 @@ impl Shard {
             let Some(native) = storage.fastmem_storage() else {
                 return false;
             };
+            if info.permissions.execute && !native.has_read_only_source() {
+                return false;
+            }
             if let Some(first) = &first {
                 if storage.pointer() as usize != first.pointer() as usize + offset
                     || !native.same_allocation(first.fastmem_storage().unwrap())
@@ -798,6 +801,48 @@ impl Shard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executable_tables_are_read_only_and_writable_code_stays_checked() {
+        use trames_memory::{Memory, Permissions};
+        let g = trames_memory::host_mapping_granule() as u64;
+        let mut memory = Memory::default();
+        memory.map(g, g, Permissions::RW).unwrap();
+        memory.write_array(g, [42]).unwrap();
+        memory.protect(g, g, Permissions::RX).unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        registry.use_fastmem();
+        let arena = Arena::new().unwrap();
+        {
+            let mut view = memory.parallel_view(&mut registry).unwrap();
+            view.enable_fastmem();
+            arena.sync(&mut view);
+            assert!(arena.project(&mut view, g, false));
+            assert!(view.instruction_sharing_identity(g).is_none());
+            assert!(!arena.shards[index(g)].lock().unwrap().resident[&g].write);
+            assert!(!arena.project(&mut view, g, true));
+            // SAFETY: a current read-only alias covers the table.
+            let table = (arena.base().unwrap() + g as usize) as *const u8;
+            assert_eq!(unsafe { table.read_volatile() }, 42);
+        }
+        memory.publish_joined().unwrap();
+        memory
+            .protect(
+                g,
+                g,
+                Permissions {
+                    execute: true,
+                    ..Permissions::RW
+                },
+            )
+            .unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_fastmem();
+        arena.sync(&mut view);
+        assert_eq!(resident_count(&arena), 0);
+        assert!(!arena.project(&mut view, g, false));
+        assert!(!arena.project(&mut view, g, true));
+    }
 
     #[test]
     fn recycled_arena_keeps_only_the_reservation_across_address_spaces() {

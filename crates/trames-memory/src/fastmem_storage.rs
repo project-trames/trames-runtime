@@ -400,6 +400,11 @@ impl FastmemStorage {
     pub fn same_allocation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.gate, &other.gate)
     }
+    /// Only allocator-owned RAM has a mirror that is read-only even during
+    /// mremap. An imported mapping may start writable before mprotect.
+    pub fn has_read_only_source(&self) -> bool {
+        self.slab.is_some()
+    }
     pub fn import(mapping: SharedMapping) -> Result<Arc<dyn HardwareStorage>, MemoryError> {
         if !(mapping.pointer() as usize).is_multiple_of(crate::host_mapping_granule()) {
             return Err(MemoryError::BackingIo(95));
