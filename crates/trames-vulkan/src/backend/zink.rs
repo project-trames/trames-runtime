@@ -55,6 +55,12 @@ impl Capabilities {
             compute: compute::Capabilities::query(instance, physical, &ext),
             ..Self::default()
         };
+        #[cfg(target_os = "linux")]
+        if has(ash::ext::external_memory_host::NAME)
+            && external::linux::supports(instance, physical)
+        {
+            result.bits |= external::CAPABILITY;
+        }
         if cfg!(target_vendor = "apple") && has(ash::ext::metal_objects::NAME) {
             result.bits |= external::CAPABILITY;
         }

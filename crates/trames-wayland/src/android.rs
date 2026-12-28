@@ -214,7 +214,7 @@ impl Dispatch<WlBuffer, Buffer> for State {
     }
 }
 
-#[cfg(all(test, target_vendor = "apple"))]
+#[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
 mod tests {
     use super::*;
     use trames_shared::{NativeSocket, SharedFile};
@@ -277,6 +277,7 @@ mod tests {
             bind.extend([1, 3]);
             socket.send_msg(&message(2, 0, &bind), &[]).unwrap();
             compositor.dispatch().unwrap();
+            #[allow(clippy::default_constructed_unit_structs)]
             let image = trames_graphics::Context::default()
                 .allocate(trames_graphics::Format::Rgba8, 65, 37)
                 .unwrap();
@@ -310,6 +311,17 @@ mod tests {
                 let lease = acquire(&resource).unwrap();
                 assert_eq!(lease.dimensions(), (65, 37));
                 assert!(lease.has_alpha());
+                #[cfg(target_os = "linux")]
+                {
+                    let ImageBuffer::Gpu(frame) = lease else {
+                        panic!("expected retained plane")
+                    };
+                    let trames_graphics::NativeHandle::Linear(plane) = frame.native_handle() else {
+                        panic!("missing linear image")
+                    };
+                    assert_eq!(plane.info.pitch, 320);
+                    assert!(plane.mapping.allocation_len() as u64 >= plane.info.size);
+                }
             } else {
                 assert!(
                     resource.is_none(),

@@ -91,8 +91,22 @@ pub enum NativeHandle {
     #[cfg(windows)]
     D3D11Texture(usize),
     VulkanImage(VulkanImage),
+    /// A retained linear plane, with no claim of DMA-BUF support.
+    #[cfg(target_os = "linux")]
+    Linear(Arc<LinearImage>),
     #[cfg(unix)]
     DmaBuf(Arc<DmaBuf>),
+}
+#[cfg(target_os = "linux")]
+pub struct LinearImage {
+    pub info: crate::ImageInfo,
+    pub mapping: trames_memory::SharedMapping,
+}
+#[cfg(target_os = "linux")]
+impl core::fmt::Debug for LinearImage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.info.fmt(f)
+    }
 }
 impl NativeHandle {
     pub fn metal_texture(&self) -> io::Result<usize> {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Imported guest FD image planes, backed directly by retained native textures.
 use super::*;
+#[cfg(target_os = "linux")]
+pub(super) mod linux;
 #[cfg(windows)]
 pub(super) mod windows;
 pub(super) const CAPABILITY: u64 = 8192;
@@ -19,6 +21,8 @@ pub(super) enum Resource {
         dedicated: u64,
         #[cfg(target_vendor = "apple")]
         texture: Option<Arc<trames_graphics::Texture>>,
+        #[cfg(target_os = "linux")]
+        allocation: Option<linux::Allocation>,
         #[cfg(windows)]
         allocation: Option<windows::Allocation>,
     },
@@ -66,6 +70,18 @@ impl Backend {
             a,
             self.image_files.as_deref(),
             |format, width, height| {
+                #[cfg(target_os = "linux")]
+                if matches!(
+                    format,
+                    trames_graphics::Format::Rgba8 | trames_graphics::Format::Bgra8
+                ) {
+                    if let Some(layouts) = self
+                        .image_layouts
+                        .get_or_init(|| linux::Layouts::new().ok())
+                    {
+                        return layouts.allocate(format, width, height);
+                    }
+                }
                 trames_graphics::Context::default().allocate(format, width, height)
             },
         )?;
@@ -97,7 +113,7 @@ impl Backend {
     ) -> Result<()> {
         let dev = self.device.as_ref().unwrap();
         if self.capabilities.bits & CAPABILITY == 0
-            || (!cfg!(windows) && dev.metal_device == 0)
+            || (cfg!(target_vendor = "apple") && dev.metal_device == 0)
             || a[8] != 512
             || a[5] != 2
             || a[9] != 0
@@ -142,18 +158,18 @@ impl Backend {
             dedicated: a[6],
             #[cfg(target_vendor = "apple")]
             texture: None,
-            #[cfg(windows)]
+            #[cfg(any(target_os = "linux", windows))]
             allocation: None,
         }));
         self.publish(m, a[3], id)?;
         files.close(fd);
         Ok(())
     }
-    #[cfg(not(any(target_vendor = "apple", windows)))]
+    #[cfg(not(any(target_vendor = "apple", windows, target_os = "linux")))]
     pub(super) fn bind_native_image(&mut self, _: u64, _: u64, _: u64) -> Result<()> {
         unsupported()
     }
-    #[cfg(any(target_vendor = "apple", windows))]
+    #[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
     pub(super) fn bind_native_image(
         &mut self,
         image_id: u64,
@@ -254,6 +270,8 @@ impl Backend {
             *lease = Some(texture);
             raw
         };
+        #[cfg(target_os = "linux")]
+        linux::bind(&device, &object, &memory, native.as_ref())?;
         #[cfg(windows)]
         let raw = windows::bind(&device, &object, &memory, native.as_ref(), shape, &layout)?;
         if std::env::var_os("TRAMES_VIDEO_TRACE").is_some() {
@@ -264,21 +282,26 @@ impl Backend {
                 shape.height
             );
         }
+        #[cfg(not(target_os = "linux"))]
         drop(object);
+        #[cfg(not(target_os = "linux"))]
         let object = Arc::get_mut(self.objects.get_mut(&image_id).unwrap())
             .expect("unbound imported image has one owner");
-        unsafe {
-            device
-                .native
-                .destroy_image(vk::Image::from_raw(object.raw), None)
-        };
-        object.raw = raw.as_raw();
+        #[cfg(not(target_os = "linux"))]
+        {
+            unsafe {
+                device
+                    .native
+                    .destroy_image(vk::Image::from_raw(object.raw), None)
+            };
+            object.raw = raw.as_raw();
+        }
         object.memory_binding.set(Some(coherent::Binding {
             memory: memory_id,
             offset: 0,
             size: memory.size,
         }));
-        object.deps.get_mut().insert(memory);
+        object.deps.borrow_mut().insert(memory);
         Ok(())
     }
     pub(super) fn image_fd_call(

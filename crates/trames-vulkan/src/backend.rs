@@ -616,6 +616,8 @@ struct Compile {
 
 pub struct Backend {
     native_images: bool,
+    #[cfg(target_os = "linux")]
+    image_layouts: std::sync::OnceLock<Option<external::linux::Layouts>>,
     native_pointer_imports: bool,
     staged_only: bool,
     guest_ram: Option<Arc<dyn crate::transport::GuestRam>>,
@@ -689,6 +691,8 @@ impl Backend {
         Self {
             budget,
             native_images: false,
+            #[cfg(target_os = "linux")]
+            image_layouts: Default::default(),
             native_pointer_imports: true,
             staged_only: false,
             guest_ram: None,
@@ -1732,6 +1736,155 @@ impl Backend {
         pipeline.raw = vk::Pipeline::null();
         self.finish_delivery(m, job, c.output, Delivery::Pipeline(id))
     }
+    fn create_instance(&mut self, wsi: u64) -> Result<()> {
+        if self.instance.is_some() {
+            return Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY.into());
+        }
+        let entry =
+            load_entry().map_err(|_| Failure::Vk(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+        let extensions = unsafe { entry.enumerate_instance_extension_properties(None) }?;
+        let portability=extensions.iter().any(|e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) }==ash::khr::portability_enumeration::NAME);
+        let mut names = if portability {
+            vec![ash::khr::portability_enumeration::NAME.as_ptr()]
+        } else {
+            Vec::new()
+        };
+        let queries2 = extensions.iter().any(|e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) } == ash::khr::get_physical_device_properties2::NAME);
+        if queries2 {
+            names.push(ash::khr::get_physical_device_properties2::NAME.as_ptr());
+        }
+        if wsi > 2 {
+            return unsupported();
+        }
+        self.virtual_wsi = wsi == 2;
+        if wsi == 2 && self.wayland.server.is_none() {
+            return unsupported();
+        }
+        let surface_extension = if wsi == 1 {
+            let target = self
+                .display
+                .target()
+                .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+            let platform = target.extension();
+            for name in [ash::khr::surface::NAME, platform] {
+                if !extensions
+                    .iter()
+                    .any(|e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) } == name)
+                {
+                    return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT.into());
+                }
+                names.push(name.as_ptr());
+            }
+            Some(platform)
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        if self.virtual_wsi {
+            for name in [
+                ash::khr::surface::NAME,
+                ash::khr::xcb_surface::NAME,
+                ash::khr::wayland_surface::NAME,
+            ] {
+                if extensions
+                    .iter()
+                    .any(|e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) } == name)
+                    && !names.contains(&name.as_ptr())
+                {
+                    names.push(name.as_ptr());
+                }
+            }
+        }
+        let simulator = cfg!(all(target_os = "ios", target_abi = "sim"));
+        if simulator {
+            if !extensions.iter().any(|e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) } == ash::ext::layer_settings::NAME) {
+                return Err(vk::Result::ERROR_INITIALIZATION_FAILED.into());
+            }
+            names.push(ash::ext::layer_settings::NAME.as_ptr());
+        }
+        // The iOS 18.5 simulator's SimMetalHost aborts while deserializing
+        // argument-encoder buffer slots. Select MoltenVK's original direct
+        // resource-binding path per instance, without global env mutation.
+        let argument_buffers = vk::FALSE;
+        let settings = [vk::LayerSettingEXT {
+            value_count: 1,
+            p_values: (&argument_buffers as *const vk::Bool32).cast(),
+            ..vk::LayerSettingEXT::default()
+                .layer_name(c"MoltenVK")
+                .setting_name(c"MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS")
+                .ty(vk::LayerSettingTypeEXT::BOOL32)
+        }];
+        let mut layer_settings = vk::LayerSettingsCreateInfoEXT::default().settings(&settings);
+        let api = unsafe { entry.try_enumerate_instance_version() }?
+            .unwrap_or(vk::API_VERSION_1_0)
+            .min(vk::API_VERSION_1_2);
+        let app = vk::ApplicationInfo::default().api_version(api);
+        let mut info = vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_extension_names(&names)
+            .flags(if portability {
+                vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR
+            } else {
+                vk::InstanceCreateFlags::empty()
+            });
+        if simulator {
+            info = info.push_next(&mut layer_settings);
+        }
+        #[cfg(target_vendor = "apple")]
+        let mut metal = vk::ExportMetalObjectCreateInfoEXT::default()
+            .export_object_type(vk::ExportMetalObjectTypeFlagsEXT::METAL_DEVICE);
+        #[cfg(target_vendor = "apple")]
+        if self.native_images {
+            info = info.push_next(&mut metal);
+        }
+        let native = unsafe { entry.create_instance(&info, None) }?;
+        let query_commands =
+            ash::khr::get_physical_device_properties2::Instance::new(&entry, &native);
+        let surface_commands = ash::khr::surface::Instance::new(&entry, &native);
+        let sample_commands = ash::ext::sample_locations::Instance::new(&entry, &native);
+        let instance =
+            Arc::new(Instance {
+                native,
+                _entry: entry,
+                queries2,
+                query_commands,
+                surface_commands,
+                sample_commands,
+                physical_cache: Default::default(),
+                surface_extension,
+                #[cfg(target_os = "linux")]
+                native_surfaces: u32::from(names.iter().any(
+                    |p| unsafe { std::ffi::CStr::from_ptr(*p) } == ash::khr::xcb_surface::NAME,
+                )) | (u32::from(names.iter().any(
+                    |p| unsafe { std::ffi::CStr::from_ptr(*p) } == ash::khr::wayland_surface::NAME,
+                )) << 1),
+            });
+        #[allow(unused_mut)]
+        let mut devices = unsafe { instance.native.enumerate_physical_devices() }?;
+        #[cfg(windows)]
+        sort_adapters(&instance.native, &mut devices);
+        self.physical = devices
+            .into_iter()
+            .find(|&p| {
+                instance
+                    .physical_properties(p)
+                    .queues
+                    .clone()
+                    .iter()
+                    .any(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            })
+            .ok_or(Failure::Vk(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+        self.physical_data = Some(instance.physical_properties(self.physical));
+        self.capabilities = zink::Capabilities::query(&instance, self.physical)?;
+        if !self.native_images {
+            self.capabilities.bits &= !external::CAPABILITY;
+        }
+        self.wsi_enabled = wsi != 0;
+        self.instance = Some(instance);
+        self.instance_id = self.id();
+        self.physical_id = self.id();
+        Ok(())
+    }
     fn call(&mut self, m: &mut impl CpuMemory, op: u64, a: [u64; 16]) -> Result<()> {
         if (272..=274).contains(&op) {
             return self.android_image(m, op, a);
@@ -1751,149 +1904,7 @@ impl Backend {
         }
         if op == 1 {
             output(m, a[0], 8)?;
-            if self.instance.is_some() {
-                return Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY.into());
-            }
-            let entry =
-                load_entry().map_err(|_| Failure::Vk(vk::Result::ERROR_INITIALIZATION_FAILED))?;
-            let extensions = unsafe { entry.enumerate_instance_extension_properties(None) }?;
-            let portability=extensions.iter().any(|e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) }==ash::khr::portability_enumeration::NAME);
-            let mut names = if portability {
-                vec![ash::khr::portability_enumeration::NAME.as_ptr()]
-            } else {
-                Vec::new()
-            };
-            let queries2 = extensions.iter().any(|e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) } == ash::khr::get_physical_device_properties2::NAME);
-            if queries2 {
-                names.push(ash::khr::get_physical_device_properties2::NAME.as_ptr());
-            }
-            if a[1] > 2 {
-                return unsupported();
-            }
-            self.virtual_wsi = a[1] == 2;
-            if a[1] == 2 && self.wayland.server.is_none() {
-                return unsupported();
-            }
-            let surface_extension = if a[1] == 1 {
-                let target = self
-                    .display
-                    .target()
-                    .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
-                let platform = target.extension();
-                for name in [ash::khr::surface::NAME, platform] {
-                    if !extensions.iter().any(
-                        |e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) } == name,
-                    ) {
-                        return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT.into());
-                    }
-                    names.push(name.as_ptr());
-                }
-                Some(platform)
-            } else {
-                None
-            };
-            #[cfg(target_os = "linux")]
-            if self.virtual_wsi {
-                for name in [
-                    ash::khr::surface::NAME,
-                    ash::khr::xcb_surface::NAME,
-                    ash::khr::wayland_surface::NAME,
-                ] {
-                    if extensions.iter().any(
-                        |e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) } == name,
-                    ) && !names.contains(&name.as_ptr())
-                    {
-                        names.push(name.as_ptr());
-                    }
-                }
-            }
-            let simulator = cfg!(all(target_os = "ios", target_abi = "sim"));
-            if simulator {
-                if !extensions.iter().any(|e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) } == ash::ext::layer_settings::NAME) {
-                    return Err(vk::Result::ERROR_INITIALIZATION_FAILED.into());
-                }
-                names.push(ash::ext::layer_settings::NAME.as_ptr());
-            }
-            // The iOS 18.5 simulator's SimMetalHost aborts while deserializing
-            // argument-encoder buffer slots. Select MoltenVK's original direct
-            // resource-binding path per instance, without global env mutation.
-            let argument_buffers = vk::FALSE;
-            let settings = [vk::LayerSettingEXT {
-                value_count: 1,
-                p_values: (&argument_buffers as *const vk::Bool32).cast(),
-                ..vk::LayerSettingEXT::default()
-                    .layer_name(c"MoltenVK")
-                    .setting_name(c"MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS")
-                    .ty(vk::LayerSettingTypeEXT::BOOL32)
-            }];
-            let mut layer_settings = vk::LayerSettingsCreateInfoEXT::default().settings(&settings);
-            let api = unsafe { entry.try_enumerate_instance_version() }?
-                .unwrap_or(vk::API_VERSION_1_0)
-                .min(vk::API_VERSION_1_2);
-            let app = vk::ApplicationInfo::default().api_version(api);
-            let mut info = vk::InstanceCreateInfo::default()
-                .application_info(&app)
-                .enabled_extension_names(&names)
-                .flags(if portability {
-                    vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR
-                } else {
-                    vk::InstanceCreateFlags::empty()
-                });
-            if simulator {
-                info = info.push_next(&mut layer_settings);
-            }
-            #[cfg(target_vendor = "apple")]
-            let mut metal = vk::ExportMetalObjectCreateInfoEXT::default()
-                .export_object_type(vk::ExportMetalObjectTypeFlagsEXT::METAL_DEVICE);
-            #[cfg(target_vendor = "apple")]
-            if self.native_images {
-                info = info.push_next(&mut metal);
-            }
-            let native = unsafe { entry.create_instance(&info, None) }?;
-            let query_commands =
-                ash::khr::get_physical_device_properties2::Instance::new(&entry, &native);
-            let surface_commands = ash::khr::surface::Instance::new(&entry, &native);
-            let sample_commands = ash::ext::sample_locations::Instance::new(&entry, &native);
-            let instance = Arc::new(Instance {
-                native,
-                _entry: entry,
-                queries2,
-                query_commands,
-                surface_commands,
-                sample_commands,
-                physical_cache: Default::default(),
-                surface_extension,
-                #[cfg(target_os = "linux")]
-                native_surfaces: u32::from(names.iter().any(
-                    |p| unsafe { std::ffi::CStr::from_ptr(*p) } == ash::khr::xcb_surface::NAME,
-                )) | (u32::from(names.iter().any(
-                    |p| unsafe { std::ffi::CStr::from_ptr(*p) } == ash::khr::wayland_surface::NAME,
-                )) << 1),
-            });
-            #[allow(unused_mut)]
-            let mut devices = unsafe { instance.native.enumerate_physical_devices() }?;
-            #[cfg(windows)]
-            sort_adapters(&instance.native, &mut devices);
-            self.physical = devices
-                .into_iter()
-                .find(|&p| {
-                    instance
-                        .physical_properties(p)
-                        .queues
-                        .clone()
-                        .iter()
-                        .any(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
-                })
-                .ok_or(Failure::Vk(vk::Result::ERROR_INITIALIZATION_FAILED))?;
-            self.physical_data = Some(instance.physical_properties(self.physical));
-            self.capabilities = zink::Capabilities::query(&instance, self.physical)?;
-            if !self.native_images {
-                self.capabilities.bits &= !external::CAPABILITY;
-            }
-            self.wsi_enabled = a[1] != 0;
-            self.instance = Some(instance);
-            self.instance_id = self.id();
-            self.physical_id = self.id();
+            self.create_instance(a[1])?;
             write(m, a[0], &self.instance_id.to_le_bytes())?;
             return Ok(());
         }
@@ -2231,13 +2242,20 @@ impl Backend {
                 let external_image_memory_types = (0..memory_properties.memory_type_count)
                     .filter(|&i| {
                         let flags = memory_properties.memory_types[i as usize].property_flags;
-                        flags == vk::MemoryPropertyFlags::DEVICE_LOCAL
-                            || (cfg!(windows)
-                                && flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                                && !flags.intersects(
-                                    vk::MemoryPropertyFlags::PROTECTED
-                                        | vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
-                                ))
+                        #[cfg(target_os = "linux")]
+                        {
+                            external::linux::coherent(flags)
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            flags == vk::MemoryPropertyFlags::DEVICE_LOCAL
+                                || (cfg!(windows)
+                                    && flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                                    && !flags.intersects(
+                                        vk::MemoryPropertyFlags::PROTECTED
+                                            | vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
+                                    ))
+                        }
                     })
                     .fold(0, |bits, i| bits | (1 << i));
                 self.family = families[0];

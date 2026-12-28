@@ -19,7 +19,9 @@ fn word(m: &Memory) -> u64 {
     m.read_u64(OUT).unwrap()
 }
 fn setup() -> (Backend, Memory, u64) {
-    let mut b = Backend::new();
+    setup_with(Backend::new())
+}
+fn setup_with(mut b: Backend) -> (Backend, Memory, u64) {
     let mut m = Memory::default();
     m.map(AT, 0x4000, Permissions::RW).unwrap();
     ok(&mut b, &mut m, 1, &[OUT, 0]);
@@ -1565,4 +1567,175 @@ fn hardware_pinned_view_merges_partial_ranges_without_a_wire_snapshot() {
     assert_eq!(b.shadow_mappings, 0);
     ok(&mut b, &mut m, 12, &[dev, buf]);
     ok(&mut b, &mut m, 15, &[dev, mem]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a Linux Vulkan driver with importable coherent linear images"]
+fn hardware_linux_gralloc_clear_survives_fd_and_memory_release() {
+    use trames_graphics::{Image, ImageFds, NativeHandle};
+    use trames_shared::io;
+    #[derive(Default)]
+    struct Files(std::sync::Mutex<Option<Arc<dyn Image>>>);
+    impl ImageFds for Files {
+        fn lookup(&self, fd: u32) -> io::Result<Arc<dyn Image>> {
+            assert_eq!(fd, 7);
+            self.0
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| io::Error::from_raw_os_error(9))
+        }
+        fn insert(&self, image: Arc<dyn Image>) -> io::Result<u32> {
+            assert!(self.0.lock().unwrap().replace(image).is_none());
+            Ok(7)
+        }
+        fn close(&self, fd: u32) {
+            assert_eq!(fd, 7);
+            self.0.lock().unwrap().take();
+        }
+    }
+
+    let files = Arc::new(Files::default());
+    let (mut b, mut m, _) = setup_with(Backend::new().with_native_images());
+    b.authenticate_images(Some(files.clone()));
+    let device = b.device_id;
+    assert_ne!(b.capabilities.bits & external::CAPABILITY, 0);
+    for format in [37, 44] {
+        ok(&mut b, &mut m, 272, &[format, 65, 37, OUT]);
+        let plane = files.lookup(7).unwrap();
+        let info = plane.info();
+        let texture = trames_graphics::Context::display_texture(plane.as_ref()).unwrap();
+        let NativeHandle::Linear(display) = texture.native_handle() else {
+            panic!("missing display plane")
+        };
+        let mut create = |pitch| {
+            for (i, v) in [0u64, 0, 0, 512, 0, pitch, 0, 1].iter().enumerate() {
+                m.write_array(0x2800 + i as u64 * 8, v.to_le_bytes())
+                    .unwrap();
+            }
+            ok(
+                &mut b,
+                &mut m,
+                60,
+                &[device, format, 65, 37, 23, OUT, 0, 0x2800, u64::MAX - 1],
+            );
+            word(&m)
+        };
+        let image = create(info.pitch);
+        ok(&mut b, &mut m, 62, &[device, image, OUT]);
+        let ty = read32(&m, OUT + 16).unwrap().trailing_zeros();
+        ok(
+            &mut b,
+            &mut m,
+            14,
+            &[device, info.size, ty.into(), OUT, 0, 2, image, 8, 512],
+        );
+        let memory = word(&m);
+        assert!(files.lookup(7).is_err());
+        assert_ne!(
+            invoke(&mut b, &mut m, 63, &[device, image, memory, 4]),
+            Invocation::Complete(0)
+        );
+        ok(&mut b, &mut m, 63, &[device, image, memory, 0]);
+        assert_ne!(
+            invoke(&mut b, &mut m, 63, &[device, image, memory, 0]),
+            Invocation::Complete(0)
+        );
+        ok(&mut b, &mut m, 15, &[device, memory]);
+        let target = vk::Image::from_raw(b.object(image, Kind::Image).unwrap().raw);
+        let d = &b.device.as_ref().unwrap().native;
+        // SAFETY: this test owns the device queue. The bound image retains
+        // its allocation until the command completes and the image is deleted.
+        unsafe {
+            let pool = d
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(b.family),
+                    None,
+                )
+                .unwrap();
+            let cmd = d
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .command_buffer_count(1),
+                )
+                .unwrap()[0];
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+                .unwrap();
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1);
+            let barrier = vk::ImageMemoryBarrier::default()
+                .image(target)
+                .subresource_range(range)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                Default::default(),
+                &[],
+                &[],
+                &[barrier],
+            );
+            d.cmd_clear_color_image(
+                cmd,
+                target,
+                vk::ImageLayout::GENERAL,
+                &vk::ClearColorValue {
+                    float32: [1., 0., 0., 1.],
+                },
+                &[range],
+            );
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                Default::default(),
+                &[],
+                &[],
+                &[barrier
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)],
+            );
+            d.end_command_buffer(cmd).unwrap();
+            d.queue_submit(
+                b.queue,
+                &[vk::SubmitInfo::default().command_buffers(&[cmd])],
+                vk::Fence::null(),
+            )
+            .unwrap();
+            d.queue_wait_idle(b.queue).unwrap();
+            d.destroy_command_pool(pool, None);
+        }
+        ok(&mut b, &mut m, 61, &[device, image]);
+        drop(plane);
+        drop(texture);
+        let expected = if format == 37 {
+            [255u8, 0, 0, 255]
+        } else {
+            [0u8, 0, 255, 255]
+        };
+        for y in 0..37 {
+            let offset = (y * display.info.pitch + 64 * 4) as usize;
+            // SAFETY: display retains the original mapping, and GPU writes have completed.
+            assert_eq!(
+                unsafe {
+                    display
+                        .mapping
+                        .pointer()
+                        .add(offset)
+                        .cast::<[u8; 4]>()
+                        .read()
+                },
+                expected
+            );
+        }
+    }
 }

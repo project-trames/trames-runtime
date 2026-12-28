@@ -1498,7 +1498,7 @@ impl Backend {
                 let external = extra.len() >= 8 && extra[3] != 0;
                 if external
                     && (self.capabilities.bits & external::CAPABILITY == 0
-                        || (!cfg!(windows) && device.metal_device == 0)
+                        || (cfg!(target_vendor = "apple") && device.metal_device == 0)
                         || extra[3] != 512
                         || extra[4] != 0
                         || extra[6] != 0
@@ -1519,7 +1519,9 @@ impl Backend {
                 {
                     return Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE.into());
                 }
-                let host_tiling = if external {
+                let host_tiling = if external && cfg!(target_os = "linux") {
+                    vk::ImageTiling::LINEAR
+                } else if external {
                     vk::ImageTiling::OPTIMAL
                 } else {
                     s.tiling
@@ -1587,6 +1589,22 @@ impl Backend {
                 if extra[2] != 0 {
                     usage(extra[2])?;
                     info = info.push_next(&mut stencil);
+                }
+                #[cfg(target_os = "linux")]
+                let mut host = vk::ExternalMemoryImageCreateInfo::default()
+                    .handle_types(external::linux::HANDLE);
+                #[cfg(target_os = "linux")]
+                if external {
+                    if !external::linux::importable(
+                        &device.instance,
+                        device.physical,
+                        f,
+                        u,
+                        info.flags,
+                    ) {
+                        return unsupported();
+                    }
+                    info = info.push_next(&mut host);
                 }
                 let raw = unsafe { d.create_image(&info, None) }?;
                 let id = self.put(Kind::Image, raw.as_raw(), vec![], 0, u.as_raw());
