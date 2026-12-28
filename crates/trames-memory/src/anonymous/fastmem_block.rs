@@ -44,27 +44,42 @@ impl Mappings {
     // Losing a delta journal is not evidence that this interval changed.
     // Compare the exact owner in the live root without materializing a page.
     pub(crate) fn retains_fastmem_block(&self, base: u64, block: &FastmemBlock) -> bool {
-        let Some(range) = self.lookup(base) else {
-            return false;
-        };
+        self.inspect_fastmem_range(base, block.byte_len(), |offset, len, run| {
+            offset == 0 && len == block.byte_len() && block.owns(run)
+        })
+        .unwrap_or(false)
+    }
+
+    // Only a single, intact, private RW extent can satisfy an operand.
+    // Inspection can retry. Take an owner here and access bytes only
+    // after leaving the catalog and pinning the grant.
+    pub(crate) fn inspect_fastmem_range<T>(
+        &self,
+        address: u64,
+        len: usize,
+        inspect: impl Fn(usize, usize, &Arc<RunStorage>) -> T,
+    ) -> Option<T> {
+        let range = self.lookup(address)?;
         let store = &range.template.store;
-        if range.end - base < block.byte_len() as u64
+        if range.end - address < len as u64
             || range.template.page.permissions != Permissions::RW
             || range.template.page.backing.is_some()
             || !store.coarse
             || !store.account.block_allowed()
         {
-            return false;
+            return None;
         }
-        store.shards.get(store.stripe(base)).is_some_and(|shard| {
-            shard.inspect(|s| {
-                s.ranges.get(&base).is_some_and(|r| {
-                    r.offset == 0
-                        && r.len == block.byte_len()
-                        && r.cow_epoch == store.account.cow_epoch()
-                        && matches!(&r.storage, RangeStorage::Fastmem(run) if block.owns(run))
-                })
-            })
+        let shard = store.shards.get(store.stripe(address))?;
+        shard.inspect(|s| {
+            let (base, r) = s.covering(address)?;
+            let RangeStorage::Fastmem(run) = &r.storage else {
+                return None;
+            };
+            let offset = (address - base) as usize;
+            if r.offset != 0 || len > r.len - offset || r.cow_epoch != store.account.cow_epoch() {
+                return None;
+            }
+            Some(inspect(offset, r.len, run))
         })
     }
 

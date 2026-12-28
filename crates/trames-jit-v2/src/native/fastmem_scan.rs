@@ -42,6 +42,19 @@ impl Arena {
         };
         let shard = self.shards[index(adjacent)].try_lock().ok()?;
         let last = shard.scan.as_ref()?;
+        // A sparse stream need not finish on the very last page of its
+        // region. Carry only the extra confirmation across a nearby gap.
+        // This can delay a grant but can never extend one across the gap.
+        if last.confirm && last.reverse == Some(reverse) {
+            let gap = if reverse {
+                last.span.start.checked_sub(page + PAGE_SIZE)
+            } else {
+                page.checked_sub(last.span.end)
+            };
+            if gap.is_some_and(|n| (PAGE_SIZE..=LONG).contains(&n)) {
+                return Some(last.clone());
+            }
+        }
         if last.step(page) != Some(reverse)
             || last.span.end - last.span.start < LONG
             || !shard.block_at(adjacent)?.1.active()
@@ -119,6 +132,7 @@ impl Shard {
             reverse: None,
             confirm: false,
         };
+        let crossing = previous.is_some();
         if let Some(last) = previous.or(self.scan.take()) {
             let covered = last.span.end - last.span.start;
             if let Some(reverse) = last.step(page) {
@@ -132,7 +146,7 @@ impl Shard {
                 } else if self.project_scan(view, base, page, reverse, last) {
                     return true;
                 }
-            } else if page / REGION == last.span.start / REGION {
+            } else if crossing || page / REGION == last.span.start / REGION {
                 next.confirm = last.confirm || covered == SHORT + 2 * PAGE_SIZE;
             }
         }
@@ -291,6 +305,62 @@ mod tests {
     }
 
     #[test]
+    fn nearby_sparse_bursts_do_not_retrain_at_every_stripe() {
+        if !supports_scan() {
+            return;
+        }
+        const COUNT: u64 = REGION / P;
+        for reverse in [false, true] {
+            let (mut memory, mut registry, arena) = fixture(3 * COUNT, 3 * COUNT);
+            let mut v = view(&mut memory, &mut registry, &arena);
+            let page = |n| B + (if reverse { 3 * COUNT - 1 - n } else { n }) * P;
+            for start in (0..3 * COUNT).step_by(32) {
+                for i in start..start + 3 {
+                    assert!(arena.project(&mut v, page(i), true));
+                }
+            }
+            drop(v);
+            memory.publish_joined().unwrap();
+            // 48 triples plus the unused 15 neighbors on the first grant.
+            assert_eq!(memory.resident_bytes(), (159 * P) as usize);
+        }
+    }
+
+    #[test]
+    fn checked_cpu_operands_keep_grants_until_a_stable_owner_is_required() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(128, 128);
+        memory.protect(B + 82 * P, P, Permissions::R).unwrap();
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for i in [0, 1, 2, 18] {
+            assert!(arena.project(&mut v, B + i * P, true));
+        }
+        for i in [7, 37] {
+            let address = B + i * P;
+            let tagged = 0xa500_0000_0000_0000 | address;
+            v.write_array(tagged, 89u64.to_le_bytes()).unwrap();
+            assert_eq!(v.read_array::<8>(address).unwrap(), 89u64.to_le_bytes());
+            v.check(tagged - 17, 64, Access::Write).unwrap();
+            v.write(tagged - 17, &[52; 64]).unwrap();
+            let mut data = [0; 64];
+            v.read(address - 17, &mut data).unwrap();
+            assert_eq!(data, [52; 64]);
+            // SAFETY: both canonical grants are still active here.
+            assert_eq!(grants(&arena), [(2, 16), (18, 64)]);
+            let pointer = (arena.base().unwrap() + address as usize) as *mut u8;
+            unsafe { pointer.write_volatile(31) };
+            assert_eq!(v.read_array::<1>(tagged).unwrap(), [31]);
+        }
+        let edge = B + 82 * P - 4;
+        v.write_array(edge, [81; 4]).unwrap();
+        assert!(v.write_array(edge, [47; 8]).is_err());
+        assert_eq!(v.read_array::<4>(edge).unwrap(), [81; 4]);
+        assert!(v.check(B + 5 * P, 1, Access::Execute).is_err());
+    }
+
+    #[test]
     fn split_stores_pin_mixed_grants_and_preserve_both_sides_on_denial() {
         if !supports_scan() {
             return;
@@ -443,9 +513,15 @@ mod tests {
         assert!(arena.write_split(&mut v, address - 3, &[5; 8]));
         assert_eq!(grants(&arena).len(), 2);
         assert_eq!(v.read_array::<8>(address - 3).unwrap(), [5; 8]);
+        assert_eq!(grants(&arena), [(2, 16), (18, 64)]);
+        assert!(v.retained_hardware_page(address).is_none());
+        assert_eq!(
+            v.cpu_read_chunk(address, 1, |bytes| bytes[0]).unwrap(),
+            (5, true)
+        );
+        let (owner, _) = v.retained_hardware_page(address).unwrap();
         assert_eq!(grants(&arena), [(2, 16)]);
         assert!(arena.project(&mut v, address, true));
-        let (owner, _) = v.retained_hardware_page(address).unwrap();
         owner.begin_host_access();
         assert!(!arena.project(&mut v, address, true));
         let wait = arena.wait_for_access(&mut v, address).unwrap();

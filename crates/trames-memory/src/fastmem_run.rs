@@ -161,6 +161,23 @@ impl RunStorage {
         Installation::Granted(FastmemBlock(self.clone()))
     }
 
+    // A short checked CPU operand has no need for a stable page identity.
+    // The caller provides the mapping scope. The state lock prevents a
+    // concurrent withdrawal until the last raw byte access has completed.
+    pub(crate) fn operand<T>(
+        &self,
+        offset: usize,
+        len: usize,
+        access: impl FnOnce(*mut u8) -> T,
+    ) -> Option<T> {
+        if offset.checked_add(len)? > self.len {
+            return None;
+        }
+        let state = self.state.try_lock().ok()?;
+        let at = state.phase.target()?;
+        Some(access((at + offset) as *mut u8))
+    }
+
     pub(crate) fn page(&self, offset: usize) -> Option<Arc<dyn HardwareStorage>> {
         let mut state = self.state.lock().unwrap();
         // No raw pointer, COW source, exclusive or borrow can escape while

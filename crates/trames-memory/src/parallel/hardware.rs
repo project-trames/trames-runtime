@@ -486,6 +486,45 @@ impl View {
         unsafe { self.export_admitted(source, address, access, allocate, import) }.map(Some)
     }
 
+    // Small ordinary CPU operands may use the current grant directly. A
+    // software exclusive, ordered operation, translation or host loan still
+    // requires the normal Frame and permanently withdraws that grant.
+    #[inline]
+    pub(super) fn fastmem_operand<T>(
+        &self,
+        address: u64,
+        len: usize,
+        access: impl FnOnce(*mut u8) -> T,
+    ) -> Option<T> {
+        #[cfg(all(
+            feature = "native-code",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        if self.fastmem && (1..=64).contains(&len) {
+            let base = address & !(PAGE_SIZE - 1);
+            let entry = self.operands.as_ref()?.entry(base).get();
+            if entry.matches(base, Translation::VALID) || self.snapshot.explicit(base).is_some() {
+                return None;
+            }
+            let mm = self.mm();
+            let _permit = mm.read_root().ok()?;
+            let index = self.snapshot.anonymous.index();
+            if mm.userfaults_active()
+                || !mm
+                    .mappings
+                    .with(|m| m.as_ref().is_some_and(|r| Arc::ptr_eq(r, index)))
+            {
+                return None;
+            }
+            let (offset, run) = index
+                .inspect_fastmem_range(address, len, |offset, _, run| (offset, run.clone()))?;
+            return run.operand(offset, len, access);
+        }
+        let _ = (address, len, access);
+        None
+    }
+
     /// Check an existing write grant during mapping reconciliation. An
     /// active grant has no per-page owners, so avoid a hardware page lookup.
     #[cfg(all(

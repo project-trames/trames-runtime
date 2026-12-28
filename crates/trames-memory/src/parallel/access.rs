@@ -1384,7 +1384,9 @@ impl CpuMemory for View {
     fn check(&self, address: u64, len: usize, access: Access) -> Result<(), MemoryError> {
         let address = address & 0x00ffffffffffffff;
         Memory::end(address, len as u64)?;
-        if len == 0 {
+        if len == 0
+            || (access != Access::Execute && self.fastmem_operand(address, len, |_| ()).is_some())
+        {
             return Ok(());
         }
         for at in (address & !(PAGE_SIZE - 1)..address + len as u64).step_by(PAGE_SIZE as usize) {
@@ -1417,6 +1419,16 @@ impl CpuMemory for View {
     }
     #[inline]
     fn read(&self, address: u64, out: &mut [u8]) -> Result<(), MemoryError> {
+        let address = address & 0x00ffffffffffffff;
+        if self
+            .fastmem_operand(address, out.len(), |src| {
+                // SAFETY: the complete operand is pinned in one live RW grant.
+                unsafe { crate::raw::copy(src, out.as_mut_ptr(), out.len()) }
+            })
+            .is_some()
+        {
+            return Ok(());
+        }
         self.read_checked(address, out, |_| Ok(()))
     }
     #[inline]
@@ -1425,6 +1437,12 @@ impl CpuMemory for View {
         let offset = address as usize & (PAGE_SIZE as usize - 1);
         if N != 0 && N <= PAGE_SIZE as usize - offset {
             if let Some(operands) = &self.operands {
+                if let Some(bytes) = self.fastmem_operand(address, N, |src| {
+                    // SAFETY: the exact scalar stays inside the pinned grant.
+                    unsafe { crate::raw::read_array(src) }
+                }) {
+                    return Ok(bytes);
+                }
                 return operands.read(self, address, offset);
             }
         }
@@ -1442,6 +1460,15 @@ impl CpuMemory for View {
         let offset = address as usize & (PAGE_SIZE as usize - 1);
         if N != 0 && N <= PAGE_SIZE as usize - offset {
             if let Some(operands) = &self.operands {
+                if self
+                    .fastmem_operand(address, N, |dst| {
+                        // SAFETY: scalar CPU store into a paid private RW grant.
+                        unsafe { crate::raw::write_array(dst, bytes) }
+                    })
+                    .is_some()
+                {
+                    return Ok(());
+                }
                 return operands.write(self, address, offset, bytes);
             }
         }
@@ -1449,6 +1476,15 @@ impl CpuMemory for View {
     }
     fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
         let mut address = address & 0x00ffffffffffffff;
+        if self
+            .fastmem_operand(address, input.len(), |dst| {
+                // SAFETY: the entire operand is pinned before writing any byte.
+                unsafe { crate::raw::copy(input.as_ptr(), dst, input.len()) }
+            })
+            .is_some()
+        {
+            return Ok(());
+        }
         if input.is_empty() {
             Memory::end(address, 0)?;
             return Ok(());
