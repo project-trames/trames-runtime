@@ -2162,6 +2162,12 @@ impl Backend {
                     }
                     names.push(required.as_ptr());
                 }
+                #[cfg(target_os = "android")]
+                if self.capabilities.bits & external::CAPABILITY != 0 {
+                    names.push(ash::ext::queue_family_foreign::NAME.as_ptr());
+                    names
+                        .push(ash::android::external_memory_android_hardware_buffer::NAME.as_ptr());
+                }
                 let mut host_alignment = 0;
                 if instance.queries2 && ext.iter().any(|e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) } == ash::ext::external_memory_host::NAME) {
                     let queries = &instance.query_commands;

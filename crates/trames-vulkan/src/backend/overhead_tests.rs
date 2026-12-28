@@ -1573,6 +1573,17 @@ fn hardware_pinned_view_merges_partial_ranges_without_a_wire_snapshot() {
 #[test]
 #[ignore = "requires a Linux Vulkan driver with importable coherent linear images"]
 fn hardware_linux_gralloc_clear_survives_fd_and_memory_release() {
+    gralloc_clear(65, 37);
+}
+#[cfg(target_os = "android")]
+#[test]
+#[ignore = "requires Android hardware buffer import"]
+fn hardware_android_gralloc_clear_survives_fd_and_memory_release() {
+    gralloc_clear(65, 37);
+    gralloc_clear(1024, 768);
+}
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn gralloc_clear(width: u64, height: u64) {
     use trames_graphics::{Image, ImageFds, NativeHandle};
     use trames_shared::io;
     #[derive(Default)]
@@ -1602,10 +1613,15 @@ fn hardware_linux_gralloc_clear_survives_fd_and_memory_release() {
     let device = b.device_id;
     assert_ne!(b.capabilities.bits & external::CAPABILITY, 0);
     for format in [37, 44] {
-        ok(&mut b, &mut m, 272, &[format, 65, 37, OUT]);
+        ok(&mut b, &mut m, 272, &[format, width, height, OUT]);
         let plane = files.lookup(7).unwrap();
         let info = plane.info();
         let texture = trames_graphics::Context::display_texture(plane.as_ref()).unwrap();
+        #[cfg(target_os = "android")]
+        let NativeHandle::Android(display) = texture.native_handle() else {
+            panic!("missing AHB")
+        };
+        #[cfg(target_os = "linux")]
         let NativeHandle::Linear(display) = texture.native_handle() else {
             panic!("missing display plane")
         };
@@ -1618,7 +1634,17 @@ fn hardware_linux_gralloc_clear_survives_fd_and_memory_release() {
                 &mut b,
                 &mut m,
                 60,
-                &[device, format, 65, 37, 23, OUT, 0, 0x2800, u64::MAX - 1],
+                &[
+                    device,
+                    format,
+                    width,
+                    height,
+                    23,
+                    OUT,
+                    0,
+                    0x2800,
+                    u64::MAX - 1,
+                ],
             );
             word(&m)
         };
@@ -1667,11 +1693,15 @@ fn hardware_linux_gralloc_clear_survives_fd_and_memory_release() {
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
                 .level_count(1)
                 .layer_count(1);
+            let [src, dst] =
+                external::families(vk::QUEUE_FAMILY_FOREIGN_EXT.into(), b.family.into());
+            #[cfg(target_os = "android")]
+            assert_eq!([src, dst], [vk::QUEUE_FAMILY_FOREIGN_EXT, b.family]);
             let barrier = vk::ImageMemoryBarrier::default()
                 .image(target)
                 .subresource_range(range)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .src_queue_family_index(src)
+                .dst_queue_family_index(dst)
                 .new_layout(vk::ImageLayout::GENERAL)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
             d.cmd_pipeline_barrier(
@@ -1700,6 +1730,8 @@ fn hardware_linux_gralloc_clear_survives_fd_and_memory_release() {
                 &[],
                 &[],
                 &[barrier
+                    .src_queue_family_index(dst)
+                    .dst_queue_family_index(src)
                     .old_layout(vk::ImageLayout::GENERAL)
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::HOST_READ)],
@@ -1715,6 +1747,7 @@ fn hardware_linux_gralloc_clear_survives_fd_and_memory_release() {
             d.destroy_command_pool(pool, None);
         }
         ok(&mut b, &mut m, 61, &[device, image]);
+        #[cfg(target_os = "linux")]
         drop(plane);
         drop(texture);
         let expected = if format == 37 {
@@ -1722,8 +1755,37 @@ fn hardware_linux_gralloc_clear_survives_fd_and_memory_release() {
         } else {
             [0u8, 0, 255, 255]
         };
-        for y in 0..37 {
-            let offset = (y * display.info.pitch + 64 * 4) as usize;
+        #[cfg(target_os = "android")]
+        {
+            let mut pixels = vec![0; info.size as usize];
+            plane.transfer(0, &mut pixels, false).unwrap();
+            for row in pixels.chunks_exact(info.pitch as usize) {
+                assert!(row[..width as usize * 4]
+                    .chunks_exact(4)
+                    .all(|p| p == expected));
+            }
+            // Overwrite just the staging pages outside a lock. The next
+            // acquire must read the committed Android buffer, not stale pages.
+            let page = plane.cpu_source(0, 4096).unwrap();
+            let mut marker = [17, 29, 41, 255];
+            plane.transfer(0, &mut marker, true).unwrap();
+            page.write(0, &[0; 4]).unwrap();
+            plane.cpu_access(true).unwrap();
+            assert!(plane.cpu_access(true).is_err());
+            let mut actual = [0; 4];
+            page.read(0, &mut actual).unwrap();
+            assert_eq!(actual, marker);
+            plane.cpu_access(false).unwrap();
+            assert!(plane.cpu_access(false).is_err());
+            let weak = Arc::downgrade(&plane.android_buffer().unwrap());
+            drop(plane);
+            assert!(Arc::ptr_eq(&display, &weak.upgrade().unwrap()));
+            drop(display);
+            assert!(weak.upgrade().is_none());
+        }
+        #[cfg(target_os = "linux")]
+        for y in 0..height {
+            let offset = (y * display.info.pitch + (width - 1) * 4) as usize;
             // SAFETY: display retains the original mapping, and GPU writes have completed.
             assert_eq!(
                 unsafe {

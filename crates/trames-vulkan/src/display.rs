@@ -54,6 +54,8 @@ impl Target {
         instance: &ash::Instance,
     ) -> Result<ash::vk::SurfaceKHR, ash::vk::Result> {
         use ash::vk;
+        #[cfg(target_os = "android")]
+        let _ = (entry, instance);
         match self.window {
             #[cfg(target_vendor = "apple")]
             Window::Metal(layer) => unsafe {

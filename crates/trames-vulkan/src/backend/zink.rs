@@ -61,6 +61,21 @@ impl Capabilities {
         {
             result.bits |= external::CAPABILITY;
         }
+        #[cfg(target_os = "android")]
+        if has(ash::android::external_memory_android_hardware_buffer::NAME)
+            && has(ash::ext::queue_family_foreign::NAME)
+            && instance.queries2
+            && instance.physical_properties(physical).native.api_version >= vk::API_VERSION_1_1
+            && external::android::importable(
+                instance,
+                physical,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                Default::default(),
+            )
+        {
+            result.bits |= external::CAPABILITY;
+        }
         if cfg!(target_vendor = "apple") && has(ash::ext::metal_objects::NAME) {
             result.bits |= external::CAPABILITY;
         }

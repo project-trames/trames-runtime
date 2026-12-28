@@ -1590,6 +1590,22 @@ impl Backend {
                     usage(extra[2])?;
                     info = info.push_next(&mut stencil);
                 }
+                #[cfg(target_os = "android")]
+                let mut host = vk::ExternalMemoryImageCreateInfo::default()
+                    .handle_types(external::android::HANDLE);
+                #[cfg(target_os = "android")]
+                if external {
+                    if !external::android::importable(
+                        &device.instance,
+                        device.physical,
+                        f,
+                        u,
+                        info.flags,
+                    ) {
+                        return unsupported();
+                    }
+                    info = info.push_next(&mut host);
+                }
                 #[cfg(target_os = "linux")]
                 let mut host = vk::ExternalMemoryImageCreateInfo::default()
                     .handle_types(external::linux::HANDLE);

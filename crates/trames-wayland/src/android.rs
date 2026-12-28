@@ -214,7 +214,10 @@ impl Dispatch<WlBuffer, Buffer> for State {
     }
 }
 
-#[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(all(
+    test,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
 mod tests {
     use super::*;
     use trames_shared::{NativeSocket, SharedFile};
@@ -311,6 +314,18 @@ mod tests {
                 let lease = acquire(&resource).unwrap();
                 assert_eq!(lease.dimensions(), (65, 37));
                 assert!(lease.has_alpha());
+                #[cfg(target_os = "android")]
+                {
+                    let ImageBuffer::Gpu(frame) = lease else {
+                        panic!("expected retained plane")
+                    };
+                    let trames_graphics::NativeHandle::Android(buffer) = frame.native_handle()
+                    else {
+                        panic!("missing Android buffer")
+                    };
+                    assert_eq!((buffer.info.width, buffer.info.height), (65, 37));
+                    assert!(buffer.info.pitch >= 65 * 4);
+                }
                 #[cfg(target_os = "linux")]
                 {
                     let ImageBuffer::Gpu(frame) = lease else {

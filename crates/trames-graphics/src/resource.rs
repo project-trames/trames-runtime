@@ -86,6 +86,8 @@ impl VulkanQueue {
 pub enum NativeHandle {
     /// Protocol-only resources cannot be submitted to a physical presenter.
     Empty,
+    #[cfg(target_os = "android")]
+    Android(Arc<crate::AndroidBuffer>),
     MetalTexture(usize),
     /// Borrowed NT handle. The texture owner controls its lifetime.
     #[cfg(windows)]

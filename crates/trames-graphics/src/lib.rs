@@ -121,6 +121,10 @@ pub unsafe trait Image: Send + Sync {
     fn display_token(&self) -> Option<u64> {
         None
     }
+    #[cfg(target_os = "android")]
+    fn android_buffer(&self) -> Option<Arc<AndroidBuffer>> {
+        None
+    }
     fn shared_mapping(&self) -> Option<trames_memory::SharedMapping> {
         None
     }
@@ -193,20 +197,25 @@ pub trait ImageFds: Send + Sync {
     fn insert(&self, image: Arc<dyn Image>) -> io::Result<u32>;
     fn close(&self, fd: u32);
 }
+#[cfg(target_os = "android")]
+mod android;
 #[cfg(any(
     target_vendor = "apple",
     windows,
+    target_os = "android",
     target_os = "linux",
     target_os = "none"
 ))]
 mod cpu;
+#[cfg(target_os = "android")]
+pub use android::{AndroidBuffer, Context};
 #[cfg(any(windows, target_os = "linux", target_os = "none"))]
 mod linear;
 #[cfg(target_os = "none")]
 pub use linear::Context;
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", target_os = "android")))]
 mod native;
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", target_os = "android")))]
 pub use native::Context;
 #[cfg(target_vendor = "apple")]
 pub mod completion;
