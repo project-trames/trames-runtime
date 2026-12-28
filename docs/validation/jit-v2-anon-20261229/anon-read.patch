@@ -1,0 +1,58 @@
+--- a/anon-lab.rs
++++ b/anon-lab.rs
+@@ -43,7 +43,7 @@
+     let mut m = Memory::new(4usize << 30);
+     m.map(PC, 4 * P, Permissions::RW).unwrap();
+     m.map(DATA, SIZE, Permissions::RW).unwrap();
+-    for (pc, verify) in [(PC, false), (PC + 256, true)] {
++    for (pc, verify) in [(PC, true), (PC + 256, true)] {
+         for (i, word) in program(width, verify).into_iter().enumerate() {
+             m.write_array(pc + i as u64 * 4, word.to_le_bytes())
+                 .unwrap();
+@@ -85,7 +85,7 @@
+                     for pc in [PC, PC + 256] {
+                         cpu.set_pc(pc);
+                         cpu.set_x(0, base);
+-                        cpu.set_x(1, 0xbabe_0000_0000_0000 + i as u64 + 1);
++                        cpu.set_x(1, 0);
+                         cpu.set_x(2, stride as u64);
+                         cpu.set_x(3, count);
+                         barrier.wait();
+@@ -128,8 +128,8 @@
+         .map(|r| r.0[0].1.fastmem_projection_failures)
+         .sum();
+     let fallback: u64 = runs.iter().map(|r| r.0[0].1.fallback_instructions).sum();
+-    let write_ns = runs.iter().map(|r| r.0[0].0).max().unwrap();
+-    let read_ns = runs.iter().map(|r| r.0[1].0).max().unwrap();
++    let first_ns = runs.iter().map(|r| r.0[0].0).max().unwrap();
++    let again_ns = runs.iter().map(|r| r.0[1].0).max().unwrap();
+     let start = Instant::now();
+     m.unmap(DATA, SIZE).unwrap();
+     assert!(m.resident_bytes() <= 4 * P as usize);
+@@ -137,7 +137,7 @@
+     drop(registry);
+     drop(runs);
+     let cleanup = start.elapsed().as_nanos();
+-    println!("{name},{threads},{trial},{write_ns},{read_ns},{cleanup},{faults},{projections},{failures},{fallback},{charged},{maps}");
++    println!("{name},{threads},{trial},{first_ns},{again_ns},{cleanup},{faults},{projections},{failures},{fallback},{charged},{maps}");
+ }
+
+ fn main() {
+@@ -146,7 +146,7 @@
+         .nth(1)
+         .map(|s| s.parse().unwrap())
+         .unwrap_or(7);
+-    println!("case,threads,trial,write_ns,read_ns,cleanup_ns,faults,projections,failures,fallback,charged_pages,vmas");
++    println!("case,threads,trial,first_ns,again_ns,cleanup_ns,faults,projections,failures,fallback,charged_pages,vmas");
+     for t in 0..n {
+         for workers in [1, 6] {
+             for (name, step, width, split) in [
+@@ -154,7 +154,7 @@
+                 ("reverse", -4096, 1, false),
+                 ("sparse", 32768, 1, false),
+                 ("pairs", 131072, 2, false),
+-                ("split", 4096, 1, true),
++                ("triples", 131072, 3, false),
+             ] {
+                 sample(name, workers, step, width, split, t);
+             }

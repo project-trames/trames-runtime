@@ -1,0 +1,61 @@
+{
+  "as_limit_kib": 880803840,
+  "timeout_s": 85,
+  "initial_store_sha256": "b6669ff9434f3054209e9109a29979d441e1268ef5e41686ac83820f6b43b72f",
+  "linux": [
+    {
+      "label": "final",
+      "probe_sha256": "bacf9a054902d4c5e60c2a5fa0b059fb16ceb95c5f8ecd1ee25277c7989d1d08",
+      "boot_sha256": "1726b33f228929c099af98900c92bc75f2521e9b90d376ce5458e04cca6c384d",
+      "memory_sha256": "a4dbdd7baf6512ac1172db796b6c6e73f1b30646585f91fc515946e96b967461",
+      "server_seconds": 18.177,
+      "ready_seconds": 30.988,
+      "resume_seconds": 59.589,
+      "cancel_seconds": 87.157322703,
+      "peak_vm_kib": 271039748,
+      "peak_vmas": 45837,
+      "min_available_kib": 1307920,
+      "peak_pss_kib": 6331546,
+      "last_user_ticks": 13021,
+      "last_system_ticks": 12485,
+      "minor": 4932632,
+      "major": 590
+    },
+    {
+      "label": "base",
+      "probe_sha256": "cfa6602a3b3deeee1e221b1b0192bcb61f0b2814943400582c276d5802807ac7",
+      "boot_sha256": "cceecd19d48773aba2b10c755e167dcbd07142f81948926fe6f4a22d48b18529",
+      "memory_sha256": "396c671715c4956f9fbf2a3e2e6b58025dee315d218cda0f55b033bb13998db8",
+      "server_seconds": 22.012,
+      "ready_seconds": 34.448,
+      "resume_seconds": 64.089,
+      "cancel_seconds": 87.599467239,
+      "peak_vm_kib": 266937944,
+      "peak_vmas": 39918,
+      "min_available_kib": 1631496,
+      "peak_pss_kib": 5992794,
+      "last_user_ticks": 13652,
+      "last_system_ticks": 12517,
+      "minor": 4737879,
+      "major": 611
+    },
+    {
+      "label": "reader",
+      "probe_sha256": "11e0b282e87ef888243b68908bc0cd7530fa9190d05beaaa22f73e3f8d3dcd52",
+      "boot_sha256": "f1024b0a25c923ca27677dec719ffd476f54f4f8ed0ea69b3fb1df0c090b0fa4",
+      "memory_sha256": "d7fcee603b92ae5476d1cd70f8a7bf981b6fc83d97b0f3468af514b2639a1c18",
+      "server_seconds": 22.632,
+      "ready_seconds": 35.658,
+      "resume_seconds": 66.257,
+      "cancel_seconds": 87.298679235,
+      "peak_vm_kib": 265491804,
+      "peak_vmas": 42942,
+      "min_available_kib": 1678036,
+      "peak_pss_kib": 5931848,
+      "last_user_ticks": 14149,
+      "last_system_ticks": 12689,
+      "minor": 4844503,
+      "major": 590
+    }
+  ]
+}

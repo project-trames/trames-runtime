@@ -1,0 +1,167 @@
+--- a/runtime/crates/trames-memory/src/lib.rs
++++ b/runtime/crates/trames-memory/src/lib.rs
+@@ -67,4 +67,5 @@
+ ))]
+ mod fastmem;
++pub mod block_trace;
+ mod mm;
+ mod providers;
+--- a/runtime/crates/trames-memory/src/fastmem_run.rs
++++ b/runtime/crates/trames-memory/src/fastmem_run.rs
+@@ -30,9 +30,9 @@
+
+ impl State {
+-    fn retire(&mut self, preserve: bool) {
++    fn retire(&mut self, preserve: bool, reason:usize) {
+         if let Some(target) = self.phase.target() {
+             let slot = self.slot.as_mut().unwrap();
+             let direct = matches!(self.phase, Phase::Direct(_));
+-            if direct && preserve {
++            crate::block_trace::retire(target,slot.len,direct,preserve,reason); if direct && preserve {
+                 // The state lock excludes installers, not native workers.
+                 // Withdraw CPU writes and complete the host TLB shootdown
+@@ -125,5 +125,5 @@
+         // storage. No physical slab page is touched and no alias is cloned.
+         if self.len >= 256 * 1024 {
+-            state.phase = Phase::Direct(target);
++            crate::block_trace::add(5,self.len/4096); state.phase = Phase::Direct(target);
+             if unsafe {
+                 libc::mprotect(
+@@ -136,5 +136,5 @@
+                 // A partial protection change could have let another worker
+                 // write. Keep those bytes through the ordinary withdrawal.
+-                state.retire(true);
++                state.retire(true,0);
+                 return Installation::Retained;
+             }
+@@ -176,5 +176,5 @@
+         let state = self.state.try_lock().ok()?;
+         let at = state.phase.target()?;
+-        Some(access((at + offset) as *mut u8))
++        crate::block_trace::add(49, 1);crate::block_trace::add(50,len);Some(access((at + offset) as *mut u8))
+     }
+
+@@ -183,7 +183,7 @@
+         // No raw pointer, COW source, exclusive or borrow can escape while
+         // the coarse write grant is live. Retired runs never bind again.
+-        state.retire(true);
++        state.retire(true,1);
+         state.split();
+-        let piece = state.pieces.get(offset / PAGE)?.clone()?;
++        crate::block_trace::add(6,1);let piece = state.pieces.get(offset / PAGE)?.clone()?;
+         drop(state);
+         let slab = piece.slab.clone();
+@@ -202,5 +202,5 @@
+     pub(crate) fn release(&self, offset: usize, len: usize) {
+         let mut state = self.state.lock().unwrap();
+-        state.retire(len != self.len);
++        if len != self.len {crate::block_trace::add(7,len/4096);} state.retire(len != self.len,2);
+         if len == self.len {
+             let slot = state.slot.take();
+@@ -308,7 +308,7 @@
+         // A live mm (or a concurrent consumer) still owns a strong reference.
+         if let Some(run) = Arc::get_mut(&mut self.0) {
+-            run.state.get_mut().unwrap().retire(false);
++            run.state.get_mut().unwrap().retire(false,3);
+         } else {
+-            self.0.state.lock().unwrap().retire(true);
++            self.0.state.lock().unwrap().retire(true,3);
+         }
+     }
+--- /dev/null
++++ b/runtime/crates/trames-memory/src/block_trace.rs
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Diagnostic copy only. Guest execution does not depend on these counters.
++use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
++static TOTAL: [AtomicU64; 56] = [const { AtomicU64::new(0) }; 56];
++pub fn add(index: usize, count: usize) {
++    TOTAL[index].fetch_add(count as u64, Relaxed);
++}
++pub fn print() {
++    std::eprintln!("\nPAGES {:?}", TOTAL.each_ref().map(|v| v.load(Relaxed)));
++}
++pub(crate) fn retire(target: usize, len: usize, direct: bool, preserve: bool, reason: usize) {
++    let mut vec = [0u8; 512];
++    let n = len / 4096;
++    let start = match n {
++        2..=15 => 8,
++        16 => 14,
++        17..=63 => 20,
++        64 => 26,
++        65..=511 => 32,
++        512 => 38,
++        _ => panic!("bad extent"),
++    };
++    add(start, 1);
++    add(start + 1, n);
++    if direct {
++        add(start + 3, n);
++    }
++    if preserve {
++        add(start + 4, n);
++        if direct {
++            add(start + 5, n);
++            add(45+reason,n);
++            if std::env::var_os("TRACE_MOVES").is_some() {
++                use std::io::Write;
++                static COUNT: AtomicU64 = AtomicU64::new(0);
++                let i = COUNT.fetch_add(1, Relaxed);
++                if i.is_multiple_of(32) || i < 4 {
++                    let trace = std::backtrace::Backtrace::force_capture();
++                    let mut file = std::fs::OpenOptions::new().append(true).create(true).open(std::env::var_os("TRACE_MOVES").unwrap()).unwrap();
++                    writeln!(file,"--- {i} {n} {reason} {trace}").unwrap();
++                }
++            }
++        }
++    }
++    // SAFETY: the scope retains the original 4 KiB mapping and its slot.
++    if unsafe { libc::mincore(target as *mut _, len, vec.as_mut_ptr()) } != 0 {
++        add(44, 1);
++        return;
++    }
++    add(start + 2, vec[..n].iter().filter(|&&v| v & 1 != 0).count());
++}
+--- a/runtime/crates/trames-jit-v2/src/native/fastmem_scan.rs
++++ b/runtime/crates/trames-jit-v2/src/native/fastmem_scan.rs
+@@ -113,4 +113,5 @@
+         previous: Option<Sequence>,
+     ) -> bool {
++        trames_memory::block_trace::add(0,1);if write {trames_memory::block_trace::add(1,1);}
+         let page = address & !(PAGE_SIZE - 1);
+         if page >= 1 << ARENA_BITS || trames_memory::host_mapping_granule() != PAGE_SIZE as usize {
+@@ -204,5 +205,5 @@
+         // the reservation is recycled.
+         let Some((start, block)) =
+-            (unsafe { view.admit_fastmem_block(page, request, base, &mut self.allocator) })
++            (unsafe { trames_memory::block_trace::add(2,1);view.admit_fastmem_block(page, request, base, &mut self.allocator) })
+         else {
+             return false;
+@@ -213,5 +214,5 @@
+             confirm: false,
+         });
+-        self.blocks.insert(start, block);
++        trames_memory::block_trace::add(3,1);trames_memory::block_trace::add(4,block.byte_len() / 4096); self.blocks.insert(start, block);
+         true
+     }
+--- a/crates/trames-android-core/examples/geekbench-session.rs
++++ b/crates/trames-android-core/examples/geekbench-session.rs
+@@ -108,9 +108,10 @@
+         let count =
+             unsafe { trames_android_read(id.as_ptr(), terminal, bytes.as_mut_ptr(), bytes.len()) };
+-        if count != 0 { eprint!("{}", String::from_utf8_lossy(&bytes[..count])); }
++        if count != 0 { trames_memory::block_trace::print(); eprint!("{}", String::from_utf8_lossy(&bytes[..count])); }
+         output.extend_from_slice(&bytes[..count]);
+         if String::from_utf8_lossy(&output).contains("\nLINUX_GEEKBENCH_DONE:") {
+             break;
+         }
++        if String::from_utf8_lossy(&output).matches("Running Structure from Motion").count()>=2 {break;}
+         if Instant::now() >= check_status {
+             let status = request(json!({"action":"status","id":fixture.id}));
+@@ -123,5 +124,5 @@
+         std::thread::sleep(Duration::from_millis(2));
+     }
+-    let transcript = String::from_utf8(output).unwrap();
++    trames_memory::block_trace::print();let transcript = String::from_utf8(output).unwrap();
+     println!(
+         "{}",

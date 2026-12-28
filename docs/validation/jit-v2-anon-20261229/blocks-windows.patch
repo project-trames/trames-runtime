@@ -1,0 +1,323 @@
+--- a/runtime/crates/trames-memory/src/lib.rs
++++ b/runtime/crates/trames-memory/src/lib.rs
+@@ -67,4 +67,5 @@
+ ))]
+ mod fastmem;
++pub mod block_trace;
+ mod mm;
+ mod providers;
+--- a/runtime/crates/trames-memory/src/fastmem_run.rs
++++ b/runtime/crates/trames-memory/src/fastmem_run.rs
+@@ -30,9 +30,9 @@
+
+ impl State {
+-    fn retire(&mut self, preserve: bool) {
++    fn retire(&mut self, preserve: bool, reason:usize) {
+         if let Some(target) = self.phase.target() {
+             let slot = self.slot.as_mut().unwrap();
+             let direct = matches!(self.phase, Phase::Direct(_));
+-            if direct && preserve {
++            crate::block_trace::retire(target,slot.len,direct,preserve,reason); if direct && preserve {
+                 // The state lock excludes installers, not native workers.
+                 // Withdraw CPU writes and complete the host TLB shootdown
+@@ -125,5 +125,5 @@
+         // storage. No physical slab page is touched and no alias is cloned.
+         if self.len >= 256 * 1024 {
+-            state.phase = Phase::Direct(target);
++            crate::block_trace::add(5,self.len/4096); state.phase = Phase::Direct(target);
+             if unsafe {
+                 libc::mprotect(
+@@ -136,5 +136,5 @@
+                 // A partial protection change could have let another worker
+                 // write. Keep those bytes through the ordinary withdrawal.
+-                state.retire(true);
++                state.retire(true,0);
+                 return Installation::Retained;
+             }
+@@ -158,7 +158,7 @@
+         // No raw pointer, COW source, exclusive or borrow can escape while
+         // the coarse write grant is live. Retired runs never bind again.
+-        state.retire(true);
++        state.retire(true,1);
+         state.split();
+-        let piece = state.pieces.get(offset / PAGE)?.clone()?;
++        crate::block_trace::add(6,1);let piece = state.pieces.get(offset / PAGE)?.clone()?;
+         drop(state);
+         let slab = piece.slab.clone();
+@@ -177,5 +177,5 @@
+     pub(crate) fn release(&self, offset: usize, len: usize) {
+         let mut state = self.state.lock().unwrap();
+-        state.retire(len != self.len);
++        if len != self.len {crate::block_trace::add(7,len/4096);} state.retire(len != self.len,2);
+         if len == self.len {
+             let slot = state.slot.take();
+@@ -224,7 +224,7 @@
+         // A live mm (or a concurrent consumer) still owns a strong reference.
+         if let Some(run) = Arc::get_mut(&mut self.0) {
+-            run.state.get_mut().unwrap().retire(false);
++            run.state.get_mut().unwrap().retire(false,3);
+         } else {
+-            self.0.state.lock().unwrap().retire(true);
++            self.0.state.lock().unwrap().retire(true,3);
+         }
+     }
+--- /dev/null
++++ b/runtime/crates/trames-memory/src/block_trace.rs
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Diagnostic copy only. Guest execution does not depend on these counters.
++use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
++static TOTAL: [AtomicU64; 56] = [const { AtomicU64::new(0) }; 56];
++pub fn add(index: usize, count: usize) {
++    TOTAL[index].fetch_add(count as u64, Relaxed);
++}
++pub fn print() {
++    std::eprintln!("\nPAGES {:?}", TOTAL.each_ref().map(|v| v.load(Relaxed)));
++}
++pub(crate) fn retire(target: usize, len: usize, direct: bool, preserve: bool, reason: usize) {
++    let mut vec = [0u8; 512];
++    let n = len / 4096;
++    let start = match n {
++        2..=15 => 8,
++        16 => 14,
++        17..=63 => 20,
++        64 => 26,
++        65..=511 => 32,
++        512 => 38,
++        _ => panic!("bad extent"),
++    };
++    add(start, 1);
++    add(start + 1, n);
++    if direct {
++        add(start + 3, n);
++    }
++    if preserve {
++        add(start + 4, n);
++        if direct {
++            add(start + 5, n);
++            add(45+reason,n);
++            if std::env::var_os("TRACE_MOVES").is_some() {
++                use std::io::Write;
++                static COUNT: AtomicU64 = AtomicU64::new(0);
++                let i = COUNT.fetch_add(1, Relaxed);
++                if i.is_multiple_of(32) || i < 4 {
++                    let trace = std::backtrace::Backtrace::force_capture();
++                    let mut file = std::fs::OpenOptions::new().append(true).create(true).open(std::env::var_os("TRACE_MOVES").unwrap()).unwrap();
++                    writeln!(file,"--- {i} {n} {reason} {trace}").unwrap();
++                }
++            }
++        }
++    }
++    // SAFETY: the scope retains the original 4 KiB mapping and its slot.
++    if unsafe { libc::mincore(target as *mut _, len, vec.as_mut_ptr()) } != 0 {
++        add(44, 1);
++        return;
++    }
++    add(start + 2, vec[..n].iter().filter(|&&v| v & 1 != 0).count());
++}
+--- a/runtime/crates/trames-jit-v2/src/native/fastmem.rs
++++ b/runtime/crates/trames-jit-v2/src/native/fastmem.rs
+@@ -177,7 +177,12 @@
+         view.with_mapping_read(|v| {
+             let i = index(address);
++            let previous = if write {
++                self.scan_frontier(address)
++            } else {
++                None
++            };
+             let mut shard = self.shards[i].lock().unwrap();
+             let before = shard.membership();
+-            let result = shard.project_fault(v, base, address, write);
++            let result = shard.project_fault(v, base, address, write, previous);
+             self.update(i, before, &shard);
+             result
+--- a/runtime/crates/trames-jit-v2/src/native/fastmem_scan.rs
++++ b/runtime/crates/trames-jit-v2/src/native/fastmem_scan.rs
+@@ -5,7 +5,39 @@
+ use trames_memory::FastmemBlock;
+
++const REGION: u64 = 1 << REGION_BITS;
++const SHORT: u64 = 16 * PAGE_SIZE;
++const LONG: u64 = 64 * PAGE_SIZE;
++
++#[derive(Clone)]
+ pub(super) struct Sequence {
+     span: Range<u64>,
+     reverse: Option<bool>,
++}
++
++impl Arena {
++    // At a stripe boundary the next region has a different installer.
++    // Read only a hint, never hold both shards or wait for the other one.
++    pub(super) fn scan_frontier(&self, address: u64) -> Option<Sequence> {
++        let page = address & !(PAGE_SIZE - 1);
++        let (adjacent, reverse) = match page % REGION {
++            0 if page > 0 => (page - PAGE_SIZE, false),
++            offset if offset == REGION - PAGE_SIZE => (page + PAGE_SIZE, true),
++            _ => return None,
++        };
++        let shard = self.shards[index(adjacent)].try_lock().ok()?;
++        let last = shard.scan.as_ref()?;
++        if last.reverse != Some(reverse)
++            || last.span.end - last.span.start < LONG
++            || (if reverse {
++                last.span.start != adjacent
++            } else {
++                last.span.end != page
++            })
++            || !shard.block_at(adjacent)?.1.active()
++        {
++            return None;
++        }
++        Some(last.clone())
++    }
+ }
+
+@@ -36,5 +68,7 @@
+         address: u64,
+         write: bool,
++        previous: Option<Sequence>,
+     ) -> bool {
++        trames_memory::block_trace::add(0,1);if write {trames_memory::block_trace::add(1,1);}
+         let page = address & !(PAGE_SIZE - 1);
+         if page >= 1 << ARENA_BITS || trames_memory::host_mapping_granule() != PAGE_SIZE as usize {
+@@ -56,5 +90,5 @@
+             reverse: None,
+         };
+-        if let Some(last) = self.scan.take() {
++        if let Some(last) = previous.or(self.scan.take()) {
+             let reverse = page + PAGE_SIZE == last.span.start;
+             if last.reverse.is_none() && (reverse || page == last.span.end) {
+@@ -79,14 +113,17 @@
+             return false;
+         }
+-        let len = if last.span.end - last.span.start >= 16 * PAGE_SIZE {
+-            64
++        let region = page & !(REGION - 1);
++        let covered = last.span.end - last.span.start;
++        let len = if covered >= LONG && (page == region || page + PAGE_SIZE == region + REGION) {
++            REGION
++        } else if covered >= SHORT {
++            LONG
+         } else {
+-            16
+-        } * PAGE_SIZE;
+-        let region = page & !((1 << REGION_BITS) - 1);
++            SHORT
++        };
+         let mut request = if reverse {
+             (page + PAGE_SIZE).saturating_sub(len).max(region)..page + PAGE_SIZE
+         } else {
+-            page..(page + len).min(region + (1 << REGION_BITS))
++            page..(page + len).min(region + REGION)
+         };
+         // Truncate at any existing target, including a revoked handle that
+@@ -114,13 +151,13 @@
+         // the reservation is recycled.
+         let Some((start, block)) =
+-            (unsafe { view.admit_fastmem_block(page, request, base, &mut self.allocator) })
++            (unsafe { trames_memory::block_trace::add(2,1);view.admit_fastmem_block(page, request, base, &mut self.allocator) })
+         else {
+             return false;
+         };
+         self.scan = Some(Sequence {
+-            span: start..start + block.byte_len() as u64,
++            span: start.min(last.span.start)..(start + block.byte_len() as u64).max(last.span.end),
+             reverse: Some(reverse),
+         });
+-        self.blocks.insert(start, block);
++        trames_memory::block_trace::add(3,1);trames_memory::block_trace::add(4,block.byte_len() / 4096); self.blocks.insert(start, block);
+         true
+     }
+@@ -163,4 +200,70 @@
+     fn supports_scan() -> bool {
+         trames_memory::host_mapping_granule() == P as usize
++    }
++
++    #[test]
++    fn sustained_frontiers_cross_regions_in_both_directions_and_stop_at_existing_pages() {
++        if !supports_scan() {
++            return;
++        }
++        const COUNT: u64 = REGION / P;
++        for reverse in [false, true] {
++            let (mut memory, mut registry, arena) = fixture(COUNT * 3, COUNT * 4);
++            let page = |n| B + (if reverse { 3 * COUNT - 1 - n } else { n }) * P;
++            let old = page(2 * COUNT + 111);
++            memory.write_array(old, [91]).unwrap();
++            let mut v = view(&mut memory, &mut registry, &arena);
++            for i in [
++                0,
++                1,
++                2,
++                18,
++                82,
++                146,
++                210,
++                274,
++                338,
++                402,
++                466,
++                COUNT,
++                COUNT * 2,
++            ] {
++                assert!(arena.project(&mut v, page(i), true));
++            }
++            for (i, count) in [(COUNT, COUNT), (COUNT * 2, 111)] {
++                let shard = arena.shards[index(page(i))].lock().unwrap();
++                let (start, block) = shard.block_at(page(i)).unwrap();
++                assert_eq!(start, page(i).min(page(i + count - 1)));
++                assert_eq!(block.byte_len() as u64, count * P);
++                assert!(block.active());
++            }
++            let address = page(COUNT + 347);
++            // SAFETY: this is inside the full second grant, in both directions.
++            unsafe { ((arena.base().unwrap() + address as usize) as *mut u8).write_volatile(74) };
++            assert_eq!(v.read_array::<1>(address).unwrap(), [74]);
++            assert_eq!(v.read_array::<1>(old).unwrap(), [91]);
++            drop(v);
++            memory.publish_joined().unwrap();
++            assert_eq!(memory.resident_bytes(), ((COUNT * 2 + 112) * P) as usize);
++            memory.unmap(B, 3 * REGION).unwrap();
++            assert_eq!(memory.resident_bytes(), 0);
++        }
++    }
++
++    #[test]
++    fn crossing_a_region_never_grants_a_different_vma() {
++        if !supports_scan() {
++            return;
++        }
++        let (mut memory, mut registry, arena) = fixture(512, 2048);
++        memory.map(B + REGION, REGION, Permissions::RW).unwrap();
++        let mut v = view(&mut memory, &mut registry, &arena);
++        for i in [430, 431, 432, 448] {
++            assert!(arena.project(&mut v, B + i * P, true));
++        }
++        let edge = B + REGION;
++        assert!(arena.scan_frontier(edge).is_some());
++        assert!(arena.project(&mut v, edge, true));
++        assert!(arena.shards[index(edge)].lock().unwrap().blocks.is_empty());
+     }
+
+--- a/crates/trames-android-core/examples/geekbench-session.rs
++++ b/crates/trames-android-core/examples/geekbench-session.rs
+@@ -108,9 +108,10 @@
+         let count =
+             unsafe { trames_android_read(id.as_ptr(), terminal, bytes.as_mut_ptr(), bytes.len()) };
+-        if count != 0 { eprint!("{}", String::from_utf8_lossy(&bytes[..count])); }
++        if count != 0 { trames_memory::block_trace::print(); eprint!("{}", String::from_utf8_lossy(&bytes[..count])); }
+         output.extend_from_slice(&bytes[..count]);
+         if String::from_utf8_lossy(&output).contains("\nLINUX_GEEKBENCH_DONE:") {
+             break;
+         }
++        if String::from_utf8_lossy(&output).matches("Running Structure from Motion").count()>=2 {break;}
+         if Instant::now() >= check_status {
+             let status = request(json!({"action":"status","id":fixture.id}));
+@@ -123,5 +124,5 @@
+         std::thread::sleep(Duration::from_millis(2));
+     }
+-    let transcript = String::from_utf8(output).unwrap();
++    trames_memory::block_trace::print();let transcript = String::from_utf8(output).unwrap();
+     println!(
+         "{}",

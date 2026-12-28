@@ -1,0 +1,54 @@
+--- a/runtime/crates/trames-memory/src/block_trace.rs
++++ b/runtime/crates/trames-memory/src/block_trace.rs
+@@ -2,5 +2,5 @@
+ // Diagnostic copy only. Guest execution does not depend on these counters.
+ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+-static TOTAL: [AtomicU64; 56] = [const { AtomicU64::new(0) }; 56];
++static TOTAL: [AtomicU64; 60] = [const { AtomicU64::new(0) }; 60];
+ pub fn add(index: usize, count: usize) {
+     TOTAL[index].fetch_add(count as u64, Relaxed);
+--- a/runtime/crates/trames-memory/src/parallel/page.rs
++++ b/runtime/crates/trames-memory/src/parallel/page.rs
+@@ -997,6 +997,8 @@
+         };
+         if n >= threshold - 1 {
++            crate::block_trace::add(52, 1);
+             return false;
+         }
++        crate::block_trace::add(51, 1);
+         seen.read_faults.store(n + 1, Ordering::Relaxed);
+         true
+--- a/runtime/crates/trames-memory/src/fastmem_run.rs
++++ b/runtime/crates/trames-memory/src/fastmem_run.rs
+@@ -134,4 +134,5 @@
+             } != 0
+             {
++                crate::block_trace::add(58, 1);
+                 // A partial protection change could have let another worker
+                 // write. Keep those bytes through the ordinary withdrawal.
+@@ -139,4 +140,5 @@
+                 return Installation::Retained;
+             }
++            crate::block_trace::add(53, 1);
+             // Only a sustained scan can earn a full aligned window. It is
+             // already charged in full. Allow the host to satisfy its first
+@@ -145,5 +147,6 @@
+                 // SAFETY: this grant still owns every byte of the window.
+                 // Unsupported advice leaves the ordinary mapping usable.
+-                unsafe { libc::madvise(target as *mut _, WINDOW, libc::MADV_HUGEPAGE) };
++                let rc = unsafe { libc::madvise(target as *mut _, WINDOW, libc::MADV_HUGEPAGE) };
++                crate::block_trace::add(if rc == 0 { 54 } else { 55 }, 1);
+             }
+             return Installation::Granted(FastmemBlock(self.clone()));
+@@ -153,4 +156,5 @@
+         // SAFETY: one contiguous shared slot, paid before installation.
+         if !unsafe { crate::mmu::host::clone_alias(source as *mut _, target as *mut _, self.len) } {
++            crate::block_trace::add(56, 1);
+             // A failed mremap need not leave the reservation intact.
+             Alias::retire_range(target, self.len);
+@@ -158,4 +162,5 @@
+             return Installation::Refused;
+         }
++        crate::block_trace::add(57, 1);
+         state.phase = Phase::Alias(target);
+         Installation::Granted(FastmemBlock(self.clone()))

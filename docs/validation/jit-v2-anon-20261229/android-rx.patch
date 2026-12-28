@@ -1,0 +1,162 @@
+--- a/crates/trames-memory/src/lib.rs
++++ b/crates/trames-memory/src/lib.rs
+@@ -32,6 +32,20 @@
+ mod page_fault_tests;
+ pub use page_fault::{PageFault, PageWait};
+ mod hardware;
++pub mod lab {
++    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    static COUNTS: [AtomicU64;44] = [const {AtomicU64::new(0)}; 44];
++    #[inline]
++    pub fn add(i: usize, n: usize) { COUNTS[i].fetch_add(n as u64, Relaxed); }
++    pub fn report() -> [u64;44] { core::array::from_fn(|i| COUNTS[i].load(Relaxed)) }
++    pub fn limits() -> (u32,u32) {
++        static PARAMS: std::sync::OnceLock<(u32,u32)> = std::sync::OnceLock::new();
++        *PARAMS.get_or_init(|| {
++            let get=|k|std::env::var(k).unwrap().parse::<u32>().unwrap();
++            (get("LAB_COLD"),get("LAB_OBSERVED"))
++        })
++    }
++}
+ pub use hardware::{
+     HardwareAdmission, HardwareFault, HardwarePageInfo, HardwarePublication, HardwareWriteFrame,
+ };
+--- a/crates/trames-memory/src/parallel/page.rs
++++ b/crates/trames-memory/src/parallel/page.rs
+@@ -192,7 +192,7 @@
+     code_readers: AtomicU32,
+     enabled: AtomicBool,
+     #[cfg(feature = "native-code")]
+-    read_faults: AtomicU8,
++    read_faults: AtomicU32,
+     dirty: AtomicBool,
+     epoch: AtomicU64,
+ }
+@@ -973,23 +973,25 @@
+     }
+     #[cfg(feature = "native-code")]
+     pub(super) fn defer_observed_table(&self) -> bool {
++        use crate::lab::*;
+         let seen = &self.observation;
+-        if !seen.enabled.load(Ordering::Relaxed) {
++        let (cold, observed) = limits();
++        let proof=seen.enabled.load(Ordering::Relaxed);
++        if !self.owns_private_storage() {
++            add(2,1);
+             return false;
+         }
+-        // Do not evict neighbouring instruction proofs on a larger granule.
+-        if crate::host_mapping_granule() != crate::PAGE_SIZE as usize {
+-            return true;
+-        }
+-        // Occasional literal loads are cheaper than losing the observer.
+-        // Repeated table reads can cost a signal per lookup. Lost updates
+-        // only affect this hint. Export still withdraws the original proof.
+-        const PROMOTE_AT: u8 = 32;
+-        let n = seen.read_faults.load(Ordering::Relaxed);
+-        if n >= PROMOTE_AT - 1 {
++        let limit=if proof {observed} else {cold};
++        let n=seen.read_faults.load(Ordering::Relaxed);
++        add(3+proof as usize,1);
++        if (n+1).is_power_of_two() && n<4096 {
++            add(5+proof as usize*13+(n+1).trailing_zeros() as usize,1);
++        }
++        if limit>0 && n>=limit-1 {
++            add(31+proof as usize,1); if self.observation.code_readers.load(Ordering::Relaxed)>1 { add(43,1); }
+             return false;
+         }
+-        seen.read_faults.store(n + 1, Ordering::Relaxed);
++        if n<4096 { seen.read_faults.store(n+1,Ordering::Relaxed); }
+         true
+     }
+     pub(crate) fn data_token(&self) -> Option<(u64, u64, u64)> {
+@@ -1152,7 +1154,7 @@
+                 code_readers: AtomicU32::new(0),
+                 enabled: AtomicBool::new(false),
+                 #[cfg(feature = "native-code")]
+-                read_faults: AtomicU8::new(0),
++                read_faults: AtomicU32::new(0),
+                 dirty: AtomicBool::new(false),
+                 epoch: AtomicU64::new(0),
+             },
+--- a/crates/trames-memory/src/parallel/hardware.rs
++++ b/crates/trames-memory/src/parallel/hardware.rs
+@@ -476,9 +476,11 @@
+         if permissions.execute
+             && (permissions != Permissions::RX
+                 || access != Access::Read
+-                || source
+-                    .mutable()
+-                    .is_some_and(|page| page.defer_observed_table()))
++                || crate::lab::limits()==(0,0)
++                || match &source {
++                    HardwarePage::Materialized(frame) if frame.bytes.constant.is_some() => {crate::lab::add(1,1); false},
++                    _ => source.mutable().map_or_else(|| {crate::lab::add(0,1);crate::lab::limits().0 != 1},|page| page.defer_observed_table()),
++                })
+         {
+             return Ok(None);
+         }
+@@ -581,12 +583,16 @@
+         {
+             return None;
+         }
++        if *NO_RUN.get_or_init(||std::env::var_os("LAB_NO_RUN").is_some()){return None;}
++        static NO_RUN: std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+         let grant = index.fastmem_block(fault, request, allocator, |base, run| {
+             self.mm().mark_private_writes();
+             // SAFETY: the mm now owns and has paid for the complete subset.
+             // A concurrent individual transfer permanently disarms this bind.
+             unsafe { run.bind(arena + base as usize) }
+         })?;
++        crate::lab::add(41,1);
++        crate::lab::add(42,grant.1.byte_len()/4096);
+         crate::fault_accounting::fault(false);
+         Some(grant)
+     }
+--- a/crates/trames-jit-v2/src/native/code_cache.rs
++++ b/crates/trames-jit-v2/src/native/code_cache.rs
+@@ -433,6 +433,7 @@
+         let pages = active.pages.clone();
+         drop(active);
+         validation.snapshot(&pages);
++        trames_memory::lab::add(39,1);trames_memory::lab::add(40,pages.len());
+         for (code, proof) in pages.iter().zip(&mut validation.proofs) {
+             if !Self::validate_page(memory, code, proof) {
+                 return false;
+@@ -463,6 +464,10 @@
+         let pages = active.pages.clone();
+         drop(active);
+         validation.snapshot(&pages);
++        if !validation.unproven.is_empty(){
++            trames_memory::lab::add(33,1);
++            trames_memory::lab::add(34,validation.unproven.len());
++        }
+         for &index in &validation.unproven {
+             if !Self::validate_page(memory, &pages[index], &mut validation.proofs[index]) {
+                 return false;
+@@ -482,6 +487,7 @@
+         let page = code.address;
+         let mut slot = code.slot.get().copied();
+         let observed = memory.instruction_proof(page, &mut slot);
++        if observed.is_none(){trames_memory::lab::add(36,1);}
+         if let Some(index) = slot {
+             code.slot.get_or_init(|| index);
+         }
+@@ -494,6 +500,7 @@
+         // A new page has no proof yet. Custom/raw hardware providers may
+         // retain this byte path for their entire lifetime.
+         for (offset, words) in code.runs() {
++            if observed.is_none(){trames_memory::lab::add(37,1);trames_memory::lab::add(38,words.len());}
+             if memory
+                 .instruction_words_equal(page.wrapping_add(offset as u64), words)
+                 .ok()
+--- a/crates/trames-session/examples/android-jit.rs
++++ b/crates/trames-session/examples/android-jit.rs
+@@ -136,6 +136,7 @@
+             if let Ok(log) = v.syslog(3, 1024 * 1024) {
+                 let _ = std::fs::write(format!("kernel-{t}"), log);
+             }
++            eprintln!("LAB_COUNTERS t={t} {:?}",trames_memory::lab::report());
+             eprintln!(
+                 "WATCH t={t} frames={} previous={:?}",
+                 self.frames,

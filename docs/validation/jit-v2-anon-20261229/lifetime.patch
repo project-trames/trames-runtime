@@ -1,0 +1,238 @@
+--- a/runtime/crates/trames-memory/src/lib.rs
++++ b/runtime/crates/trames-memory/src/lib.rs
+@@ -67,4 +67,5 @@
+ ))]
+ mod fastmem;
++pub mod run_trace;
+ mod mm;
+ mod providers;
+--- a/runtime/crates/trames-memory/src/parallel/hardware.rs
++++ b/runtime/crates/trames-memory/src/parallel/hardware.rs
+@@ -472,4 +472,5 @@
+         ) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
+     ) -> Result<Option<HardwareAdmission>, MemoryError> {
++        crate::run_trace::add(0,1);
+         let source = self.admission_source(address, access)?;
+         let permissions = source.permissions();
+@@ -479,8 +480,21 @@
+                 || source.mutable().is_some_and(|page| page.has_data_observer()))
+         {
++            crate::run_trace::add(20,1);
+             return Ok(None);
+         }
+         // SAFETY: inherited hardware admission and storage contract.
+-        unsafe { self.export_admitted(source, address, access, allocate, import) }.map(Some)
++        let mut fresh=false;
++        let mut zero=false;
++        let result=unsafe { self.export_admitted(source,address,access,|b|{fresh=true;zero=b.is_none();allocate(b)},import) }?;
++        let base=address&!4095;
++        if let Some(owner)=result.owner.fastmem_storage(){
++            if fresh{
++                crate::run_trace::add(1,1);
++                if result.info.writable && self.snapshot.anonymous.index().lookup(base).is_some_and(|r|r.template.page.backing.is_none() && r.template.page.permissions==Permissions::RW){
++                  owner.trace.open(self.mm().identity,base,access==Access::Write,zero,self.mm().account.block_allowed());
++                }
++            } else {owner.trace.check(self.mm().identity,base);}
++        }
++        Ok(Some(result))
+     }
+
+--- a/runtime/crates/trames-memory/src/fastmem_storage.rs
++++ b/runtime/crates/trames-memory/src/fastmem_storage.rs
+@@ -42,4 +42,5 @@
+ }
+ pub struct FastmemStorage {
++    pub(crate) trace:crate::run_trace::Trace,
+     mapping: SharedMapping,
+     gate: Arc<Mutex<Gate>>,
+@@ -243,5 +244,5 @@
+             }
+         }
+-        Arc::new(FastmemStorage {
++        Arc::new(FastmemStorage {trace:Default::default(),
+             mapping,
+             gate: self.gate.clone(),
+@@ -362,5 +363,5 @@
+     /// VMs aliasing this physical storage. Retire native access for its lifetime;
+     /// the existing region monitor then owns this exceptional page.
+-    pub fn use_software_exclusives(&self) {
++    pub fn use_software_exclusives(&self) {self.trace.mark(4);
+         let mut gate = self.gate.lock().unwrap();
+         let bit = self.monitor_bit();
+@@ -413,5 +414,5 @@
+             mapping,
+             gate: Arc::default(),
+-            slab: None,
++            slab: None,trace:Default::default(),
+         }))
+     }
+@@ -457,5 +458,5 @@
+             return None;
+         }
+-        gate.aliases.push(alias.clone());
++        if !gate.aliases.is_empty(){self.trace.mark(8);} gate.aliases.push(alias.clone());
+         Some(Arc::new(FastmemMapping { owner, alias }))
+     }
+@@ -518,5 +519,5 @@
+             .collect();
+         for (i, mut gate) in locked {
+-            gate.aliases.push(mappings[i].alias.clone());
++            if !gate.aliases.is_empty(){owners[i].fastmem_storage().unwrap().trace.mark(8);}gate.aliases.push(mappings[i].alias.clone());
+         }
+         Some(mappings)
+@@ -540,5 +541,5 @@
+         Some(self.mapping.clone())
+     }
+-    fn begin_host_access(&self) {
++    fn begin_host_access(&self) {self.trace.mark(2);
+         let mut gate = self.gate.lock().unwrap();
+         gate.begin_host_access();
+--- a/runtime/crates/trames-memory/src/fork.rs
++++ b/runtime/crates/trames-memory/src/fork.rs
+@@ -53,4 +53,5 @@
+     cow_parents: &mut Slots<Arc<Charge>>,
+ ) -> Result<Page, MemoryError> {
++    if !isolate_bytes { crate::run_trace::inherit(&source.bytes); }
+     let mut page = source.clone();
+     page.charge = if !isolate_bytes
+@@ -105,5 +106,5 @@
+         // COW aliases. Keep the parent's unchanged snapshot/dirty journal and
+         // hardware tables. Capture this once: a borrower may finish mid-copy.
+-        let retained = self.has_accessors();
++        crate::run_trace::add(16,1);let retained = self.has_accessors();
+         let mut view = ForkView::begin(self)?;
+         let mut inherited = 0usize;
+@@ -290,5 +291,5 @@
+                 // Share the actual physical bytes. Neither mm needs a Page,
+                 // a VMA hole or an execution slot for a sparse COW owner.
+-                let (bytes, pending) = resident.prepare_share()?;
++                let (bytes, pending) = resident.prepare_share()?;crate::run_trace::inherit(&bytes);
+                 let charge = inherit_charge(
+                     resident.charge(),
+--- /dev/null
++++ b/runtime/crates/trames-memory/src/run_trace.rs
+@@ -0,0 +1,95 @@
++use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::collections::HashMap;
++use std::sync::{LazyLock, Mutex, OnceLock};
++static V: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
++pub fn add(k: usize, n: u64) {
++    let last = V[k].fetch_add(n, Relaxed);
++    if k == 0 && last % 2000000 == 0 {
++        dump();
++    }
++}
++pub fn dump() {
++    std::eprintln!("\nPAGES {:?}", V.each_ref().map(|n| n.load(Relaxed)));
++}
++pub(crate) fn inherit(bytes: &crate::PageBytes) {
++    if let Some(h) = bytes.shared().and_then(|b| b.retained_hardware()) {
++        if let Some(o) = h.fastmem_storage() {
++            o.trace.mark(1);
++        }
++    }
++}
++type Groups = HashMap<(u64, u64), [usize; 3]>;
++static GROUPS: [LazyLock<Mutex<Groups>>; 64] = [const { LazyLock::new(Default::default) }; 64];
++#[derive(Default)]
++pub(crate) struct Trace {
++    who: OnceLock<(u64, u64)>,
++    mask: AtomicU64,
++}
++fn update(mm: u64, base: u64, enter: bool) {
++    for (bits, i) in [(18, 10), (21, 13)] {
++        let id = base >> bits;
++        let key = (mm, 2 * id + u64::from(bits == 21));
++        let mut groups = GROUPS[id as usize % 64].lock().unwrap();
++        let group = groups.entry(key).or_default();
++        if enter {
++            group[0] += 1;
++            group[1] += 1;
++            group[2] = group[2].max(group[0]);
++        } else {
++            group[0] -= 1;
++            if group[0] == 0 {
++                let max = group[2];
++                add(i, 1);
++                add(i + 1, max as u64);
++                if max >= 1 << (bits - 12) {
++                    add(i + 2, 1);
++                }
++                groups.remove(&key);
++            }
++        }
++    }
++}
++impl Trace {
++    pub(crate) fn open(&self, mm: u64, base: u64, write: bool, zero: bool, allowed: bool) {
++        self.who.set((mm, base)).unwrap();
++        add(2, 1);
++        if write {
++            add(3, 1);
++        }
++        if zero {
++            add(17, 1);
++        }
++        if allowed {
++            add(18, 1);
++        }
++        update(mm, base, true);
++    }
++    pub(crate) fn mark(&self, flag: u64) {
++        self.mask.fetch_or(flag, Relaxed);
++    }
++    pub(crate) fn check(&self, mm: u64, base: u64) {
++        if self.who.get().is_some_and(|&v| v != (mm, base)) {
++            self.mark(8);
++        }
++    }
++}
++impl Drop for Trace {
++    fn drop(&mut self) {
++        if let Some(&(mm, base)) = self.who.get() {
++            update(mm, base, false);
++            let m = *self.mask.get_mut();
++            add(4, 1);
++            for i in 0..4 {
++                if m & (1 << i) != 0 {
++                    add(5 + i, 1);
++                }
++            }
++            if m == 0 {
++                add(9, 1);
++            }
++            if m & 9 == 0 {
++                add(19, 1);
++            }
++        }
++    }
++}
+--- a/runtime/crates/trames-jit-v2/src/native/mod.rs
++++ b/runtime/crates/trames-jit-v2/src/native/mod.rs
+@@ -547,4 +547,5 @@
+                 .project(memory, address, write)
+             {
++                trames_memory::run_trace::add(21,1);
+                 if engine.statistics {
+                     engine.stats.fastmem_projection_failures += 1;
+--- a/crates/trames-android-core/examples/geekbench-session.rs
++++ b/crates/trames-android-core/examples/geekbench-session.rs
+@@ -108,9 +108,10 @@
+         let count =
+             unsafe { trames_android_read(id.as_ptr(), terminal, bytes.as_mut_ptr(), bytes.len()) };
+-        if count != 0 { eprint!("{}", String::from_utf8_lossy(&bytes[..count])); }
++        if count != 0 { trames_memory::run_trace::dump(); eprint!("{}", String::from_utf8_lossy(&bytes[..count])); }
+         output.extend_from_slice(&bytes[..count]);
+         if String::from_utf8_lossy(&output).contains("\nLINUX_GEEKBENCH_DONE:") {
+             break;
+         }
++        if String::from_utf8_lossy(&output).matches("Running Structure from Motion").count()>=2 {break;}
+         if Instant::now() >= check_status {
+             let status = request(json!({"action":"status","id":fixture.id}));
+@@ -123,5 +124,5 @@
+         std::thread::sleep(Duration::from_millis(2));
+     }
+-    let transcript = String::from_utf8(output).unwrap();
++    trames_memory::run_trace::dump();let transcript = String::from_utf8(output).unwrap();
+     println!(
+         "{}",

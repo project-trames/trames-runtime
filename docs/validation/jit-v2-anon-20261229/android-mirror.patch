@@ -1,0 +1,122 @@
+--- a/crates/trames-memory/src/fastmem_storage.rs
++++ b/crates/trames-memory/src/fastmem_storage.rs
+@@ -18,6 +18,40 @@
+     pointer: usize,
+     len: usize,
+ }
++impl Allocation {
++    // Clone outside the CPU reservation first. A read grant must be
++    // read-only even at the instant mremap publishes it to other CPUs.
++    fn read_mirror(&self) -> Option<Self> {
++        // SAFETY: the original allocation stays live throughout the clone.
++        unsafe { Self::mirror(self.pointer, self.len) }
++    }
++
++    // SAFETY: source covers a retained, aligned host allocation for len bytes.
++    unsafe fn mirror(source: usize, len: usize) -> Option<Self> {
++        let p = unsafe {
++            libc::mmap(
++                core::ptr::null_mut(),
++                len,
++                libc::PROT_NONE,
++                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                -1,
++                0,
++            )
++        };
++        if p == libc::MAP_FAILED {
++            return None;
++        }
++        let mirror = Allocation { pointer: p as usize, len };
++        // SAFETY: the new reservation is ours alone. Nothing in a CPU
++        // window can access the intermediate mapping before protection.
++        if !unsafe { crate::mmu::host::clone_alias(source as *mut _, p, len) }
++            || unsafe { libc::mprotect(p, len, libc::PROT_READ) } != 0
++        {
++            return None;
++        }
++        Some(mirror)
++    }
++}
+ impl Drop for Allocation {
+     fn drop(&mut self) {
+         unsafe {
+@@ -111,29 +145,7 @@
+     // This second source view shares all bytes and faults in no new pages.
+     fn read_source(&self) -> Option<usize> {
+         self.read_only
+-            .get_or_init(|| unsafe {
+-                let p = libc::mmap(
+-                    core::ptr::null_mut(),
+-                    SLAB,
+-                    libc::PROT_NONE,
+-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+-                    -1,
+-                    0,
+-                );
+-                if p == libc::MAP_FAILED {
+-                    return None;
+-                }
+-                let mirror = Allocation {
+-                    pointer: p as usize,
+-                    len: SLAB,
+-                };
+-                if !crate::mmu::host::clone_alias(self.allocation.pointer as *mut _, p, SLAB)
+-                    || libc::mprotect(p, SLAB, libc::PROT_READ) != 0
+-                {
+-                    return None;
+-                }
+-                Some(mirror)
+-            })
++            .get_or_init(|| self.allocation.read_mirror())
+             .as_ref()
+             .map(|alias| alias.pointer)
+     }
+@@ -427,11 +439,6 @@
+     pub fn same_allocation(&self, other: &Self) -> bool {
+         Arc::ptr_eq(&self.gate, &other.gate)
+     }
+-    /// Only allocator-owned RAM has a mirror that is read-only even during
+-    /// mremap. An imported mapping may start writable before mprotect.
+-    pub fn has_read_only_source(&self) -> bool {
+-        self.slab.is_some()
+-    }
+     pub fn import(mapping: SharedMapping) -> Result<Arc<dyn HardwareStorage>, MemoryError> {
+         if !(mapping.pointer() as usize).is_multiple_of(crate::host_mapping_granule()) {
+             return Err(MemoryError::BackingIo(95));
+@@ -474,11 +481,21 @@
+             return None;
+         }
+         let len = crate::host_mapping_granule();
+-        let source = self.source(writable)?;
++        // A slab keeps a read mirror for its entire lifetime. An import
++        // has no such mirror. Stage one granule only until the target
++        // holds its own alias. Never change the provider's protections.
++        let staged;
++        let source = if !writable && self.slab.is_none() {
++            // SAFETY: the import and its gate retain the complete granule.
++            staged = unsafe { Allocation::mirror(self.pointer() as usize, len) }?;
++            staged.pointer
++        } else {
++            self.source(writable)?
++        };
+         if !unsafe { crate::mmu::host::clone_alias(source as *mut _, target as *mut _, len) } {
+             return None;
+         }
+-        let alias = Alias::new(target, writable, self.slab.is_some());
++        let alias = Alias::new(target, writable, self.slab.is_some() || !writable);
+         if !alias.protect(true) {
+             alias.retire();
+             return None;
+--- a/crates/trames-jit-v2/src/native/fastmem.rs
++++ b/crates/trames-jit-v2/src/native/fastmem.rs
+@@ -619,9 +619,6 @@
+             let Some(native) = storage.fastmem_storage() else {
+                 return false;
+             };
+-            if info.permissions.execute && !native.has_read_only_source() {
+-                return false;
+-            }
+             if let Some(first) = &first {
+                 if storage.pointer() as usize != first.pointer() as usize + offset
+                     || !native.same_allocation(first.fastmem_storage().unwrap())

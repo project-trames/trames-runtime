@@ -1,0 +1,153 @@
+--- a/crates/trames-memory/src/lib.rs
++++ b/crates/trames-memory/src/lib.rs
+@@ -32,6 +32,17 @@
+ mod page_fault_tests;
+ pub use page_fault::{PageFault, PageWait};
+ mod hardware;
++pub mod lab {
++    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    static COUNTS: [AtomicU64;58] = [const {AtomicU64::new(0)}; 58];
++    #[inline]
++    pub fn add(i: usize, n: usize) { COUNTS[i].fetch_add(n as u64, Relaxed); }
++    pub fn report() -> [u64;58] { core::array::from_fn(|i| COUNTS[i].load(Relaxed)) }
++    pub fn mode() -> u8 {
++        static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++        *N.get_or_init(|| std::env::var("LAB_MODE").unwrap().parse().unwrap())
++    }
++}
+ pub use hardware::{
+     HardwareAdmission, HardwareFault, HardwarePageInfo, HardwarePublication, HardwareWriteFrame,
+ };
+--- a/crates/trames-memory/src/parallel/hardware.rs
++++ b/crates/trames-memory/src/parallel/hardware.rs
+@@ -489,7 +489,9 @@
+             return Ok(None);
+         }
+         // SAFETY: inherited hardware admission and storage contract.
+-        unsafe { self.export_admitted(source, address, access, allocate, import) }.map(Some)
++        let result=unsafe { self.export_admitted(source, address, access, allocate, import) };
++        if permissions.execute {crate::lab::add(51+result.is_ok() as usize,1);}
++        result.map(Some)
+     }
+
+     // Small ordinary CPU operands may use the current grant directly. A
+@@ -593,6 +595,7 @@
+             // A concurrent individual transfer permanently disarms this bind.
+             unsafe { run.bind(arena + base as usize) }
+         })?;
++        crate::lab::add(41,1); crate::lab::add(42,grant.1.byte_len()/4096);
+         crate::fault_accounting::fault(false);
+         Some(grant)
+     }
+--- a/crates/trames-memory/src/parallel/page.rs
++++ b/crates/trames-memory/src/parallel/page.rs
+@@ -981,9 +981,25 @@
+             return true;
+         }
+         let n = seen.read_faults.load(Ordering::Relaxed);
+-        if n == 0 && !self.owns_private_storage() {
+-            // Already exported or externally owned: cannot issue a data_token.
+-            return false;
++        if n==0 {
++            use crate::lab::*;
++            let _regions=self.lock_regions(u64::MAX);
++            let source=self.storage();
++            if !source.private_ram() {
++                let slot=match source {
++                    Bytes::External {mapping:None,..}=>44,
++                    Bytes::ReadOnlyExternal {mapping:None,..}=>45,
++                    Bytes::External {mapping:Some(_),..}=>46,
++                    Bytes::ReadOnlyExternal {mapping:Some(_),..}=>47,
++                    Bytes::Hardware(t)|Bytes::ReadOnlyHardware(t)=> match t.fastmem_storage() {
++                        Some(f) if f.has_read_only_source()=>48,
++                        Some(_)=>49,_=>50,
++                    },_=>unreachable!(),
++                };
++                add(2,1);
++                add(slot,1);
++                return mode()>=1 && slot!=48;
++            }
+         }
+         // A loader may scan a page as data before its first instruction
+         // fetch. Exporting even then forces subsequent byte validation at
+@@ -995,7 +1011,11 @@
+         } else {
+             PAGE as u16
+         };
++        let observer=seen.enabled.load(Ordering::Relaxed);
++        crate::lab::add(3+observer as usize,1);
+         if n >= threshold - 1 {
++            crate::lab::add(31+observer as usize,1);
++            if crate::lab::mode()>=2 && observer { return true; }
+             return false;
+         }
+         seen.read_faults.store(n + 1, Ordering::Relaxed);
+--- a/crates/trames-jit-v2/src/native/fastmem.rs
++++ b/crates/trames-jit-v2/src/native/fastmem.rs
+@@ -619,7 +619,7 @@
+             let Some(native) = storage.fastmem_storage() else {
+                 return false;
+             };
+-            if info.permissions.execute && !native.has_read_only_source() {
++            if info.permissions.execute && !native.has_read_only_source() { trames_memory::lab::add(53,1);
+                 return false;
+             }
+             if let Some(first) = &first {
+--- a/crates/trames-jit-v2/src/native/fastmem_scan.rs
++++ b/crates/trames-jit-v2/src/native/fastmem_scan.rs
+@@ -214,7 +214,7 @@
+             reverse: Some(reverse),
+             confirm: false,
+         });
+-        self.blocks.insert(start, block);
++        trames_memory::lab::add(54+write as usize,1);trames_memory::lab::add(56+write as usize,block.byte_len()/4096); self.blocks.insert(start, block);
+         true
+     }
+ }
+--- a/crates/trames-jit-v2/src/native/code_cache.rs
++++ b/crates/trames-jit-v2/src/native/code_cache.rs
+@@ -433,6 +433,7 @@
+         let pages = active.pages.clone();
+         drop(active);
+         validation.snapshot(&pages);
++        trames_memory::lab::add(39,1);trames_memory::lab::add(40,pages.len());
+         for (code, proof) in pages.iter().zip(&mut validation.proofs) {
+             if !Self::validate_page(memory, code, proof) {
+                 return false;
+@@ -463,6 +464,10 @@
+         let pages = active.pages.clone();
+         drop(active);
+         validation.snapshot(&pages);
++        if !validation.unproven.is_empty(){
++            trames_memory::lab::add(33,1);
++            trames_memory::lab::add(34,validation.unproven.len());
++        }
+         for &index in &validation.unproven {
+             if !Self::validate_page(memory, &pages[index], &mut validation.proofs[index]) {
+                 return false;
+@@ -482,6 +487,7 @@
+         let page = code.address;
+         let mut slot = code.slot.get().copied();
+         let observed = memory.instruction_proof(page, &mut slot);
++        if observed.is_none(){trames_memory::lab::add(36,1);}
+         if let Some(index) = slot {
+             code.slot.get_or_init(|| index);
+         }
+@@ -494,6 +500,7 @@
+         // A new page has no proof yet. Custom/raw hardware providers may
+         // retain this byte path for their entire lifetime.
+         for (offset, words) in code.runs() {
++            if observed.is_none(){trames_memory::lab::add(37,1);trames_memory::lab::add(38,words.len());}
+             if memory
+                 .instruction_words_equal(page.wrapping_add(offset as u64), words)
+                 .ok()
+--- a/crates/trames-session/examples/android-jit.rs
++++ b/crates/trames-session/examples/android-jit.rs
+@@ -136,6 +136,7 @@
+             if let Ok(log) = v.syslog(3, 1024 * 1024) {
+                 let _ = std::fs::write(format!("kernel-{t}"), log);
+             }
++            eprintln!("LAB_COUNTERS t={t} {:?}",trames_memory::lab::report());
+             eprintln!(
+                 "WATCH t={t} frames={} previous={:?}",
+                 self.frames,

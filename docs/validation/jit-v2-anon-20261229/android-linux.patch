@@ -1,0 +1,343 @@
+--- a/crates/trames-session/Cargo.toml
++++ b/crates/trames-session/Cargo.toml
+@@ -35,6 +35,8 @@
+ workspace = true
+
+ [dev-dependencies]
++trames-distro = { path = "../trames-distro" }
++libc = "=0.2.190"
+ serde_json = "=1.0.151"
+ trames-platform = { path = "../trames-platform" }
+ trames-wayland = { path = "../trames-wayland" }
+@@ -60,11 +62,8 @@
+ crate-type = ["staticlib"]
+
+ [target.'cfg(all(target_os = "android", target_arch = "aarch64"))'.dev-dependencies]
+-trames-distro = { path = "../trames-distro" }
+ trames-host = { path = "../trames-host" }
+-libc = "=0.2.190"
+
+ [[example]]
+ name = "android-jit"
+-path = "../../tests/android-jit/lib.rs"
+-crate-type = ["cdylib"]
++path = "examples/android-jit.rs"
+--- /dev/null
++++ b/crates/trames-session/examples/android-jit.rs
+@@ -0,0 +1,235 @@
++#![recursion_limit = "1024"]
++#[path="android-jit/android_boot.rs"] mod android_boot;
++use std::{
++    io::{self, Write},
++    sync::Arc,
++    time::{Duration, Instant},
++};
++use trames_distro::android;
++use trames_linux::{GuestOutput, HostProcess, HostSpawn, HostState, OutputFd};
++use trames_session::{MemoryLimits, Runtime, RuntimeOptions};
++use trames_vfs::{ConsoleCallbacks, ConsoleIo, Vfs};
++fn console() -> Arc<dyn ConsoleIo> {
++    Arc::new(ConsoleCallbacks::new(
++        |_| Ok(Vec::new()),
++        |_, b| {
++            let _ = io::stdout().write_all(b);
++            Ok(b.len())
++        },
++        |_, ev| (ev, [0, 0]),
++    ))
++}
++struct Watch {
++    display: trames_wayland::Server,
++    frame: Instant,
++    shot: Instant,
++    logger: Option<Arc<HostProcess>>,
++    seen: std::collections::BTreeMap<u64, u64>,
++    frames: u64,
++    start: Instant,
++    next: Instant,
++    observe: Instant,
++    end: Instant,
++    launch: Option<HostSpawn>,
++    proc: Option<Arc<HostProcess>>,
++    env: Vec<Vec<u8>>,
++}
++impl GuestOutput for Watch {
++    fn source_console(&mut self) -> Arc<dyn ConsoleIo> {
++        console()
++    }
++    fn write(&mut self, _: OutputFd, b: &[u8]) -> io::Result<usize> {
++        io::stdout().write(b)
++    }
++    fn waits_for_host(&self) -> bool {
++        true
++    }
++    fn host_interest(&mut self, w: &mut trames_shared::HostWait) -> io::Result<()> {
++        w.until(self.end.min(self.next).min(self.frame));
++        Ok(())
++    }
++    fn cancellation_requested(&self) -> bool {
++        Instant::now() >= self.end
++    }
++    fn host_spawn(&mut self) -> Option<HostSpawn> {
++        self.launch.take()
++    }
++    fn poll_host(&mut self, v: &Vfs) -> io::Result<HostState> {
++        if Instant::now() >= self.frame {
++            self.frame = Instant::now() + Duration::from_millis(16);
++            for w in self.display.snapshot().windows {
++                if self.seen.get(&w.id) != Some(&w.revision)
++                    && self
++                        .display
++                        .presented(w.id, w.revision, self.start.elapsed().as_millis() as u32)
++                        .is_ok()
++                {
++                    if Instant::now() >= self.shot
++                        || std::path::Path::new("capture").exists()
++                    {
++                        self.shot = Instant::now()+Duration::from_secs(if self.start.elapsed().as_secs()<50 {8} else {2});
++                        for (index, layer) in w.scene.iter().enumerate() {
++                            if let trames_wayland::ImageBuffer::Gpu(g) = &layer.buffer {
++                                if let trames_wayland::NativeHandle::Linear(data) =
++                                    g.native_handle()
++                                {
++                                    let info = data.info;
++                                    if info.width < 320 || info.height < 240 {
++                                        continue;
++                                    }
++                                    let len = info.size as usize;
++                                    let mut pixels = vec![0u8; len];
++                                    // Host-resident producer has signalled and the snapshot owns the lease.
++                                    unsafe {
++                                        std::ptr::copy_nonoverlapping(
++                                            data.mapping.pointer(),
++                                            pixels.as_mut_ptr(),
++                                            len,
++                                        );
++                                    }
++                                    let name = format!(
++                                        "frame-{}-{}-{}-{}-{}-{}-{}.bin",
++                                        self.frames,
++                                        w.id,
++                                        index,
++                                        info.width,
++                                        info.height,
++                                        info.pitch,
++                                        info.format as u32
++                                    );
++                                    let _ = std::fs::write(&name, pixels);
++                                    eprintln!(
++                                        "CAPTURE {name} ms={} pos=({}, {}) dest={:?}",
++                                        self.start.elapsed().as_millis(), layer.x, layer.y, layer.destination
++                                    );
++                                }
++                            }
++                        }
++                    }
++                    self.seen.insert(w.id, w.revision);
++                    self.frames += 1;
++                }
++            }
++        }
++        if Instant::now() >= self.next {
++            self.next = Instant::now() + Duration::from_millis(250);
++            if std::path::Path::new("stop").exists() {
++                return Ok(HostState::Cancelled);
++            }
++            let t = self.start.elapsed().as_secs();
++            if let Ok(action) = std::fs::read_to_string("action") {
++                use trames_wayland::InputEvent::*;
++                std::fs::remove_file("action")?;
++                let time=self.start.elapsed().as_millis() as u32;
++                let nums:Vec<u32>=action.split_whitespace().filter_map(|s|s.parse().ok()).collect();
++                if let [id,x,y]=nums[..] {
++                    let window=u64::from(id);
++                    self.display.input(Focus {window:Some(window)})?;
++                    self.display.input(Pointer {window,x:x as f64,y:y as f64,time})?;
++                    for pressed in [true,false] {self.display.input(Button{button:272,pressed,time})?;}
++                    eprintln!("CLICK {time} {window} {x} {y}");
++                    self.shot=Instant::now();
++                }
++            }
++            if Instant::now()<self.observe {return Ok(HostState::from_cancelled(self.cancellation_requested()));}
++            self.observe = Instant::now()+Duration::from_secs(5);
++            if let Ok(log) = v.syslog(3, 1024 * 1024) {
++                let _ = std::fs::write(format!("kernel-{t}"), log);
++            }
++            eprintln!(
++                "WATCH t={t} frames={} previous={:?}",
++                self.frames,
++                self.proc.as_ref().map(|p| (p.pid(), p.status()))
++            );
++            if self.logger.is_none() && t>=20 {
++                let view = v.with_fresh_stdio();
++                view.bind_console(console());
++                let p = Arc::new(HostProcess::default());
++                self.launch = Some(HostSpawn {
++                    argv: ["/system/bin/logcat","-b","system","-b","main","-b","crash","-b","events","-v","threadtime","Watchdog:V","Zygote:I","ActivityManager:W","ActivityTaskManager:I","WindowManager:W","AndroidRuntime:E","SystemServer:I","libc:F","DEBUG:F","lowmemorykiller:V","lmkd:V","am_kill:I","am_proc_start:I","am_anr:I","am_crash:I","wm_activity_launch_time:I","wm_resume_activity:I","wm_set_resumed_activity:I","boot_progress_enable_screen:I","am_proc_died:I","InputDispatcher:W","SurfaceFlinger:W","OpenGLRenderer:E","SystemUI:E","*:S"].iter().map(|s| s.as_bytes().to_vec()).collect(),
++                    environment: self.env.clone(),vfs:view,process:p.clone()
++                });
++                self.logger=Some(p);
++                return Ok(HostState::from_cancelled(false));
++            }
++            if t>=30 && std::path::Path::new("cmd").exists() && self
++                .proc
++                .as_ref()
++                .is_none_or(|p| p.status() != trames_linux::HOST_RUNNING)
++            {
++                let view = v.with_fresh_stdio();
++                view.bind_console(console());
++                let p = Arc::new(HostProcess::default());
++                let script = r#"echo PROBE; for i in init.svc.servicemanager init.svc.surfaceflinger init.svc.zygote sys.boot_completed; do echo "$i=$(getprop $i)"; done; ps -A -o PID,NAME |grep -E 'init$|servicemanager|surfaceflinger|zygote|system_server|systemui|launcher|bootanimation|apexd|logd|installd'; echo END_PROBE"#;
++                let script = std::fs::read_to_string("cmd").unwrap_or_else(|_| script.into());
++                self.launch = Some(HostSpawn {
++                    argv: vec![
++                        b"/system/bin/sh".to_vec(),
++                        b"-c".to_vec(),
++                        script.as_bytes().to_vec(),
++                    ],
++                    environment: self.env.clone(),
++                    vfs: view,
++                    process: p.clone(),
++                });
++                self.proc = Some(p);
++            }
++        }
++        Ok(HostState::from_cancelled(self.cancellation_requested()))
++    }
++}
++fn main() -> Result<(), Box<dyn std::error::Error>> {
++    assert!(trames_jit_v2::NATIVE_COMPILED);
++    let mut args = std::env::args().skip(1);
++    let path = args.next().unwrap();
++    let seconds = args.next().unwrap().parse::<u64>()?;
++    eprintln!("Opening Android clone, JIT v2 native enabled");
++    let mut v = Vfs::open_disk(path, Default::default())?;
++    v.configure_managed_uplink(trames_vfs::NetworkMode::Off)?;
++    v.retain_kernel_log_bursts();
++    android::validate_image(&mut v)?;
++    android::prepare(&mut v)?;
++    let _server = v.enable_wayland(b"/run/trames-wayland")?;
++    android::display(&mut v, b"/run/trames-wayland")?;
++    if std::env::var_os("USE_EMBEDDING_TIMEOUTS").is_some() {
++        android_boot::interpreter_timeouts(&mut v)?;
++    }
++    let argv = android::command();
++    let env = android::environment();
++    let file = v.open_executable(argv[0].as_bytes())?;
++    let options = RuntimeOptions {
++        memory_limits: MemoryLimits::configured(None, Some(4usize << 30))?,
++        vulkan_accelerator: true,
++        ..Default::default()
++    };
++    eprintln!("Starting {argv:?}");
++    let mut rt =
++        Runtime::<trames_jit_v2::Cpu>::load_file_with_options(file, &argv, &env, v, options)?;
++    rt.cpu_count = 4;
++    let start = Instant::now();
++    let mut watch = Watch {
++        display: _server,
++        frame: start,
++        shot: start,
++        logger: None,
++        seen: Default::default(),
++        frames: 0,
++        start,
++        next: start + Duration::from_secs(1),
++        observe: start + Duration::from_secs(5),
++        end: start + Duration::from_secs(seconds),
++        launch: None,
++        proc: None,
++        env: env.into_iter().map(String::into_bytes).collect(),
++    };
++    let exit = rt.run(&mut watch, u64::MAX);
++    eprintln!(
++        "FINISH {:?} exit={exit:?} syscalls={} chunks={} peak={}",
++        start.elapsed(),
++        rt.metrics.syscalls,
++        rt.metrics.worker_chunks,
++        rt.metrics.peak_parallel_cpus
++    );
++    let _ = std::fs::write("kernel-end", rt.linux.vfs.syslog(3, 1024 * 1024)?);
++    Ok(())
++}
+--- /dev/null
++++ b/crates/trames-session/examples/android-jit/android_boot.rs
+@@ -0,0 +1,78 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Android policy for this interpreter embedding, separate from the Mac HVF product.
++use trames_vfs::{Vfs, AT_FDCWD};
++
++pub(crate) fn interpreter_timeouts(vfs: &mut Vfs) -> Result<(), String> {
++    const PATH: &[u8] = b"/run/trames-android/waydroid.prop";
++    let result = (|| {
++        let fd = vfs.open_at(AT_FDCWD, PATH, 0, 0)?;
++        let mut properties = Vec::new();
++        let read = (|| {
++            loop {
++                let bytes = vfs.read(fd, 4096)?;
++                if bytes.is_empty() {
++                    break;
++                }
++                properties.extend(bytes);
++                if properties.len() > 65536 {
++                    return Err(trames_vfs::Errno(27));
++                }
++            }
++            Ok(())
++        })();
++        let closed = vfs.close(fd);
++        read?;
++        closed?;
++        if properties
++            .split(|b| *b == b'\n')
++            .any(|line| line.split(|b| *b == b'=').next() == Some(b"ro.hw_timeout_multiplier"))
++        {
++            return Ok(());
++        }
++        // Original Android 13 ActiveServices uses 20s * this multiplier. Real
++        // iPad traces show runnable SystemUI initialization exceeding 20s.
++        // Use Android's own slow-hardware policy, never scaled guest clocks,
++        // synthetic responsiveness or a host scheduler/coordinator workaround.
++        let fd = vfs.open_at(AT_FDCWD, PATH, 1 | 0x400, 0)?;
++        let bytes = b"\nro.hw_timeout_multiplier=5\n";
++        let written = vfs.write(fd, bytes);
++        let closed = vfs.close(fd);
++        if written? != bytes.len() {
++            return Err(trames_vfs::Errno(5));
++        }
++        closed
++    })();
++    result.map_err(|e| format!("configure Android interpreter timeouts: {e}"))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn interpreter_policy_preserves_explicit_image_timeout_and_other_properties() {
++        let mut vfs = Vfs::default();
++        let path = b"/run/trames-android/waydroid.prop";
++        vfs.import_file(path, b"custom=value\n".to_vec()).unwrap();
++        vfs.import_file(b"/vendor/waydroid.prop", Vec::new())
++            .unwrap();
++        vfs.mount(Some(path), b"/vendor/waydroid.prop", None, 4096, None)
++            .unwrap();
++        interpreter_timeouts(&mut vfs).unwrap();
++        interpreter_timeouts(&mut vfs).unwrap();
++        let fd = vfs
++            .open_at(AT_FDCWD, b"/vendor/waydroid.prop", 0, 0)
++            .unwrap();
++        assert_eq!(
++            vfs.read(fd, 4096).unwrap(),
++            b"custom=value\n\nro.hw_timeout_multiplier=5\n"
++        );
++        vfs.close(fd).unwrap();
++        let explicit = b"custom=value\nro.hw_timeout_multiplier=9\n";
++        let fd = vfs.open_at(AT_FDCWD, path, 1 | 0x200, 0).unwrap();
++        vfs.write(fd, explicit).unwrap();
++        vfs.close(fd).unwrap();
++        interpreter_timeouts(&mut vfs).unwrap();
++        let fd = vfs.open_at(AT_FDCWD, path, 0, 0).unwrap();
++        assert_eq!(vfs.read(fd, 4096).unwrap(), explicit);
++    }
++}
