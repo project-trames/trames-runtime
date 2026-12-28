@@ -62,9 +62,32 @@ All runs returned from generated code and used fresh store copies.
   revision count 96 contained the teal arc from the boot animation.
   Android reported playing /product/media/bootanimation.zip and identified
   ANGLE's renderer as llvmpipe. Some 4×4 format probes were rejected.
+  Around 315–318 s, installd and SurfaceFlinger encountered fatal
+  `BackingIo(24)` faults (EMFILE) and Zygote restarted. The Linux process
+  had a soft open-file limit of 1,024.
+- A fourth run used the same release probe with a fresh store. For this
+  process only, the shell raised the Linux soft limit to the existing
+  hard limit with `ulimit -Sn "$(ulimit -Hn)"`. No runtime defaults,
+  system-wide limits or Android limits changed. One sample counted 1,180
+  descriptors, including 1,069 storage objects and seven shared memfds.
+  Binder found the activity, package and window services. Zygote (PID 70)
+  spawned system_server (421), SystemUI (759) and Launcher3 (1106).
+  The probe first observed `sys.boot_completed=1` between the 465 s and
+  475 s samples. Event logs recorded creation of QuickstepLauncher and
+  an application-not-responding event for com.android.phone. Activity
+  Manager reported QuickstepLauncher as the top resumed activity, but
+  window focus subsequently belonged to a SystemUI ANR dialog. The
+  Wayland plane still showed the Lineage boot animation at that point.
+  At 636.38 s init reported Zygote killed by signal 9 and started a
+  replacement at 637.64 s. The window and activity services disappeared
+  while `sys.boot_completed` still read 1. The boot animation process
+  exited with status 0 at 674.85 s. No desktop frame was confirmed.
+  The open-file count reached 1,441 in five-second samples. The sampled
+  kernel logs did not show a repeat of the EMFILE faults.
 
 These are functional observations with competing VM workloads, not timing
 comparisons. A window revision alone does not prove visible content.
-The probe cancels the session at its time limit. Completion of Android
-boot, launcher interaction and non-black Android screencap output remain
-separate acceptance checks.
+The probe cancels the session at its time limit. Android's boot property
+and a resumed activity alone do not establish an interactive desktop.
+Recheck the host open-file requirement with production storage and
+investigate the ANRs before using this as a usability test.
