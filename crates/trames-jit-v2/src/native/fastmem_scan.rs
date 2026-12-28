@@ -567,6 +567,33 @@ mod tests {
     }
 
     #[test]
+    fn enabling_cgroup_accounting_keeps_data_and_stops_speculative_charges() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(128, 256);
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for i in [0, 1, 2, 18] {
+            assert!(arena.project(&mut v, B + i * P, true));
+        }
+        v.write_array(B + 49 * P, [83]).unwrap();
+        assert_eq!(grants(&arena), [(2, 16), (18, 64)]);
+        drop(v);
+        memory.publish_joined().unwrap();
+        memory.set_cgroup_controlled(true).unwrap();
+        let mut v = view(&mut memory, &mut registry, &arena);
+        assert!(grants(&arena).is_empty());
+        assert_eq!(v.read_array::<1>(B + 49 * P).unwrap(), [83]);
+        for i in 91..96 {
+            assert!(arena.project(&mut v, B + i * P, true));
+        }
+        assert!(grants(&arena).is_empty());
+        drop(v);
+        memory.publish_joined().unwrap();
+        assert_eq!(memory.resident_bytes(), 87 * P as usize);
+    }
+
+    #[test]
     fn userfault_registration_blocks_unseen_neighbors() {
         if !supports_scan() {
             return;
@@ -641,6 +668,82 @@ mod tests {
         drop(v);
         memory.publish_joined().unwrap();
         assert!(memory.resident_bytes() <= (6 * P) as usize);
+    }
+
+    #[test]
+    fn racing_address_spaces_cannot_both_spend_the_last_block() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut a, mut ra, arena_a) = fixture(64, 128);
+        let (mut b, mut rb, arena_b) = fixture(64, 128);
+        a.set_total_limit(20 * P as usize).unwrap();
+        b.inherit_total_limit(&a).unwrap();
+        let mut va = view(&mut a, &mut ra, &arena_a);
+        let mut vb = view(&mut b, &mut rb, &arena_b);
+        for page in [B, B + P] {
+            assert!(arena_a.project(&mut va, page, true));
+            assert!(arena_b.project(&mut vb, page, true));
+        }
+        // Four individual pages are live. Exactly one 16-page ticket fits.
+        let ready = std::sync::Barrier::new(2);
+        let winner = std::thread::scope(|s| {
+            let thread = s.spawn(|| {
+                ready.wait();
+                arena_a.project(&mut va, B + 2 * P, true)
+            });
+            ready.wait();
+            let second = arena_b.project(&mut vb, B + 2 * P, true);
+            let first = thread.join().unwrap();
+            assert_ne!(first, second);
+            first
+        });
+        drop((va, vb));
+        a.publish_joined().unwrap();
+        b.publish_joined().unwrap();
+        assert_eq!(a.resident_bytes() + b.resident_bytes(), 20 * P as usize);
+        let (mut full, mut other) = if winner { (a, b) } else { (b, a) };
+        assert_eq!(full.resident_bytes(), 18 * P as usize);
+        assert!(other.write_array(B + 3 * P, [55]).is_err());
+        full.unmap(B, 64 * P).unwrap();
+        other.write_array(B + 3 * P, [55]).unwrap();
+    }
+
+    #[test]
+    fn partial_direct_discard_refunds_only_the_hole_to_the_shared_budget() {
+        if !supports_scan() {
+            return;
+        }
+        let (mut memory, mut registry, arena) = fixture(128, 256);
+        memory.set_total_limit(83 * P as usize).unwrap();
+        let mut other = Memory::new(128 * P as usize);
+        other.inherit_total_limit(&memory).unwrap();
+        other.map(B, 16 * P, Permissions::RW).unwrap();
+        other.write_array(B, [7]).unwrap();
+        let mut v = view(&mut memory, &mut registry, &arena);
+        for i in [0, 1, 2, 18] {
+            assert!(arena.project(&mut v, B + i * P, true));
+        }
+        for i in [32, 33, 41, 42, 81] {
+            v.write_array(B + i * P, [i as u8]).unwrap();
+        }
+        assert_eq!(grants(&arena), [(2, 16), (18, 64)]);
+        drop(v);
+        memory.publish_joined().unwrap();
+        assert!(other.write_array(B + P, [1]).is_err());
+        memory.discard(B + 33 * P, 9 * P).unwrap();
+        assert_eq!(memory.resident_bytes(), 73 * P as usize);
+        for i in 1..=9 {
+            other.write_array(B + i * P, [i as u8]).unwrap();
+        }
+        assert!(other.write_array(B + 10 * P, [10]).is_err());
+        for i in [32, 42, 81] {
+            assert_eq!(memory.read_array::<1>(B + i * P).unwrap(), [i as u8]);
+        }
+        other.unmap(B, 16 * P).unwrap();
+        for i in 33..42 {
+            assert_eq!(memory.read_array::<1>(B + i * P).unwrap(), [0]);
+        }
     }
 
     #[test]
