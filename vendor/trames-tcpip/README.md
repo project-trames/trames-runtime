@@ -116,6 +116,13 @@ Use [`device::Batch`](crates/trames-tcpip-core/src/device/batch.rs) to hand a bo
 
 The runnable [UDP queue example](crates/trames-tcpip-core/examples/udp_queues.rs) compares three in-memory paths and verifies all bytes. Run `cargo run --release --example udp_queues -- 4 2048` to use four owners with 2,048 groups each. Each group carries 32 full 1,200-byte payloads and a 17-byte tail. The software path segments before the driver and reassembles with GRO. The private path preserves the aggregate across transfer. The timer includes worker startup and verification.
 
+### Listener overflow
+
+`Interface::new_with_isn_key` enables IPv4 and IPv6 SYN cookies under
+backlog pressure. A new SYN then leaves existing half-open connections
+in place until a valid ACK arrives. See [handshake limits and option
+negotiation](docs/transport-protection.md#passive-admission).
+
 ### Parallel TCP with one listener
 
 [`TcpQueue`](crates/trames-tcpip-core/src/iface/tcp_queue.rs) lets an application keep one table for binding, connecting and accepting. Each queue runs on a worker supplied by the application, with its own TCP timers and packet buffers. Queues on the same interface share the IPv4 ID allocator.

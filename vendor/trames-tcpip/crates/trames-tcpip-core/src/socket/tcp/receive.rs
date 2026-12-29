@@ -118,6 +118,10 @@ impl Receive {
             .saturating_sub(self.data.len())
             .min(65535 << self.shift)
     }
+    // A prospective child owns none of the previous tuple's advertised credit.
+    pub fn initial_window(&self) -> u16 {
+        self.budget.min(self.clamp).min(65535) as u16
+    }
     pub fn window(&self, syn: bool) -> u16 {
         let scale = if syn { 0 } else { self.shift };
         let available = self.available();

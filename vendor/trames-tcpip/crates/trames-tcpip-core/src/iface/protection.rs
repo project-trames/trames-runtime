@@ -9,6 +9,10 @@ use core::{
 #[derive(Default, Debug, Clone, Copy, Eq, PartialEq)]
 pub struct ProtectionStats {
     pub half_open_recycled: u64,
+    pub syn_cookies_sent: u64,
+    pub syn_cookies_accepted: u64,
+    pub syn_cookies_invalid: u64,
+    pub syn_cookies_limited: u64,
     pub resets_limited: u64,
     pub icmp_errors_limited: u64,
     pub echo_replies_limited: u64,
@@ -56,7 +60,11 @@ impl<const B: u64, const P: u64> Bucket<B, P> {
 // core's deprecated SipHasher is the keyed SipHash-2-4 implementation.
 // DefaultHasher has no stable algorithm or explicit 128-bit key API.
 #[allow(deprecated)]
-pub(super) fn sequence_offset(key: &[u8; 16], local: SocketAddr, peer: SocketAddr) -> u32 {
+pub(super) fn tuple_hash(
+    key: &[u8; 16],
+    local: SocketAddr,
+    peer: SocketAddr,
+) -> core::hash::SipHasher {
     let mut hash = core::hash::SipHasher::new_with_keys(
         u64::from_le_bytes(key[..8].try_into().unwrap()),
         u64::from_le_bytes(key[8..].try_into().unwrap()),
@@ -74,7 +82,11 @@ pub(super) fn sequence_offset(key: &[u8; 16], local: SocketAddr, peer: SocketAdd
         }
         hash.write(&endpoint.port().to_be_bytes());
     }
-    hash.finish() as u32
+    hash
+}
+
+pub(super) fn sequence_offset(key: &[u8; 16], local: SocketAddr, peer: SocketAddr) -> u32 {
+    tuple_hash(key, local, peer).finish() as u32
 }
 
 #[cfg(test)]

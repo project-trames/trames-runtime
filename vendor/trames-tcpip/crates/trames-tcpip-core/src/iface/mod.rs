@@ -1,4 +1,5 @@
 //! IP interface driven by packets, endpoint operations and protocol deadlines.
+mod cookies;
 mod forwarder;
 mod fragment;
 mod protection;
@@ -217,6 +218,7 @@ pub struct Progress {
 }
 pub struct Interface {
     cx: Context,
+    cookies: Option<cookies::Cookies>,
     #[cfg(feature = "multicast")]
     multicast: Option<alloc::boxed::Box<multicast::Link>>,
     #[cfg(all(feature = "routing", feature = "multicast"))]
@@ -237,17 +239,27 @@ pub struct Interface {
 impl Interface {
     /// Compatibility constructor. Its sequence key is deterministic given
     /// the seed, which is also used for non-secret protocol state.
-    /// Use [Self::new_with_isn_key] on untrusted networks.
+    /// SYN cookies are disabled. Use [Self::new_with_isn_key] on live networks.
     pub fn new(config: Config, now: Instant) -> Self {
         let mut key = [0; 16];
         key[..8].copy_from_slice(&config.random_seed.to_le_bytes());
-        Self::new_with_isn_key(config, now, key)
+        Self::build(config, now, key, None)
     }
     /// Supply a fresh, secret 128-bit key from a cryptographic random
     /// source, independent of Config::random_seed. Keep it out of logs.
+    /// Enables stateless SYN cookies on passive backlog pressure.
     pub fn new_with_isn_key(config: Config, now: Instant, isn_key: [u8; 16]) -> Self {
+        Self::build(config, now, isn_key, Some(cookies::Cookies::default()))
+    }
+    fn build(
+        config: Config,
+        now: Instant,
+        isn_key: [u8; 16],
+        cookies: Option<cookies::Cookies>,
+    ) -> Self {
         let serial = config.random_seed as u32;
         Self {
+            cookies,
             cx: Context {
                 sack: true,
                 mtu: 1500,
@@ -313,6 +325,9 @@ impl Interface {
     /// network, nor may fragments from different links be reassembled.
     #[cfg(any(feature = "ethernet", feature = "routing"))]
     pub(crate) fn reset_link(&mut self, _seed: u64) {
+        if let Some(cookies) = &mut self.cookies {
+            cookies.reset_link();
+        }
         #[cfg(feature = "multicast")]
         self.restart_multicast(_seed);
         #[cfg(all(feature = "multicast", feature = "autoconf"))]

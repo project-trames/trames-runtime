@@ -35,6 +35,17 @@ use receive::Receive;
 pub use sack::RackOptions;
 pub use timers::KeepAlive;
 
+fn same_filter(
+    a: &Option<Shared<dyn ReceiveFilter>>,
+    b: &Option<Shared<dyn ReceiveFilter>>,
+) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Shared::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn sample_us(now: Instant, sent: Instant) -> u64 {
     now.total_micros()
         .saturating_sub(sent.total_micros())
@@ -146,6 +157,8 @@ pub struct Socket {
     // Moves with the connection, even when an established socket is loaned.
     challenges: crate::iface::Bucket<2, 500_000>,
     passive_order: u64,
+    // Assigned once on listener overflow. Never indexed by remote tuple.
+    pub(crate) cookie_scope: u64,
     syn_count: u16,
     syn_retries: u8,
     syn_timeout: Duration,
@@ -207,6 +220,7 @@ impl Socket {
             reset: false,
             challenges: Default::default(),
             passive_order: 0,
+            cookie_scope: 0,
             syn_count: 0,
             syn_retries: 6,
             syn_timeout: Duration::from_secs(60),
@@ -277,6 +291,9 @@ impl Socket {
         {
             return Err(Error::Invalid);
         }
+        if !self.is_listening() {
+            self.cookie_scope = 0;
+        }
         self.binding = b;
         self.state = State::Listen;
         self.specific = b.addr.is_some_and(|a| !a.is_unspecified());
@@ -299,6 +316,9 @@ impl Socket {
     /// Scope a stream to a device, assign the listener's stable affinity
     /// key, and preserve specificity across wildcard expansion.
     pub fn set_bind_priority(&mut self, device: u32, rank: u64, specific: bool) {
+        if (self.device, self.rank, self.specific) != (device, rank, specific) {
+            self.cookie_scope = 0;
+        }
         self.device = device;
         self.rank = rank;
         self.specific = specific;
@@ -330,6 +350,7 @@ impl Socket {
         }
     }
     pub fn leave_accept_queue(&mut self) {
+        self.cookie_scope = 0;
         self.queued = false;
         self.accept_at = None;
         self.binding = Binding::default();
@@ -502,7 +523,19 @@ impl Socket {
         self.path.mode
     }
     pub fn set_receive_filter(&mut self, filter: Option<Shared<dyn ReceiveFilter>>) {
+        if !same_filter(&self.filter, &filter) {
+            self.cookie_scope = 0;
+        }
         self.filter = filter;
+    }
+    pub(crate) fn listener_group(&self) -> impl Fn(&Self) -> bool + use<> {
+        let binding = (self.binding, self.device, self.specific, self.rank);
+        let filter = self.filter.clone();
+        move |s| {
+            s.queued
+                && binding == (s.binding, s.device, s.specific, s.rank)
+                && same_filter(&filter, &s.filter)
+        }
     }
     pub fn receive_filter(&self) -> Option<Shared<dyn ReceiveFilter>> {
         self.filter.clone()
@@ -701,13 +734,10 @@ impl Socket {
         self.discard_received(n)
     }
     fn local_mss(&self) -> usize {
-        let headers = if self.local.is_some_and(|l| l.is_ipv6()) {
-            60
-        } else {
-            40
-        };
-        self.mtu
-            .saturating_sub(headers)
+        self.mss_for(self.mtu, self.local.is_some_and(|l| l.is_ipv6()))
+    }
+    fn mss_for(&self, mtu: usize, v6: bool) -> usize {
+        mtu.saturating_sub(if v6 { 60 } else { 40 })
             .min(self.max_segment.unwrap_or(u16::MAX) as usize)
             .max(1)
     }

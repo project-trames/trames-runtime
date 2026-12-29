@@ -40,9 +40,14 @@ cover out-of-order storage, automatic replies and passive admission.
 
 A new SYN can replace a TIME_WAIT entry only after the sequence or
 timestamp check and successful admission by a listening endpoint or
-forwarder. A full listener can recycle its oldest passive half-open slot.
-A stale SYN, a queue full of completed children or a rejecting socket
-filter leaves the old entry and its deadline intact.
+forwarder. If passive opens fill the listener, both Hosted and Guest
+answer new connections with stateless SYN cookies. A verified ACK uses
+a matching idle slot or recycles the listener's oldest passive half-open
+child. Cookie handshakes retain conservative MSS and SACK negotiation
+and omit timestamps, ECN and window scaling. A TIME_WAIT replacement
+waits for an idle slot to preserve sequence continuity. A stale SYN,
+a queue full of completed children or a rejecting socket filter leaves
+the old entry and its deadline intact.
 
 ## DNS
 

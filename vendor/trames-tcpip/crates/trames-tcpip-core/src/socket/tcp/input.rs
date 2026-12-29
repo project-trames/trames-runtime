@@ -48,6 +48,74 @@ impl Socket {
         self.path = Path::default();
         self.path.set_mode(mode);
     }
+    fn recycle(&mut self, cx: &mut Context) {
+        self.reset_passive();
+        cx.counters.attempt_fails += 1;
+        cx.protection.half_open_recycled += 1;
+    }
+    fn passive_open(
+        &mut self,
+        cx: &mut Context,
+        local: SocketAddr,
+        peer: SocketAddr,
+        syn: Tcp<'_>,
+        isn: u32,
+    ) {
+        self.local = Some(local);
+        self.peer = Some(peer);
+        self.sack = cx.sack;
+        self.tx.una = isn.wrapping_add(1);
+        self.handshake_options(cx, syn);
+        self.state = State::SynReceived;
+        self.last_rx = cx.now;
+        self.passive_order = cx.counters.passive_opens;
+        cx.counters.passive_opens += 1;
+    }
+    /// The final ACK has passed both cookie verification and the receive
+    /// filter. Restore exactly the options in our SYN-ACK and process the
+    /// original ACK once, including any first data, FIN and deferred accept.
+    pub(crate) fn complete_cookie(
+        &mut self,
+        cx: &mut Context,
+        flow: crate::iface::Flow,
+        ack: Tcp<'_>,
+        options: Options,
+        class: u8,
+    ) {
+        let window = self.rx.initial_window();
+        if window == 0 && ack.sequence_len() != 0 {
+            return;
+        }
+        let was = self.readiness();
+        if self.passive_since().is_some() {
+            self.recycle(cx);
+        } else if !self.is_listening() {
+            return;
+        }
+        let syn = Tcp {
+            flags: SYN,
+            seq: ack.seq.wrapping_sub(1),
+            window: ack.window,
+            options,
+            ..Default::default()
+        };
+        self.passive_open(
+            cx,
+            flow.destination,
+            flow.source,
+            syn,
+            ack.ack.wrapping_sub(1),
+        );
+        self.syn_count = 1;
+        self.rx.advertised(window, true);
+        // There is no recorded transmission instant to sample for RTT.
+        self.process(cx, flow.destination, flow.source, ack, class);
+        cx.protection.syn_cookies_accepted += 1;
+        if was.0 == State::Listen && self.queued && self.backlog > 1 {
+            cx.listener_filled(flow.destination);
+        }
+        self.check_ready(was, cx);
+    }
     fn handshake_options(&mut self, cx: &Context, t: Tcp<'_>) {
         self.rx.start(t.seq);
         self.ecn.negotiate(t);
@@ -227,19 +295,11 @@ impl Socket {
         self.tx.rto = self.tx.outstanding().then(|| cx.now + self.path.rto());
         self.schedule_tail(cx.now);
     }
-    pub(crate) fn input(
-        &mut self,
-        cx: &mut Context,
-        local: SocketAddr,
-        peer: SocketAddr,
-        mut t: Tcp<'_>,
-        wire: &[u8],
-        class: u8,
-    ) {
+    pub(crate) fn filtered<'a>(&self, mut t: Tcp<'a>, wire: &[u8]) -> Option<Tcp<'a>> {
         if let Some(filter) = &self.filter {
             let keep = filter.keep(wire);
             if keep == 0 {
-                return;
+                return None;
             }
             let n = keep.saturating_sub(wire.len() - t.payload.len());
             if n < t.payload.len() {
@@ -247,6 +307,20 @@ impl Socket {
                 t.flags &= !FIN;
             }
         }
+        Some(t)
+    }
+    pub(crate) fn input(
+        &mut self,
+        cx: &mut Context,
+        local: SocketAddr,
+        peer: SocketAddr,
+        t: Tcp<'_>,
+        wire: &[u8],
+        class: u8,
+    ) {
+        let Some(t) = self.filtered(t, wire) else {
+            return;
+        };
         let was = self.readiness();
         // Listener selection may give a new SYN the oldest half-open
         // slot. Run the filter first and never replace a retransmission.
@@ -255,9 +329,7 @@ impl Socket {
             if !t.has(SYN) || t.has(ACK | RST | FIN) {
                 return;
             }
-            self.reset_passive();
-            cx.counters.attempt_fails += 1;
-            cx.protection.half_open_recycled += 1;
+            self.recycle(cx);
         }
         self.process(cx, local, peer, t, class);
         // Recycling changes neither backlog occupancy nor accept readiness.
@@ -314,16 +386,9 @@ impl Socket {
                 if !t.has(SYN) || t.has(ACK | RST | FIN) {
                     return;
                 }
-                self.local = Some(local);
-                self.peer = Some(peer);
-                self.sack = cx.sack;
-                self.tx.una = cx.initial_sequence(local, peer).wrapping_add(1);
-                self.handshake_options(cx, t);
+                let isn = cx.initial_sequence(local, peer);
+                self.passive_open(cx, local, peer, t, isn);
                 self.handshake_until = Some(cx.now + self.syn_timeout);
-                self.state = State::SynReceived;
-                self.last_rx = cx.now;
-                self.passive_order = cx.counters.passive_opens;
-                cx.counters.passive_opens += 1;
                 return;
             }
             State::SynSent => {

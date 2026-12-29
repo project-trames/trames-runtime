@@ -20,8 +20,9 @@ configurations require an allocator supplied by the embedding program.
 
 For live networks use `Interface::new_with_isn_key(config, now, key)` with
 16 fresh bytes from a cryptographic random source, independent of
-`Config::random_seed`. The compatibility constructor has only the shared
-seed and defaults to deterministic behavior. See the
+`Config::random_seed`. This enables IPv4 and IPv6 SYN cookies when passive
+handshakes fill the listener. `Interface::new` keeps deterministic sequence
+selection and oldest half-open recycling without cookies. See the
 [embedding guide](https://github.com/project-trames/trames-tcpip/blob/main/docs/transport-protection.md)
 for passive handshakes, reassembly limits and automatic reply rates.
 `Interface::protection_stats()` returns pressure and suppression counters.

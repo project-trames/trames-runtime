@@ -221,6 +221,53 @@ impl Socket {
         earlier(&mut at, self.probe_at());
         at
     }
+    fn ip_header(&self, local: SocketAddr, peer: SocketAddr) -> ip::IpHeader {
+        let mut ip = ip::IpHeader::new(local.ip(), peer.ip(), ip::TCP);
+        ip.hop_limit = self.hops;
+        ip.traffic_class = self.class[usize::from(local.is_ipv6())] & !3;
+        ip.dont_fragment = self.df && local.is_ipv4();
+        ip
+    }
+    pub(crate) fn cookie_reply(
+        &self,
+        cx: &mut Context,
+        flow: crate::iface::Flow,
+        seq: u32,
+        ack: u32,
+        sack_permitted: bool,
+    ) -> Option<Output> {
+        let (local, peer) = (flow.destination, flow.source);
+        let mut ip = self.ip_header(local, peer);
+        let mtu = if local.is_ipv4() {
+            ip.id = cx.ipv4_id(1);
+            cx.mtu
+        } else {
+            cx.ipv6_mtu
+        };
+        let tcp = Tcp {
+            src_port: local.port(),
+            dst_port: peer.port(),
+            seq,
+            ack,
+            flags: SYN | ACK,
+            window: self.rx.initial_window(),
+            options: Options {
+                mss: Some(self.mss_for(mtu, local.is_ipv6()) as u16),
+                sack_permitted,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Segment {
+            ip,
+            tcp,
+            tail: &[],
+            mark: self.mark,
+            segments: 1,
+            tcp_segment_size: 0,
+        }
+        .encode()
+    }
     fn options(&self, syn: bool, now: Instant) -> Options {
         let mut o = Options::default();
         if syn {
@@ -585,14 +632,11 @@ impl Socket {
                 }
             }
         }
-        let mut ip = ip::IpHeader::new(local.ip(), peer.ip(), ip::TCP);
+        let mut ip = self.ip_header(local, peer);
         if !TYPED && local.is_ipv4() {
             ip.id = cx.ipv4_id(segments);
         }
-        ip.hop_limit = self.hops;
-        ip.traffic_class = self.class[usize::from(local.is_ipv6())];
         self.ecn.output(&mut flags, &mut ip.traffic_class, new_data);
-        ip.dont_fragment = self.df && local.is_ipv4();
         let window = self.rx.window(syn);
         self.rx.advertised(window, syn);
         self.rx.duplicate = None;

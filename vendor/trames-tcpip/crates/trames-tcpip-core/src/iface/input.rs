@@ -434,7 +434,12 @@ impl Interface {
             reopening = Some((old, sequence));
             owner = None;
         }
-        if owner.is_none() && opening {
+        let cookie_ack = owner.is_none()
+            && seg.dst_port != 0
+            && seg.has(ACK)
+            && !seg.has(SYN | RST)
+            && self.cookies.as_ref().is_some_and(|c| c.recent(self.cx.now));
+        if owner.is_none() && (opening || cookie_ack) {
             // Include occupied backlog slots in ranking so a saturated
             // device-specific listener never leaks SYNs to a wildcard bind.
             let best = sockets
@@ -444,19 +449,55 @@ impl Interface {
                     if !s.accepts_device(meta.ingress_index) || !s.listens_on_address(local.ip()) {
                         return None;
                     }
+                    let idle = s.is_listening();
+                    let passive = s.passive_since();
+                    let affinity = affinity(peer, local, s.rank);
+                    // A cookie must return to the same reuse-port listener
+                    // even when an unrelated member gains an idle slot.
                     let rank = (
                         s.specific,
                         s.device != 0,
-                        s.is_listening(),
-                        s.passive_since().map(core::cmp::Reverse),
-                        affinity(peer, local, s.rank),
+                        idle || passive.is_some(),
+                        idle && !cookie_ack,
+                        self.cookies.is_some().then_some(affinity),
+                        idle,
+                        passive.map(core::cmp::Reverse),
+                        affinity,
                     );
                     Some((rank, handle))
                 })
                 .max_by_key(|(rank, _)| *rank);
-            if let Some((rank, handle)) = best {
-                if !rank.2 && (rank.3.is_none() || seg.has(transport::FIN)) {
+            // Traffic for other listeners retains ordinary closed-port
+            // handling even when this interface recently sent a cookie.
+            if let Some(((_, _, available, ..), handle)) = best
+                && (!cookie_ack || sockets.cookie_scope(handle) != 0)
+            {
+                if !available {
                     return None;
+                }
+                let flow = Flow {
+                    source: peer,
+                    destination: local,
+                    meta,
+                };
+                if cookie_ack {
+                    if self.reply_endpoints(h) {
+                        self.accept_cookie(sockets, handle, flow, seg, p.payload, h.traffic_class);
+                    }
+                    return None;
+                }
+                if !sockets.get::<tcp::Socket>(handle).is_listening() {
+                    if seg.has(transport::FIN) {
+                        return None;
+                    }
+                    if self.cookies.is_some() {
+                        // A TIME_WAIT replacement must inherit its old sequence.
+                        // Leave it and the occupied listener intact until a retry.
+                        if reopening.is_some() || !self.reply_endpoints(h) {
+                            return None;
+                        }
+                        return self.issue_cookie(sockets, handle, flow, seg, p.payload);
+                    }
                 }
                 owner = Some(handle);
             }

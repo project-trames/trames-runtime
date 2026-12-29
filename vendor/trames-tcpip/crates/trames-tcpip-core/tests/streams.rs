@@ -943,5 +943,7 @@ mod ingress;
 #[path = "streams/queues.rs"]
 mod queues;
 
+#[path = "streams/cookies.rs"]
+mod cookies;
 #[path = "streams/protection.rs"]
 mod protection;
