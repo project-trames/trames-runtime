@@ -8,6 +8,8 @@ pub(crate) use fragment::Transmit as Fragments;
 pub use fragment::fragment_ip;
 pub use queues::{FragmentQueue, QueueMap};
 pub use source::{Ipv6Source, select_ipv6_source};
+mod tcp_ingress;
+pub use tcp_ingress::TcpIngress;
 mod tcp_queue;
 pub use tcp_queue::TcpQueue;
 mod virtual_tcp;

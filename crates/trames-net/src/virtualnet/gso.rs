@@ -5,7 +5,10 @@
 //! Unlike the in-fabric typed link, a VM crossing always verifies checksums.
 use super::*;
 use crate::ethernet::{Action, Frame, Mac};
-use trames_tcpip_core::device::segment_tcp;
+use trames_tcpip_core::{
+    device::{segment_tcp, PacketMeta},
+    iface::TcpIngress,
+};
 
 pub(super) const ROUTER: Mac = [2, 0x54, 0x72, 0x61, 0, 1];
 const fn mac(id: u8) -> Mac {
@@ -105,13 +108,17 @@ impl Inner {
                 let now = self.now();
                 if let Some(node) = self.nodes.get_mut(&source).filter(|n| n.id == id) {
                     if let Some(path) = node.gateway_path(batch.flow, now) {
-                        let frame = Frame::build(mac(id), ROUTER, batch.protocol, &p);
                         path.record_traffic(time);
                         path.account(bytes, segments, true);
                         node.links[1].tx_packets += segments;
                         node.links[1].tx_bytes += bytes;
                         self.stats.packets += segments;
-                        let drops = self.external.as_mut().unwrap().send_tcp_batch(frame);
+                        let drops = self.external.as_mut().unwrap().send_tcp_parts(
+                            mac(id),
+                            ROUTER,
+                            batch.protocol,
+                            &p,
+                        );
                         self.stats.dropped += drops as u64 * segments;
                         self.offload_stats.tcp_batches += 1;
                         self.offload_stats.tcp_aggregates += 1;
@@ -140,7 +147,13 @@ impl Inner {
         }
     }
 
-    pub(super) fn receive_tcp_batch(&mut self, view: &crate::netdev::View, id: u8, frame: Frame) {
+    pub(super) fn receive_tcp_batch(
+        &mut self,
+        view: &crate::netdev::View,
+        id: u8,
+        frame: Frame,
+        now: Tick,
+    ) {
         let ip = frame.payload();
         let Some(batch) = crate::virtio::TcpBatch::parse(ip) else {
             self.stats.dropped += 1;
@@ -149,12 +162,19 @@ impl Inner {
         if frame.source() != ROUTER
             || frame.destination() != mac(id)
             || frame.outer_protocol() != batch.protocol
-            || !packet::valid_transport(ip)
         {
             self.stats.dropped += 1;
             return;
         }
-        let now = self.now();
+        let meta = PacketMeta {
+            ingress_index: 2,
+            tcp_segment_size: batch.mss,
+            ..Default::default()
+        };
+        let Ok(record) = TcpIngress::parse(ip, meta) else {
+            self.stats.dropped += 1;
+            return;
+        };
         // Never move data ahead of a control packet waiting for L3 input.
         if self.transit.is_empty() && self.ethernet.is_empty() && self.private_gateway() == Some(id)
         {
@@ -169,7 +189,16 @@ impl Inner {
                     node.links[1].rx_bytes += bytes;
                     node.links[1].rx_packets += segments;
                     self.stats.packets += segments;
-                    if !node.port.receive_batch(ip.to_vec(), 2, batch.mss) {
+                    // The external turn is bounded to 64 records. Use its
+                    // clock for both input and the subsequent output poll.
+                    // Preserve FIFO order behind ordinary packets and any
+                    // receiver that now needs the per-segment path.
+                    if node.port.rx.is_empty()
+                        && node.port.tx.len() < packet::QUEUE
+                        && node.iface.receive_tcp(now, &mut node.sockets, record)
+                    {
+                        node.dirty = true;
+                    } else if !node.port.receive_batch(ip.to_vec(), 2, batch.mss) {
                         self.stats.dropped += segments
                     }
                     return;

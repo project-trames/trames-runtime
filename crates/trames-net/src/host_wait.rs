@@ -121,6 +121,13 @@ impl Socket {
     }
 }
 pub fn wait(sockets: &[(Arc<Socket>, u16)], timeout: Duration) -> Result<()> {
+    if let [(socket, 1)] = sockets {
+        if let SocketBackend::Virtual(s) = &socket.backend {
+            if let Some(result) = s.wait_relay_read(timeout) {
+                return result;
+            }
+        }
+    }
     wait_with_fds(sockets, &[], timeout)
 }
 /// Wait on native resources and network transports in the same idle executor.

@@ -4,6 +4,7 @@
 //! RACK, PRR and ECN remain owned by this stack's recovery machinery.
 //! See draft-cardwell-iccrg-bbr-congestion-control-00 and
 //! draft-cheng-iccrg-delivery-rate-estimation-02.
+mod aggregation;
 mod reprobe;
 mod sampler;
 use super::{CongestionEvent, Instant, Socket, sack::Delivery};
@@ -41,12 +42,22 @@ impl Socket {
     pub fn bbr_info(&self) -> Option<BbrInfo> {
         self.path.bbr.as_ref().map(|b| b.info)
     }
+    /// Extra payload bytes in the BBR ProbeBW window target for ACK
+    /// aggregation, before congestion and receiver limits. Zero in other
+    /// BBR phases, `None` when using a different controller.
+    pub fn bbr_ack_allowance(&self) -> Option<usize> {
+        self.path
+            .bbr
+            .as_ref()
+            .map(|b| b.ack_allowance(self.send_mss()))
+    }
 }
 
 #[derive(Debug, Default)]
 pub(super) struct Model {
     info: BbrInfo,
     sampler: Sampler,
+    aggregation: aggregation::Aggregation,
     reprobe: reprobe::Reprobe,
     rates: [u64; WINDOW],
     slot: usize,
@@ -101,6 +112,14 @@ impl Model {
             self.startup_rate = self.startup_rate.max(rate.unwrap_or_default());
         }
     }
+    fn ack_allowance(&self, mss: usize) -> usize {
+        if self.info.phase == BbrPhase::ProbeBw {
+            self.aggregation
+                .allowance(self.info.bandwidth_bytes_per_second, mss)
+        } else {
+            0
+        }
+    }
     fn target(&self, gain: u64, mss: usize) -> usize {
         let bw = self.info.bandwidth_bytes_per_second;
         let Some(rtt) = self.info.minimum_rtt_us else {
@@ -125,6 +144,11 @@ impl Model {
         let quantum = (scale(bw, self.gain()) / 1_000_000).clamp(mss as u64, 65536);
         scale(bdp, gain)
             .saturating_add(3 * quantum)
+            .saturating_add(if gain == CWND_GAIN {
+                self.ack_allowance(mss) as u64
+            } else {
+                0
+            })
             .clamp((4 * mss) as u64, MAX_CWND as u64) as usize
     }
     pub fn send(&mut self, now: Instant, seq: u32, len: usize, pipe: usize, limited: bool) {
@@ -137,6 +161,7 @@ impl Model {
             })
         {
             self.idle_resume = true;
+            self.aggregation = Default::default();
             self.reprobe.cancel();
         }
         self.sampler.send(
@@ -156,6 +181,7 @@ impl Model {
     ) -> usize {
         self.probe_limited = true;
         self.reprobe.cancel();
+        self.aggregation = Default::default();
         // The ten-round maximum can keep a sender at the old bottleneck
         // share long after another flow joins. After growth stalls, use a
         // congestion event to leave Startup early and limit the flight.
@@ -253,6 +279,7 @@ impl Model {
             }
             self.slot = (self.slot + 1) % WINDOW;
             self.rates[self.slot] = 0;
+            self.aggregation.rotate(self.slot);
         }
         self.rates[self.slot] = self.rates[self.slot].max(s.rate);
         let best = self.rates.iter().copied().max().unwrap_or(0);
@@ -321,6 +348,7 @@ impl Model {
             self.info.minimum_rtt_ms = Some(rtt.div_ceil(1000));
             self.min_at = now;
         }
+        let aggregate = sample.as_ref().is_some_and(|s| !s.limited) && !self.idle_resume;
         if let Some(s) = sample
             && self.observe(s, mss)
             && clear
@@ -333,6 +361,15 @@ impl Model {
             self.cycle = 0;
             self.cycle_start = now;
             self.probe_limited = false;
+        }
+        if aggregate && self.info.phase == BbrPhase::ProbeBw {
+            self.aggregation.update(
+                now,
+                self.info.bandwidth_bytes_per_second,
+                d.bytes,
+                *cwnd,
+                self.slot,
+            );
         }
         self.advance(now, ack, pipe, pipe.saturating_add(d.bytes), mss);
         if expired

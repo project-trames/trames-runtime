@@ -10,6 +10,16 @@ use trames_shared::io::{self, Read, Write};
 const ROUTER: Mac = [2, 0x54, 0x72, 0x61, 0, 1];
 const FRAME: usize = packet::MTU + 14;
 
+enum Output<'a> {
+    #[cfg(unix)]
+    Peer(Frame),
+    Ip {
+        protocol: u16,
+        bytes: &'a [u8],
+        mss: u16,
+    },
+}
+
 /// Native egress and DNS for an explicitly granted Ethernet device. Keep
 /// this object private to the device owner. Dropping it finishes the original
 /// namespace, including outstanding connects, native flows and DNS tickets.
@@ -66,23 +76,39 @@ impl EthernetGateway {
     /// Accept only an explicitly tagged aggregate. An invalid virtio
     /// header is a device error. Normal IP rejection remains a packet drop.
     pub fn ingress_tcp_batch(&mut self, frame: &Frame, header: &[u8]) -> bool {
+        self.tagged_tcp(&frame.0, header)
+    }
+
+    /// Same checks as `ingress_tcp_batch` on a monitor-owned, immutable
+    /// snapshot. The monitor must copy the complete guest descriptor
+    /// before calling. No bytes are retained by reference. As for ordinary
+    /// monitor input, discard a bad Ethernet frame before interpreting
+    /// device metadata. Only a device error returns `false`.
+    pub fn ingress_tcp_snapshot(&mut self, frame: &[u8], header: &[u8]) -> bool {
+        if Frame::check_link(frame, false).is_err() {
+            return true;
+        }
+        self.tagged_tcp(frame, header)
+    }
+
+    fn tagged_tcp(&mut self, frame: &[u8], header: &[u8]) -> bool {
+        let Some((eth, ip)) = frame.split_first_chunk::<14>() else {
+            return false;
+        };
+        let Some(batch) = crate::virtio::TcpBatch::parse(ip) else {
+            return false;
+        };
         if !self.private_gso
-            || !frame
-                .tcp_gso_header()
-                .is_some_and(|expected| expected == header)
+            || eth[12..] != batch.protocol.to_be_bytes()
+            || batch.header() != header
         {
             return false;
         }
         let key = self.network.0.key;
         let mut inner = self.network.0.fabric.0.borrow_mut();
-        if frame.source() != self.mac
-            || frame.destination() != ROUTER
-            || !self.accept_ip(
-                &mut inner,
-                key,
-                frame,
-                u16::from_le_bytes([header[4], header[5]]),
-            )
+        if eth[6..12] != self.mac
+            || eth[..6] != ROUTER
+            || !self.accept_ip(&mut inner, key, batch.protocol, ip, batch.mss)
         {
             inner.stats.dropped += 1;
         }
@@ -170,21 +196,22 @@ impl EthernetGateway {
             }
             return None;
         }
-        if frame.destination() != ROUTER || !self.accept_ip(&mut inner, key, frame, 0) {
+        if frame.destination() != ROUTER
+            || !self.accept_ip(&mut inner, key, frame.protocol(), frame.payload(), 0)
+        {
             inner.stats.dropped += 1;
         }
         None
     }
 
-    fn accept_ip(&self, inner: &mut Inner, key: u64, frame: &Frame, mss: u16) -> bool {
-        let data = frame.payload();
+    fn accept_ip(&self, inner: &mut Inner, key: u64, protocol: u16, data: &[u8], mss: u16) -> bool {
         let Some(h) = packet::header(data) else {
             return false;
         };
         let src = h.tuple.source.ip();
         let dst = h.tuple.destination.ip();
         let info = self.info();
-        if !match frame.protocol() {
+        if !match protocol {
             0x0800 => src == IpAddr::V4(info.ipv4),
             0x86dd => src == IpAddr::V6(info.ipv6),
             _ => false,
@@ -211,9 +238,14 @@ impl EthernetGateway {
         // descriptor tag, never promote an ordinary reassembled datagram.
         if mss != 0 {
             let now = inner.now();
-            return inner
-                .gateway
-                .ingress_tcp_batch(key, data.to_vec(), &h, &inner.nodes, now, mss);
+            return inner.gateway.ingress_tcp_batch(
+                key,
+                alloc::borrow::Cow::Borrowed(data),
+                &h,
+                &inner.nodes,
+                now,
+                mss,
+            );
         }
         let input = &mut inner.nodes.get_mut(&key).unwrap().gateway_rx;
         if !input.receive_packet(data.to_vec()) {
@@ -232,7 +264,58 @@ impl EthernetGateway {
     /// Advance the existing gateway and return complete Ethernet frames.
     /// Application callbacks run outside the fabric transaction.
     pub fn poll(&mut self) -> Vec<Frame> {
+        let destination = self.mac;
         let mut out = Vec::new();
+        self.drain_output(|packet| {
+            out.push(match packet {
+                #[cfg(unix)]
+                Output::Peer(frame) => frame,
+                Output::Ip {
+                    protocol, bytes, ..
+                } => Frame::build(ROUTER, destination, protocol, bytes),
+            })
+        });
+        out
+    }
+
+    /// Deliver the Ethernet header, payload and optional private virtio
+    /// header separately. A monitor can copy directly into a posted slot.
+    /// Ordering, grants and fragmentation match `poll`.
+    pub fn poll_slices(&mut self, mut receive: impl FnMut(&[u8; 14], &[u8], Option<[u8; 10]>)) {
+        let destination = self.mac;
+        self.drain_output(|packet| match packet {
+            #[cfg(unix)]
+            Output::Peer(frame) => {
+                let (eth, payload) = frame.0.split_first_chunk::<14>().unwrap();
+                receive(eth, payload, None);
+            }
+            Output::Ip {
+                protocol,
+                bytes,
+                mss,
+            } => {
+                let header = if mss == 0 {
+                    None
+                } else {
+                    let Some(batch) =
+                        crate::virtio::TcpBatch::parse(bytes).filter(|b| b.mss == mss)
+                    else {
+                        return;
+                    };
+                    Some(batch.header())
+                };
+                receive(
+                    &crate::ethernet::header(ROUTER, destination, protocol),
+                    bytes,
+                    header,
+                );
+            }
+        });
+    }
+
+    fn drain_output(&mut self, mut emit: impl FnMut(Output<'_>)) {
+        #[cfg(unix)]
+        let mut peers_out = Vec::new();
         #[cfg(unix)]
         if let Some(peers) = &mut self.peers {
             // Acknowledge the nested poller before rearming individual
@@ -247,7 +330,7 @@ impl EthernetGateway {
                     && frame.outer_protocol() != 0x8100
                     && (frame.multicast() || frame.destination() == self.mac)
                 {
-                    out.push(frame);
+                    peers_out.push(frame);
                 } else {
                     dropped += 1;
                 }
@@ -262,23 +345,37 @@ impl EthernetGateway {
             let node = inner.nodes.get_mut(&self.network.0.key).unwrap();
             core::mem::take(&mut node.port.rx)
         };
+        #[cfg(unix)]
+        for frame in peers_out {
+            emit(Output::Peer(frame));
+        }
         for (ip, meta) in packets {
+            let protocol = if ip[0] >> 4 == 4 { 0x0800 } else { 0x86dd };
             if meta.tcp_segment_size != 0 && self.private_gso {
-                let protocol = if ip[0] >> 4 == 4 { 0x0800 } else { 0x86dd };
-                out.push(Frame::build(ROUTER, self.mac, protocol, &ip));
+                emit(Output::Ip {
+                    protocol,
+                    bytes: &ip,
+                    mss: meta.tcp_segment_size,
+                });
                 continue;
             }
             self.serial = self.serial.wrapping_add(1);
-            let protocol = if ip[0] >> 4 == 4 { 0x0800 } else { 0x86dd };
-            if let Some(parts) = packet::fragment_link(ip, packet::MTU, self.serial) {
-                out.extend(
-                    parts
-                        .into_iter()
-                        .map(|p| Frame::build(ROUTER, self.mac, protocol, &p)),
-                );
+            if ip.len() <= packet::MTU {
+                emit(Output::Ip {
+                    protocol,
+                    bytes: &ip,
+                    mss: 0,
+                });
+            } else if let Some(parts) = packet::fragment_link(ip, packet::MTU, self.serial) {
+                for part in parts {
+                    emit(Output::Ip {
+                        protocol,
+                        bytes: &part,
+                        mss: 0,
+                    });
+                }
             }
         }
-        out
     }
 
     /// Register the gateway alongside other devices on the owner's wait.

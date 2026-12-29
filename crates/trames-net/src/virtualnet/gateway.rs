@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use alloc::borrow::Cow;
+use trames_tcpip_core::{device::PacketMeta, iface::TcpIngress};
 #[path = "icmp_gateway.rs"]
 mod icmp_gateway;
 use trames_shared::collections::{HashMap, HashSet};
@@ -28,7 +30,7 @@ fn set_tcp_class(socket: &native::Socket, class: u8) -> Result<()> {
     };
     socket.set_option(level, name, class.into())
 }
-struct TcpFlow {
+pub(super) struct TcpFlow {
     node: u64,
     tuple: Tuple,
     native: Arc<native::Socket>,
@@ -42,6 +44,124 @@ struct TcpFlow {
     native_eof: bool,
     write_shutdown: bool,
     last: Instant,
+}
+
+impl TcpFlow {
+    #[cfg(not(target_os = "none"))]
+    pub(super) fn native(&self) -> Arc<native::Socket> {
+        self.native.clone()
+    }
+
+    pub(super) fn interests(&self, t: &tcp::Socket) -> u16 {
+        (if !self.native_eof && t.may_send() && t.send_queue() < t.send_capacity() {
+            1
+        } else {
+            0
+        }) | if t.can_recv() { 4 } else { 0 }
+    }
+
+    // The whole flow, including the only reader of this socket, travels
+    // with the two transports during a private data turn.
+    pub(super) fn service_one(&mut self, t: &mut tcp::Socket) {
+        let events = self.interests(t);
+        if events != 0 {
+            self.ready = native::ready_many(&[(&self.native, events)])[0];
+            // EOF, urgent data and abort all make the pair ineligible.
+            // Normal polling then owns FIN/RST and flow removal.
+            self.relay(t);
+        }
+    }
+
+    // The ordinary gateway and a single connection use identical urgent
+    // data, short write, error and half-close handling.
+    fn relay(&mut self, t: &mut tcp::Socket) -> bool {
+        if t.can_recv() && self.ready & (4 | 8 | 16 | 32) != 0 {
+            let mark = t.urgent_offset();
+            let limit = match mark {
+                Some(0) => 1,
+                Some(n) => n,
+                None => GATEWAY_BUFFER,
+            };
+            let data = t
+                .peek(t.recv_queue().min(GATEWAY_BUFFER).min(limit))
+                .unwrap();
+            #[cfg(test)]
+            {
+                self.io_attempts += 1;
+            }
+            match self
+                .native
+                .send(data, if mark == Some(0) { MSG_OOB } else { 0 }, None)
+            {
+                Ok(n) => {
+                    let _ = t.discard_received(n);
+                    self.last = Instant::now();
+                }
+                Err(NetError(11)) => self.ready &= !4,
+                Err(_) => {
+                    t.abort();
+                    return false;
+                }
+            }
+        }
+        if !t.may_recv() && !self.write_shutdown {
+            let _ = self.native.shutdown(1);
+            self.write_shutdown = true;
+        }
+        let room = t.send_capacity() - t.send_queue();
+        if !self.native_eof && t.may_send() && room > 0 && self.ready & (1 | 8 | 16 | 32) != 0 {
+            // The native endpoint reads urgent bytes inline. A normal read
+            // before a pending mark stops at it; relay the marked byte alone.
+            // This flow is the only reader. Consume POLLIN exactly once:
+            // reusing it in a later packet round could sample SIOCATMARK
+            // on an empty buffer, then receive a fresh urgent byte inline.
+            // The next fabric turn samples the remaining data or EOF.
+            self.ready &= !1;
+            let at_mark = match self.native.at_mark() {
+                Ok(mark) => mark,
+                #[cfg(windows)]
+                Err(NetError(95)) => {
+                    // The native provider cannot expose a reliable urgent
+                    // position. Abort rather than mark or omit normal bytes.
+                    t.abort();
+                    return false;
+                }
+                Err(_) => false,
+            };
+            let count = if at_mark { 1 } else { room.min(GATEWAY_BUFFER) };
+            #[cfg(test)]
+            {
+                self.io_attempts += 1;
+            }
+            // The reservation is invisible to TCP on a would-block
+            // return, EOF, or rejected host input. Do not advance the
+            // send sequence until an ordinary protocol turn.
+            let received = t
+                .send_with(count, |out| {
+                    let result = self.native.receive_gateway(out);
+                    (result.as_ref().copied().unwrap_or(0), result)
+                })
+                .unwrap_or(Err(NetError(11)));
+            match received {
+                Ok(0) => {
+                    self.native_eof = true;
+                    t.close();
+                }
+                Ok(_) => {
+                    if at_mark {
+                        t.mark_last_sent_urgent();
+                    }
+                    self.last = Instant::now();
+                }
+                Err(NetError(11)) => {}
+                Err(_) => {
+                    t.abort();
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 struct UdpFlow {
@@ -192,6 +312,65 @@ impl Gateway {
         flow.last = Instant::now();
         Some((flow.view.clone(), flow.input))
     }
+    #[cfg(not(target_os = "none"))]
+    pub(super) fn peer_handle(
+        &self,
+        node: u64,
+        tuple: Tuple,
+        owner: &Arc<SocketMeta>,
+    ) -> Option<SocketHandle> {
+        let f = &self.tcp[self.tcp.find(node, tuple)?];
+        (f.owner.as_ptr() == Arc::as_ptr(owner)).then_some(f.handle)?
+    }
+
+    // The only other users of this table are full fabric turns. They
+    // restore every pair before taking snapshots or recycling slots.
+    pub(super) fn take_peer(
+        &mut self,
+        node: u64,
+        tuple: Tuple,
+        owner: &Weak<SocketMeta>,
+        handle: SocketHandle,
+    ) -> Option<TcpFlow> {
+        let index = self.tcp.find(node, tuple)?;
+        let f = &self.tcp[index];
+        let key = crate::conntrack::Key { protocol: 6, tuple };
+        let route = self.routed.get(&key)?;
+        let meta = owner.upgrade()?;
+        let ns = meta.state.borrow();
+        let class = ns.udp_options[usize::from(tuple.destination.is_ipv6())]
+            .fields
+            .traffic_class
+            .unwrap_or(0)
+            & !3;
+        if !f.owner.ptr_eq(owner)
+            || f.handle != Some(handle)
+            || f.syn.is_some()
+            || f.native_eof
+            || f.write_shutdown
+            || f.traffic_class != class
+            || route.node != node
+            || route.original != key
+            || route.input != 2
+            || !self.node.port.rx.is_empty()
+            || !self.node.port.tx.is_empty()
+        {
+            return None;
+        }
+        Some(self.tcp.remove(index))
+    }
+
+    pub(super) fn return_peer(&mut self, f: TcpFlow, traffic: bool) {
+        if traffic {
+            let key = crate::conntrack::Key {
+                protocol: 6,
+                tuple: f.tuple,
+            };
+            self.routed.get_mut(&key).expect("paired route").last = Instant::now();
+        }
+        self.tcp.insert(f.node, f.tuple, f);
+    }
+
     pub fn pending_handles(&self) -> usize {
         self.tcp.iter().filter(|f| f.handle.is_none()).count()
     }
@@ -238,12 +417,12 @@ impl Gateway {
         nodes: &BTreeMap<u64, Box<Node>>,
         now: trames_tcpip_core::time::Instant,
     ) -> bool {
-        self.ingress_tcp_batch(key, p, h, nodes, now, 0)
+        self.ingress_tcp_batch(key, Cow::Owned(p), h, nodes, now, 0)
     }
     pub(super) fn ingress_tcp_batch(
         &mut self,
         key: u64,
-        p: Vec<u8>,
+        p: Cow<'_, [u8]>,
         h: &packet::Header,
         nodes: &BTreeMap<u64, Box<Node>>,
         now: trames_tcpip_core::time::Instant,
@@ -271,10 +450,10 @@ impl Gateway {
                 || !crate::conntrack::key(&p).is_some_and(|k| self.routed.contains_key(&k)))
         {
             if mss != 0 {
-                return self.node.port.receive_batch(p, 0, mss);
+                return self.node.port.receive_batch(p.into_owned(), 0, mss);
             }
             let before = self.node.port.rx.len();
-            if !self.node.port.receive_packet(p) {
+            if !self.node.port.receive_packet(p.into_owned()) {
                 return false;
             }
             // Examine only a newly queued complete segment, after any IP
@@ -315,9 +494,21 @@ impl Gateway {
             let Ok(t) = Tcp::parse(&p[h.offset..]) else {
                 return false;
             };
-            if !transport::valid_checksum(tuple.source.ip(), dest.ip(), 6, &p[h.offset..]) {
-                return false;
-            }
+            let record = if mss != 0 {
+                let meta = PacketMeta {
+                    tcp_segment_size: mss,
+                    ..Default::default()
+                };
+                let Ok(record) = TcpIngress::parse(&p, meta) else {
+                    return false;
+                };
+                Some(record)
+            } else {
+                if !transport::valid_checksum(tuple.source.ip(), dest.ip(), 6, &p[h.offset..]) {
+                    return false;
+                }
+                None
+            };
             if self.tcp.find(key, tuple).is_none() && t.has(SYN) && !t.has(ACK) {
                 if !self.tcp.try_reserve_one() {
                     self.rejected += 1;
@@ -362,7 +553,7 @@ impl Gateway {
                         native,
                         traffic_class,
                         handle: None,
-                        syn: Some(p),
+                        syn: Some(p.into_owned()),
                         owner,
                         #[cfg(test)]
                         io_attempts: 0,
@@ -387,11 +578,24 @@ impl Gateway {
                 if f.handle.is_none() {
                     return true;
                 }
+                // A private NIC supplies a complete, checked record. Keep
+                // prior wire input ahead of it, including FIN or a new SYN.
+                if let Some(record) = record {
+                    if self.node.port.rx.is_empty()
+                        && self.node.port.tx.len() < packet::QUEUE
+                        && self
+                            .node
+                            .iface
+                            .receive_tcp(now, &mut self.node.sockets, record)
+                    {
+                        return true;
+                    }
+                }
             }
             if mss != 0 {
-                return self.node.port.receive_batch(p, 0, mss);
+                return self.node.port.receive_batch(p.into_owned(), 0, mss);
             }
-            self.node.port.receive_packet(p)
+            self.node.port.receive_packet(p.into_owned())
         } else if h.protocol == 17 {
             if h.first && !self.udp_handles.contains_key(&dest) {
                 if self.udp_handles.try_reserve(1).is_err() {
@@ -404,7 +608,7 @@ impl Gateway {
                 }
                 self.udp_handles.insert(dest, self.node.sockets.add(u));
             }
-            let accepted = self.node.port.receive_packet(p);
+            let accepted = self.node.port.receive_packet(p.into_owned());
             self.node
                 .iface
                 .poll(now, &mut self.node.port, &mut self.node.sockets);
@@ -725,92 +929,8 @@ impl Gateway {
                 gone.push(index);
                 continue;
             }
-            if t.can_recv() && flow.ready & (4 | 8 | 16 | 32) != 0 {
-                let mark = t.urgent_offset();
-                let limit = match mark {
-                    Some(0) => 1,
-                    Some(n) => n,
-                    None => GATEWAY_BUFFER,
-                };
-                let data = t
-                    .peek(t.recv_queue().min(GATEWAY_BUFFER).min(limit))
-                    .unwrap();
-                #[cfg(test)]
-                {
-                    flow.io_attempts += 1;
-                }
-                match flow
-                    .native
-                    .send(data, if mark == Some(0) { MSG_OOB } else { 0 }, None)
-                {
-                    Ok(n) => {
-                        let _ = t.discard_received(n);
-                        flow.last = Instant::now();
-                    }
-                    Err(NetError(11)) => flow.ready &= !4,
-                    Err(_) => {
-                        t.abort();
-                        gone.push(index);
-                        continue;
-                    }
-                }
-            }
-            if !t.may_recv() && !flow.write_shutdown {
-                let _ = flow.native.shutdown(1);
-                flow.write_shutdown = true;
-            }
-            let room = t.send_capacity() - t.send_queue();
-            if !flow.native_eof && t.may_send() && room > 0 && flow.ready & (1 | 8 | 16 | 32) != 0 {
-                // The native endpoint reads urgent bytes inline. A normal read
-                // before a pending mark stops at it; relay the marked byte alone.
-                // This flow is the only reader. Consume POLLIN exactly once:
-                // reusing it in a later packet round could sample SIOCATMARK
-                // on an empty buffer, then receive a fresh urgent byte inline.
-                // The next fabric turn samples the remaining data or EOF.
-                flow.ready &= !1;
-                let at_mark = match flow.native.at_mark() {
-                    Ok(mark) => mark,
-                    #[cfg(windows)]
-                    Err(NetError(95)) => {
-                        // The native provider cannot expose a reliable urgent
-                        // position. Abort rather than mark or omit normal bytes.
-                        t.abort();
-                        gone.push(index);
-                        continue;
-                    }
-                    Err(_) => false,
-                };
-                let count = if at_mark { 1 } else { room.min(GATEWAY_BUFFER) };
-                #[cfg(test)]
-                {
-                    flow.io_attempts += 1;
-                }
-                // The reservation is invisible to TCP on a would-block
-                // return, EOF, or rejected host input. Do not advance the
-                // send sequence until an ordinary protocol turn.
-                let received = t
-                    .send_with(count, |out| {
-                        let result = flow.native.receive_gateway(out);
-                        (result.as_ref().copied().unwrap_or(0), result)
-                    })
-                    .unwrap_or(Err(NetError(11)));
-                match received {
-                    Ok(0) => {
-                        flow.native_eof = true;
-                        t.close();
-                    }
-                    Ok(_) => {
-                        if at_mark {
-                            t.mark_last_sent_urgent();
-                        }
-                        flow.last = Instant::now();
-                    }
-                    Err(NetError(11)) => {}
-                    Err(_) => {
-                        t.abort();
-                        gone.push(index);
-                    }
-                }
+            if !flow.relay(t) {
+                gone.push(index);
             }
         }
         // Flush an abort's RST before freeing its state.
@@ -1013,11 +1133,7 @@ impl Gateway {
         for f in self.tcp.iter() {
             let events = if let Some(h) = f.handle {
                 let t = self.node.sockets.get::<tcp::Socket>(h);
-                (if !f.native_eof && t.may_send() && t.send_queue() < t.send_capacity() {
-                    1
-                } else {
-                    0
-                }) | if t.can_recv() { 4 } else { 0 }
+                f.interests(t)
             } else {
                 4
             };

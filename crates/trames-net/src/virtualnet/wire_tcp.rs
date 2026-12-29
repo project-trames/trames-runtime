@@ -15,7 +15,7 @@ use crate::{
 use trames_shared::{Custody, IoSignal, IoSubscription, Readiness};
 use trames_tcpip_core::{
     device::{Packet, PacketMeta},
-    iface::TcpQueue,
+    iface::{TcpIngress, TcpQueue},
     time::Instant as Tick,
 };
 
@@ -463,28 +463,29 @@ impl Exchange {
         let mut traffic = Traffic::default();
         self.channel
             .receive_ip(64, &mut self.rx, |protocol, bytes| {
-                let Some(h) = packet::header(bytes) else {
-                    return false;
-                };
-                if h.protocol != 6
-                    || h.fragmented
-                    || (protocol == 0x0800) != h.tuple.source.is_ipv4()
-                {
-                    return false;
-                }
-                let Some(flow) = self.flows.get(&Tuple {
-                    source: h.tuple.destination,
-                    destination: h.tuple.source,
-                }) else {
-                    return false;
-                };
                 let meta = PacketMeta {
                     ingress_index: 2,
                     ..Default::default()
                 };
-                // The queue validates both checksums before accepting the
-                // borrowed record, including every segment of a GRO run.
-                if !self.queue.receive_slice(now, bytes, meta) {
+                let Ok(record) = TcpIngress::parse(bytes, meta) else {
+                    return false;
+                };
+                if protocol
+                    != if record.source().is_ipv4() {
+                        0x0800
+                    } else {
+                        0x86dd
+                    }
+                {
+                    return false;
+                }
+                let Some(flow) = self.flows.get(&Tuple {
+                    source: record.destination(),
+                    destination: record.source(),
+                }) else {
+                    return false;
+                };
+                if !self.queue.receive_checked(now, record) {
                     return false;
                 }
                 self.stats.rx_packets += 1;

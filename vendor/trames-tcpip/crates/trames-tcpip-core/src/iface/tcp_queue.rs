@@ -1,10 +1,9 @@
 //! Borrow established transports from one socket table. Listener selection,
 //! binding and connection admission remain on the original interface.
-use super::{Instant, Interface, SocketHandle, SocketSet};
+use super::{Instant, Interface, SocketHandle, SocketSet, TcpIngress};
 use crate::{
     device::{Batch, Packet, PacketMeta, gro::TcpGro},
     socket::{Shared, tcp},
-    wire::{ip, transport},
 };
 use alloc::{
     collections::{BTreeMap, VecDeque},
@@ -138,7 +137,18 @@ impl TcpQueue {
     /// flow. An exception, including a FIN, returns the intact packet to the
     /// caller for ordered handoff. Poll still verifies the checksums.
     pub fn receive(&mut self, now: Instant, packet: Packet) -> Result<(), Packet> {
-        if self.accepts(now, &packet.0, packet.1).is_none() {
+        if packet.1.tcp_segment_size != 0 || !self.has_room() {
+            return Err(packet);
+        }
+        let Ok((p, t)) = TcpIngress::headers(&packet.0, packet.1) else {
+            return Err(packet);
+        };
+        if !self.accepts(
+            now,
+            SocketAddr::new(p.header.destination, t.dst_port),
+            SocketAddr::new(p.header.source, t.src_port),
+            packet.1.ingress_index,
+        ) {
             return Err(packet);
         }
         self.gro.seal(&mut self.link.rx, false);
@@ -154,53 +164,49 @@ impl TcpQueue {
     /// On false the caller retains the packet for ordered handoff, as for
     /// [`Self::receive`]. The queue never retains a reference to the slice.
     pub fn receive_slice(&mut self, now: Instant, bytes: &[u8], meta: PacketMeta) -> bool {
-        let Some((p, t)) = self.accepts(now, bytes, meta) else {
-            return false;
-        };
-        let h = p.header;
-        if !p.valid_checksum()
-            || !transport::valid_checksum(h.source, h.destination, h.protocol, p.payload)
+        self.has_room()
+            && TcpIngress::parse(bytes, meta).is_ok_and(|record| self.receive_checked(now, record))
+    }
+
+    /// Queue the same checked record that a driver used for steering.
+    /// As with [Self::receive_slice], accept only individual wire packets.
+    /// The queue owns its copy before this call returns.
+    pub fn receive_checked(&mut self, now: Instant, record: TcpIngress<'_>) -> bool {
+        if record.meta.tcp_segment_size != 0
+            || !self.has_room()
+            || !self.accepts(
+                now,
+                record.destination(),
+                record.source(),
+                record.meta.ingress_index,
+            )
         {
             return false;
         }
-        self.gro.append(&mut self.link.rx, bytes, meta, p, t);
+        self.gro.append(
+            &mut self.link.rx,
+            record.bytes,
+            record.meta,
+            record.ip,
+            record.tcp,
+        );
         true
     }
 
-    fn accepts<'a>(
+    fn has_room(&self) -> bool {
+        self.link.receive_capacity() > self.gro.extra
+    }
+
+    fn accepts(
         &mut self,
         now: Instant,
-        bytes: &'a [u8],
-        meta: PacketMeta,
-    ) -> Option<(ip::IpPacket<'a>, transport::Tcp<'a>)> {
-        if self.link.receive_capacity() <= self.gro.extra {
-            return None;
-        }
-        let p = ip::IpPacket::parse(bytes).ok()?;
-        let h = p.header;
-        if h.protocol != ip::TCP
-            || p.fragment.is_some()
-            || p.prefix.len() != h.size()
-            || p.prefix.len() + p.payload.len() != bytes.len()
-            || meta.tcp_segment_size != 0
-            || meta.udp_segment_size != 0
-        {
-            return None;
-        }
-        let t = transport::Tcp::parse(p.payload).ok()?;
-        if !t.has(transport::ACK)
-            || t.has(transport::SYN | transport::FIN | transport::RST | transport::URG)
-        {
-            return None;
-        }
-        let local = SocketAddr::new(h.destination, t.dst_port);
-        let remote = SocketAddr::new(h.source, t.src_port);
-        self.sockets.reconcile(now);
-        let id = self.sockets.stream(local, remote, meta.ingress_index)?;
+        local: SocketAddr,
+        remote: SocketAddr,
+        ingress: u32,
+    ) -> bool {
         self.sockets
-            .get::<tcp::Socket>(id)
-            .can_aggregate()
-            .then_some((p, t))
+            .tcp_flow(now, local, remote, ingress)
+            .is_some_and(|id| self.sockets.get::<tcp::Socket>(id).can_aggregate())
     }
 
     /// Run a bounded ordinary protocol turn. A blocked output remains in

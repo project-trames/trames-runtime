@@ -68,6 +68,22 @@ struct Queue {
     active: Vec<bool>,
     free: Vec<u16>,
 }
+
+struct Transmission<'a> {
+    header: [u8; HEADER],
+    ethernet: Option<[u8; 14]>,
+    bytes: &'a [u8],
+}
+
+impl<'a> Transmission<'a> {
+    fn frame(frame: &'a EthernetFrame, header: [u8; HEADER]) -> Self {
+        Self {
+            header,
+            ethernet: None,
+            bytes: &frame.0,
+        }
+    }
+}
 // The device never owns the driver indices, free list or active set.
 // All device-returned indices are validated before addressing the grant.
 impl Queue {
@@ -95,7 +111,7 @@ impl Queue {
             .load(Acquire)
             .wrapping_sub(self.retired.load(Relaxed))
     }
-    fn post(&mut self, packet: Option<(&EthernetFrame, [u8; HEADER])>) {
+    fn post(&mut self, packet: Option<Transmission<'_>>) {
         let id = self.free.pop().unwrap();
         let slot = self.slot(id);
         let desc = (self.base + 16 * usize::from(id)) as *mut u64;
@@ -106,12 +122,18 @@ impl Queue {
         // SAFETY: the descriptor and slot are private until avail.idx
         // release. No chain, indirect access or shared payload alias.
         unsafe {
-            let (len, flags) = if let Some((frame, header)) = packet {
+            let (len, flags) = if let Some(packet) = packet {
                 let buf = (self.base + slot) as *mut u8;
-                buf.copy_from_nonoverlapping(header.as_ptr(), HEADER);
-                buf.add(HEADER)
-                    .copy_from_nonoverlapping(frame.0.as_ptr(), frame.0.len());
-                (frame.0.len() + HEADER, 0)
+                let start = HEADER + packet.ethernet.as_ref().map_or(0, |h| h.len());
+                assert!(packet.bytes.len() <= self.layout.stride - start);
+                buf.copy_from_nonoverlapping(packet.header.as_ptr(), HEADER);
+                if let Some(eth) = packet.ethernet {
+                    buf.add(HEADER)
+                        .copy_from_nonoverlapping(eth.as_ptr(), eth.len());
+                }
+                buf.add(start)
+                    .copy_from_nonoverlapping(packet.bytes.as_ptr(), packet.bytes.len());
+                (start + packet.bytes.len(), 0)
             } else {
                 (self.layout.stride, WRITE)
             };
@@ -254,7 +276,7 @@ impl Nic {
             return 1;
         }
         if !self.tx.free.is_empty() {
-            self.tx.post(Some((&frame, header)));
+            self.tx.post(Some(Transmission::frame(&frame, header)));
         } else if self.backlog.len() < usize::from(self.tx.layout.count) {
             self.backlog.push_back((frame, header));
         } else {
@@ -277,7 +299,7 @@ impl Nic {
             let Some((frame, header)) = self.backlog.pop_front() else {
                 break;
             };
-            self.tx.post(Some((&frame, header)));
+            self.tx.post(Some(Transmission::frame(&frame, header)));
         }
     }
 }
@@ -305,6 +327,33 @@ impl ExternalLink for Nic {
             return 1;
         };
         self.submit(frame, header)
+    }
+    fn send_tcp_parts(
+        &mut self,
+        source: [u8; 6],
+        destination: [u8; 6],
+        protocol: u16,
+        ip: &[u8],
+    ) -> usize {
+        if !self.private_gso || self.events.is_none() {
+            return 1;
+        }
+        let Some(batch) = TcpBatch::parse(ip).filter(|b| b.protocol == protocol) else {
+            return 1;
+        };
+        if self.tx.free.is_empty() {
+            // Let the existing completion and backlog path take ownership.
+            return self.submit(
+                EthernetFrame::build(source, destination, protocol, ip),
+                batch.header(),
+            );
+        }
+        self.tx.post(Some(Transmission {
+            header: batch.header(),
+            ethernet: Some(crate::ethernet::header(source, destination, protocol)),
+            bytes: ip,
+        }));
+        0
     }
     fn flush(&mut self) -> usize {
         if self.events.is_some() {

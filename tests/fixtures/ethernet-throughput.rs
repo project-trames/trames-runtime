@@ -575,7 +575,7 @@ fn row(case: Case, ctx: &Arc<Context>, sample: usize, seconds: f64, iterations: 
 // existing comparisons of physical and Unix links retain their case set.
 // Warm the congestion window, transfer a fixed byte count, verify the
 // contents including a short last read, and require a clean half-close.
-fn gateway_download(sample: usize, seconds: f64) {
+fn gateway_download(sample: usize, seconds: f64, flows: usize) {
     use std::net::Shutdown;
     const CHUNK: usize = 65536;
     const WARM: usize = 8 * CHUNK;
@@ -587,82 +587,140 @@ fn gateway_download(sample: usize, seconds: f64) {
     f.map_host_ip("198.18.0.1".parse().unwrap(), "127.0.0.1".parse().unwrap())
         .unwrap();
     let net = Network::virtual_network(&f, 2, NetworkMode::Outbound).unwrap();
-    let client = net.socket(2, 1, 0).unwrap();
-    client.set_option(1, 8, 262144).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let wait = |events| {
-        let left = deadline.saturating_duration_since(Instant::now());
-        assert!(!left.is_zero(), "gateway stalled");
-        trames_net::wait(&[(client.clone(), events)], left).unwrap();
-    };
-    let address = format!("198.18.0.1:{port}").parse().unwrap();
-    match client.connect(address) {
-        Ok(()) => {}
-        Err(NetError(115)) => {
-            while !client.connect_complete().unwrap() {
-                wait(4);
+    // All connections share one NIC, one gateway and one listening port.
+    // Warm each pair before releasing any timed host writes. The payload
+    // differs per flow so a misplaced segment cannot pass byte validation.
+    let mut pairs = Vec::new();
+    for id in 0..flows {
+        let client = net.socket(2, 1, 0).unwrap();
+        client.set_option(1, 8, 262144).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let wait = |events| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "gateway stalled");
+            trames_net::wait(&[(client.clone(), events)], left).unwrap();
+        };
+        let address = format!("198.18.0.1:{port}").parse().unwrap();
+        match client.connect(address) {
+            Ok(()) => {}
+            Err(NetError(115)) => {
+                while !client.connect_complete().unwrap() {
+                    wait(4);
+                }
             }
+            other => panic!("gateway connect: {other:?}"),
         }
-        other => panic!("gateway connect: {other:?}"),
+        let host = listener.accept().unwrap().0;
+        host.set_write_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        pairs.push((client, host, id));
     }
-    let mut host = listener.accept().unwrap().0;
-    host.set_write_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
-    let chunk = (0..CHUNK).map(|n| (n % 251) as u8).collect::<Vec<_>>();
-    let receive = |size: usize| {
-        let mut offset = 0;
-        let mut calls = 0;
-        loop {
-            match client.recv(CHUNK.min(size - offset), 0) {
-                Ok(r) => {
-                    assert!(!r.data.is_empty());
-                    let pos = offset % CHUNK;
-                    let n = (CHUNK - pos).min(r.data.len());
-                    assert_eq!(&r.data[..n], &chunk[pos..pos + n]);
-                    assert_eq!(&r.data[n..], &chunk[..r.data.len() - n]);
-                    offset += r.data.len();
-                    calls += 1;
-                    if offset == size {
-                        return calls;
+    let (elapsed, calls, waits) = std::thread::scope(|scope| {
+        let (warmed, warmup) = std::sync::mpsc::channel();
+        let mut readers = Vec::new();
+        let mut writers = Vec::new();
+        let mut triggers = Vec::new();
+        for (client, mut host, id) in pairs {
+            let chunk: Arc<[u8]> = (0..CHUNK).map(|n| ((n + id) % 251) as u8).collect();
+            let data = chunk.clone();
+            let (begin, ready) = std::sync::mpsc::sync_channel(1);
+            triggers.push(begin);
+            writers.push(scope.spawn(move || {
+                for _ in 0..WARM / CHUNK {
+                    host.write_all(&data).unwrap();
+                }
+                ready.recv_timeout(Duration::from_secs(60)).unwrap();
+                for _ in 0..blocks {
+                    host.write_all(&data).unwrap();
+                }
+                host.write_all(&data[..17]).unwrap();
+                host.shutdown(Shutdown::Write).unwrap();
+            }));
+            let warmed = warmed.clone();
+            readers.push(scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let wait = |events| {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    assert!(!left.is_zero(), "gateway stalled");
+                    trames_net::wait(&[(client.clone(), events)], left).unwrap();
+                };
+                let receive = |size: usize| {
+                    let mut offset = 0;
+                    let mut calls = 0;
+                    let mut waits = 0;
+                    loop {
+                        match client.recv(CHUNK.min(size - offset), 0) {
+                            Ok(r) => {
+                                assert!(!r.data.is_empty());
+                                let pos = offset % CHUNK;
+                                let n = (CHUNK - pos).min(r.data.len());
+                                assert_eq!(&r.data[..n], &chunk[pos..pos + n]);
+                                assert_eq!(&r.data[n..], &chunk[..r.data.len() - n]);
+                                offset += r.data.len();
+                                calls += 1;
+                                if offset == size {
+                                    return (calls, waits);
+                                }
+                            }
+                            Err(NetError(11)) => {
+                                waits += 1;
+                                wait(1);
+                            }
+                            Err(e) => panic!("gateway read: {e:?}"),
+                        }
+                    }
+                };
+
+                receive(WARM);
+                warmed.send(()).unwrap();
+                let calls = receive(total);
+                let done = Instant::now();
+                loop {
+                    match client.recv(1, 0) {
+                        Err(NetError(11)) => wait(1),
+                        Ok(r) if r.data.is_empty() => break,
+                        other => panic!("expected EOF, got {:?}", other.map(|r| r.data.len())),
                     }
                 }
-                Err(NetError(11)) => wait(1),
-                Err(e) => panic!("gateway read: {e:?}"),
-            }
+
+                (done, calls)
+            }));
         }
-    };
-    let (begin, ready) = std::sync::mpsc::sync_channel(0);
-    let (elapsed, calls) = std::thread::scope(|scope| {
-        let chunk = &chunk;
-        let sender = scope.spawn(move || {
-            for _ in 0..WARM / CHUNK {
-                host.write_all(chunk).unwrap();
-            }
-            ready.recv_timeout(Duration::from_secs(60)).unwrap();
-            for _ in 0..blocks {
-                host.write_all(chunk).unwrap();
-            }
-            host.write_all(&chunk[..17]).unwrap();
-            host.shutdown(Shutdown::Write).unwrap();
-        });
-        receive(WARM);
+        drop(warmed);
+        for _ in 0..flows {
+            warmup.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
         let start = Instant::now();
-        begin.send(()).unwrap();
-        let calls = receive(total);
-        let elapsed = start.elapsed().as_secs_f64();
-        sender.join().unwrap();
-        (elapsed, calls)
-    });
-    loop {
-        match client.recv(1, 0) {
-            Err(NetError(11)) => wait(1),
-            Ok(r) if r.data.is_empty() => break,
-            other => panic!("expected EOF, got {:?}", other.map(|r| r.data.len())),
+        for begin in triggers {
+            begin.send(()).unwrap();
         }
+        let mut finish = start;
+        let mut calls = 0;
+        let mut waits = 0;
+        for reader in readers {
+            let (done, (count, slept)) = reader.join().unwrap();
+            finish = finish.max(done);
+            calls += count;
+            waits += slept;
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        ((finish - start).as_secs_f64(), calls, waits)
+    });
+    let sent = flows * (blocks + 1);
+    let total = flows * total;
+    eprintln!("gateway waits={waits}");
+    #[cfg(feature = "tcp-counters")]
+    {
+        let stats = f.offload_stats();
+        eprintln!(
+            "gateway payload={} batches={} logical={} dropped={}",
+            stats.tcp_payload_bytes, stats.tcp_batches, stats.tcp_segments, f.stats().dropped
+        );
     }
-    let sent = blocks + 1;
     println!(
-        "gateway_nat,tcp,download,{CHUNK},1,{sample},{elapsed:.6},{total},{total},{sent},{calls},0,0,ok"
+        "gateway_nat,tcp,download,{CHUNK},{flows},{sample},{elapsed:.6},{total},{total},{sent},{calls},0,0,ok"
     );
 }
 
@@ -790,9 +848,12 @@ fn main() {
             }
         }
     }
-    if filter == "gateway_nat:tcp:download:1" {
+    if let Some(flows @ (1 | 4 | 8)) = filter
+        .strip_prefix("gateway_nat:tcp:download:")
+        .and_then(|s| s.parse().ok())
+    {
         for sample in 0..samples {
-            gateway_download(sample, seconds);
+            gateway_download(sample, seconds, flows);
         }
     }
     if filter.is_empty() || filter == "gateway_nat:tcp:bulk:256" {

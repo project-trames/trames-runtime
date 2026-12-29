@@ -17,9 +17,11 @@ import tempfile
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('samples', nargs='?', type=int, default=3, help='samples per case (default: 3)')
-parser.add_argument('seconds', nargs='?', type=float, default=0.5, help='bulk-send window per sample')
+parser.add_argument('seconds', nargs='?', type=float, default=0.5,
+                    help='bulk-send window per sample. For gateway downloads each unit selects 4096 chunks of 64 KiB per stream')
 parser.add_argument('rtt_iterations', nargs='?', type=int, default=2000, help='timed echoes per RTT sample')
-parser.add_argument('--filter', default='', help='path:protocol:test:flows[:bytes], e.g. cross_process_wire:tcp:mixed:4 for four bulk streams plus a 64-byte RTT probe')
+parser.add_argument('--filter', default='',
+                    help='path:protocol:test:flows[:bytes], e.g. gateway_nat:tcp:download:4 for four downloads or cross_process_wire:tcp:mixed:4 for four bulk streams plus a 64-byte RTT probe')
 parser.add_argument('--runtime', type=Path, help='build the same fixture against another local Runtime checkout')
 parser.add_argument('--allocator', choices=('system', 'bomalloc'), default='system',
                     help='select the benchmark allocator for both endpoints (default: system)')

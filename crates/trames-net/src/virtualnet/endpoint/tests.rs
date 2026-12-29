@@ -32,6 +32,43 @@ fn wait(g: &EthernetGateway) {
 }
 
 #[test]
+fn private_snapshot_preserves_ethernet_drops_and_device_errors() {
+    let mut gateway = EthernetGateway::new(2, NetworkMode::Outbound).unwrap();
+    let ip = crate::conntrack::message(
+        "10.0.0.2:4100".parse().unwrap(),
+        "10.0.0.3:4101".parse().unwrap(),
+        6,
+        0x18,
+        &[5; 4096],
+    );
+    let frame = Frame::build(gateway.mac, ROUTER, 0x0800, &ip);
+    let header = frame.tcp_gso_header().unwrap();
+    assert!(!gateway.ingress_tcp_snapshot(&frame.0, &header));
+    gateway.enable_private_tcp_gso();
+    let mut bad = header;
+    bad[4] ^= 1;
+    assert!(!gateway.ingress_tcp_snapshot(&frame.0, &bad));
+    let dropped = gateway.stats().dropped;
+    let mut bytes = frame.0.to_vec();
+    for source in [[0; 6], [1; 6]] {
+        bytes[6..12].copy_from_slice(&source);
+        assert!(Frame::new(&bytes).is_err());
+        assert!(gateway.ingress_tcp_snapshot(&bytes, &bad));
+    }
+    bytes[6..12].copy_from_slice(&gateway.mac);
+    bytes[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+    assert!(Frame::new(&bytes[..17]).is_err());
+    assert!(gateway.ingress_tcp_snapshot(&bytes[..17], &bad));
+    assert_eq!(gateway.stats().dropped, dropped);
+    // A valid Ethernet header with the wrong destination passes the
+    // device check and reaches ordinary gateway policy.
+    bytes.copy_from_slice(&frame.0);
+    bytes[0] ^= 2;
+    assert!(gateway.ingress_tcp_snapshot(&bytes, &header));
+    assert_eq!(gateway.stats().dropped, dropped + 1);
+}
+
+#[test]
 fn wildcard_publications_own_only_the_requested_address_family() {
     for kind in [1, 2] {
         for first_v6 in [true, false] {

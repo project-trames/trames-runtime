@@ -54,7 +54,7 @@ struct Half {
     socket: tcp::Socket,
     link: VirtualTcp,
     read: TcpRead,
-    path: TcpPath,
+    path: Option<TcpPath>,
     ready: Option<Arc<Readiness>>,
     outgoing: OffloadStats,
     ip_bytes: u64,
@@ -63,12 +63,71 @@ struct Half {
 struct Exchange {
     started: Instant,
     halves: [Half; 2],
+    // Slot zero is the client. A gateway peer has no application
+    // descriptor or route of its own and uses the client's reverse path.
+    relay: Option<gateway::TcpFlow>,
     // Only a live protocol driver needs to be notified about new deadlines.
     drivers: Vec<Weak<Readiness>>,
     scheduled: Option<Tick>,
 }
 
+#[cfg(not(target_os = "none"))]
+impl gateway::Gateway {
+    pub(super) fn pair_open(
+        &self,
+        node: u64,
+        owner: &Arc<SocketMeta>,
+        handle: SocketHandle,
+        local: SocketAddr,
+        peer: SocketAddr,
+    ) {
+        let tuple = Tuple {
+            source: local,
+            destination: peer,
+        };
+        let Some(remote) = self.peer_handle(node, tuple, owner) else {
+            return;
+        };
+        let pair = Arc::new(Pair {
+            slots: [
+                Slot {
+                    owner: Arc::downgrade(owner),
+                    node,
+                    handle,
+                    address: local,
+                },
+                Slot {
+                    owner: Weak::new(),
+                    node: 0,
+                    handle: remote,
+                    address: peer,
+                },
+            ],
+            turn: Custody::new(()),
+            active: Custody::new(None),
+        });
+        let _ = owner.local_tcp.set(Endpoint { pair, side: 0 });
+    }
+}
+
 impl Inner {
+    // Source zero is reserved for the gateway throughout the IP fabric.
+    fn tcp_node(&self, key: u64) -> Option<&Node> {
+        if key == 0 {
+            Some(&self.gateway.node)
+        } else {
+            self.nodes.get(&key).map(Box::as_ref)
+        }
+    }
+
+    fn tcp_node_mut(&mut self, key: u64) -> &mut Node {
+        if key == 0 {
+            &mut self.gateway.node
+        } else {
+            self.nodes.get_mut(&key).unwrap()
+        }
+    }
+
     pub(super) fn pair_tcp(
         &mut self,
         accepted: &Socket,
@@ -195,12 +254,13 @@ impl Inner {
             {
                 return None;
             }
-            let dst = self.nodes.get(&peer.node)?.id;
-            if self
-                .ethernet_switch
-                .lookup(0, [2, 0x54, 0x72, 0x61, 0, dst], 30000)
-                .map(u64::from)
-                != Some(peer.node)
+            let dst = self.tcp_node(peer.node)?.id;
+            if peer.node != 0
+                && self
+                    .ethernet_switch
+                    .lookup(0, [2, 0x54, 0x72, 0x61, 0, dst], 30000)
+                    .map(u64::from)
+                    != Some(peer.node)
             {
                 return None;
             }
@@ -218,7 +278,7 @@ impl Inner {
             socket: tcp::Socket::new(0, 0),
             link: VirtualTcp::new(&node.iface),
             read: TcpRead::from(&*state),
-            path,
+            path: Some(path),
             ready: node.tcp_waiters.get(&local.handle).cloned(),
             outgoing: Default::default(),
             ip_bytes: 0,
@@ -234,24 +294,45 @@ impl Inner {
             return None;
         }
         let [a, b] = &pair.slots;
-        let mut exchange = Box::new(Exchange {
-            started: self.started,
-            halves: [
-                self.prepare_half(a, b, time)?,
-                self.prepare_half(b, a, time)?,
-            ],
-            drivers: self.drivers.clone(),
-            scheduled: None,
-        });
+        let client = self.prepare_half(a, b, time)?;
+        let peer = self.tcp_node(b.node)?;
         if !VirtualTcp::eligible(
-            self.nodes[&a.node].sockets.get::<tcp::Socket>(a.handle),
-            self.nodes[&b.node].sockets.get::<tcp::Socket>(b.handle),
+            self.nodes[&a.node]
+                .sockets
+                .try_get::<tcp::Socket>(a.handle)?,
+            peer.sockets.try_get::<tcp::Socket>(b.handle)?,
         ) {
             return None;
         }
+        let (remote, relay) = if b.node == 0 {
+            let remote = Half {
+                socket: tcp::Socket::new(0, 0),
+                link: VirtualTcp::new(&peer.iface),
+                read: client.read,
+                path: None,
+                ready: None,
+                outgoing: Default::default(),
+                ip_bytes: 0,
+            };
+            let tuple = Tuple {
+                source: a.address,
+                destination: b.address,
+            };
+            let flow = self.gateway.take_peer(a.node, tuple, &a.owner, b.handle)?;
+            (remote, Some(flow))
+        } else {
+            (self.prepare_half(b, a, time)?, None)
+        };
+        let mut exchange = Box::new(Exchange {
+            started: self.started,
+            halves: [client, remote],
+            relay,
+            drivers: self.drivers.clone(),
+            scheduled: None,
+        });
         self.active_tcp.push(pair.clone());
         for (slot, half) in pair.slots.iter().zip(&mut exchange.halves) {
-            let node = self.nodes.get_mut(&slot.node).unwrap();
+            let node = self.tcp_node_mut(slot.node);
             core::mem::swap(&mut half.socket, node.sockets.get_mut(slot.handle));
         }
         Some(exchange)
@@ -271,25 +352,35 @@ impl Inner {
             drop(held);
             let pair = self.active_tcp.pop().unwrap();
             let ethernet = pair.slots[0].node != pair.slots[1].node;
+            if let Some(relay) = exchange.relay.take() {
+                let traffic = exchange.halves.iter().any(|h| h.outgoing.tcp_segments != 0);
+                self.gateway.return_peer(relay, traffic);
+            }
             for (side, half) in exchange.halves.iter_mut().enumerate() {
                 let slot = &pair.slots[side];
-                let node = self.nodes.get_mut(&slot.node).unwrap();
+                let node = self.tcp_node_mut(slot.node);
                 core::mem::swap(&mut half.socket, node.sockets.get_mut(slot.handle));
                 half.link.flush(&mut node.iface);
                 node.dirty |= exchange.scheduled.is_some();
                 let tx = half.outgoing;
+                let index = usize::from(!slot.address.ip().is_loopback());
+                if slot.node != 0 {
+                    let link = &mut node.links[index];
+                    link.tx_bytes += half.ip_bytes;
+                    link.tx_packets += tx.tcp_segments;
+                }
                 self.offload_stats.tcp_batches += tx.tcp_batches;
                 self.offload_stats.tcp_aggregates += tx.tcp_aggregates;
                 self.offload_stats.tcp_segments += tx.tcp_segments;
                 self.offload_stats.tcp_payload_bytes += tx.tcp_payload_bytes;
                 // Ordinary Ethernet traverses output and injected input. Keep
                 // the same fabric and /proc packet units across a handoff.
-                let index = usize::from(!slot.address.ip().is_loopback());
-                let link = &mut node.links[index];
-                link.tx_bytes += half.ip_bytes;
-                link.tx_packets += tx.tcp_segments;
                 self.stats.packets += tx.tcp_segments;
-                let peer = self.nodes.get_mut(&pair.slots[1 - side].node).unwrap();
+                let key = pair.slots[1 - side].node;
+                if key == 0 {
+                    continue;
+                }
+                let peer = self.nodes.get_mut(&key).unwrap();
                 let link = &mut peer.links[index];
                 link.rx_bytes += half.ip_bytes;
                 link.rx_packets += tx.tcp_segments;
@@ -319,18 +410,39 @@ impl Exchange {
         from.outgoing.tcp_segments += segments;
         from.outgoing.tcp_payload_bytes += batch.payload as u64;
         from.ip_bytes += bytes;
-        from.path.account(bytes, segments, true);
-        to.path.account(bytes, segments, false);
+        if let Some(path) = &from.path {
+            path.account(bytes, segments, true);
+        }
+        if let Some(path) = &to.path {
+            path.account(bytes, segments, false);
+        }
         true
     }
 
     fn valid(&self, time: Instant) -> bool {
-        self.eligible() && self.halves.iter().all(|h| h.path.valid(time))
+        self.eligible()
+            && self
+                .halves
+                .iter()
+                .all(|h| h.path.as_ref().is_none_or(|p| p.valid(time)))
     }
 
     fn eligible(&self) -> bool {
         let [a, b] = &self.halves;
         VirtualTcp::eligible(&a.socket, &b.socket)
+    }
+
+    fn native_interests(&self) -> u16 {
+        self.relay
+            .as_ref()
+            .map_or(0, |relay| relay.interests(&self.halves[1].socket))
+    }
+
+    fn service_relay(&mut self, now: Tick, time: Instant) {
+        if let Some(relay) = &mut self.relay {
+            relay.service_one(&mut self.halves[1].socket);
+            self.progress(now, time);
+        }
     }
 
     fn progress(&mut self, now: Tick, time: Instant) {
@@ -341,14 +453,66 @@ impl Exchange {
                 break;
             }
             if round == 0 {
-                a.path.record_traffic(time);
-                b.path.record_traffic(time);
+                for path in [&a.path, &b.path].into_iter().flatten() {
+                    path.record_traffic(time);
+                }
             }
         }
     }
 }
 
 impl Socket {
+    /// A standalone reader with one active relay can wait on its own
+    /// native socket. Retain a reference across poll, never the pair or
+    /// registry. A control operation may reclaim the stream at any point.
+    #[cfg(not(target_os = "none"))]
+    pub(crate) fn wait_relay_read(&self, timeout: Duration) -> Option<Result<()>> {
+        let end = self.local_tcp.get()?;
+        if end.pair.slots[1].node != 0 || timeout.is_zero() {
+            return None;
+        }
+        let (source, delay) = {
+            let held = end.pair.active.borrow_mut_control();
+            let exchange = held.as_ref()?;
+            let now = Instant::now();
+            if !exchange.valid(now)
+                || exchange
+                    .drivers
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .any(|d| d.observed())
+            {
+                return None;
+            }
+            let half = &exchange.halves[end.side];
+            if half.read.relay_read_ready(&half.socket)? {
+                return Some(Ok(()));
+            }
+            let events = exchange.native_interests();
+            if events & 1 == 0 {
+                return None;
+            }
+            let tick = Tick::from_duration(now.saturating_duration_since(exchange.started));
+            let mut delay = timeout.min(Duration::from_millis(20));
+            if let Some(deadline) = exchange.scheduled {
+                delay = delay.min(deadline - tick);
+            }
+            ((exchange.relay.as_ref()?.native(), events), delay)
+        };
+        if let Err(error) = native::wait_with_fds(&[source], &[], delay) {
+            return Some(Err(error));
+        }
+        // Recheck after a wake or deadline. The ordinary driver handles a
+        // handoff, EOF, errors and any timeout without sleeping twice.
+        if !matches!(
+            self.local_io(true, |s, read| Ok(read.relay_read_ready(s))),
+            Some(Ok(Some(true)))
+        ) {
+            self.network.0.fabric.tick();
+        }
+        Some(Ok(()))
+    }
+
     /// Reserve only the connection for a data syscall. There is no borrow
     /// across user copies, polling or callbacks. Activation and the driver
     /// both use nonblocking acquisition before the first observable effect.
@@ -415,15 +579,25 @@ impl Socket {
             return None;
         }
         let now = Tick::from_duration(time.saturating_duration_since(exchange.started));
+        let interests = exchange.native_interests();
         let due = exchange.scheduled.is_some_and(|at| at <= now);
         if due {
             exchange.progress(now, time);
-            // valid() already checked both endpoints under the pair borrow.
-            // Only timer progress could have changed them before this IO.
-            if !exchange.eligible() {
-                exchange.scheduled = Some(now);
-                return None;
-            }
+        }
+        let pull =
+            exchange.relay.is_some() && receive && !exchange.halves[end.side].socket.can_recv();
+        if pull && (!due || exchange.eligible()) {
+            exchange.service_relay(now, time);
+        }
+        if (due || pull) && !exchange.eligible() {
+            // Timer progress or the only native reader may have consumed
+            // an EOF, reset or urgent byte. A driven socket's fallback read
+            // need not poll. Wake its driver to finish the handoff even
+            // when there will be no further edge from the native socket.
+            exchange.scheduled = Some(now);
+            drop(held);
+            fabric.borrow_registry().driver_dirty = true;
+            return None;
         }
         let side = &mut exchange.halves[end.side];
         let result = op(&mut side.socket, side.read);
@@ -432,7 +606,7 @@ impl Socket {
         // deadline (including autotuning and window reopening), keeping
         // the already published pair timer when no earlier work is due.
         // Activation and timed progress may also owe readiness edges.
-        if receive && active && !due {
+        if receive && active && !due && !pull {
             let at = side.link.deadline(now, &mut side.socket);
             if at.is_none_or(|d| exchange.scheduled.is_some_and(|prior| prior <= d)) {
                 return Some(result);
@@ -441,7 +615,11 @@ impl Socket {
         if result.is_ok() {
             exchange.progress(now, time);
         }
-        let mut deadline = (!exchange.eligible()).then_some(now);
+        if !receive && exchange.eligible() {
+            exchange.service_relay(now, time);
+        }
+        let handoff = !exchange.eligible();
+        let mut deadline = handoff.then_some(now);
         let wakes = exchange.halves.each_mut().map(|half| {
             if let Some(time) = half.link.deadline(now, &mut half.socket) {
                 deadline = Some(deadline.map_or(time, |old: Tick| old.min(time)));
@@ -453,7 +631,9 @@ impl Socket {
                 None
             }
         });
-        let nudge = deadline.is_some_and(|time| exchange.scheduled.is_none_or(|old| time < old))
+        let nudge = (handoff
+            || interests != exchange.native_interests()
+            || deadline.is_some_and(|time| exchange.scheduled.is_none_or(|old| time < old)))
             && exchange
                 .drivers
                 .iter()

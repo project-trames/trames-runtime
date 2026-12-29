@@ -149,6 +149,32 @@ external Ethernet peers use the packet path. These controls remain serialized
 within their fabric. A registry lookup or wake publication is separate from
 moving stream data. Callbacks run after release.
 
+### Private outbound gateway connections
+
+An active Hosted open can use the same per-connection lock after the
+gateway has admitted the flow and both TCP sockets are established. The
+client, router-side TCP socket and the gateway's native relay stay together.
+The relay leaves the gateway table while borrowed, so there is still just
+one reader for its host socket. A turn checks readiness and transfers a
+bounded amount of data on the calling worker. Other connections can advance
+without acquiring the fabric registry. Handshake, policy, publication and
+close still run on the fabric.
+
+This requires the original tuple, a direct route to the private router,
+a live neighbor and an unchanged traffic class. A shared external link,
+pending packets, link faults or packet observation prevent activation.
+The normal gateway and a borrowed relay use the same code for short writes,
+urgent marks, errors and half-close. Control and driver turns restore both
+sockets and the relay before inspecting the table or registering waiters.
+If the data reader consumes a terminal event, it also schedules the handoff
+so the driver can observe EOF without another native edge.
+
+A standalone single-socket read with the default low-water mark can wait
+on the relay's native socket. The wait holds a reference to the socket and
+releases the connection lock. The caller's timeout, the next protocol
+deadline and a 20 ms handoff bound limit that wait. A registered driver,
+custom low-water mark or multiple wait sources use the fabric wait path.
+
 ### TCP queues between Hosted processes
 
 Two directly connected Trames peers can use several streams under the
@@ -191,8 +217,9 @@ space. It assigns individual IPv4 IDs and checksums. A queued Wire write
 keeps the length and Ethernet header alongside the owned IP buffer and
 submits both slices in order. On input, the direct path checks the
 addresses, protocol, lengths, checksums and socket eligibility while the
-record is still in the read buffer. Only the accepted IP bytes move into
-the queue. The first exception and everything that follows stay in order
+record is still in the read buffer. The steering decision and
+`TcpQueue::receive_checked` share a borrowed `TcpIngress`. Only accepted
+IP bytes move into the queue. The first exception and everything that follows stay in order
 for ordinary frame processing. Both paths count against the same read
 budget and use the existing record format.
 
@@ -242,6 +269,21 @@ on an offload tag. Before a newly observed packet can reach a filter, tap,
 or ordinary link, the stack reconstructs the individual TCP segments with
 their sequence numbers, flags, IP lengths and transport checksums. A regular
 large datagram retains its normal IP fragmentation semantics.
+
+On Guest transmission, the ring writer copies the virtio header, Ethernet
+header and IP bytes directly into a free slot. A blocked transmission keeps
+the complete record in the bounded backlog. On the monitor side, a private
+snapshot of all transmitted bytes remains mandatory. The gateway borrows
+that snapshot after checking Ethernet framing. On the return path, a
+synchronous callback writes the separate headers and IP data into a Guest
+RX slot. Its slices expire when the callback returns.
+
+After policy checks and earlier input, an eligible receiver can pass a
+checked IP record directly to `Interface::receive_tcp`. This still runs
+TCP sequence, timestamp, checksum and window checks and accounts for the
+original segment count. A pending record, changed socket or new observer
+returns the packet to ordered processing with its segmentation metadata.
+Both directions continue to use the Session's one pair of split rings.
 
 ## Linux controls
 
@@ -376,6 +418,9 @@ the same automatic steering across two stack versions, including process
 CPU time, retransmissions, pacing and loss recovery.
 The [0.8 report](../validation/trames-tcpip-fairness-20261228.md) covers
 contention, bidirectional traffic, queue reads and cross-version transfers.
+The [0.14 report](../validation/trames-tcpip-ingress-20261229.md) measures
+Hosted gateway concurrency, Wire throughput and latency, and Guest
+transfers over the private virtio link.
 
 ## Validation checkpoint — 2026-11-17
 

@@ -101,7 +101,7 @@ fn split_indices_roll_over_and_notification_suppression_is_respected() {
     device(1, |nic| {
         let f = frame(1);
         for i in 0..=65536 {
-            nic.tx.post(Some((&f, [0; HEADER])));
+            nic.tx.post(Some(Transmission::frame(&f, [0; HEADER])));
             nic.tx
                 .word(nic.tx.layout.used)
                 .store((i % 2) as u16, Release);
@@ -148,7 +148,8 @@ fn shared_irq_only_observes_outstanding_rx_or_tx() {
         assert!(irq());
         assert_eq!(nic.rx.take(), Ok(Some((0, 0))));
         assert!(!irq());
-        nic.tx.post(Some((&frame(1), [0; HEADER])));
+        nic.tx
+            .post(Some(Transmission::frame(&frame(1), [0; HEADER])));
         nic.tx.publish();
         complete(&nic.tx, 0, 0);
         assert!(irq());
@@ -247,6 +248,13 @@ fn private_gso_needs_both_an_offer_and_explicit_valid_tcp_metadata() {
             if offer { 0x5347 } else { 0 }
         );
         assert_eq!(nic.send_tcp_batch(f.clone()), usize::from(!offer));
+        let src = f.source();
+        let dst = f.destination();
+        assert_eq!(nic.send_tcp_parts(src, dst, 0x86dd, &packet), 1);
+        assert_eq!(
+            nic.send_tcp_parts(src, dst, 0x0800, &packet),
+            usize::from(!offer)
+        );
         if offer {
             assert_eq!(nic.send(None, f.clone()), 1, "no raw promotion");
             let start = nic.tx.base + nic.tx.slot(0);
@@ -255,6 +263,28 @@ fn private_gso_needs_both_an_offer_and_explicit_valid_tcp_metadata() {
                 unsafe { core::slice::from_raw_parts(start as *const u8, HEADER) },
                 header
             );
+            // SAFETY: both descriptor slots have been filled, and the
+            // device has not returned either. Check the complete record.
+            let other = nic.tx.base + nic.tx.slot(1);
+            let length = HEADER + f.0.len();
+            unsafe {
+                assert_eq!(
+                    core::slice::from_raw_parts(start as *const u8, length),
+                    core::slice::from_raw_parts(other as *const u8, length)
+                );
+            }
+            for _ in 0..2 {
+                assert_eq!(nic.send_tcp_parts(src, dst, 0x0800, &packet), 0);
+            }
+            assert!(nic.tx.free.is_empty());
+            for _ in 0..layout.count {
+                assert_eq!(nic.send_tcp_parts(src, dst, 0x0800, &packet), 0);
+            }
+            assert_eq!(nic.send_tcp_parts(src, dst, 0x0800, &packet), 1);
+            for (frame, tag) in &nic.backlog {
+                assert_eq!(frame.0, f.0);
+                assert_eq!(*tag, header);
+            }
         }
         let mut out = Vec::new();
         for (id, valid) in [false, true].into_iter().enumerate() {

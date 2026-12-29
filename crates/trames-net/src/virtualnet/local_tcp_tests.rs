@@ -358,3 +358,171 @@ fn per_write_corking_survives_control_and_preserves_tcp_cork() {
         assert!(rx.recv(1, 0).unwrap().data.is_empty());
     }
 }
+#[cfg(not(target_os = "none"))]
+mod relay {
+    use super::*;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use trames_shared::io::{Read, Write};
+
+    fn open(net: &Network, peer: IpAddr) -> (Arc<ApiSocket>, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = SocketAddr::new(peer, listener.local_addr().unwrap().port());
+        let app = net
+            .socket(if peer.is_ipv4() { 2 } else { 10 }, 1, 0)
+            .unwrap();
+        assert_eq!(app.connect(target), Err(NetError(115)));
+        let start = Instant::now();
+        while !app.connect_complete().unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            crate::wait(&[(app.clone(), 4)], Duration::from_millis(5)).unwrap();
+        }
+        let host = listener.accept().unwrap().0;
+        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        host.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        (app, host)
+    }
+
+    fn read(app: &Arc<ApiSocket>, count: usize) -> Vec<u8> {
+        let start = Instant::now();
+        let mut bytes = Vec::new();
+        while bytes.len() < count {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            match app.recv(count - bytes.len(), 0) {
+                Ok(r) if r.data.is_empty() => break,
+                Ok(r) => bytes.extend_from_slice(&r.data),
+                Err(NetError(11)) => {
+                    crate::wait(&[(app.clone(), 1)], Duration::from_millis(5)).unwrap();
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        bytes
+    }
+
+    fn setup(address: &str) -> (Fabric, Network, IpAddr) {
+        let f = Fabric::new().unwrap();
+        let peer = address.parse().unwrap();
+        f.map_host_ip(peer, "127.0.0.1".parse().unwrap()).unwrap();
+        let net = Network::virtual_network(&f, 2, NetworkMode::Outbound).unwrap();
+        (f, net, peer)
+    }
+
+    #[test]
+    fn gateway_download_can_advance_beside_a_busy_sibling_and_registry() {
+        let (f, net, ip) = setup("198.18.0.1");
+        let (a, _one) = open(&net, ip);
+        let (b, mut two) = open(&net, ip);
+        for app in [&a, &b] {
+            assert_eq!(app.recv(1, 0).err(), Some(NetError(11)));
+            assert!(endpoint(app).pair.active.borrow_mut_control().is_some());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let registry = f.0.borrow_registry();
+            assert_eq!(registry.active_tcp.len(), 2);
+            let held = endpoint(&a).pair.active.borrow_mut_control();
+            two.write_all(&[0x5a; 8192]).unwrap();
+            let app = &b;
+            scope.spawn(move || tx.send(read(app, 8192)).unwrap());
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            drop(held);
+            drop(registry);
+            assert_eq!(result.unwrap(), [0x5a; 8192]);
+        });
+        assert_eq!(f.stats().native_flows, 2);
+        assert_eq!(f.offload_stats().tcp_payload_bytes, 8192);
+        assert_eq!(b.send(b"reply", 0, None), Ok(5));
+        let mut data = [0; 5];
+        two.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"reply");
+    }
+
+    #[test]
+    fn gateway_wait_checks_input_again_and_yields_to_low_water_and_driver() {
+        let (f, net, peer) = setup("198.18.0.1");
+        let (app, mut host) = open(&net, peer);
+        let SocketBackend::Virtual(s) = &app.backend else {
+            unreachable!()
+        };
+        let timeout = Duration::from_secs(1);
+        assert_eq!(app.recv(1, 0).err(), Some(NetError(11)));
+        assert!(s.wait_relay_read(Duration::ZERO).is_none());
+        host.write_all(b"wake").unwrap();
+        assert_eq!(s.wait_relay_read(timeout), Some(Ok(())));
+        assert_eq!(read(&app, 4), b"wake");
+        app.set_option(1, 18, 4).unwrap();
+        assert_eq!(app.recv(4, 0).err(), Some(NetError(11)));
+        assert!(s.wait_relay_read(timeout).is_none());
+        app.set_option(1, 18, 1).unwrap();
+        let changed = Arc::<Readiness>::default();
+        let wake: Arc<dyn trames_shared::IoWake> = Arc::new(Wake);
+        let signal = IoSignal::new(1, Arc::downgrade(&wake));
+        f.bind_driver(&changed);
+        let _subscription = changed.subscribe(&signal);
+        assert_eq!(app.recv(1, 0).err(), Some(NetError(11)));
+        assert!(s.wait_relay_read(timeout).is_none());
+        let native = {
+            let exchange = endpoint(&app).pair.active.borrow_mut_control();
+            exchange.as_ref().unwrap().relay.as_ref().unwrap().native()
+        };
+        signal.reset();
+        host.shutdown(Shutdown::Write).unwrap();
+        native::wait_with_fds(&[(native, 1)], &[], timeout).unwrap();
+        assert!(s
+            .local_io::<()>(true, |_, _| panic!("EOF requires handoff"))
+            .is_none());
+        assert!(signal.ready(), "the reader consumed the native EOF edge");
+        f.protocol_turn(&signal).ok().unwrap();
+        assert!(app.recv(1, 0).unwrap().data.is_empty());
+    }
+
+    #[test]
+    fn gateway_hands_back_unread_bytes_capture_and_half_close() {
+        for address in ["198.18.0.1", "2001:db8::1"] {
+            let (f, net, peer) = setup(address);
+            let (app, mut host) = open(&net, peer);
+            host.write_all(&[1; 16384]).unwrap();
+            assert_eq!(read(&app, 17), [1; 17]);
+            assert!(f.offload_stats().tcp_payload_bytes >= 17);
+            assert_eq!(read(&app, 16384 - 17), vec![1; 16384 - 17]);
+            let trace = net.socket(17, 3, 3u16.to_be().into()).unwrap();
+            trace
+                .bind_bytes(&crate::packet_socket::address(2, 3, 0, [0; 6]))
+                .unwrap();
+            let before = f.offload_stats().tcp_payload_bytes;
+            host.write_all(&[2; 8192]).unwrap();
+            assert_eq!(read(&app, 8192), [2; 8192]);
+            assert_eq!(f.offload_stats().tcp_payload_bytes, before);
+            let mut observed = 0;
+            while let Ok(read) = trace.recv(65536, MSG_DONTWAIT) {
+                let frame = crate::ethernet::Frame::new(&read.data).unwrap();
+                if !matches!(frame.protocol(), 0x0800 | 0x86dd) {
+                    continue;
+                }
+                let ip = trames_tcpip_core::wire::ip::IpPacket::parse(frame.payload()).unwrap();
+                if ip.header.protocol == 6 && ip.header.source == peer {
+                    assert!(
+                        frame.payload().len() <= 1500 && packet::valid_transport(frame.payload())
+                    );
+                    observed += trames_tcpip_core::wire::transport::Tcp::parse(ip.payload)
+                        .unwrap()
+                        .payload
+                        .len();
+                }
+            }
+            assert_eq!(observed, 8192);
+            drop(trace);
+            host.write_all(&[3; 4096]).unwrap();
+            assert_eq!(read(&app, 4096), [3; 4096]);
+            assert_eq!(f.offload_stats().tcp_payload_bytes, before + 4096);
+            host.shutdown(Shutdown::Write).unwrap();
+            assert!(read(&app, 1).is_empty());
+            assert_eq!(app.send(b"end", 0, None), Ok(3));
+            app.shutdown(1).unwrap();
+            let mut reply = [0; 3];
+            host.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"end");
+        }
+    }
+}

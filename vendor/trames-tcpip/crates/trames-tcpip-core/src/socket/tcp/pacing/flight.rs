@@ -10,6 +10,8 @@ const HISTORY_RTTS: u64 = 32;
 pub(super) struct Flight {
     base_us: u64,
     sampled: Instant,
+    last: Instant,
+    clustered: bool,
     high: Option<(Instant, usize)>,
     clear_us: u64,
     bytes: usize,
@@ -78,11 +80,21 @@ impl Flight {
         self.base_us = self.base_us.min(rtt);
         self.samples = self.samples.saturating_add(1);
         let base = self.base_us;
+        let gap = now.total_micros().saturating_sub(self.last.total_micros());
+        self.last = now;
         // Several independent ACKs and a time interval are both necessary.
         // A compressed train cannot force multiple updates in one tick.
         if self.samples < 3 || elapsed < (base / 4).max(1000) {
             return None;
         }
+        // A train contains at least four RTT samples followed by an
+        // ACK after a long silence. Require the gap to occupy 7/8 of
+        // this observation interval twice in a row. A single scheduling
+        // stall or one delayed ACK must not relax the queue bound.
+        let clustered =
+            self.samples >= 5 && gap >= (base / 3).max(2000) && gap >= elapsed - elapsed / 8;
+        let batched = clustered && self.clustered;
+        self.clustered = clustered;
         self.samples = 0;
         self.sampled = now;
         // Bulk data on the ACK path can account for the delay by
@@ -96,7 +108,11 @@ impl Flight {
             self.congestion();
             return None;
         }
-        let delay = rtt - base;
+        // The first ACK in a train also waited for the return link.
+        // Only discount this gap in the secondary delay bound. Retain
+        // the measured RTT for timers, pacing and congestion control.
+        let silence = if batched { gap.min(2 * base) } else { 0 };
+        let delay = (rtt - base).saturating_sub(silence);
         let slack = (base / 16).clamp(2000, 8000);
         let high = delay > (base / 4).max(8000);
         // A competing loss-based sender can fill every byte we yield
@@ -144,7 +160,12 @@ impl Flight {
         // The flight fits a scaled TCP window and sample_us caps the RTT
         // at 120 seconds. Widen the product before dividing on 32-bit hosts.
         let window = self.limit().unwrap_or(flight);
-        let target = (window as u64 * base / rtt) + (QUEUE_SEGMENTS * mss) as u64;
+        // Keep enough flight for propagation and the measured ACK gap.
+        // Compensate for missed quarter-RTT updates, capped at one RTT
+        // of growth. As before, cwnd and receiver credit apply separately.
+        let periods = (4 * silence / base).clamp(1, 4);
+        let target =
+            window as u64 * (base + silence) / rtt + periods * (QUEUE_SEGMENTS * mss) as u64;
         let next = ((window as u64 + target) / 2).min(1 << 30) as usize;
         self.bytes = next
             .min(window.max(2 * flight))
@@ -176,6 +197,30 @@ mod tests {
         assert_eq!(f.limit(), Some(108_000));
         interval(&mut f, 60, 80_000, 108_000);
         assert_eq!(f.limit(), Some(116_000));
+    }
+
+    #[test]
+    fn repeated_ack_silences_discount_only_the_return_gap() {
+        let mut f = Flight::default();
+        let burst = |f: &mut Flight, at, rtt| {
+            for _ in 0..5 {
+                f.observe(Instant::from_millis(at), rtt, 40_000, 120_000, 1000, 0);
+            }
+        };
+        burst(&mut f, 0, 40_000);
+        burst(&mut f, 40, 80_000);
+        // One late ACK after a burst still looks like a forward queue.
+        assert_eq!(f.limit(), Some(98_000));
+        burst(&mut f, 80, 80_000);
+        assert_eq!(f.limit(), Some(130_000));
+        // Genuine extra queuing still shrinks the window.
+        burst(&mut f, 120, 200_000);
+        assert_eq!(f.limit(), Some(123_000));
+        // Prompt, distributed samples restore ordinary queue control.
+        for at in [123, 126, 130] {
+            f.observe(Instant::from_millis(at), 80_000, 40_000, 120_000, 1000, 0);
+        }
+        assert_eq!(f.limit(), Some(100_250));
     }
 
     #[test]

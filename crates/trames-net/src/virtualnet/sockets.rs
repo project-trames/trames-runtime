@@ -72,6 +72,13 @@ impl From<&State> for TcpRead {
     }
 }
 impl TcpRead {
+    #[cfg(not(target_os = "none"))]
+    pub(super) fn relay_read_ready(self, s: &tcp::Socket) -> Option<bool> {
+        // Leave buffer-dependent thresholds and waiter registration to
+        // poll_state. An eligible pair has no outstanding urgent mark.
+        (self.receive_low_water == 1).then(|| s.can_recv())
+    }
+
     pub(super) fn receive(
         self,
         s: &mut tcp::Socket,

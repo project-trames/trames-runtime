@@ -4,7 +4,9 @@
 use trames_net::{EthernetFrame, EthernetGateway, NetworkMode};
 use trames_platform::fd::BorrowedFd;
 
-type Receive = extern "C" fn(*const u8, usize, *const u8);
+// Fourteen bytes of Ethernet header, payload and its length, then an
+// optional ten-byte virtio header. All borrowed until the callback returns.
+type Receive = extern "C" fn(*const u8, *const u8, usize, *const u8);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn session_net_tcp_gso(owner: &mut EthernetGateway) {
@@ -44,7 +46,7 @@ pub extern "C" fn session_net_open(devices: &super::Devices) -> *mut EthernetGat
 /// The monitor holds the unique gateway and an immutable host copy of a
 /// complete frame. The callback copies each reply synchronously.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn session_net_send(
+pub unsafe extern "C" fn session_net_send_parts(
     owner: &mut EthernetGateway,
     data: *const u8,
     size: usize,
@@ -55,32 +57,34 @@ pub unsafe extern "C" fn session_net_send(
     let Some((hdr, packet)) = snapshot.split_at_checked(10) else {
         return 0;
     };
+    if hdr[0] != 0 || hdr[1] != 0 {
+        return i32::from(owner.ingress_tcp_snapshot(packet, hdr));
+    }
     let Ok(frame) = EthernetFrame::new(packet) else {
         return 1;
     };
-    if hdr[0] != 0 || hdr[1] != 0 {
-        return i32::from(owner.ingress_tcp_batch(&frame, hdr));
-    }
     if let Some(reply) = owner.ingress(&frame) {
-        receive(reply.0.as_ptr(), reply.0.len(), std::ptr::null());
+        let (eth, payload) = reply.0.split_first_chunk::<14>().unwrap();
+        receive(
+            eth.as_ptr(),
+            payload.as_ptr(),
+            payload.len(),
+            std::ptr::null(),
+        );
     }
     1
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn session_net_poll(owner: &mut EthernetGateway, receive: Receive) {
-    for frame in owner.poll() {
-        let header = if frame.0.len() > 1514 {
-            frame.tcp_gso_header()
-        } else {
-            None
-        };
+pub extern "C" fn session_net_poll_parts(owner: &mut EthernetGateway, receive: Receive) {
+    owner.poll_slices(|eth, payload, header| {
         receive(
-            frame.0.as_ptr(),
-            frame.0.len(),
+            eth.as_ptr(),
+            payload.as_ptr(),
+            payload.len(),
             header.as_ref().map_or(std::ptr::null(), |h| h.as_ptr()),
         );
-    }
+    });
 }
 
 /// # Safety

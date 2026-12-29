@@ -202,7 +202,7 @@ impl Inner {
             }
         }
     }
-    pub(super) fn receive_external(&mut self) {
+    pub(super) fn receive_external(&mut self, now: trames_tcpip_core::time::Instant) {
         let Some(link) = &mut self.external else {
             return;
         };
@@ -223,7 +223,7 @@ impl Inner {
         if let Some(view) = view {
             for (_, frame) in packets {
                 if private && frame.0.len() > packet::MTU + 14 {
-                    self.receive_tcp_batch(&view, id, frame);
+                    self.receive_tcp_batch(&view, id, frame, now);
                 } else {
                     self.queue_frames(&view, [Action::Receive(view.namespace, 2, frame)]);
                 }

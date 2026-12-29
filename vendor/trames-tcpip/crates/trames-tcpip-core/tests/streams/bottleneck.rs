@@ -31,6 +31,8 @@ struct Flow {
     received: usize,
     pattern: Vec<u8>,
     reply_delay: u64,
+    ack_interval: u64,
+    spread: bool,
     replies: VecDeque<(u64, Frame)>,
 }
 
@@ -54,6 +56,8 @@ impl Flow {
             received: 0,
             pattern: (0..65521).map(|n| ((n + id * 113) % 251) as u8).collect(),
             reply_delay,
+            ack_interval: 0,
+            spread: false,
             replies: VecDeque::new(),
         }
     }
@@ -109,7 +113,19 @@ impl Endpoint for Flow {
             self.receiver.socket().discard_received(count).unwrap();
             self.received += count;
         }
-        let reply_at = now + self.reply_delay;
+        let mut reply_at = now + self.reply_delay;
+        // Establish base delay with a smooth reverse path. Starting at
+        // second two, release in FIFO order at the slot boundary or over
+        // the first sixteenth of the following slot.
+        if self.ack_interval != 0 && now >= 2_000 * MS {
+            let slot = self.ack_interval;
+            let within = if self.spread {
+                ((reply_at - 1) % slot) / 16
+            } else {
+                0
+            };
+            reply_at = reply_at.div_ceil(slot) * slot + within;
+        }
         self.replies
             .extend(self.receiver.link.tx.drain(..).map(|f| (reply_at, f)));
     }
@@ -261,6 +277,80 @@ fn changing_high_bdp() {
                         if modes[0] == Bbr {
                             assert!(a + b >= 0.80 * 48.0);
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+fn with_ack_trains(case: Case, interval: u64, spread: bool, asymmetric: bool) -> (f64, f64, f64) {
+    let delay = case.delay();
+    let mut a = Flow::new(case.modes[0], 0, delay, delay);
+    let mut b = Flow::new(case.modes[1], 1, delay, delay);
+    a.ack_interval = interval * MS;
+    b.ack_interval = if asymmetric { 0 } else { a.ack_interval };
+    a.spread = spread;
+    b.spread = spread;
+    println!("interval_ms={interval} spread={spread} asymmetric={asymmetric}");
+    let result = case.run([&mut a, &mut b], |_, _| {});
+    assert!(result.0 > 0.0 && result.1 > 0.0);
+    result
+}
+
+#[test]
+fn ack_silence_does_not_collapse_a_shared_bottleneck() {
+    let case = Case {
+        modes: [Bbr, Bbr],
+        mbps: 96,
+        rtt: 32,
+        depth: 2,
+        tick: 1,
+        stagger: 0,
+        windows: 1,
+    };
+    let (a, b, j) = with_ack_trains(case, 64, false, false);
+    assert!(a + b >= 0.90 * 96.0 && j >= 0.90);
+}
+
+#[test]
+#[ignore = "paired senders with slotted ACK delivery"]
+fn high_bdp_ack_trains() {
+    let pairs = [[Bbr, Bbr], [Bbr, Cubic]];
+    for (mbps, rtt) in [(48, 8), (96, 16), (48, 20), (96, 32), (48, 40), (96, 80)] {
+        for slots in 0..=4 {
+            for modes in pairs {
+                for stagger in [0, 480] {
+                    let case = Case {
+                        modes,
+                        mbps,
+                        rtt,
+                        depth: 2,
+                        tick: 1,
+                        stagger,
+                        windows: 1,
+                    };
+                    with_ack_trains(case, slots * rtt / 2, false, false);
+                }
+            }
+        }
+    }
+    // Vary service, queue depth and return-link symmetry independently
+    // of the reference cases, and spread each train out in time.
+    for (mbps, rtt) in [(24, 12), (64, 28), (128, 60)] {
+        for depth in [1, 3] {
+            for asymmetric in [false, true] {
+                for slots in 1..=4 {
+                    for modes in pairs {
+                        let case = Case {
+                            modes,
+                            mbps,
+                            rtt,
+                            depth,
+                            tick: 1,
+                            stagger: 375,
+                            windows: 1,
+                        };
+                        with_ack_trains(case, slots * rtt / 2, true, asymmetric);
                     }
                 }
             }

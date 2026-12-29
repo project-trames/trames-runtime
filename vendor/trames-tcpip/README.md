@@ -130,6 +130,23 @@ storage. Consecutive segments can share one allocation. Each accepted
 packet still occupies one input slot until poll. On `false`, keep the
 current packet and follow the same ordered handoff as for `receive`.
 
+### Borrowed TCP input
+
+With 0.14, a driver can call [`TcpIngress::parse(bytes, meta)`](crates/trames-tcpip-core/src/iface/tcp_ingress.rs)
+once on a stable IP record. It checks framing and checksums. Use `source()`
+and `destination()` for steering, and `segments()` for work accounting.
+Pass the checked view to `TcpQueue::receive_checked` for queued, individual
+packets or to `Interface::receive_tcp` for immediate input to an established
+socket. The latter also accepts a TCP aggregate with a negotiated MSS.
+Neither call retains a reference to the driver buffer.
+
+Finish earlier input and routing, filtering and capture first. Limit the
+batch and poll the interface for output and timers afterwards. If parsing
+fails or the receiver declines a record, retain the original bytes and
+metadata in order for ordinary processing. See the
+[dual-stack tests](crates/trames-tcpip-core/tests/streams/ingress.rs)
+and [receiver timings](validation/0.14/README.md).
+
 Run `cargo test -p trames-tcpip-core --test streams queues::` for [working examples](crates/trames-tcpip-core/tests/streams/queues.rs) covering concurrent workers, loss, short writes, slot reuse and FIN handoff.
 
 Each transmit credit buys one physical IP packet. A private queue can prepare
@@ -160,6 +177,15 @@ later falls, BBR can spend up to twelve rounds probing for more capacity.
 Only measured deliveries can raise the rate estimate. To run the Linux
 TUN fixture with BBR, add
 `env TRAMES_TCP_BBR=1` after `unshare -n` before Python.
+
+In 0.14, `bbr_ack_allowance()` reports how many extra bytes a recent
+ACK burst adds to the ProbeBW window target. This adapts the
+[ACK aggregation estimator](https://datatracker.ietf.org/doc/html/draft-ietf-ccwg-bbr-07#section-5.5.9)
+to the existing controller. It leaves the pacing rate unchanged and
+respects loss, ECN and receiver limits. Paced senders also account for
+repeated ACK gaps in their delay bound. In the [paired FIFO simulations](validation/0.14/README.md),
+mean utilization for two BBR senders with slotted ACKs rose from 66% to
+95%. Some dispersed and asymmetric ACK cases saw more drops.
 
 ### Choosing a pacing policy
 
@@ -263,7 +289,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.13" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.14" }
 ```
 
 ### Driving an Interface
@@ -323,6 +349,11 @@ See [`crates/trames-tcpip-core/tests/streams.rs`](crates/trames-tcpip-core/tests
 ---
 
 ## Benchmarks
+
+See the [0.14 measurements](validation/0.14/README.md) for borrowed
+input, slotted ACKs and current Trames Runtime tests. The original
+backend comparison below predates per-queue Wire processing and the
+0.14 Hosted gateway changes.
 
 Because `trames-tcpip` opens no host sockets and starts no threads, end-to-end throughput and latency are measured in its primary embedding harness (`trames-net`, which adds L2 Ethernet switching, routing, and optional private offloads) against the previous `smoltcp` backend and native host BSD loopback on the same machine.
 
@@ -392,8 +423,8 @@ Because `trames-tcpip` is allocator-agnostic (`alloc`), embedding runtimes choos
 
 ### Known Trade-Offs & Current Weaknesses
 
-- **Single-fabric multi-flow scaling without `VirtualTcp`**: On standard frame-by-frame links (Unix stream, cross-process wire, or links with active BPF/`AF_PACKET` observers), one `Interface` transaction serializes protocol processing, so 4-stream TCP remains flat (`1,245 → 1,232 MB/s` on Unix link; `1,375 → 1,223 MB/s` cross-process).
-- **Inbound Host → Guest multi-stream saturation**: While Guest → Host scales cleanly to 4 streams (`7.93 Gbit/s` HVF / `4.63 Gbit/s` WHPX), Host → Guest peaks at 1 stream (`6.34` / `2.11 Gbit/s`) and does not scale across 4 concurrent streams yet.
+- **Shared links.** Cross-process Wire can distribute established flows across queues. One serialized port or a packet observer can still require processing on the original interface. See the [queue study](https://github.com/project-trames/trames-runtime/blob/02c766c662ea022c44121d0b1466e832c2eaf144/docs/validation/trames-tcpip-queues-20261227.md).
+- **Guest throughput.** Multiple streams still share the private NIC, host gateway and guest execution budget. Measure inbound and outbound performance separately for each monitor.
 - **Raw wire bulk vs. host kernel loopback**: On standard 1500 B MTU wire paths, software framing and checksums remain below native kernel loopback (~7.6 GB/s single-stream TCP and ~6.1 GB/s 60 KB UDP on the same M6), even though `VirtualTcp` multi-stream TCP exceeds host BSD loopback.
 - **Experimental BBR and pacing.** Shorter deadlines depend on the driver's wakeup accuracy. Results vary with FIFO depth, RTT and join time. CUBIC remains the general-purpose default. Long-haul Internet middleboxes and hardware NIC offloads still need validation.
 
@@ -511,7 +542,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.13.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.14.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

@@ -51,6 +51,13 @@ impl TcpBatch {
     pub(crate) fn ip_bytes(&self, p: &[u8]) -> u64 {
         self.payload as u64 + (p.len() - self.payload) as u64 * self.segments()
     }
+    pub(crate) fn header(&self) -> [u8; HEADER] {
+        let mut header = [0; HEADER];
+        header[1] = if self.protocol == 0x0800 { 1 } else { 4 };
+        header[2..4].copy_from_slice(&(1514 - self.mss).to_le_bytes());
+        header[4..6].copy_from_slice(&self.mss.to_le_bytes());
+        header
+    }
 }
 
 impl EthernetFrame {
@@ -61,11 +68,7 @@ impl EthernetFrame {
         if self.outer_protocol() != batch.protocol {
             return None;
         }
-        let mut header = [0; HEADER];
-        header[1] = if batch.protocol == 0x0800 { 1 } else { 4 };
-        header[2..4].copy_from_slice(&((self.0.len() - batch.payload) as u16).to_le_bytes());
-        header[4..6].copy_from_slice(&batch.mss.to_le_bytes());
-        Some(header)
+        Some(batch.header())
     }
 }
 

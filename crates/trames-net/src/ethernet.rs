@@ -19,6 +19,13 @@ pub(crate) enum PacketType {
 }
 
 pub(crate) type Mac = [u8; 6];
+pub(crate) fn header(source: Mac, destination: Mac, protocol: u16) -> [u8; 14] {
+    let mut bytes = [0; 14];
+    bytes[..6].copy_from_slice(&destination);
+    bytes[6..12].copy_from_slice(&source);
+    bytes[12..].copy_from_slice(&protocol.to_be_bytes());
+    bytes
+}
 #[derive(Clone, Debug)]
 pub struct Frame(pub Arc<[u8]>, pub u32);
 impl Frame {
@@ -30,32 +37,29 @@ impl Frame {
         Self::from_link(bytes, false)
     }
     pub fn from_link(bytes: &[u8], loopback: bool) -> Result<Self> {
-        let frame = Self::from_tap(bytes)?;
-        if !loopback && (frame.source()[0] & 1 != 0 || frame.source() == [0; 6]) {
-            return Err(NetError(22));
-        }
-        Ok(frame)
+        Self::check_link(bytes, loopback)?;
+        Ok(Self(Arc::from(bytes), 0))
     }
     pub fn from_tap(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 14 || bytes.len() > 65575 + 22 {
+        Self::from_link(bytes, true)
+    }
+    pub(crate) fn check_link(bytes: &[u8], loopback: bool) -> Result<()> {
+        if !(14..=65575 + 22).contains(&bytes.len())
+            || bytes.len() < 18 && bytes[12..14] == [0x81, 0]
+            || !loopback && (bytes[6] & 1 != 0 || bytes[6..12] == [0; 6])
+        {
             return Err(NetError(22));
         }
-        let f = Self(Arc::from(bytes), 0);
-        if f.outer_protocol() == 0x8100 && bytes.len() < 18 {
-            return Err(NetError(22));
-        }
-        Ok(f)
+        Ok(())
     }
     pub fn build(source: Mac, destination: Mac, protocol: u16, payload: &[u8]) -> Self {
         // Keep the single allocation and copy the payload as a slice. A
         // chained iterator can turn a whole GSO batch into a byte loop.
         let mut bytes = Arc::<[u8]>::new_uninit_slice(14 + payload.len());
         let data = Arc::get_mut(&mut bytes).unwrap();
-        data[..6].write_copy_of_slice(&destination);
-        data[6..12].write_copy_of_slice(&source);
-        data[12..14].write_copy_of_slice(&protocol.to_be_bytes());
+        data[..14].write_copy_of_slice(&header(source, destination, protocol));
         data[14..].write_copy_of_slice(payload);
-        // SAFETY: the four disjoint writes above cover the entire fresh
+        // SAFETY: the disjoint writes above cover the entire fresh
         // allocation before the first shared reference can escape.
         Self(unsafe { bytes.assume_init() }, 0)
     }

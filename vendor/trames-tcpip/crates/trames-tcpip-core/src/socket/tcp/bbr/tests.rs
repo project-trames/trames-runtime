@@ -283,3 +283,84 @@ fn standing_delay_only_adjusts_the_window_and_respects_congestion_limits() {
     m.inflight_limit = Some(100_000);
     assert_eq!(m.bound(m.target(CWND_GAIN, 1000)), 100_000);
 }
+#[test]
+fn ack_aggregation_ages_on_measured_rounds_and_respects_caps() {
+    let mut a = aggregation::Aggregation::default();
+    let bw = 1_000_000;
+    for i in 0..100 {
+        a.update(ms(i), bw, 1000, 100_000, 0);
+    }
+    assert_eq!(a.allowance(bw, 1000), 0);
+    // Both ACKs arrive in one millisecond of the same epoch. The rate
+    // model accounts for the 1000 bytes expected during that interval.
+    a.update(ms(200), bw, 10_000, 15_000, 0);
+    a.update(ms(201), bw, 4_000, 15_000, 0);
+    assert_eq!(a.allowance(bw, 1000), 13_000);
+    a.update(ms(201), bw, 25_000, 15_000, 0);
+    assert_eq!(a.allowance(bw, 1000), 15_000);
+    assert_eq!(a.allowance(50_000, 1000), 5000);
+    for slot in 1..WINDOW {
+        a.rotate(slot);
+        assert_eq!(a.allowance(bw, 1000), 15_000);
+    }
+    a.rotate(0);
+    assert_eq!(a.allowance(bw, 1000), 0);
+    a.update(
+        Instant::from_micros(u64::MAX),
+        u64::MAX,
+        usize::MAX,
+        usize::MAX,
+        0,
+    );
+    assert_eq!(a.allowance(u64::MAX, 1000), 0);
+    assert_eq!(a.allowance(10_000_000_000, 1000), 1_000_000_000);
+}
+
+#[test]
+fn ack_allowance_only_changes_probe_bw_window_and_resets_after_feedback() {
+    let mut s = Socket::new(65536, 65536);
+    assert_eq!(s.bbr_ack_allowance(), None);
+    s.set_congestion_control(super::super::CongestionControl::Bbr);
+    assert_eq!(s.bbr_ack_allowance(), Some(0));
+    let m = s.path.bbr.as_mut().unwrap();
+    m.info.minimum_rtt_us = Some(20_000);
+    m.info.bandwidth_bytes_per_second = 1_000_000;
+    m.filled = true;
+    m.probe_bw(ms(0), 0);
+    let old = m.target(CWND_GAIN, 1000);
+    let rate = m.rate(60_000, 20_000);
+    let drain = m.target(1000, 1000);
+    let probe = m.target(GAINS[0], 1000);
+    m.aggregation.update(ms(0), 1_000_000, 20_000, 60_000, 0);
+    assert_eq!(m.rate(60_000, 20_000), rate);
+    assert_eq!(m.target(1000, 1000), drain);
+    assert_eq!(m.target(GAINS[0], 1000), probe);
+    assert_eq!(m.target(CWND_GAIN, 1000), old + 20_000);
+    m.inflight_limit = Some(18_000);
+    assert_eq!(m.bound(m.target(CWND_GAIN, 1000)), 18_000);
+    for phase in [BbrPhase::Startup, BbrPhase::Drain, BbrPhase::ProbeRtt] {
+        m.info.phase = phase;
+        assert_eq!(m.ack_allowance(1000), 0);
+    }
+    m.info.phase = BbrPhase::ProbeBw;
+    assert_eq!(s.bbr_ack_allowance(), Some(20_000));
+    let m = s.path.bbr.as_mut().unwrap();
+    for event in [
+        CongestionEvent::Ecn,
+        CongestionEvent::Loss,
+        CongestionEvent::Timeout,
+    ] {
+        m.aggregation.update(ms(1), 1_000_000, 20_000, 60_000, 0);
+        m.reduce(60_000, 1000, 60_000, event);
+        assert_eq!(m.ack_allowance(1000), 0);
+    }
+    m.aggregation.update(ms(1), 1_000_000, 20_000, 60_000, 0);
+    m.last_delivery = Some(ms(1));
+    m.send(ms(21), 0, 1000, 0, true);
+    assert_eq!(m.ack_allowance(1000), 0);
+    let mut cwnd = 60_000;
+    deliver(m, &mut cwnd, 51, 0, true, 20_000);
+    assert_eq!(m.ack_allowance(1000), 0);
+    s.set_congestion_control(super::super::CongestionControl::Cubic);
+    assert_eq!(s.bbr_ack_allowance(), None);
+}

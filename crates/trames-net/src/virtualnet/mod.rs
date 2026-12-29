@@ -848,6 +848,9 @@ impl Fabric {
                 if let Some(snapshot) = registry.wire_turn(signal, Instant::now)? {
                     return Ok(snapshot);
                 }
+                // A paired native relay owns its original socket and
+                // readiness state until it returns to the gateway.
+                registry.restore_tcp(Some(signal))?;
                 registry.gateway.waiters()
             };
             for (socket, _) in previous {
@@ -1307,7 +1310,7 @@ impl Inner {
         }
         self.multicast_reports(now);
         self.gateway.sample_native();
-        self.receive_external();
+        self.receive_external(now);
         self.pump_ethernet();
         // Bound work per scheduler slice even when a peer produces data continuously.
         for round in 0..32 {
@@ -1764,14 +1767,18 @@ impl Inner {
                                 state.connection = Connection::Connected;
                                 #[cfg(not(target_os = "none"))]
                                 if let Some((local, peer)) = state.bound.zip(state.peer) {
-                                    self.wire_tcp.register(
-                                        &self.external,
-                                        _key,
-                                        &socket,
-                                        h,
-                                        local,
-                                        peer,
-                                    );
+                                    if self.external.is_none() {
+                                        self.gateway.pair_open(_key, &socket, h, local, peer);
+                                    } else {
+                                        self.wire_tcp.register(
+                                            &self.external,
+                                            _key,
+                                            &socket,
+                                            h,
+                                            local,
+                                            peer,
+                                        );
+                                    }
                                 }
                             }
                             tcp::State::Closed => {

@@ -38,6 +38,17 @@ pub trait ExternalLink: Send {
     fn send_tcp_batch(&mut self, _frame: Frame) -> usize {
         1
     }
+    /// A negotiated device can copy a generated header and the TCP
+    /// aggregate into its own slot without first joining the two.
+    fn send_tcp_parts(
+        &mut self,
+        source: [u8; 6],
+        destination: [u8; 6],
+        protocol: u16,
+        ip: &[u8],
+    ) -> usize {
+        self.send_tcp_batch(Frame::build(source, destination, protocol, ip))
+    }
     fn send(&mut self, peer: Option<u8>, frame: Frame) -> usize;
     fn receive(&mut self, limit: usize, out: &mut Vec<(u8, Frame)>);
     fn flush(&mut self) -> usize;
@@ -280,7 +291,12 @@ mod tests {
                     answers.push(reply);
                 }
             }
-            answers.extend(gateway.poll());
+            gateway.poll_slices(|eth, body, header| {
+                let bytes = [eth.as_slice(), body].concat();
+                let frame = Frame::new(&bytes).unwrap();
+                assert_eq!(header, frame.tcp_gso_header());
+                answers.push(frame);
+            });
             let replies = answers.iter().filter(|a| a.0.len() > 1514).count();
             l.incoming
                 .extend(answers.into_iter().map(|frame| (1, frame)));

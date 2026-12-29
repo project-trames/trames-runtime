@@ -2,7 +2,7 @@ use super::{table::Key, *};
 use crate::socket::{affinity, udp};
 use crate::wire::{icmp, transport};
 
-fn valid_source(ip: IpAddr) -> bool {
+pub(super) fn valid_source(ip: IpAddr) -> bool {
     !ip.is_multicast() && !ip.is_unspecified() && !matches!(ip, IpAddr::V4(a) if a.is_broadcast())
 }
 
