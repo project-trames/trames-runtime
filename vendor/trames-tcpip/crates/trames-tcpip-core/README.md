@@ -36,6 +36,16 @@ to bound early opens and optionally answer in the SYN-ACK. Normal accept
 readiness still waits for the final ACK. See the [usage and fallback
 guide](https://github.com/project-trames/trames-tcpip/blob/main/docs/fast-open.md).
 
+## Stream buffer ownership
+
+`peek_slices` and `recv_with` let an application read directly from both
+parts of a wrapped receive ring. Use `recv_owned` to take a complete
+allocation when possible, or `send_owned` to queue a vector with an
+all-or-nothing result. On backpressure the caller gets the vector back.
+Use `trim_buffers` on individual streams or `SocketSet::trim_idle_tcp_buffers`
+for an explicit pass over empty queues. Configured limits stay in effect.
+See the [connection scale example and results](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.19/README.md).
+
 ## Highlights
 
 - **Event-Driven & Indexed**: `Interface` maintains ordered listener, active-tuple, dirty-socket, and deadline indexes. Idle interfaces arm no periodic timer (`poll_at` returns `None`), avoiding full-table scans on application I/O.
@@ -181,7 +191,7 @@ Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.18"
+trames-tcpip-core = "0.19"
 ```
 
 Implement `Device` for your layer-3 packet link, then drive `Interface` on packet arrival, socket I/O, or timer expiry:
@@ -237,7 +247,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.18.0`. The optional Ethernet port handles ARP, NDP and local next hops. Enable `routing` for multi-interface unicast forwarding. Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.19.0`. The optional Ethernet port handles ARP, NDP and local next hops. Enable `routing` for multi-interface unicast forwarding. Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
 
 ## License
 

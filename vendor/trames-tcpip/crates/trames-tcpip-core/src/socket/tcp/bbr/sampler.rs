@@ -31,6 +31,9 @@ pub(super) struct Sample {
     pub round_start: bool,
 }
 impl Sampler {
+    pub fn trim(&mut self) {
+        self.sent.shrink_to_fit();
+    }
     pub fn send(&mut self, now: Instant, start: u32, n: usize, pipe: usize, limited: bool) {
         if pipe == 0 {
             // Exclude an idle interval from the next measurement.

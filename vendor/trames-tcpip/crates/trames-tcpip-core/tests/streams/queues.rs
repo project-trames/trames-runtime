@@ -603,3 +603,62 @@ fn workers_drain_original_read_edges_and_emit_distinct_ids_concurrently() {
     assert_eq!(a.socket().peek(1).unwrap(), [1]);
     assert_eq!(a.set.get_mut::<Socket>(h).peek(1).unwrap(), [2]);
 }
+#[test]
+fn compaction_retains_loaned_slots_and_rejects_all_retired_handles() {
+    let (mut a, mut b) = connected(false, 65536);
+    let mut q = queue(&mut a, 4);
+    let old = (0..384)
+        .map(|_| a.set.add(Socket::new(8, 8)))
+        .collect::<Vec<_>>();
+    let keep = old[11];
+    for &h in &old {
+        if h != keep {
+            a.set.remove(h);
+        }
+    }
+    a.set.shrink_to_fit();
+    assert_eq!(a.set.len(), 2);
+    assert!(a.set.capacity() > keep.slot() && a.set.capacity() < old.len());
+    assert!(a.set.contains(keep));
+    a.set.remove(keep);
+    a.set.shrink_to_fit();
+    assert_eq!(a.set.len(), 1);
+    assert!(q.restore(&mut a.iface, &mut a.set));
+    a.socket().send_slice(b"active").unwrap();
+    a.send(&mut b, 8);
+    b.poll(9);
+    assert_eq!(b.socket().peek(9).unwrap(), b"active");
+    for &retired in &old {
+        let current = a.set.add(Socket::new(8, 8));
+        assert_eq!(retired.slot(), current.slot());
+        assert!(a.set.try_get_mut::<Socket>(retired).is_none());
+    }
+    let handles = a.set.iter().map(|(h, _)| h).collect::<Vec<_>>();
+    for h in handles {
+        a.set.remove(h);
+    }
+    a.set.shrink_to_fit();
+    assert_eq!(a.set.capacity(), 0);
+    let next = a.set.add(Socket::new(8, 8));
+    assert_eq!(a.h.slot(), next.slot());
+    assert!(!a.set.contains(a.h));
+}
+
+#[test]
+fn borrowed_storage_keeps_its_capacity_and_generation_history() {
+    let mut slots = [const { SocketStorage::EMPTY }; 3];
+    let first;
+    {
+        let mut set = SocketSet::new(&mut slots[..]);
+        first = set.add(Socket::new(1, 1));
+        set.remove(first);
+        set.shrink_to_fit();
+        assert_eq!(set.capacity(), 3);
+    }
+    let mut set = SocketSet::new(&mut slots[..]);
+    for _ in 0..3 {
+        set.add(Socket::new(1, 1));
+    }
+    assert!(!set.contains(first));
+    assert!(!set.has_room());
+}

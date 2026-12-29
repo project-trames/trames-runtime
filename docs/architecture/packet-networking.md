@@ -414,6 +414,23 @@ protocol deadline. Acknowledged FINs no longer turn into resets during
 namespace teardown. An ordinary descriptor close keeps its asynchronous
 behavior. An aborted Session or namespace drop skips this wait.
 
+Ordinary stream reads can hand an entire receive allocation to the caller.
+A partial read copies its prefix. Peeking, truncation and urgent data
+retain their Linux behavior. The gateway writes the first contiguous
+part of a wrapped receive queue to the native socket and leaves any
+suffix queued until writable. In the other direction a new connection
+offers 16 KiB for the first native read. Full offers double the next
+request up to 256 KiB. Reads below one quarter of a full offer halve it
+down to 16 KiB. A ring boundary, a short available window and an urgent
+byte leave the estimate alone.
+
+The existing gateway pass can reclaim empty TCP queues after 30 seconds
+without accepted TCP traffic. This adds no timer or background worker.
+Receive credit, pending data and logical buffer limits survive reclamation.
+The [stack measurements](../../vendor/trames-tcpip/validation/0.19/README.md)
+cover in-memory connections and separate the effect of listener indexing
+from the cost of per-flow admission.
+
 The gateway can acknowledge Guest data before the host socket accepts
 the last bytes. After joining the vCPUs, the monitor gives streams that
 received a Guest FIN one additional second in total to write this suffix.
@@ -570,6 +587,9 @@ and Guest interoperability with one or eight queue pairs.
 The [0.18 report](../../vendor/trames-tcpip/validation/0.18/README.md)
 covers Fast Open with Linux in both directions, SYN cookie negotiation
 and BBR after receiver stalls.
+The [0.19 report](../validation/trames-tcpip-scale-20261230.md) covers
+idle memory, receive buffers and eight concurrent Guest TCP streams
+with a stalled reader.
 
 ## Validation checkpoint — 2026-11-17
 

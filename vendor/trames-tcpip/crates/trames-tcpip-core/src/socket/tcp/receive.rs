@@ -3,12 +3,24 @@
 //! is proportional to received data, independent of the size of the gap.
 use crate::time::Instant;
 use crate::wire::transport::{FIN, Tcp, URG};
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
+};
 
 #[derive(Debug)]
 struct Span {
     data: VecDeque<u8>,
     stamp: u64,
+}
+// Allocate ordering state only while there is a gap to fill.
+#[derive(Debug, Default)]
+struct Reassembly {
+    gaps: BTreeMap<u64, Span>,
+    // Contiguous ranges independent of timestamp spans. A long run beyond
+    // a gap can then be reported without visiting every buffered segment.
+    ranges: BTreeMap<u64, u64>,
+    latest: Option<u64>,
 }
 #[derive(Debug, Default)]
 pub(super) struct Receive {
@@ -16,11 +28,7 @@ pub(super) struct Receive {
     pub head: u64,
     tail: u64,
     pub data: VecDeque<u8>,
-    gaps: BTreeMap<u64, Span>,
-    // Contiguous ranges independent of timestamp spans. A long run beyond
-    // a gap can then be reported without visiting every buffered segment.
-    ranges: BTreeMap<u64, u64>,
-    latest: Option<u64>,
+    reorder: Option<Box<Reassembly>>,
     pub duplicate: Option<(u32, u32)>,
     stamps: VecDeque<(u64, u64)>,
     pub timestamps: bool,
@@ -53,6 +61,14 @@ impl Receive {
         debug_assert!(self.data.is_empty() && bytes.len() <= usize::from(self.initial_window()));
         self.append(bytes, stamp);
     }
+    // A synchronous Fast Open responder consumed the entire borrowed
+    // request. Advance both sequence cursors without materializing it.
+    pub fn early_consumed(&mut self, n: usize) {
+        debug_assert!(self.data.is_empty() && n <= usize::from(self.initial_window()));
+        self.tail += n as u64;
+        self.head = self.tail;
+        self.credit = self.credit.saturating_sub(n);
+    }
     pub fn reset_early(&mut self) {
         self.data = VecDeque::new();
         self.stamps = VecDeque::new();
@@ -77,12 +93,36 @@ impl Receive {
     pub fn capacity(&self) -> usize {
         self.capacity
     }
+    pub fn allocated(&self) -> usize {
+        let mut bytes = self.data.capacity();
+        if let Some(r) = &self.reorder {
+            for span in r.gaps.values() {
+                bytes = bytes.saturating_add(span.data.capacity());
+            }
+        }
+        bytes
+    }
+    pub fn idle(&self) -> bool {
+        self.data.is_empty() && self.reorder.is_none()
+    }
+    pub fn trim(&mut self) {
+        self.data.shrink_to_fit();
+        self.stamps.shrink_to_fit();
+        if let Some(r) = &mut self.reorder {
+            for span in r.gaps.values_mut() {
+                span.data.shrink_to_fit();
+            }
+        }
+    }
     pub fn budget(&mut self, n: usize) {
+        if n < self.budget {
+            self.data.shrink_to(n);
+        }
         self.budget = n;
         self.capacity = self.capacity.min(n).max(self.data.len());
     }
     pub fn resize(&mut self, n: usize) {
-        self.budget = n;
+        self.budget(n);
         self.capacity = n.max(self.data.len());
     }
     pub fn set_limit(&mut self, n: usize) {
@@ -181,6 +221,21 @@ impl Receive {
     }
     pub fn consume(&mut self, count: usize) {
         self.data.drain(..count);
+        // The owner may have reduced the budget below the unread tail.
+        // Retire a large allocation once the last outstanding byte drains.
+        if self.data.is_empty()
+            && (self.data.capacity() > self.budget.saturating_mul(2) || self.finished())
+        {
+            self.data = VecDeque::new();
+        }
+        self.advance_head(count);
+    }
+    pub fn take_data(&mut self) -> alloc::vec::Vec<u8> {
+        let data = core::mem::take(&mut self.data);
+        self.advance_head(data.len());
+        data.into()
+    }
+    fn advance_head(&mut self, count: usize) {
         self.head += count as u64;
         if self.urgent.is_some_and(|pos| pos < self.head) {
             self.urgent = None;
@@ -213,125 +268,26 @@ impl Receive {
         (self.budget / METADATA_CHARGE).clamp(4, 256)
     }
 
-    // Only coalesce equal arrival stamps. A deque lets reverse arrivals
-    // grow at the front without repeatedly shifting the entire run.
-    fn store_gap(&mut self, pos: u64, bytes: &[u8], stamp: u64) -> bool {
-        let end = pos + bytes.len() as u64;
-        let left = self.gaps.range(..pos).next_back().and_then(|(&k, run)| {
-            (run.stamp == stamp && k + run.data.len() as u64 == pos).then_some(k)
-        });
-        let right = self.gaps.get(&end).is_some_and(|run| run.stamp == stamp);
-        if let Some(k) = left {
-            let next = right.then(|| self.gaps.remove(&end).unwrap());
-            let run = &mut self.gaps.get_mut(&k).unwrap().data;
-            run.extend(bytes);
-            if let Some(mut next) = next {
-                // Move only the smaller side when bridging two runs.
-                if run.len() < next.data.len() {
-                    for b in run.drain(..).rev() {
-                        next.data.push_front(b);
-                    }
-                    *run = next.data;
-                } else {
-                    run.append(&mut next.data);
-                }
-            }
-        } else if right {
-            let mut run = self.gaps.remove(&end).unwrap();
-            for &b in bytes.iter().rev() {
-                run.data.push_front(b);
-            }
-            self.gaps.insert(pos, run);
-        } else {
-            if self.gaps.len() >= self.span_limit() {
-                return false;
-            }
-            self.gaps.insert(
-                pos,
-                Span {
-                    data: bytes.iter().copied().collect(),
-                    stamp,
-                },
-            );
-        }
-        true
-    }
     fn promote(&mut self, span: Span) {
         let (a, b) = span.data.as_slices();
         self.append(a, span.stamp);
         self.append(b, span.stamp);
     }
-    /// Return the first unretained offset. Earlier bytes keep their stamps.
-    fn insert(&mut self, mut pos: u64, mut data: &[u8], stamp: u64) -> u64 {
-        let end_pos = pos + data.len() as u64;
-        if pos == self.tail && self.gaps.is_empty() {
+    fn insert(&mut self, first: u64, data: &[u8], stamp: u64) -> u64 {
+        if first == self.tail && self.reorder.is_none() {
             self.append(data, stamp);
-            return end_pos;
+            return self.tail;
         }
-        while !data.is_empty() {
-            if pos == self.tail
-                && let Some(span) = self.gaps.remove(&pos)
-            {
-                let n = span.data.len().min(data.len());
-                self.promote(span);
-                pos += n as u64;
-                data = &data[n..];
-                continue;
-            }
-            if let Some((&k, part)) = self.gaps.range(..=pos).next_back() {
-                let end = k + part.data.len() as u64;
-                if end > pos {
-                    let skip = (end - pos) as usize;
-                    if skip >= data.len() {
-                        break;
-                    }
-                    data = &data[skip..];
-                    pos = end;
-                    continue;
-                }
-            }
-            let n = self
-                .gaps
-                .range(pos..)
-                .next()
-                .map_or(data.len(), |(&k, _)| data.len().min((k - pos) as usize));
-            if pos == self.tail {
-                self.append(&data[..n], stamp);
-            } else if !self.store_gap(pos, &data[..n], stamp) {
-                return pos;
-            }
-            data = &data[n..];
-            pos += n as u64;
+        let mut reorder = self.reorder.take().unwrap_or_default();
+        let out_of_order = first > self.tail;
+        let end = reorder.insert(self, first, data, stamp);
+        if out_of_order && end > first {
+            reorder.report(self, first, end);
         }
-        while let Some(span) = self.gaps.remove(&self.tail) {
-            self.promote(span);
+        if !reorder.gaps.is_empty() {
+            self.reorder = Some(reorder);
         }
-        while self
-            .ranges
-            .first_key_value()
-            .is_some_and(|(&k, _)| k <= self.tail)
-        {
-            self.ranges.pop_first();
-        }
-        end_pos
-    }
-    fn report(&mut self, mut first: u64, mut last: u64) {
-        if let Some((&lo, &hi)) = self.ranges.range(..=first).next_back()
-            && hi >= first
-        {
-            if hi >= last {
-                self.duplicate = Some(self.wire_block(first, last));
-                self.latest = Some(lo);
-                return;
-            }
-            first = lo;
-        }
-        while let Some((&lo, &hi)) = self.ranges.range(first..=last).next() {
-            last = last.max(hi);
-            self.ranges.remove(&lo);
-        }
-        self.ranges.insert(first, last);
-        self.latest = Some(first);
+        end
     }
     fn wire_block(&self, start: u64, end: u64) -> (u32, u32) {
         (
@@ -373,9 +329,7 @@ impl Receive {
                 &t.payload[skip..skip + (last - first) as usize],
                 stamp,
             );
-            if first > before && retained > first {
-                self.report(first, retained);
-            } else if skip != 0 {
+            if skip != 0 {
                 self.duplicate = Some((t.seq, self.base.wrapping_add(before as u32)));
             }
             // Never SACK discarded bytes or remember FIN/URG from a
@@ -398,8 +352,9 @@ impl Receive {
             let fin = before + end_delta as u64;
             if fin >= self.tail
                 && self
-                    .gaps
-                    .last_key_value()
+                    .reorder
+                    .as_ref()
+                    .and_then(|r| r.gaps.last_key_value())
                     .is_none_or(|(k, v)| k + v.data.len() as u64 <= fin)
             {
                 self.fin = Some(fin);
@@ -411,7 +366,7 @@ impl Receive {
                 || self.credit == 0
                 || self.data.len() >= self.budget
                 || t.has(FIN | URG)
-                || !self.gaps.is_empty(),
+                || self.reorder.is_some(),
             false,
         )
     }
@@ -423,14 +378,17 @@ impl Receive {
         {
             *slot = dup;
         }
-        if let Some(lo) = self.latest
-            && let Some(&hi) = self.ranges.get(&lo)
+        let Some(reorder) = &self.reorder else {
+            return out;
+        };
+        if let Some(lo) = reorder.latest
+            && let Some(&hi) = reorder.ranges.get(&lo)
             && let Some(slot) = slots.next()
         {
             *slot = self.wire_block(lo, hi);
         }
-        for (&lo, &hi) in self.ranges.iter().rev() {
-            if Some(lo) != self.latest {
+        for (&lo, &hi) in reorder.ranges.iter().rev() {
+            if Some(lo) != reorder.latest {
                 let Some(slot) = slots.next() else {
                     break;
                 };
@@ -438,6 +396,120 @@ impl Receive {
             }
         }
         out
+    }
+}
+
+impl Reassembly {
+    // Only coalesce equal arrival stamps. A deque lets reverse arrivals
+    // grow at the front without repeatedly shifting the entire run.
+    fn store_gap(&mut self, pos: u64, bytes: &[u8], stamp: u64, limit: usize) -> bool {
+        let end = pos + bytes.len() as u64;
+        let left = self.gaps.range(..pos).next_back().and_then(|(&k, run)| {
+            (run.stamp == stamp && k + run.data.len() as u64 == pos).then_some(k)
+        });
+        let right = self.gaps.get(&end).is_some_and(|run| run.stamp == stamp);
+        if let Some(k) = left {
+            let next = right.then(|| self.gaps.remove(&end).unwrap());
+            let run = &mut self.gaps.get_mut(&k).unwrap().data;
+            run.extend(bytes);
+            if let Some(mut next) = next {
+                // Move only the smaller side when bridging two runs.
+                if run.len() < next.data.len() {
+                    for b in run.drain(..).rev() {
+                        next.data.push_front(b);
+                    }
+                    *run = next.data;
+                } else {
+                    run.append(&mut next.data);
+                }
+            }
+        } else if right {
+            let mut run = self.gaps.remove(&end).unwrap();
+            for &b in bytes.iter().rev() {
+                run.data.push_front(b);
+            }
+            self.gaps.insert(pos, run);
+        } else {
+            if self.gaps.len() >= limit {
+                return false;
+            }
+            self.gaps.insert(
+                pos,
+                Span {
+                    data: bytes.iter().copied().collect(),
+                    stamp,
+                },
+            );
+        }
+        true
+    }
+    /// Return the first unretained offset. Earlier bytes keep their stamps.
+    fn insert(&mut self, rx: &mut Receive, mut pos: u64, mut data: &[u8], stamp: u64) -> u64 {
+        let end_pos = pos + data.len() as u64;
+        while !data.is_empty() {
+            if pos == rx.tail
+                && let Some(span) = self.gaps.remove(&pos)
+            {
+                let n = span.data.len().min(data.len());
+                rx.promote(span);
+                pos += n as u64;
+                data = &data[n..];
+                continue;
+            }
+            if let Some((&k, part)) = self.gaps.range(..=pos).next_back() {
+                let end = k + part.data.len() as u64;
+                if end > pos {
+                    let skip = (end - pos) as usize;
+                    if skip >= data.len() {
+                        break;
+                    }
+                    data = &data[skip..];
+                    pos = end;
+                    continue;
+                }
+            }
+            let n = self
+                .gaps
+                .range(pos..)
+                .next()
+                .map_or(data.len(), |(&k, _)| data.len().min((k - pos) as usize));
+            if pos == rx.tail {
+                rx.append(&data[..n], stamp);
+            } else if !self.store_gap(pos, &data[..n], stamp, rx.span_limit()) {
+                return pos;
+            }
+            data = &data[n..];
+            pos += n as u64;
+        }
+        while let Some(span) = self.gaps.remove(&rx.tail) {
+            rx.promote(span);
+        }
+        while self
+            .ranges
+            .first_key_value()
+            .is_some_and(|(&k, _)| k <= rx.tail)
+        {
+            self.ranges.pop_first();
+        }
+        end_pos
+    }
+    fn report(&mut self, rx: &mut Receive, mut first: u64, mut last: u64) {
+        if let Some((&lo, &hi)) = self.ranges.range(..=first).next_back()
+            && hi >= first
+        {
+            if hi >= last {
+                rx.duplicate = Some(rx.wire_block(first, last));
+                self.latest = Some(lo);
+                return;
+            }
+            first = lo;
+        }
+        while let Some((&lo, &hi)) = self.ranges.range(first..=last).next() {
+            last = last.max(hi);
+            self.ranges.remove(&lo);
+        }
+        self.ranges.insert(first, last);
+        self.latest = Some(first);
     }
 }
 
@@ -477,17 +549,17 @@ mod tests {
             assert_eq!(rx.sacks(4), sacks);
         }
         assert_eq!(rx.credit, credit);
-        assert_eq!(rx.gaps.len(), 256);
-        assert_eq!(rx.ranges.len(), 256);
+        assert_eq!(rx.reorder.as_ref().unwrap().gaps.len(), 256);
+        assert_eq!(rx.reorder.as_ref().unwrap().ranges.len(), 256);
         // A bridge can still make room at the cap.
         assert!(!deliver(&mut rx, 2, b"a", 0));
-        assert_eq!(rx.gaps.len(), 255);
+        assert_eq!(rx.reorder.as_ref().unwrap().gaps.len(), 255);
         assert!(!deliver(&mut rx, 513, b"b", 0));
         rx.resize(1);
         assert!(!deliver(&mut rx, 0, &[b'a'; 514], 0));
         assert_eq!(rx.data.len(), 514);
         assert_eq!(rx.data[513], b'b');
-        assert!(rx.gaps.is_empty() && rx.ranges.is_empty());
+        assert!(rx.reorder.is_none());
         assert_eq!(rx.credit, credit - 514);
     }
 
@@ -500,10 +572,10 @@ mod tests {
         assert!(!deliver(&mut rx, 2, b"c", 1));
         assert!(!deliver(&mut rx, 1, b"b", 1));
         assert!(!deliver(&mut rx, 3, b"def", 1));
-        assert_eq!(rx.gaps.len(), 1);
+        assert_eq!(rx.reorder.as_ref().unwrap().gaps.len(), 1);
         assert!(!deliver(&mut rx, 9, b"Xkl", 2));
-        assert_eq!(rx.gaps.len(), 2);
-        assert_eq!(rx.ranges.len(), 1);
+        assert_eq!(rx.reorder.as_ref().unwrap().gaps.len(), 2);
+        assert_eq!(rx.reorder.as_ref().unwrap().ranges.len(), 1);
         assert!(!deliver(&mut rx, 0, b"aXXXXXXXXXXXm", 3));
         assert!(rx.data.iter().copied().eq(b"abcdefghijklm".iter().copied()));
         for (n, stamp) in [(1, 3), (2, 1), (10, 1), (11, 2), (12, 2), (13, 3)] {
@@ -527,7 +599,7 @@ mod tests {
         };
         assert_eq!(rx.accept(arrives, 2), (true, true));
         assert_eq!(rx.sacks(1)[0], rx.wire_block(1, 4));
-        assert_eq!(rx.gaps.len(), 4);
+        assert_eq!(rx.reorder.as_ref().unwrap().gaps.len(), 4);
         assert_eq!(rx.fin, None);
         assert_eq!(rx.urgent, None);
         assert!(!deliver(&mut rx, 0, b"0", 3));

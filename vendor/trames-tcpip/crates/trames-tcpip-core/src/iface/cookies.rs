@@ -1,5 +1,5 @@
 //! Overflow handshakes (RFC 4987 section 3.6). No per-SYN storage or timers.
-use super::{protection::tuple_hash, table::Key, *};
+use super::{protection::tuple_hash, *};
 use crate::{
     socket::tcp,
     wire::transport::{ACK, ECE, Options, SYN, Tcp},
@@ -122,7 +122,7 @@ impl SocketSet<'_> {
             return slot.cookie_scope;
         }
         let member = slot.listener_group();
-        self.candidates(Key::Listener(slot.listen_endpoint().port))
+        self.listener_members(slot.listen_endpoint().port)
             .map(|h| self.get::<tcp::Socket>(h))
             .find(|s| s.cookie_scope != 0 && member(s))
             .map_or(0, |s| s.cookie_scope)
@@ -136,10 +136,8 @@ impl SocketSet<'_> {
             return;
         }
         let member = slot.listener_group();
-        self.deliver(Key::Listener(slot.listen_endpoint().port), |s| {
-            if let Socket::Tcp(s) = s
-                && member(s)
-            {
+        self.for_each_listener(slot.listen_endpoint().port, |s| {
+            if member(s) {
                 s.cookie_scope = scope;
             }
         });

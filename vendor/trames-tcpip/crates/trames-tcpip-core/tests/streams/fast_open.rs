@@ -76,6 +76,7 @@ fn second_open_can_answer_before_final_ack() {
         assert_eq!(b.socket().state(), State::SynReceived);
         assert_eq!(listener.pending(), 1);
         assert_eq!(b.socket().recv_queue(), 0);
+        assert_eq!(b.socket().buffer_allocation(true), 0);
         a.send(&mut b, 10);
         assert_eq!(a.socket().peek(99).unwrap(), b"early");
         assert_eq!(a.socket().fast_open_info().acknowledged, 5);

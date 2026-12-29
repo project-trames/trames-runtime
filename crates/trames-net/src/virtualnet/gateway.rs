@@ -11,6 +11,10 @@ use trames_tcpip_core::wire::{
 };
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const GATEWAY_BUFFER: usize = 256 * 1024;
+// A first short reply should not initialize a quarter MiB on every
+// connection. Grow the per-flow read offer after full native reads.
+const INITIAL_READ: usize = 16 * 1024;
+const TCP_IDLE_TRIM: Duration = Duration::from_secs(30);
 fn gateway_tcp_socket(#[cfg(test)] buffer: usize) -> tcp::Socket {
     #[cfg(not(test))]
     let buffer = GATEWAY_BUFFER;
@@ -43,6 +47,7 @@ pub(super) struct TcpFlow {
     io_attempts: usize,
     native_eof: bool,
     write_shutdown: bool,
+    read_size: usize,
     last: Instant,
 }
 
@@ -82,9 +87,10 @@ impl TcpFlow {
                 Some(n) => n,
                 None => GATEWAY_BUFFER,
             };
-            let data = t
-                .peek(t.recv_queue().min(GATEWAY_BUFFER).min(limit))
-                .unwrap();
+            // The native stream already handles short writes. Offer the
+            // first contiguous run and keep any wrapped suffix in place
+            // for the next writable turn, including across an urgent mark.
+            let (data, _) = t.peek_slices(GATEWAY_BUFFER.min(limit));
             #[cfg(test)]
             {
                 self.io_attempts += 1;
@@ -128,7 +134,7 @@ impl TcpFlow {
                 }
                 Err(_) => false,
             };
-            let count = if at_mark { 1 } else { room.min(GATEWAY_BUFFER) };
+            let count = if at_mark { 1 } else { room.min(self.read_size) };
             #[cfg(test)]
             {
                 self.io_attempts += 1;
@@ -139,17 +145,28 @@ impl TcpFlow {
             let received = t
                 .send_with(count, |out| {
                     let result = self.native.receive_gateway(out);
-                    (result.as_ref().copied().unwrap_or(0), result)
+                    (
+                        result.as_ref().copied().unwrap_or(0),
+                        result.map(|n| (n, out.len())),
+                    )
                 })
                 .unwrap_or(Err(NetError(11)));
             match received {
-                Ok(0) => {
+                Ok((0, _)) => {
                     self.native_eof = true;
                     t.close();
                 }
-                Ok(_) => {
+                Ok((n, offered)) => {
                     if at_mark {
                         t.mark_last_sent_urgent();
+                    } else if offered == self.read_size {
+                        // A window or ring boundary can shorten the offer
+                        // independently of how much the host had to send.
+                        if n == offered {
+                            self.read_size = (self.read_size * 2).min(GATEWAY_BUFFER);
+                        } else if n < offered / 4 {
+                            self.read_size = (self.read_size / 2).max(INITIAL_READ);
+                        }
                     }
                     self.last = Instant::now();
                 }
@@ -570,6 +587,7 @@ impl Gateway {
                         ready: 4,
                         native_eof: false,
                         write_shutdown: false,
+                        read_size: INITIAL_READ,
                         last: Instant::now(),
                     },
                 );
@@ -803,6 +821,7 @@ impl Gateway {
                             ready: 4,
                             native_eof: false,
                             write_shutdown: false,
+                            read_size: INITIAL_READ,
                             last: Instant::now(),
                         },
                     );
@@ -952,6 +971,9 @@ impl Gateway {
             if t.state() == tcp::State::Closed {
                 gone.push(index);
                 continue;
+            }
+            if t.trim_idle_buffers(now, TCP_IDLE_TRIM) != 0 {
+                flow.read_size = INITIAL_READ;
             }
             if !flow.relay(t) {
                 gone.push(index);
@@ -1920,6 +1942,30 @@ mod tests {
         host.write_all(b"b").unwrap();
         assert_eq!(until(&client, || client.recv(1, 0)).data, b"b");
         assert_eq!(attempts(), before + 2);
+        until(&client, || {
+            let mut inner = fabric.0.borrow_mut();
+            inner.tick();
+            let gateway = &inner.gateway;
+            let handle = gateway.tcp[0].handle.unwrap();
+            let t = gateway.node.sockets.get::<tcp::Socket>(handle);
+            assert_eq!(t.send_capacity(), GATEWAY_BUFFER);
+            assert!((1..=INITIAL_READ * 2).contains(&t.buffer_allocation(false)));
+            (t.send_queue() == 0).then_some(()).ok_or(NetError(11))
+        });
+        {
+            // Advance only this fabric's protocol clock. Trimming owns no
+            // wakeup and the connection remains usable on the next turn.
+            let mut inner = fabric.0.borrow_mut();
+            inner.started -= TCP_IDLE_TRIM + Duration::from_secs(1);
+            inner.tick();
+            let gateway = &inner.gateway;
+            let handle = gateway.tcp[0].handle.unwrap();
+            let t = gateway.node.sockets.get::<tcp::Socket>(handle);
+            assert_eq!(t.buffer_allocation(false), 0);
+            assert_eq!(t.send_capacity(), GATEWAY_BUFFER);
+        }
+        host.write_all(b"resume").unwrap();
+        assert_eq!(until(&client, || client.recv(6, 0)).data, b"resume");
     }
 
     #[test]
@@ -1971,6 +2017,7 @@ mod tests {
                     .sockets
                     .get::<tcp::Socket>(flow.handle.unwrap());
                 if tcp.send_queue() == tcp.send_capacity() {
+                    assert!(tcp.buffer_allocation(false) >= tcp.send_queue());
                     Ok(())
                 } else {
                     Err(NetError(11))

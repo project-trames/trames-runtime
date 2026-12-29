@@ -178,6 +178,46 @@ fn shared_fanout_independent_limits_filters_and_readiness() {
 }
 
 #[test]
+fn fanout_survives_single_owner_promotion_removal_and_slot_reuse() {
+    for (any, group, source) in [
+        ("0.0.0.0", "239.1.2.3", "192.0.2.1"),
+        ("::", "ff02::fb", "fe80::1"),
+    ] {
+        let (group, source) = (ip(group), ip(source));
+        let mut iface = network();
+        let mut set = SocketSet::new(vec![]);
+        let mut net = Port::new();
+        let member = || {
+            let mut s = socket(any, 5353, 1);
+            s.join_multicast(group).unwrap();
+            s
+        };
+        let first = set.add(member());
+        let mut send = |set: &mut SocketSet<'_>, owners: &[_], byte| {
+            net.receive_on(udp(source, group, &[byte]), 5);
+            iface.poll(ms(u64::from(byte)), &mut net, set);
+            for &h in owners {
+                let s = set.get_mut::<udp::Socket>(h);
+                assert_eq!(s.recv().unwrap().0, [byte]);
+                assert!(!s.can_recv());
+            }
+        };
+        send(&mut set, &[first], 1);
+        let second = set.add(member());
+        send(&mut set, &[first, second], 2);
+        set.remove(first);
+        send(&mut set, &[second], 3);
+        let next = set.add(member());
+        assert_eq!(first.slot(), next.slot());
+        assert!(!set.contains(first));
+        send(&mut set, &[next, second], 4);
+        set.remove(second);
+        set.shrink_to_fit();
+        send(&mut set, &[next], 5);
+    }
+}
+
+#[test]
 fn aggregate_updates_follow_removal_rebind_and_socket_table_replacement() {
     let mut iface = Interface::new(Config::default(), NOW);
     let mut set = SocketSet::new(vec![]);

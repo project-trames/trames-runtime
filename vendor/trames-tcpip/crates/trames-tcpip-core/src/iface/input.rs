@@ -440,36 +440,16 @@ impl Interface {
             && !seg.has(SYN | RST)
             && self.cookies.as_ref().is_some_and(|c| c.recent(self.cx.now));
         if owner.is_none() && (opening || cookie_ack) {
-            // Include occupied backlog slots in ranking so a saturated
-            // device-specific listener never leaks SYNs to a wildcard bind.
-            let best = sockets
-                .candidates(Key::Listener(local.port()))
-                .filter_map(|handle| {
-                    let s = sockets.get::<tcp::Socket>(handle);
-                    if !s.accepts_device(meta.ingress_index) || !s.listens_on_address(local.ip()) {
-                        return None;
-                    }
-                    let idle = s.is_listening();
-                    let passive = s.passive_since();
-                    let affinity = affinity(peer, local, s.rank);
-                    // A cookie must return to the same reuse-port listener
-                    // even when an unrelated member gains an idle slot.
-                    let rank = (
-                        s.specific,
-                        s.device != 0,
-                        idle || passive.is_some(),
-                        idle && !cookie_ack,
-                        self.cookies.is_some().then_some(affinity),
-                        idle,
-                        passive.map(core::cmp::Reverse),
-                        affinity,
-                    );
-                    Some((rank, handle))
-                })
-                .max_by_key(|(rank, _)| *rank);
+            let best = sockets.listener(
+                local,
+                peer,
+                meta.ingress_index,
+                self.cookies.is_some(),
+                cookie_ack,
+            );
             // Traffic for other listeners retains ordinary closed-port
             // handling even when this interface recently sent a cookie.
-            if let Some(((_, _, available, ..), handle)) = best
+            if let Some((available, handle)) = best
                 && (!cookie_ack || sockets.cookie_scope(handle) != 0)
             {
                 if !available {

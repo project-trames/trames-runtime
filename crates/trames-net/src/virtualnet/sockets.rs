@@ -160,14 +160,16 @@ impl TcpRead {
                 available
             };
             (Vec::new(), size)
+        } else if !peek {
+            let bytes = s.recv_owned(available);
+            let size = bytes.len();
+            (bytes, size)
         } else {
             let mut bytes = vec![0; available];
             let size = if skip_peek {
                 Ok(s.peek_after_urgent(&mut bytes))
-            } else if peek {
-                s.peek_slice(&mut bytes)
             } else {
-                s.recv_slice(&mut bytes)
+                s.peek_slice(&mut bytes)
             }
             .map_err(|_| NetError(11))?;
             bytes.truncate(size);

@@ -102,12 +102,6 @@ impl Socket {
         };
         f.permit = Some(permit);
         f.info.received = n;
-        let stamp = if self.rx.timestamps {
-            (cx.config.receive_clock)()
-        } else {
-            0
-        };
-        self.rx.early_data(t.payload, stamp);
         if let Some(respond) = server.responder {
             let limit = self
                 .tx
@@ -121,12 +115,21 @@ impl Socket {
             if let Some(written) =
                 respond(local, peer, t.payload, &mut reply).filter(|&w| w <= limit)
             {
-                self.rx.consume(n);
+                self.rx.early_consumed(n);
                 reply.truncate(written);
-                self.tx.data = reply.into();
+                if written != 0 {
+                    self.tx.data = reply.into();
+                }
                 self.tx.capacity = self.tx.capacity.max(written);
+                return;
             }
         }
+        let stamp = if self.rx.timestamps {
+            (cx.config.receive_clock)()
+        } else {
+            0
+        };
+        self.rx.early_data(t.payload, stamp);
     }
     pub(super) fn fast_syn(&mut self, cx: &mut Context, options: &mut Options) -> usize {
         if self.fast_open.is_none() {
@@ -201,6 +204,9 @@ impl Socket {
         f.info.acknowledged = acked;
         self.tx.data.drain(..acked);
         self.tx.una = t.ack;
+        if f.info == FastOpenInfo::default() {
+            self.fast_open = None;
+        }
     }
     pub(super) fn fast_reset(&mut self) {
         if let Some(f) = self.fast_open.as_mut() {

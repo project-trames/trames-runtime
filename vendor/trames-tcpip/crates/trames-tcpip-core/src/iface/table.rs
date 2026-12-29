@@ -1,15 +1,19 @@
 //! Slot storage, demultiplexing indexes and the ordered work queue.
 //! A caller can change a binding through a mutable socket borrow. Remember
 //! the touched slot and reconcile its keys before processing the next packet.
+mod listeners;
 use crate::{
     socket::{Shared, Socket, TypedSocket},
     time::Instant,
 };
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map},
     vec::Vec,
 };
-use core::ops::{Deref, DerefMut};
+use core::{
+    num::{NonZeroU64, NonZeroUsize},
+    ops::{Deref, DerefMut},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SocketHandle(usize, u64);
@@ -26,8 +30,34 @@ pub(super) enum Key {
     Datagram(u16),
     Raw(bool, u8),
     Echo(u16),
-    Listener(u16),
     Stream(core::net::SocketAddr, core::net::SocketAddr),
+}
+
+// Most transport tuples have exactly one owner. Shared bindings retain
+// the same deterministic slot order when promoted to a tree.
+enum Group {
+    One(SocketHandle),
+    Shared(BTreeSet<SocketHandle>),
+}
+impl Group {
+    fn insert(&mut self, h: SocketHandle) {
+        match self {
+            Self::One(old) if *old != h => *self = Self::Shared(BTreeSet::from([*old, h])),
+            Self::One(_) => {}
+            Self::Shared(set) => {
+                set.insert(h);
+            }
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = SocketHandle> + '_ {
+        let (single, shared) = match self {
+            Self::One(h) => (Some(*h), None),
+            Self::Shared(set) => (None, Some(set)),
+        };
+        single
+            .into_iter()
+            .chain(shared.into_iter().flatten().copied())
+    }
 }
 
 #[derive(Debug)]
@@ -36,9 +66,10 @@ struct Entry {
     #[cfg(feature = "multicast")]
     subscription: Option<Shared<()>>,
     key: Option<Key>,
-    listener: Option<Key>,
-    work: Option<(Instant, u64)>,
-    touched: Option<usize>,
+    listener: Option<u16>,
+    work: Option<(Instant, NonZeroU64)>,
+    // One-based so an idle slot needs no separate presence flag.
+    touched: Option<NonZeroUsize>,
 }
 #[derive(Debug, Default)]
 pub struct SocketStorage(Option<Entry>, u64);
@@ -86,10 +117,14 @@ pub struct SocketSet<'a> {
     #[cfg(feature = "multicast")]
     pub(super) subscriptions: Option<Shared<()>>,
     free: BTreeSet<usize>,
-    index: BTreeMap<Key, BTreeSet<SocketHandle>>,
+    index: BTreeMap<Key, Group>,
+    listeners: BTreeMap<u16, listeners::Port>,
+    // Survives trimming the suffix of an owned table. A newly allocated
+    // slot at a retired index must never match an old delayed event.
+    generation: u64,
     touched: Vec<SocketHandle>,
-    queue: BTreeSet<(Instant, u64, SocketHandle)>,
-    order: u64,
+    queue: BTreeSet<(Instant, NonZeroU64, SocketHandle)>,
+    order: NonZeroU64,
 }
 impl<'a> SocketSet<'a> {
     pub fn new(slots: impl Into<Slots<'a>>) -> Self {
@@ -102,11 +137,14 @@ impl<'a> SocketSet<'a> {
             subscriptions: None,
             free,
             index: BTreeMap::new(),
+            listeners: BTreeMap::new(),
+            generation: 0,
             touched: Vec::new(),
             queue: BTreeSet::new(),
-            order: 0,
+            order: NonZeroU64::MIN,
         };
         for (i, slot) in set.slots.iter_mut().enumerate() {
+            set.generation = set.generation.max(slot.1);
             if let Some(e) = &mut slot.0 {
                 #[cfg(feature = "multicast")]
                 {
@@ -115,7 +153,7 @@ impl<'a> SocketSet<'a> {
                 e.key = None;
                 e.listener = None;
                 e.work = None;
-                e.touched = Some(set.touched.len());
+                e.touched = NonZeroUsize::new(set.touched.len() + 1);
                 set.touched.push(SocketHandle(i, slot.1));
                 set.free.remove(&i);
             }
@@ -132,8 +170,12 @@ impl<'a> SocketSet<'a> {
             items.push(SocketStorage::EMPTY);
             items.len() - 1
         });
-        self.slots[i].1 = self.slots[i].1.wrapping_add(1);
-        let h = SocketHandle(i, self.slots[i].1);
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("socket generation exhausted");
+        self.slots[i].1 = self.generation;
+        let h = SocketHandle(i, self.generation);
         self.put(h, socket.into());
         h
     }
@@ -147,15 +189,30 @@ impl<'a> SocketSet<'a> {
             key: None,
             listener: None,
             work: None,
-            touched: Some(self.touched.len()),
+            touched: NonZeroUsize::new(self.touched.len() + 1),
         });
         self.touched.push(h);
     }
+    fn link(&mut self, key: Key, h: SocketHandle) {
+        self.index
+            .entry(key)
+            .and_modify(|g| g.insert(h))
+            .or_insert(Group::One(h));
+    }
     fn unlink(&mut self, key: Key, h: SocketHandle) {
-        if let Some(group) = self.index.get_mut(&key) {
-            group.remove(&h);
-            if group.is_empty() {
-                self.index.remove(&key);
+        if let btree_map::Entry::Occupied(mut entry) = self.index.entry(key) {
+            match entry.get_mut() {
+                Group::One(owner) => {
+                    debug_assert_eq!(*owner, h);
+                    entry.remove();
+                }
+                Group::Shared(group) => {
+                    group.remove(&h);
+                    if group.len() == 1 {
+                        let last = *group.first().unwrap();
+                        entry.insert(Group::One(last));
+                    }
+                }
             }
         }
     }
@@ -174,6 +231,47 @@ impl<'a> SocketSet<'a> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// Number of slots backed by allocated storage, including free slots.
+    /// An owned set can grow beyond this number on the next insertion.
+    pub fn capacity(&self) -> usize {
+        match &self.slots {
+            Slots::Owned(items) => items.capacity(),
+            Slots::Borrowed(items) => items.len(),
+        }
+    }
+    /// Release an unused suffix of an owned table and spare work-list
+    /// capacity. Live handles and slots loaned to a TCP queue stay put.
+    /// Borrowed storage keeps its original length.
+    pub fn shrink_to_fit(&mut self) {
+        if let Slots::Owned(items) = &mut self.slots {
+            while self.free.last().is_some_and(|&i| i + 1 == items.len()) {
+                self.free.pop_last();
+                items.pop();
+            }
+            items.shrink_to_fit();
+        }
+        self.touched.shrink_to_fit();
+    }
+    /// Explicit memory-pressure pass over resident TCP sockets with empty
+    /// send and read queues. Skips slots loaned to a TCP queue. Returns
+    /// released payload capacity in bytes. This never schedules protocol work.
+    pub fn trim_idle_tcp_buffers(
+        &mut self,
+        now: Instant,
+        idle_for: crate::time::Duration,
+    ) -> usize {
+        let mut released = 0usize;
+        for slot in self.slots.iter_mut() {
+            if let Some(Entry {
+                socket: Socket::Tcp(tcp),
+                ..
+            }) = &mut slot.0
+            {
+                released = released.saturating_add(tcp.trim_idle_buffers(now, idle_for));
+            }
+        }
+        released
+    }
     pub fn has_room(&self) -> bool {
         !self.free.is_empty() || matches!(self.slots, Slots::Owned(_))
     }
@@ -191,10 +289,11 @@ impl<'a> SocketSet<'a> {
         if entry.subscription.is_some() {
             self.subscriptions = Some(Shared::new(()));
         }
-        if let Some(i) = entry.touched {
+        if let Some(position) = entry.touched {
+            let i = position.get() - 1;
             self.touched.swap_remove(i);
             if let Some(next) = self.touched.get(i) {
-                self.slots[next.0].0.as_mut().unwrap().touched = Some(i);
+                self.slots[next.0].0.as_mut().unwrap().touched = Some(position);
             }
         }
         if let Some((at, order)) = entry.work {
@@ -203,8 +302,8 @@ impl<'a> SocketSet<'a> {
         if let Some(key) = entry.key {
             self.unlink(key, h);
         }
-        if let Some(key) = entry.listener {
-            self.unlink(key, h);
+        if let Some(port) = entry.listener {
+            self.remove_listener(port, h);
         }
         entry.socket
     }
@@ -227,7 +326,7 @@ impl<'a> SocketSet<'a> {
         let entry = slot.0.as_mut()?;
         let socket = T::get_mut(&mut entry.socket)?;
         if entry.touched.is_none() {
-            entry.touched = Some(self.touched.len());
+            entry.touched = NonZeroUsize::new(self.touched.len() + 1);
             self.touched.push(h);
         }
         Some(socket)
@@ -247,7 +346,7 @@ impl<'a> SocketSet<'a> {
         assert_eq!(self.slots[h.0].1, h.1, "stale socket handle");
         let entry = self.slots[h.0].0.as_mut().expect("vacant socket slot");
         if entry.touched.is_none() {
-            entry.touched = Some(self.touched.len());
+            entry.touched = NonZeroUsize::new(self.touched.len() + 1);
             self.touched.push(h);
         }
         T::get_mut(&mut entry.socket).expect("wrong socket type")
@@ -278,7 +377,7 @@ impl<'a> SocketSet<'a> {
             let e = s.0.as_mut()?;
             let h = SocketHandle(i, s.1);
             if e.touched.is_none() {
-                e.touched = Some(touched.len());
+                e.touched = NonZeroUsize::new(touched.len() + 1);
                 touched.push(h);
             }
             Some((h, &mut e.socket))
@@ -308,12 +407,12 @@ impl<'a> SocketSet<'a> {
         })
     }
     pub(super) fn candidates(&self, key: Key) -> impl Iterator<Item = SocketHandle> + '_ {
-        self.index.get(&key).into_iter().flatten().copied()
+        self.index.get(&key).into_iter().flat_map(Group::iter)
     }
     pub(super) fn reconcile(&mut self, now: Instant) {
         while let Some(h) = self.touched.pop() {
             let e = self.slots[h.0].0.as_mut().unwrap();
-            debug_assert_eq!(e.touched, Some(self.touched.len()));
+            debug_assert_eq!(e.touched, NonZeroUsize::new(self.touched.len() + 1));
             e.touched = None;
             #[cfg(feature = "multicast")]
             {
@@ -332,7 +431,7 @@ impl<'a> SocketSet<'a> {
             let (key, at) = match &mut e.socket {
                 Socket::Tcp(s) => {
                     if s.is_listening() || s.queued || s.passive_since().is_some() {
-                        listener = Some(Key::Listener(s.listen_endpoint().port));
+                        listener = Some((s.listen_endpoint().port, listeners::Membership::new(s)));
                     }
                     let key = if s.is_active() {
                         s.local_endpoint()
@@ -361,26 +460,26 @@ impl<'a> SocketSet<'a> {
                     self.queue.remove(&(at, k, h));
                 }
                 if let Some(at) = at {
-                    self.order = self.order.wrapping_add(1);
+                    self.order = self.order.checked_add(1).unwrap_or(NonZeroU64::MIN);
                     e.work = Some((at, self.order));
                     self.queue.insert((at, self.order, h));
                 }
             }
-            let old_listener = core::mem::replace(&mut e.listener, listener);
-            if old_listener != listener {
-                if let Some(k) = old_listener {
-                    self.unlink(k, h);
-                }
-                if let Some(k) = listener {
-                    self.index.entry(k).or_default().insert(h);
-                }
+            let port = listener.map(|(port, _)| port);
+            if let Some(old) = core::mem::replace(&mut e.listener, port)
+                && Some(old) != port
+            {
+                self.remove_listener(old, h);
+            }
+            if let Some((port, member)) = listener {
+                self.listeners.entry(port).or_default().update(h, member);
             }
             if old != key {
                 if let Some(k) = old {
                     self.unlink(k, h);
                 }
                 if let Some(k) = key {
-                    self.index.entry(k).or_default().insert(h);
+                    self.link(k, h);
                 }
             }
         }
@@ -395,7 +494,7 @@ impl<'a> SocketSet<'a> {
         let (_, _, h) = self.queue.pop_first()?;
         let e = self.slots[h.0].0.as_mut().unwrap();
         e.work = None;
-        e.touched = Some(self.touched.len());
+        e.touched = NonZeroUsize::new(self.touched.len() + 1);
         self.touched.push(h);
         Some((h, &mut e.socket))
     }
@@ -405,7 +504,7 @@ impl SocketSet<'_> {
     /// Receive-only deliveries do not affect bindings or protocol deadlines.
     pub(super) fn deliver(&mut self, key: Key, mut f: impl FnMut(&mut Socket)) {
         if let Some(group) = self.index.get(&key) {
-            for h in group {
+            for h in group.iter() {
                 f(&mut self.slots[h.0].0.as_mut().unwrap().socket);
             }
         }

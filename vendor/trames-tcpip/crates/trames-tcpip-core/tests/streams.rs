@@ -166,6 +166,10 @@ fn handshake_data_and_both_halves_close() {
         b.poll(35);
         assert_eq!(a.socket().peek(4).unwrap(), b"tail");
         assert_eq!(a.socket().state(), State::TimeWait);
+        assert_eq!(a.socket().buffer_allocation(false), 0);
+        assert_eq!(a.socket().receive_timestamp(4), Some(77));
+        assert_eq!(a.socket().recv_owned(4), b"tail");
+        assert_eq!(a.socket().buffer_allocation(true), 0);
         assert_eq!(b.socket().state(), State::Closed);
         a.poll(60034);
         assert_eq!(a.socket().state(), State::Closed);
@@ -791,6 +795,9 @@ fn blocked_batch_loses_its_grant_before_retry_and_preserves_order_on_another_blo
         assert_eq!(received, data);
     }
 }
+
+#[path = "streams/buffers.rs"]
+mod buffers;
 
 #[path = "streams/fast_open.rs"]
 mod fast_open;

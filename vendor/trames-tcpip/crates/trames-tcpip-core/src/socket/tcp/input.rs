@@ -173,6 +173,11 @@ impl Socket {
         }
     }
     pub(super) fn time_wait(&mut self, now: Instant) {
+        if self.state != State::TimeWait {
+            // Only sequence, timestamp and close state remain active.
+            // Preserve any unread application tail across the close.
+            self.trim_buffers();
+        }
         self.state = State::TimeWait;
         self.last_rx = now;
         self.close_at = Some(now + Duration::from_secs(60));
@@ -293,6 +298,9 @@ impl Socket {
         self.tune_send();
         self.tx.data.drain(..bytes);
         if self.tx.data.is_empty() {
+            if self.tx.data.capacity() > self.tx.budget.saturating_mul(2) {
+                self.tx.data = VecDeque::new();
+            }
             self.pacer.drained();
         }
         if n > bytes {

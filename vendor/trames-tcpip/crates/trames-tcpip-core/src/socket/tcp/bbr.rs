@@ -82,6 +82,9 @@ fn scale(n: u64, gain: u64) -> u64 {
     (u128::from(n) * u128::from(gain) / 1000).min(u128::from(u64::MAX)) as u64
 }
 impl Model {
+    pub fn trim(&mut self) {
+        self.sampler.trim();
+    }
     fn gain(&self) -> u64 {
         match self.info.phase {
             BbrPhase::Startup => HIGH,

@@ -1,0 +1,84 @@
+version=reference run=1
+pairs=10000 queued=false active=64 rounds=256 tcp=1616 slot=192 setup_us=18627 lookup_ns=206 message_ns=656 rss_delta_kib=43780
+removed=20000 remove_us=3321 stale_handle_rejected=true
+version=stack run=1
+pairs=10000 queued=false active=64 rounds=256 tcp=1568 slot=120 setup_us=16983 lookup_ns=144 message_ns=626 rss_delta_kib=37420
+removed=20000 remove_us=2405 stale_handle_rejected=true
+version=reference run=1
+pairs=10000 queued=true active=64 rounds=256 tcp=1616 slot=192 setup_us=835655 lookup_ns=234 message_ns=651 rss_delta_kib=43972
+removed=20000 remove_us=3229 stale_handle_rejected=true
+version=stack run=1
+pairs=10000 queued=true active=64 rounds=256 tcp=1568 slot=120 setup_us=22024 lookup_ns=134 message_ns=607 rss_delta_kib=37708
+removed=20000 remove_us=2178 stale_handle_rejected=true
+version=stack run=2
+pairs=10000 queued=false active=64 rounds=256 tcp=1568 slot=120 setup_us=16905 lookup_ns=155 message_ns=611 rss_delta_kib=37416
+removed=20000 remove_us=2320 stale_handle_rejected=true
+version=reference run=2
+pairs=10000 queued=false active=64 rounds=256 tcp=1616 slot=192 setup_us=18036 lookup_ns=205 message_ns=670 rss_delta_kib=43776
+removed=20000 remove_us=3228 stale_handle_rejected=true
+version=stack run=2
+pairs=10000 queued=true active=64 rounds=256 tcp=1568 slot=120 setup_us=21955 lookup_ns=129 message_ns=612 rss_delta_kib=37708
+removed=20000 remove_us=2244 stale_handle_rejected=true
+version=reference run=2
+pairs=10000 queued=true active=64 rounds=256 tcp=1616 slot=192 setup_us=851731 lookup_ns=216 message_ns=639 rss_delta_kib=43972
+removed=20000 remove_us=3153 stale_handle_rejected=true
+version=reference run=3
+pairs=10000 queued=false active=64 rounds=256 tcp=1616 slot=192 setup_us=17455 lookup_ns=200 message_ns=651 rss_delta_kib=43776
+removed=20000 remove_us=3246 stale_handle_rejected=true
+version=stack run=3
+pairs=10000 queued=false active=64 rounds=256 tcp=1568 slot=120 setup_us=17052 lookup_ns=151 message_ns=624 rss_delta_kib=37420
+removed=20000 remove_us=2354 stale_handle_rejected=true
+version=reference run=3
+pairs=10000 queued=true active=64 rounds=256 tcp=1616 slot=192 setup_us=833368 lookup_ns=221 message_ns=641 rss_delta_kib=43976
+removed=20000 remove_us=3282 stale_handle_rejected=true
+version=stack run=3
+pairs=10000 queued=true active=64 rounds=256 tcp=1568 slot=120 setup_us=22068 lookup_ns=138 message_ns=614 rss_delta_kib=37708
+removed=20000 remove_us=2173 stale_handle_rejected=true
+version=stack run=4
+pairs=10000 queued=false active=64 rounds=256 tcp=1568 slot=120 setup_us=16576 lookup_ns=151 message_ns=615 rss_delta_kib=37416
+removed=20000 remove_us=2336 stale_handle_rejected=true
+version=reference run=4
+pairs=10000 queued=false active=64 rounds=256 tcp=1616 slot=192 setup_us=17941 lookup_ns=217 message_ns=645 rss_delta_kib=43780
+removed=20000 remove_us=3156 stale_handle_rejected=true
+version=stack run=4
+pairs=10000 queued=true active=64 rounds=256 tcp=1568 slot=120 setup_us=21861 lookup_ns=134 message_ns=619 rss_delta_kib=37708
+removed=20000 remove_us=2274 stale_handle_rejected=true
+version=reference run=4
+pairs=10000 queued=true active=64 rounds=256 tcp=1616 slot=192 setup_us=840556 lookup_ns=240 message_ns=636 rss_delta_kib=43976
+removed=20000 remove_us=3493 stale_handle_rejected=true
+version=reference run=5
+pairs=10000 queued=false active=64 rounds=256 tcp=1616 slot=192 setup_us=17777 lookup_ns=211 message_ns=659 rss_delta_kib=43780
+removed=20000 remove_us=3267 stale_handle_rejected=true
+version=stack run=5
+pairs=10000 queued=false active=64 rounds=256 tcp=1568 slot=120 setup_us=16395 lookup_ns=149 message_ns=620 rss_delta_kib=37416
+removed=20000 remove_us=2389 stale_handle_rejected=true
+version=reference run=5
+pairs=10000 queued=true active=64 rounds=256 tcp=1616 slot=192 setup_us=836716 lookup_ns=218 message_ns=643 rss_delta_kib=43976
+removed=20000 remove_us=3170 stale_handle_rejected=true
+version=stack run=5
+pairs=10000 queued=true active=64 rounds=256 tcp=1568 slot=120 setup_us=21860 lookup_ns=135 message_ns=619 rss_delta_kib=37708
+removed=20000 remove_us=2278 stale_handle_rejected=true
+version=stack run=6
+pairs=10000 queued=false active=64 rounds=256 tcp=1568 slot=120 setup_us=16860 lookup_ns=148 message_ns=611 rss_delta_kib=37420
+removed=20000 remove_us=2327 stale_handle_rejected=true
+version=reference run=6
+pairs=10000 queued=false active=64 rounds=256 tcp=1616 slot=192 setup_us=17792 lookup_ns=209 message_ns=651 rss_delta_kib=43780
+removed=20000 remove_us=3049 stale_handle_rejected=true
+version=stack run=6
+pairs=10000 queued=true active=64 rounds=256 tcp=1568 slot=120 setup_us=22279 lookup_ns=135 message_ns=614 rss_delta_kib=37712
+removed=20000 remove_us=2237 stale_handle_rejected=true
+version=reference run=6
+pairs=10000 queued=true active=64 rounds=256 tcp=1616 slot=192 setup_us=838052 lookup_ns=215 message_ns=645 rss_delta_kib=43976
+removed=20000 remove_us=3893 stale_handle_rejected=true
+version=reference run=7
+pairs=10000 queued=false active=64 rounds=256 tcp=1616 slot=192 setup_us=17526 lookup_ns=204 message_ns=654 rss_delta_kib=43780
+removed=20000 remove_us=3164 stale_handle_rejected=true
+version=stack run=7
+pairs=10000 queued=false active=64 rounds=256 tcp=1568 slot=120 setup_us=17054 lookup_ns=150 message_ns=631 rss_delta_kib=37416
+removed=20000 remove_us=2366 stale_handle_rejected=true
+version=reference run=7
+pairs=10000 queued=true active=64 rounds=256 tcp=1616 slot=192 setup_us=838763 lookup_ns=202 message_ns=648 rss_delta_kib=43976
+removed=20000 remove_us=3200 stale_handle_rejected=true
+version=stack run=7
+pairs=10000 queued=true active=64 rounds=256 tcp=1568 slot=120 setup_us=22572 lookup_ns=127 message_ns=628 rss_delta_kib=37712
+removed=20000 remove_us=2370 stale_handle_rejected=true

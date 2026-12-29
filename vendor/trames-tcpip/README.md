@@ -118,6 +118,27 @@ For private UDP links, [`device::UdpBurst`](crates/trames-tcpip-core/src/device/
 
 The runnable [UDP queue example](crates/trames-tcpip-core/examples/udp_queues.rs) compares three in-memory paths and verifies all bytes. Run `cargo run --release --example udp_queues -- 4 2048` to use four owners with 2,048 groups each. Each group carries 32 full 1,200-byte payloads and a 17-byte tail. The software path segments before the driver and reassembles with GRO. The private path preserves the aggregate across transfer. The timer includes worker startup and verification.
 
+### TCP buffers and large listener backlogs
+
+Use `peek_slices` to borrow both parts of a receive ring in order.
+`recv_with` lends the same slices to a callback and advances only by
+the byte count it returns. `recv_owned` can transfer a whole allocation
+to an application that needs a `Vec<u8>`. A partial read copies its
+prefix. `send_owned` queues an entire vector or returns it unchanged.
+An empty send queue can adopt a vector whose capacity fits its budget.
+
+`buffer_allocation` measures payload storage separately from the logical
+byte limit. Under memory pressure, `trim_buffers` keeps all unread and
+unacknowledged bytes. For idle populations, call
+`SocketSet::trim_idle_tcp_buffers(now, idle_for)` explicitly. This scans
+resident sockets and adds no timer. After a burst of closes,
+`SocketSet::shrink_to_fit` can drop a free suffix of owned storage.
+Active handles and slots loaned to TCP queues keep their positions.
+
+The listener index tracks the best slot per binding and reuse-port rank
+on each port. See the [10,000-connection measurements](validation/0.19/README.md)
+for the difference between preallocated backlogs and per-flow admission.
+
 ### Optional FQ-CoDel scheduling
 
 For a link that builds up a transmit backlog, keep one [`device::FqCodel`](crates/trames-tcpip-core/src/device/fq_codel.rs) per output. Pass `queue.egress(now, &mut link)` to `Interface::poll`, then call `queue.drain(now, &mut link, budget)` on writable events. A refused head remains charged and is retried first. This adapter requests ordinary MTU packets. Drivers that own their offload grants can schedule tagged records directly.
@@ -333,7 +354,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.18" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.19" }
 ```
 
 ### Driving an Interface
@@ -586,7 +607,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.18.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.19.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

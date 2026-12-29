@@ -74,6 +74,9 @@ pub(super) struct Scoreboard {
 }
 
 impl Scoreboard {
+    pub fn trim(&mut self) {
+        self.runs.shrink_to_fit();
+    }
     pub fn sent(&mut self, seq: u32, len: usize, now: Instant) {
         if len == 0 {
             return;

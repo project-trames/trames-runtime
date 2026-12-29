@@ -113,6 +113,12 @@ struct Transmit {
     push: Option<u32>,
 }
 impl Transmit {
+    fn set_budget(&mut self, n: usize) {
+        if n < self.budget {
+            self.data.shrink_to(n);
+        }
+        self.budget = n;
+    }
     fn next(&self) -> u32 {
         self.una
             .wrapping_add(self.flight as u32)
@@ -645,7 +651,7 @@ impl Socket {
             self.rx.resize(bytes);
         } else {
             self.tx.capacity = bytes;
-            self.tx.budget = bytes;
+            self.tx.set_budget(bytes);
         }
     }
     pub fn set_owned_buffer_budget(&mut self, receive: bool, bytes: usize) {
@@ -653,7 +659,7 @@ impl Socket {
         if receive {
             self.rx.budget(bytes);
         } else {
-            self.tx.budget = bytes;
+            self.tx.set_budget(bytes);
             self.tx.capacity = self.tx.capacity.min(bytes);
         }
     }
@@ -726,11 +732,10 @@ impl Socket {
         Ok(&self.rx.data.make_contiguous()[..n])
     }
     pub fn peek_slice(&self, bytes: &mut [u8]) -> Result<usize> {
-        let n = bytes.len().min(self.recv_queue());
-        let (a, b) = self.rx.data.as_slices();
-        let i = n.min(a.len());
-        bytes[..i].copy_from_slice(&a[..i]);
-        bytes[i..n].copy_from_slice(&b[..n - i]);
+        let (a, b) = self.peek_slices(bytes.len());
+        let n = a.len() + b.len();
+        bytes[..a.len()].copy_from_slice(a);
+        bytes[a.len()..n].copy_from_slice(b);
         Ok(n)
     }
     pub fn discard_received(&mut self, n: usize) -> Result<usize> {
