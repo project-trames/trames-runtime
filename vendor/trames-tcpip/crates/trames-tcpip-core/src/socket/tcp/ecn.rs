@@ -25,6 +25,9 @@ pub(super) struct Ecn {
     reduced: Option<u32>,
 }
 impl Ecn {
+    pub fn accepts(&self, t: Tcp<'_>) -> bool {
+        self.mode != EcnMode::Disabled && t.has(ECE) && t.has(CWR)
+    }
     pub fn syn(&mut self, active: bool, retry: bool) -> u8 {
         if active {
             self.offered = self.mode == EcnMode::Active && !retry;
@@ -40,7 +43,7 @@ impl Ecn {
         self.enabled = if t.has(ACK) {
             self.offered && t.has(ECE) && !t.has(CWR)
         } else {
-            self.mode != EcnMode::Disabled && t.has(ECE) && t.has(CWR)
+            self.accepts(t)
         };
     }
     pub fn reduced(&mut self, next: u32) {

@@ -1,5 +1,8 @@
 //! IP interface driven by packets, endpoint operations and protocol deadlines.
 mod cookies;
+mod fast_open;
+pub(crate) use fast_open::Path as FastOpenPath;
+pub(crate) use protection::tuple_hash;
 mod forwarder;
 mod fragment;
 mod protection;
@@ -132,6 +135,7 @@ pub struct Context {
     pub(crate) ipv6_mtu: usize,
     seq: u32,
     isn_key: [u8; 16],
+    fast_open: fast_open::Cache,
     resets: Bucket<64, 10_000>,
     errors: Bucket<32, 100_000>,
     echoes: Bucket<32, 10_000>,
@@ -266,6 +270,7 @@ impl Interface {
                 ipv6_mtu: 1500,
                 seq: 0,
                 isn_key,
+                fast_open: Default::default(),
                 resets: Default::default(),
                 errors: Default::default(),
                 echoes: Default::default(),
@@ -325,6 +330,7 @@ impl Interface {
     /// network, nor may fragments from different links be reassembled.
     #[cfg(any(feature = "ethernet", feature = "routing"))]
     pub(crate) fn reset_link(&mut self, _seed: u64) {
+        self.clear_fast_open_cache();
         if let Some(cookies) = &mut self.cookies {
             cookies.reset_link();
         }

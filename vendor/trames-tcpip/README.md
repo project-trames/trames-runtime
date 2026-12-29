@@ -131,6 +131,15 @@ backlog pressure. A new SYN then leaves existing half-open connections
 in place until a valid ACK arrives. See [handshake limits and option
 negotiation](docs/transport-protection.md#passive-admission).
 
+### TCP Fast Open
+
+For replay-safe requests, `Socket::connect_fast_open` can send the first
+bytes with a returning client's SYN. On a cold path it requests a cookie
+and queues the bytes for the normal handshake. Enable the server separately
+with `FastOpenListener`. A synchronous reply can ride the SYN-ACK. Both
+sides default to ordinary TCP. See the [Fast Open guide](docs/fast-open.md)
+and [Linux interoperability results](validation/0.18/README.md).
+
 ### Parallel TCP with one listener
 
 [`TcpQueue`](crates/trames-tcpip-core/src/iface/tcp_queue.rs) lets an application keep one table for binding, connecting and accepting. Each queue runs on a worker supplied by the application, with its own TCP timers and packet buffers. Queues on the same interface share the IPv4 ID allocator.
@@ -215,6 +224,12 @@ respects loss, ECN and receiver limits. Paced senders also account for
 repeated ACK gaps in their delay bound. In the [paired FIFO simulations](validation/0.14/README.md),
 mean utilization for two BBR senders with slotted ACKs rose from 66% to
 95%. Some dispersed and asymmetric ACK cases saw more drops.
+
+In 0.18, a flight that exhausts a small advertised window can raise a
+bandwidth estimate without triggering an early exit from Startup. Idle
+restart now precedes the first pacing decision. The [receiver and shared
+link checks](validation/0.18/README.md#bbr-and-receiver-flow-control)
+compare both behaviors with 0.17.
 
 ### Choosing a pacing policy
 
@@ -318,7 +333,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.17" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.18" }
 ```
 
 ### Driving an Interface
@@ -571,7 +586,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.17.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.18.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

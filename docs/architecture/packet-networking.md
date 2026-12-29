@@ -43,11 +43,18 @@ timestamp check and successful admission by a listening endpoint or
 forwarder. If passive opens fill the listener, both Hosted and Guest
 answer new connections with stateless SYN cookies. A verified ACK uses
 a matching idle slot or recycles the listener's oldest passive half-open
-child. Cookie handshakes retain conservative MSS and SACK negotiation
-and omit timestamps, ECN and window scaling. A TIME_WAIT replacement
+child. A conservative MSS bucket and SACK permission survive overflow.
+With the built-in clock and a timestamp offer, the authenticated echo
+also restores window scaling, timestamps and classic ECN. Otherwise
+the handshake omits those three options. A TIME_WAIT replacement
 waits for an idle slot to preserve sequence continuity. A stale SYN,
 a queue full of completed children or a rejecting socket filter leaves
 the old entry and its deadline intact.
+
+The [Fast Open API](../../vendor/trames-tcpip/docs/fast-open.md) is
+opt-in for direct stack users. Runtime keeps normal application traffic
+on the standard handshake. Enabling replayable requests requires an
+application decision. No new Linux socket flags are exposed by this pin.
 
 ## DNS
 
@@ -560,6 +567,9 @@ and mixed generations of the monitor and kernel.
 The [0.17 report](../validation/trames-tcpip-fq-codel-20261230.md) covers
 the optional per-pair TX scheduler, deterministic loaded-link simulations,
 and Guest interoperability with one or eight queue pairs.
+The [0.18 report](../../vendor/trames-tcpip/validation/0.18/README.md)
+covers Fast Open with Linux in both directions, SYN cookie negotiation
+and BBR after receiver stalls.
 
 ## Validation checkpoint — 2026-11-17
 

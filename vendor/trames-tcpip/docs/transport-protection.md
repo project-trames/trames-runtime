@@ -38,7 +38,7 @@ listener growth event is created. The original handshake can still finish.
 The sequence number contains a 28-bit keyed tag and a four-bit option
 profile. The SipHash-2-4 input extends the ordered endpoint tuple with a
 cookie domain, link and listener generations, ingress index, client ISN,
-32-second time interval and profile. Verification accepts the current and
+32-second time interval, profile and optional SYN-ACK timestamp. Verification accepts the current and
 previous interval. Keep the interface clock monotonic. The tag checks the
 handshake within a short window and does not authenticate the application
 peer or provide single-use replay protection.
@@ -46,9 +46,17 @@ peer or provide single-use replay protection.
 The profile records SACK permission and the largest MSS bucket no greater
 than the peer's offer. The buckets are 1, 64, 256, 536, 1220, 1360, 1440 and
 1460 bytes. Absent offers use the [IPv4 and IPv6 defaults](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.7.1).
-Cookie handshakes omit window scaling, timestamps and ECN. Their advertised
-receive window is at most 65,535 bytes. A lost SYN-ACK requires the client
-to retry the SYN.
+
+When both endpoints offer timestamps and the listener uses the built-in
+millisecond clock, the SYN-ACK uses its low nine timestamp bits for both
+window shifts and classic ECN. A shift code of 15 means scaling was absent.
+The clock rounds toward the past by up to 511 ms so the next value can
+advance normally across wrap. The full echo is authenticated with the
+profile, keeping all 28 tag bits. The accepting child recovers the original
+options even if another compatible slot has since opened. Without a shared
+timestamp option or with a custom generator, the handshake omits timestamps,
+window scaling and ECN. In either case the SYN window is unscaled.
+A lost SYN-ACK requires the client to retry the SYN.
 
 A valid final ACK goes through the receive filter and uses a matching idle
 slot if one has opened. Otherwise it can replace the oldest passive
@@ -63,6 +71,11 @@ A backlog full of completed children cannot accept more connections.
 TIME_WAIT reuse requires an idle slot on the keyed path so the replacement
 can inherit sequence continuity. A `Forwarder` retains its own admission
 policy for detached flows.
+
+Overflow SYN-ACKs acknowledge only the SYN. They neither issue a Fast Open
+cookie nor act on early data. The client can resend those bytes with the
+final ACK. Recycling a slot discards any pending early data, response and
+permit belonging to its previous connection.
 
 ### Compatibility constructor
 

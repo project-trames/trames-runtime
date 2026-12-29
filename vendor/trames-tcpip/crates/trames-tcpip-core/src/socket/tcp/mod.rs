@@ -3,6 +3,8 @@ mod bbr;
 mod congestion;
 mod control;
 mod ecn;
+mod fast_open;
+pub use fast_open::{FastOpenInfo, FastOpenListener, FastOpenResponder};
 mod hystart;
 mod input;
 mod io;
@@ -160,6 +162,7 @@ pub struct Socket {
     // Assigned once on listener overflow. Never indexed by remote tuple.
     pub(crate) cookie_scope: u64,
     syn_count: u16,
+    fast_open: Option<alloc::boxed::Box<fast_open::Open>>,
     syn_retries: u8,
     syn_timeout: Duration,
     handshake_until: Option<Instant>,
@@ -222,6 +225,7 @@ impl Socket {
             passive_order: 0,
             cookie_scope: 0,
             syn_count: 0,
+            fast_open: None,
             syn_retries: 6,
             syn_timeout: Duration::from_secs(60),
             handshake_until: None,
@@ -384,6 +388,7 @@ impl Socket {
             return Err(Error::Invalid);
         }
         let local = SocketAddr::new(addr, local.port);
+        self.fast_open = None;
         self.local = Some(local);
         self.peer = Some(remote);
         self.tx.una = cx.initial_sequence(local, remote).wrapping_add(1);
@@ -413,6 +418,13 @@ impl Socket {
         true
     }
     pub fn close(&mut self) {
+        if self.fast_open.is_some() {
+            match self.state {
+                State::SynReceived => return self.abort(),
+                State::SynSent | State::Listen => self.fast_open = None,
+                _ => {}
+            }
+        }
         self.state = match self.state {
             State::Established | State::SynReceived => State::FinWait1,
             State::CloseWait => State::LastAck,
@@ -425,6 +437,7 @@ impl Socket {
         self.close();
     }
     pub fn abort(&mut self) {
+        self.fast_open = None;
         self.reset = self.is_active() && self.state != State::SynSent;
         self.state = State::Closed;
     }

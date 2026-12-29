@@ -66,6 +66,9 @@ fn a_drained_queue_allows_bounded_reprobing_without_restoring_the_old_rate() {
 
 fn deliver(model: &mut Model, cwnd: &mut usize, at: u64, pipe: usize, limited: bool, n: usize) {
     let end = (at as u32).wrapping_mul(50_000);
+    if pipe == 0 {
+        model.restart(ms(at - 20), end.wrapping_sub(n as u32), cwnd);
+    }
     model.send(ms(at - 20), end.wrapping_sub(n as u32), n, pipe, limited);
     let d = Delivery {
         bytes: n,
@@ -356,11 +359,69 @@ fn ack_allowance_only_changes_probe_bw_window_and_resets_after_feedback() {
     }
     m.aggregation.update(ms(1), 1_000_000, 20_000, 60_000, 0);
     m.last_delivery = Some(ms(1));
+    let mut cwnd = 60_000;
+    m.restart(ms(21), 0, &mut cwnd);
     m.send(ms(21), 0, 1000, 0, true);
     assert_eq!(m.ack_allowance(1000), 0);
-    let mut cwnd = 60_000;
     deliver(m, &mut cwnd, 51, 0, true, 20_000);
     assert_eq!(m.ack_allowance(1000), 0);
     s.set_congestion_control(super::super::CongestionControl::Cubic);
     assert_eq!(s.bbr_ack_allowance(), None);
+}
+#[test]
+fn idle_restart_uses_the_model_rate_before_the_first_new_budget() {
+    for phase in [BbrPhase::ProbeBw, BbrPhase::Drain, BbrPhase::ProbeRtt] {
+        let mut m = Model {
+            info: BbrInfo {
+                phase,
+                minimum_rtt_us: Some(20_000),
+                minimum_rtt_ms: Some(20),
+                bandwidth_bytes_per_second: 500_000,
+                rounds: 12,
+            },
+            filled: true,
+            last_delivery: Some(ms(30)),
+            inflight_limit: Some(16_000),
+            saved_cwnd: 23_000,
+            probe: (phase == BbrPhase::ProbeRtt).then_some((ms(22), 11)),
+            queued_rtt_us: Some(90_000),
+            round_min_us: Some(60_000),
+            ..Default::default()
+        };
+        m.rates[0] = 500_000;
+        let mut cwnd = if phase == BbrPhase::ProbeRtt {
+            4_000
+        } else {
+            16_000
+        };
+        m.restart(ms(49), 17, &mut cwnd);
+        assert!(!m.idle_resume);
+        assert_eq!(m.info.phase, phase);
+        if phase == BbrPhase::ProbeRtt {
+            m.restart(ms(229), 17, &mut cwnd);
+            assert_eq!(m.info.phase, phase);
+            assert_eq!(cwnd, 4_000);
+        }
+        m.restart(ms(20_030), 17, &mut cwnd);
+        assert_eq!(m.info.phase, BbrPhase::ProbeBw);
+        assert_eq!(cwnd, 16_000);
+        assert_eq!(m.rate(cwnd, 20_000), 500_000);
+        assert_eq!(m.cycle_start, ms(20_030));
+        assert!(m.round_min_us.is_none() && m.queued_rtt_us.is_none());
+        assert!(m.probe.is_none());
+        assert_eq!(m.min_at, Instant::ZERO);
+        m.send(ms(20_030), 17, 8_000, 0, true);
+        let d = Delivery {
+            bytes: 8_000,
+            rtt_us: Some(22_000),
+            latest: Some((8017, ms(20_030))),
+        };
+        m.ack(ms(20_052), 8017, 0, 1000, &d, &mut cwnd);
+        assert!(!m.idle_resume);
+        assert_eq!(m.info.phase, BbrPhase::ProbeBw);
+        assert_eq!(m.info.minimum_rtt_us, Some(22_000));
+        assert_eq!(m.min_at, ms(20_052));
+        assert_eq!(m.info.bandwidth_bytes_per_second, 500_000);
+        assert!(cwnd <= 16_000);
+    }
 }

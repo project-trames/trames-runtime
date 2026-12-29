@@ -54,6 +54,9 @@ impl Socket {
                 return;
             }
             self.search.icmp(mtu, cx.now);
+            if syn {
+                self.fast_negative(cx);
+            }
             self.learned_mtu = Some((mtu, cx.now + super::super::PMTU_LIFETIME));
             self.update_mtu(cx);
             if !syn && self.tx.scoreboard.resegment(self.send_mss()) {

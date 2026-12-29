@@ -2,7 +2,7 @@
 use super::{protection::tuple_hash, table::Key, *};
 use crate::{
     socket::tcp,
-    wire::transport::{Options, Tcp},
+    wire::transport::{ACK, ECE, Options, SYN, Tcp},
 };
 use core::hash::Hasher;
 
@@ -11,6 +11,41 @@ use core::hash::Hasher;
 const MSS: [u16; 8] = [1, 64, 256, 536, 1220, 1360, 1440, 1460];
 const SACK: u8 = 8;
 const PROFILE: u32 = 15;
+
+// With the built-in clock the echoed SYN-ACK timestamp can carry both
+// window shifts and classic ECN without taking bits away from the ISN tag.
+// 15 means no scale option. Round toward the past so that the next TSval
+// stays monotonic, including across u32 wrap. Never rewrite a custom clock.
+#[derive(Clone, Copy)]
+struct Offer {
+    bits: u8,
+    stamp: Option<u32>,
+}
+impl Offer {
+    fn reply(self, syn: Tcp<'_>, seq: u32) -> Tcp<'static> {
+        let mut options = Options {
+            sack_permitted: self.bits & SACK != 0,
+            ..Default::default()
+        };
+        let mut flags = SYN | ACK;
+        if let Some(stamp) = self.stamp {
+            options.timestamp = Some((stamp, syn.options.timestamp.unwrap().0));
+            if stamp & 15 != 15 {
+                options.scale = Some(((stamp >> 4) & 15) as u8);
+            }
+            if stamp & 256 != 0 {
+                flags |= ECE;
+            }
+        }
+        Tcp {
+            seq,
+            ack: syn.seq.wrapping_add(1),
+            flags,
+            options,
+            ..Default::default()
+        }
+    }
+}
 
 fn profile(syn: Tcp<'_>, v6: bool, sack: bool) -> u8 {
     let offered = syn
@@ -59,18 +94,21 @@ impl Cookies {
         scope: u64,
         seq: u32,
         period: u64,
-        profile: u8,
+        offer: Offer,
     ) -> u32 {
         let mut h = tuple_hash(&cx.isn_key, flow.destination, flow.source);
         // The ISN hash ends immediately after the tuple.
-        h.write(b"trames/syn-cookie/v1");
+        h.write(b"trames/syn-cookie/v2");
         h.write(&self.link.to_be_bytes());
         h.write(&scope.to_be_bytes());
         h.write(&flow.meta.ingress_index.to_be_bytes());
         h.write(&seq.to_be_bytes());
         h.write(&period.to_be_bytes());
-        h.write(&[profile]);
-        (h.finish() as u32 & !PROFILE) | u32::from(profile)
+        h.write(&[offer.bits]);
+        if let Some(stamp) = offer.stamp {
+            h.write(&stamp.to_be_bytes());
+        }
+        (h.finish() as u32 & !PROFILE) | u32::from(offer.bits)
     }
 }
 
@@ -135,14 +173,17 @@ impl Interface {
         }
         let bits = profile(syn, flow.source.is_ipv6(), cx.sack);
         let period = epoch(cx.now);
-        let seq = cookies.sign(cx, flow, scope, syn.seq, period, bits);
-        let reply = sockets.get::<tcp::Socket>(handle).cookie_reply(
-            cx,
-            flow,
-            seq,
-            syn.seq.wrapping_add(1),
-            bits & SACK != 0,
-        )?;
+        let slot = sockets.get::<tcp::Socket>(handle);
+        let stamp = slot.cookie_settings(syn).map(|(local, ecn)| {
+            let now = cx.now.total_millis() as u32;
+            let code = u32::from(syn.options.scale.unwrap_or(15))
+                | (u32::from(local) << 4)
+                | (u32::from(ecn) << 8);
+            now.wrapping_sub(now.wrapping_sub(code) & 511)
+        });
+        let offer = Offer { bits, stamp };
+        let seq = cookies.sign(cx, flow, scope, syn.seq, period, offer);
+        let reply = slot.cookie_reply(cx, flow, offer.reply(syn, seq))?;
         cookies.last = Some(period);
         cx.counters.out_segs += 1;
         cx.protection.syn_cookies_sent += 1;
@@ -164,7 +205,9 @@ impl Interface {
         let seq = ack.ack.wrapping_sub(1);
         let bits = (seq & PROFILE) as u8;
         let period = epoch(cx.now);
-        let valid = |at| cookies.sign(cx, flow, scope, ack.seq.wrapping_sub(1), at, bits) == seq;
+        let stamp = ack.options.timestamp.map(|(_, echo)| echo);
+        let offer = Offer { bits, stamp };
+        let valid = |at| cookies.sign(cx, flow, scope, ack.seq.wrapping_sub(1), at, offer) == seq;
         if scope == 0 || !(valid(period) || period.checked_sub(1).is_some_and(valid)) {
             cx.protection.syn_cookies_invalid += 1;
             return;
@@ -172,6 +215,8 @@ impl Interface {
         let options = Options {
             mss: Some(MSS[usize::from(bits & !SACK)]),
             sack_permitted: bits & SACK != 0,
+            timestamp: ack.options.timestamp,
+            scale: stamp.map(|ts| (ts & 15) as u8).filter(|&s| s != 15),
             ..Default::default()
         };
         let slot = sockets.get_mut::<tcp::Socket>(handle);

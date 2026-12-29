@@ -6,6 +6,7 @@ pub(super) fn after(a: u32, b: u32) -> bool {
 
 impl Socket {
     pub(super) fn fail(&mut self, cx: &mut Context, reason: Failure) {
+        self.fast_negative(cx);
         if matches!(self.state, State::SynSent | State::SynReceived) {
             cx.counters.attempt_fails += 1;
         } else {
@@ -16,6 +17,7 @@ impl Socket {
             // its addresses and error until the application's accept.
             self.reset_passive();
         } else {
+            self.fast_open = None;
             self.failure = Some(reason);
             self.state = State::Closed;
             self.tx.data = VecDeque::new();
@@ -29,6 +31,7 @@ impl Socket {
     }
     fn reset_passive(&mut self) {
         debug_assert!(self.passive_since().is_some());
+        self.fast_reset();
         self.state = State::Listen;
         self.local = None;
         self.peer = None;
@@ -106,6 +109,16 @@ impl Socket {
             syn,
             ack.ack.wrapping_sub(1),
         );
+        // The accepting slot may have been added after the SYN-ACK.
+        // Honor both directions of the authenticated negotiation.
+        self.sack = options.sack_permitted;
+        if let Some((_, stamp)) = options.timestamp {
+            self.set_timestamps(true);
+            self.ecn.enabled = stamp & 256 != 0;
+            if self.scale_enabled {
+                self.rx.shift = ((stamp >> 4) & 15) as u8;
+            }
+        }
         self.syn_count = 1;
         self.rx.advertised(window, true);
         // There is no recorded transmission instant to sample for RTT.
@@ -304,6 +317,11 @@ impl Socket {
             let n = keep.saturating_sub(wire.len() - t.payload.len());
             if n < t.payload.len() {
                 t.payload = &t.payload[..n];
+                // A packet filter can shorten the SYN. Never run a
+                // responder on a silently truncated request.
+                if !t.has(ACK) {
+                    t.options.fast_open = None;
+                }
                 t.flags &= !FIN;
             }
         }
@@ -380,6 +398,7 @@ impl Socket {
                 return;
             }
         }
+        let active_syn = self.state == State::SynSent;
         match self.state {
             State::Closed => return,
             State::Listen => {
@@ -388,11 +407,12 @@ impl Socket {
                 }
                 let isn = cx.initial_sequence(local, peer);
                 self.passive_open(cx, local, peer, t, isn);
+                self.fast_receive(cx, t);
                 self.handshake_until = Some(cx.now + self.syn_timeout);
                 return;
             }
             State::SynSent => {
-                if t.has(ACK) && (t.ack != self.tx.una || self.syn_count == 0) {
+                if t.has(ACK) && (self.syn_count == 0 || !self.handshake_ack(t.ack)) {
                     return;
                 }
                 if t.has(RST) {
@@ -406,11 +426,13 @@ impl Socket {
                 }
                 self.handshake_options(cx, t);
                 if !t.has(ACK) {
+                    self.fast_open = None;
                     self.state = State::SynReceived;
                     self.syn_count = 0;
                     self.tx.rto = None;
                     return;
                 }
+                self.fast_complete(cx, t);
                 self.establish(cx);
                 self.immediate = true;
                 if t.payload.is_empty() && !t.has(FIN) {
@@ -426,7 +448,13 @@ impl Socket {
                     }
                     return;
                 }
-                if t.has(SYN) && t.seq.wrapping_add(1) == self.rx.ack() {
+                if t.has(SYN)
+                    && t.seq.wrapping_add(1)
+                        == self
+                            .rx
+                            .ack()
+                            .wrapping_sub(self.fast_open_info().received as u32)
+                {
                     if !t.has(ACK) {
                         if self.allow_challenge(cx) {
                             self.tx.resend = true;
@@ -439,11 +467,12 @@ impl Socket {
                 }
                 if !t.has(ACK)
                     || self.syn_count == 0
-                    || t.ack != self.tx.una
+                    || !self.handshake_ack(t.ack)
                     || !self.rx.in_window(t)
                 {
                     return;
                 }
+                self.fast_complete(cx, t);
                 self.establish(cx);
             }
             State::TimeWait => {
@@ -497,7 +526,10 @@ impl Socket {
         self.last_rx = cx.now;
         self.live.clear_probes();
         self.receive_ecn(t, class);
-        self.acknowledge(cx, t);
+        // SYN windows are unscaled, even if the SYN-ACK contains data.
+        if !active_syn {
+            self.acknowledge(cx, t);
+        }
         if matches!(self.state, State::TimeWait | State::Closed) {
             return;
         }

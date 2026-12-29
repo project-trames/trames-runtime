@@ -27,6 +27,15 @@ selection and oldest half-open recycling without cookies. See the
 for passive handshakes, reassembly limits and automatic reply rates.
 `Interface::protection_stats()` returns pressure and suppression counters.
 
+## TCP Fast Open
+
+Use `Socket::connect_fast_open` for replay-safe requests. Reusing the
+interface lets later connections use a cached cookie. Servers opt in with
+`Socket::set_fast_open_listener`. Share a `FastOpenListener` across slots
+to bound early opens and optionally answer in the SYN-ACK. Normal accept
+readiness still waits for the final ACK. See the [usage and fallback
+guide](https://github.com/project-trames/trames-tcpip/blob/main/docs/fast-open.md).
+
 ## Highlights
 
 - **Event-Driven & Indexed**: `Interface` maintains ordered listener, active-tuple, dirty-socket, and deadline indexes. Idle interfaces arm no periodic timer (`poll_at` returns `None`), avoiding full-table scans on application I/O.
@@ -172,7 +181,7 @@ Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.17"
+trames-tcpip-core = "0.18"
 ```
 
 Implement `Device` for your layer-3 packet link, then drive `Interface` on packet arrival, socket I/O, or timer expiry:
@@ -228,7 +237,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.17.0`. The optional Ethernet port handles ARP, NDP and local next hops. Enable `routing` for multi-interface unicast forwarding. Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.18.0`. The optional Ethernet port handles ARP, NDP and local next hops. Enable `routing` for multi-interface unicast forwarding. Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
 
 ## License
 

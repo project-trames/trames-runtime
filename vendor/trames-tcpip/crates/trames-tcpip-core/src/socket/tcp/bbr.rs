@@ -151,18 +151,34 @@ impl Model {
             })
             .clamp((4 * mss) as u64, MAX_CWND as u64) as usize
     }
+    // Called with no outstanding data, before computing the first pacing
+    // budget. An idle interval drains the queue but supplies no RTT sample.
+    pub fn restart(&mut self, now: Instant, ack: u32, cwnd: &mut usize) {
+        let Some(at) = self.last_delivery else { return };
+        let idle = now - at;
+        if idle.as_micros() < u128::from(self.info.minimum_rtt_us.unwrap_or(1)) {
+            return;
+        }
+        self.idle_resume = true;
+        self.aggregation = Default::default();
+        self.reprobe.cancel();
+        self.round_min_us = None;
+        self.queued_rtt_us = None;
+        match self.info.phase {
+            BbrPhase::ProbeRtt if idle >= core::time::Duration::from_millis(PROBE_MS) => {
+                self.end_probe(now, ack, cwnd);
+            }
+            BbrPhase::Drain => self.probe_bw(now, ack),
+            BbrPhase::ProbeBw => {
+                self.cycle_start = now;
+                self.probe_limited = false;
+            }
+            _ => {}
+        }
+    }
     pub fn send(&mut self, now: Instant, seq: u32, len: usize, pipe: usize, limited: bool) {
         if len == 0 {
             return;
-        }
-        if pipe == 0
-            && self.last_delivery.is_some_and(|at| {
-                (now - at).as_micros() >= u128::from(self.info.minimum_rtt_us.unwrap_or(1))
-            })
-        {
-            self.idle_resume = true;
-            self.aggregation = Default::default();
-            self.reprobe.cancel();
         }
         self.sampler.send(
             now,
@@ -220,6 +236,15 @@ impl Model {
         self.cycle = (ack as usize % 7 + 2) % GAINS.len();
         self.cycle_start = now;
         self.probe_limited = false;
+    }
+    fn end_probe(&mut self, now: Instant, ack: u32, cwnd: &mut usize) {
+        *cwnd = self.bound((*cwnd).max(self.saved_cwnd));
+        self.probe = None;
+        if self.filled {
+            self.probe_bw(now, ack);
+        } else {
+            self.info.phase = BbrPhase::Startup;
+        }
     }
     fn advance(&mut self, now: Instant, ack: u32, pipe: usize, prior: usize, mss: usize) {
         if self.info.phase == BbrPhase::Drain && pipe <= self.target(1000, mss) {
@@ -391,13 +416,7 @@ impl Model {
                     && self.info.rounds > round
                 {
                     self.min_at = now;
-                    *cwnd = (*cwnd).max(self.saved_cwnd);
-                    self.probe = None;
-                    if self.filled {
-                        self.probe_bw(now, ack);
-                    } else {
-                        self.info.phase = BbrPhase::Startup;
-                    }
+                    self.end_probe(now, ack, cwnd);
                 }
             }
             return;

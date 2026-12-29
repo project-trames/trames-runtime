@@ -49,6 +49,18 @@ impl Receive {
     pub fn start(&mut self, seq: u32) {
         self.base = seq.wrapping_add(1);
     }
+    pub fn early_data(&mut self, bytes: &[u8], stamp: u64) {
+        debug_assert!(self.data.is_empty() && bytes.len() <= usize::from(self.initial_window()));
+        self.append(bytes, stamp);
+    }
+    pub fn reset_early(&mut self) {
+        self.data = VecDeque::new();
+        self.stamps = VecDeque::new();
+        self.head = 0;
+        self.tail = 0;
+        self.read_sample = None;
+        self.capacity = self.capacity.min(self.budget);
+    }
     pub fn timestamping(&mut self, enabled: bool) {
         self.timestamps = enabled;
         if !enabled {

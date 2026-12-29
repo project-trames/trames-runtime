@@ -461,3 +461,45 @@ fn ecn_feedback_during_mtu_repair_reduces_once_and_signals_before_the_gap_closes
         assert!(a.link.tx.iter().any(|f| segment(f).has(CWR)));
     }
 }
+#[test]
+fn bbr_does_not_mistake_a_small_receiver_window_for_a_full_pipe() {
+    use trames_tcpip_core::socket::tcp::BbrPhase;
+    let (mut a, mut b) = pair(false, 256 * 1024);
+    b.socket().set_receive_window_limit(512);
+    a.socket().set_congestion_control(CongestionControl::Bbr);
+    a.send(&mut b, 0);
+    b.send(&mut a, 10);
+    a.send(&mut b, 20);
+    b.poll(30);
+    b.socket().leave_accept_queue();
+    let data = vec![8; 256 * 1024];
+    a.socket().send_slice(&data).unwrap();
+    for round in 0..16 {
+        let now = 40 + round * 20;
+        a.send(&mut b, now);
+        b.poll(now + 10);
+        assert_eq!(b.socket().recv_queue(), 512);
+        b.socket().discard_received(512).unwrap();
+        if round == 15 {
+            b.socket().set_receive_window_limit(data.len());
+        }
+        b.send(&mut a, now + 10);
+    }
+    let info = a.socket().bbr_info().unwrap();
+    assert!(info.rounds >= 14);
+    assert_ne!(info.bandwidth_bytes_per_second, 0);
+    // Inspect the first paced flight after the receiver reopens.
+    for now in 360..380 {
+        a.send(&mut b, now);
+        b.poll(now + 10);
+    }
+    let resumed = b.socket().recv_queue();
+    eprintln!(
+        "post-stall first flight {resumed} bytes  phase {:?}",
+        info.phase
+    );
+    assert!(resumed >= 8 * a.socket().send_mss());
+    assert_eq!(info.phase, BbrPhase::Startup);
+    assert_eq!(a.socket().bbr_ack_allowance(), Some(0));
+    assert!(a.socket().send_queue() > 0);
+}

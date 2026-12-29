@@ -228,13 +228,15 @@ impl Socket {
         ip.dont_fragment = self.df && local.is_ipv4();
         ip
     }
+    pub(crate) fn cookie_settings(&self, syn: Tcp<'_>) -> Option<(u8, bool)> {
+        (self.ts_clock && self.ts_generator.is_none() && syn.options.timestamp.is_some())
+            .then(|| (self.rx.scale(), self.ecn.accepts(syn)))
+    }
     pub(crate) fn cookie_reply(
         &self,
         cx: &mut Context,
         flow: crate::iface::Flow,
-        seq: u32,
-        ack: u32,
-        sack_permitted: bool,
+        mut tcp: Tcp<'_>,
     ) -> Option<Output> {
         let (local, peer) = (flow.destination, flow.source);
         let mut ip = self.ip_header(local, peer);
@@ -244,20 +246,10 @@ impl Socket {
         } else {
             cx.ipv6_mtu
         };
-        let tcp = Tcp {
-            src_port: local.port(),
-            dst_port: peer.port(),
-            seq,
-            ack,
-            flags: SYN | ACK,
-            window: self.rx.initial_window(),
-            options: Options {
-                mss: Some(self.mss_for(mtu, local.is_ipv6()) as u16),
-                sack_permitted,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        tcp.src_port = local.port();
+        tcp.dst_port = peer.port();
+        tcp.window = self.rx.initial_window();
+        tcp.options.mss = Some(self.mss_for(mtu, local.is_ipv6()) as u16);
         Segment {
             ip,
             tcp,
@@ -428,7 +420,7 @@ impl Socket {
             self.fail(cx, Failure::TimedOut);
             self.reset = true;
         }
-        let options = if self.reset {
+        let mut options = if self.reset {
             Options::default()
         } else {
             self.options(syn, now)
@@ -450,6 +442,7 @@ impl Socket {
                     .ecn
                     .syn(self.state == State::SynSent, self.syn_count != 0);
             seq = self.tx.una.wrapping_sub(1);
+            count = self.fast_syn(cx, &mut options);
             if self.syn_count != 0 {
                 if rto {
                     self.path.reduce(0, CongestionEvent::Timeout);
@@ -481,11 +474,21 @@ impl Socket {
             }
             self.pacer.prepare(now, &self.tx, mss);
             let paced = self.pacer.at(now) <= now;
-            let rate = self.pacing_rate();
             let probe = self.tx.tail.at.is_some_and(|at| at <= now);
             let new_probe =
                 probe && paced && self.tx.pending() != 0 && self.tx.window > self.tx.flight;
-            if (self.tx.resend && (rto || paced) || probe && !new_probe) && self.tx.outstanding() {
+            let repair =
+                (self.tx.resend && (rto || paced) || probe && !new_probe) && self.tx.outstanding();
+            let persist = self.tx.blocked.is_some_and(|at| at <= now);
+            let ready = !repair && !persist && paced && (new_probe || self.data_ready(now));
+            if ready
+                && self.tx.flight == 0
+                && let Some(model) = &mut self.path.bbr
+            {
+                model.restart(now, self.tx.una, &mut self.path.cwnd);
+            }
+            let rate = self.pacing_rate();
+            if repair {
                 let tail = probe && !self.tx.resend;
                 self.tx.resend = false;
                 let (lo, len) = if tail {
@@ -526,14 +529,14 @@ impl Socket {
                 }
                 self.tx.rto = Some(now + self.path.rto());
                 cx.counters.retrans_segs += 1;
-            } else if self.tx.blocked.is_some_and(|at| at <= now) {
+            } else if persist {
                 // A zero-window probe retransmits the previous sequence point.
                 // The peer's current ACK supplies a fresh advertised window.
                 seq = self.tx.una.wrapping_sub(1);
                 self.live.persist_backoff = (self.live.persist_backoff + 1).min(17);
                 self.tx.blocked = Some(now + self.persist_interval());
             } else {
-                if paced && (new_probe || self.data_ready(now)) {
+                if ready {
                     new_data = true;
                     // Only new, in-order payload may be batched. Keep the real
                     // MSS for SYN, congestion control, SACK and retransmission.
@@ -570,7 +573,11 @@ impl Socket {
                             .tx
                             .flight
                             .saturating_sub(self.tx.scoreboard.sacked + self.tx.scoreboard.lost);
-                        let limited = self.tx.pending() == count && pipe + count < self.path.cwnd;
+                        // A receiver-limited flight can raise the estimate.
+                        // It cannot prove that the bottleneck is full.
+                        let limited = pipe + count < self.path.cwnd
+                            && (self.tx.pending() == count
+                                || self.tx.flight + count == self.tx.window);
                         model.transmitting(rate);
                         model.send(now, seq, count, pipe, limited);
                     }

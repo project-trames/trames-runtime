@@ -401,3 +401,50 @@ fn hop_consumption_preserves_options_and_expired_input_for_quoting() {
         assert_eq!(bytes, before);
     }
 }
+#[test]
+fn fast_open_requests_and_cookies_fit_the_syn_header() {
+    for (a, b) in peers() {
+        for n in 0..=17 {
+            let raw = [0x87; 17];
+            let opt = if n == 0 {
+                FastOpen::REQUEST
+            } else if n < 4 || n % 2 != 0 || n > 16 {
+                assert_eq!(FastOpen::cookie(&raw[..n]), Err(Error::Invalid));
+                continue;
+            } else {
+                FastOpen::cookie(&raw[..n]).unwrap()
+            };
+            let t = Tcp {
+                flags: SYN,
+                options: Options {
+                    mss: Some(1440),
+                    scale: Some(14),
+                    timestamp: Some((2, 1)),
+                    sack_permitted: true,
+                    fast_open: Some(opt),
+                    ..Default::default()
+                },
+                payload: b"hi",
+                ..Default::default()
+            };
+            let mut buf = [0; 64];
+            let len = t.emit(a, b, &mut buf).unwrap();
+            assert!(len <= 62 && valid_checksum(a, b, TCP, &buf[..len]));
+            assert_eq!(Tcp::parse(&buf[..len]), Ok(t));
+            buf[13] = ACK;
+            assert!(Tcp::parse(&buf[..len]).unwrap().options.fast_open.is_none());
+            assert_eq!(
+                Tcp { flags: ACK, ..t }.emit(a, b, &mut buf),
+                Err(Error::Invalid)
+            );
+        }
+    }
+    for raw in [
+        &[34, 3, 0, 0][..],
+        &[34, 4, 0, 1],
+        &[34, 2, 34, 2],
+        &[34, 7, 0, 0, 0, 0, 0, 0],
+    ] {
+        assert_eq!(Options::parse(raw).unwrap().fast_open, None);
+    }
+}

@@ -14,6 +14,12 @@ The `link` module includes Ethernet/IPv4 ARP. The `dhcpv4` module parses the pri
 
 ## Highlights
 
+`transport::FastOpen::REQUEST` and `FastOpen::cookie(bytes)` represent
+TCP option 34. The codec accepts even cookie lengths from 4 through 16
+bytes. It ignores duplicate or semantically invalid Fast Open options
+and omits them on parsed segments without SYN. Use `..Default::default()`
+in `Options` literals to leave the new `fast_open` field clear.
+
 Feed `checksum::Sum::add` consecutive slices of a packet, even when a
 16-bit word straddles two buffers. `finish` returns the same checksum as
 `checksum::internet` on the concatenated bytes. Version 0.14 accumulates
@@ -57,7 +63,7 @@ Add `trames-tcpip-wire` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-trames-tcpip-wire = "0.17"
+trames-tcpip-wire = "0.18"
 ```
 
 Emit and parse an IPv4 UDP packet:

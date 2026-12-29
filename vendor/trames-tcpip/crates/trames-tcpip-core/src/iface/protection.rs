@@ -60,7 +60,7 @@ impl<const B: u64, const P: u64> Bucket<B, P> {
 // core's deprecated SipHasher is the keyed SipHash-2-4 implementation.
 // DefaultHasher has no stable algorithm or explicit 128-bit key API.
 #[allow(deprecated)]
-pub(super) fn tuple_hash(
+pub(crate) fn tuple_hash(
     key: &[u8; 16],
     local: SocketAddr,
     peer: SocketAddr,

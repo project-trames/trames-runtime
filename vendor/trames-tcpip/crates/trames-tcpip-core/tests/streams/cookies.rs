@@ -60,13 +60,16 @@ fn overflow_preserves_original_until_verified_then_transfers_data() {
         assert_eq!(f.1.mark, 71);
         assert_eq!(IpPacket::parse(&f.0).unwrap().header.hop_limit, 39);
         let reply = segment(f);
-        assert_eq!(reply.flags, SYN | ACK);
+        assert_eq!(
+            reply.flags,
+            SYN | ACK | trames_tcpip_core::wire::transport::ECE
+        );
         assert_eq!(reply.ack, segment(&request).seq.wrapping_add(1));
         assert_eq!(reply.window, 65535);
         assert_eq!(reply.options.mss, Some(1280));
         assert!(reply.options.sack_permitted);
-        assert_eq!(reply.options.timestamp, None);
-        assert_eq!(reply.options.scale, None);
+        assert_eq!(reply.options.timestamp.unwrap().1, 1);
+        assert_eq!(reply.options.scale, Some(3));
         assert_eq!(server.socket().remote_endpoint(), peer);
         assert_eq!(server.deadline(2), deadline);
         server.link.rx.push_back(request);
@@ -92,11 +95,11 @@ fn overflow_preserves_original_until_verified_then_transfers_data() {
             client.socket().local_endpoint()
         );
         assert!(server.socket().accept_ready());
-        assert_eq!(server.socket().send_mss(), 536);
+        assert_eq!(server.socket().send_mss(), 524);
         assert_eq!(server.socket().transport_info()[1], 0);
         assert!(server.socket().sack_negotiated());
-        assert!(!server.socket().timestamp_enabled());
-        assert!(!server.socket().ecn_negotiated());
+        assert!(server.socket().timestamp_enabled());
+        assert!(server.socket().ecn_negotiated());
         server.link.rx.push_back(ack);
         server.poll(6);
         assert_eq!(server.iface.protection_stats().syn_cookies_accepted, 1);
@@ -400,4 +403,62 @@ fn cookie_reply_budget_is_lazy_and_does_not_gate_completion() {
     client.send(&mut server, 3);
     server.poll(3);
     assert!(server.socket().accept_ready());
+}
+#[test]
+fn overflow_uses_conservative_options_without_a_shared_timestamp_clock() {
+    for custom in [false, true] {
+        let (mut first, mut server, mut client) = keyed(custom);
+        if custom {
+            server.socket().set_tsval_generator(Some(|| 42));
+        } else {
+            client.socket().set_timestamps(false);
+        }
+        fill(&mut first, &mut server, 0);
+        client.send(&mut server, 1);
+        server.send(&mut client, 2);
+        let reply = segment(&client.link.rx[0]);
+        assert_eq!(reply.flags, SYN | ACK);
+        assert!(reply.options.sack_permitted);
+        assert_eq!(reply.options.timestamp, None);
+        assert_eq!(reply.options.scale, None);
+        client.send(&mut server, 3);
+        server.poll(4);
+        assert!(server.socket().accept_ready());
+        assert!(!server.socket().timestamp_enabled());
+        assert!(!server.socket().ecn_negotiated());
+        assert_eq!(server.socket().transport_info()[5], 65535);
+    }
+}
+
+#[test]
+fn timestamp_echo_is_bound_to_the_cookie_across_clock_wrap() {
+    for v6 in [false, true] {
+        let (mut first, mut server, mut client) = keyed(v6);
+        let base = u64::from(u32::MAX) - 3;
+        fill(&mut first, &mut server, base);
+        client.send(&mut server, base + 1);
+        server.send(&mut client, base + 2);
+        client.send(&mut server, base + 4);
+        let good = server.link.rx.pop_front().unwrap();
+        let ip = IpPacket::parse(&good.0).unwrap().header;
+        for mask in [1, 16, 256, 512] {
+            let mut t = segment(&good);
+            t.options.timestamp.as_mut().unwrap().1 ^= mask;
+            let mut f = good.clone();
+            t.emit(ip.source, ip.destination, &mut f.0[ip.size()..])
+                .unwrap();
+            server.link.rx.push_back(f);
+        }
+        server.poll(base + 5);
+        assert_eq!(server.iface.protection_stats().syn_cookies_invalid, 4);
+        assert!(!server.socket().accept_ready());
+        server.link.rx.push_back(good);
+        server.poll(base + 6);
+        assert!(server.socket().accept_ready());
+        assert_eq!(server.socket().transport_info()[5], 256 * 1024);
+        server.socket().send_slice(b"after wrap").unwrap();
+        server.send(&mut client, base + 7);
+        client.poll(base + 8);
+        assert_eq!(client.socket().peek(20).unwrap(), b"after wrap");
+    }
 }

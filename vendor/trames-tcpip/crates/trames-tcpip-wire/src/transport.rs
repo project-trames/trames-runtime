@@ -94,18 +94,55 @@ pub const URG: u8 = 32;
 pub const ECE: u8 = 64;
 pub const CWR: u8 = 128;
 
+/// RFC 7413 option 34. The empty request and a server cookie are distinct
+/// from the absence of an option. Debug output omits the cookie bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FastOpen {
+    data: [u8; 16],
+    len: u8,
+}
+impl core::fmt::Debug for FastOpen {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FastOpen").field("len", &self.len).finish()
+    }
+}
+impl FastOpen {
+    pub const REQUEST: Self = Self {
+        data: [0; 16],
+        len: 0,
+    };
+    /// A server cookie contains an even number of bytes from four to sixteen.
+    pub fn cookie(bytes: &[u8]) -> Result<Self> {
+        if !(4..=16).contains(&bytes.len()) || bytes.len() % 2 != 0 {
+            return Err(Error::Invalid);
+        }
+        let mut value = Self::REQUEST;
+        value.data[..bytes.len()].copy_from_slice(bytes);
+        value.len = bytes.len() as u8;
+        Ok(value)
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.data[..usize::from(self.len)]
+    }
+    pub fn is_request(self) -> bool {
+        self.len == 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     pub mss: Option<u16>,
     pub scale: Option<u8>,
     pub sack_permitted: bool,
     pub timestamp: Option<(u32, u32)>,
+    pub fast_open: Option<FastOpen>,
     /// Wire order. Zero-width blocks are unused.
     pub sack: [(u32, u32); 4],
 }
 impl Options {
     pub fn parse(mut bytes: &[u8]) -> Result<Self> {
         let mut opt = Self::default();
+        let mut saw_fast_open = false;
         while let Some(&kind) = bytes.first() {
             match kind {
                 0 => break,
@@ -135,6 +172,14 @@ impl Options {
                     }
                 }
                 (8, 10) => opt.timestamp = Some((long(chunk, 2), long(chunk, 6))),
+                (34, _) => {
+                    opt.fast_open = match (saw_fast_open, len) {
+                        (true, _) => None,
+                        (_, 2) => Some(FastOpen::REQUEST),
+                        _ => FastOpen::cookie(&chunk[2..]).ok(),
+                    };
+                    saw_fast_open = true;
+                }
                 (2 | 3 | 4 | 5 | 8, _) => return Err(Error::Invalid),
                 _ => {}
             }
@@ -150,6 +195,7 @@ impl Options {
             + 3 * usize::from(self.scale.is_some())
             + 2 * usize::from(self.sack_permitted)
             + 10 * usize::from(self.timestamp.is_some())
+            + self.fast_open.map_or(0, |v| v.bytes().len() + 2)
             + if sacks != 0 { 2 + sacks * 8 } else { 0 };
         n.next_multiple_of(4)
     }
@@ -173,6 +219,12 @@ impl Options {
         if let Some(scale) = self.scale {
             out[i..i + 3].copy_from_slice(&[3, 3, scale.min(14)]);
             i += 3;
+        }
+        if let Some(value) = self.fast_open {
+            let n = value.bytes().len() + 2;
+            out[i..i + 2].copy_from_slice(&[34, n as u8]);
+            out[i + 2..i + n].copy_from_slice(value.bytes());
+            i += n;
         }
         let n = self.sack_count();
         if n != 0 {
@@ -212,6 +264,10 @@ impl<'a> Tcp<'a> {
             return Err(Error::Invalid);
         }
         let (header, payload) = split(bytes, n)?;
+        let mut options = Options::parse(&header[20..])?;
+        if bytes[13] & SYN == 0 {
+            options.fast_open = None;
+        }
         Ok(Self {
             src_port: word(bytes, 0),
             dst_port: word(bytes, 2),
@@ -220,7 +276,7 @@ impl<'a> Tcp<'a> {
             flags: bytes[13],
             window: word(bytes, 14),
             urgent: word(bytes, 18),
-            options: Options::parse(&header[20..])?,
+            options,
             payload,
         })
     }
@@ -292,6 +348,9 @@ impl<'a> Tcp<'a> {
     }
 
     fn write_header(&self, src: IpAddr, dst: IpAddr, bytes: &mut [u8], head: usize) -> Result<()> {
+        if self.options.fast_open.is_some() && !self.has(SYN) {
+            return Err(Error::Invalid);
+        }
         put(bytes, 0, self.src_port);
         put(bytes, 2, self.dst_port);
         put32(bytes, 4, self.seq);

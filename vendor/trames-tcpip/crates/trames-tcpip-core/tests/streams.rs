@@ -792,6 +792,9 @@ fn blocked_batch_loses_its_grant_before_retry_and_preserves_order_on_another_blo
     }
 }
 
+#[path = "streams/fast_open.rs"]
+mod fast_open;
+
 #[path = "streams/lifecycle.rs"]
 mod lifecycle;
 
