@@ -14,6 +14,13 @@ The `link` module includes Ethernet/IPv4 ARP. The `dhcpv4` module parses the pri
 
 ## Highlights
 
+`dns` reads and writes questions and resource records, preserves binary
+labels and TXT strings, expands compressed names, and frames messages for
+TCP. Use `Question::matches_reply` before accepting a truncated reply and
+`Message::encode_response` to fit a UDP budget at record boundaries. The
+[DNS guide](https://github.com/project-trames/trames-tcpip/blob/main/docs/dns.md)
+also covers the core resolver and mDNS.
+
 `multicast` parses IGMPv1/v2/v3 and MLDv1/v2 queries and reports with borrowed
 source and record iterators. Its emitters produce complete membership reports
 with IP headers, Router Alert and checksums. See the
@@ -39,7 +46,7 @@ Add `trames-tcpip-wire` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-trames-tcpip-wire = "0.11"
+trames-tcpip-wire = "0.12"
 ```
 
 Emit and parse an IPv4 UDP packet:

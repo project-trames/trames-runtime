@@ -592,3 +592,37 @@ fn conflicting_retry_limits_in_unsuccessful_offers_use_the_default() {
         }
     }
 }
+#[cfg(feature = "dns")]
+#[test]
+fn resolver_uses_dhcpv6_search_list_and_stops_using_expired_servers() {
+    use trames_tcpip_core::dns::{Config, Error, Question, Resolver, rr};
+    let (mut c, mut i) = setup(Dhcpv6Mode::Auto, 16);
+    let mut r = Resolver::new(Config::from_client(&c)).unwrap();
+    assert_eq!(r.search(ms(0), "printer", rr::AAAA), Err(Error::NoServers));
+    c.ingest(
+        &advertisement("fe80::1", 0xc0, 120, &pio("2001:db8:1::", 200, 100)),
+        Default::default(),
+    )
+    .unwrap();
+    c.advance(ms(2000), &mut i);
+    bind(&mut c, &mut i, &[(HOST, 18, 20)]);
+    r.reset(Config::from_client(&c)).unwrap();
+    let k = r.search(ms(4000), "printer", rr::AAAA).unwrap();
+    assert!(r.dispatch(ms(4000), 11, |x| {
+        assert_eq!(x.server.ip(), IpAddr::V6(addr(DNS)));
+        assert_eq!(x.server.port(), 53);
+        let (q, end) = Question::single(x.body).unwrap();
+        assert_eq!(q.name, "printer.dev.example".parse().unwrap());
+        assert_eq!(end, x.body.len());
+        true
+    }));
+    c.advance(ms(24000), &mut i);
+    assert!(c.dns_servers().is_empty());
+    r.reset(Config::from_client(&c)).unwrap();
+    assert_eq!(r.take(k), Some(Err(Error::NetworkChanged)));
+    assert_eq!(
+        r.search(ms(24000), "printer", rr::AAAA),
+        Err(Error::NoServers)
+    );
+    assert_eq!(r.poll_at(ms(24000)), None);
+}

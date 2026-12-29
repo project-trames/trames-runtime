@@ -48,7 +48,7 @@ unsafe extern "C" {
 }
 #[cfg(unix)]
 fn resolve_records(question: &Question) -> Response {
-    let mut packet = vec![0; 65535];
+    let mut packet = vec![0; MAX_MESSAGE];
     // SAFETY: C receives only bounded, owned wire buffers on this DNS worker.
     // It uses a per-call resolver context (or musl's stateless res_send), never
     // guest memory or a shared mutable resolver object.
@@ -60,11 +60,7 @@ fn resolve_records(question: &Question) -> Response {
             packet.len() as i32,
         )
     };
-    if size < 12
-        || size as usize > packet.len()
-        || packet[..2] != question.packet[..2]
-        || packet[2] & 0x80 == 0
-    {
+    if size < 12 || size as usize > packet.len() {
         return Response::Addresses(vec![], 2);
     }
     packet.truncate(size as usize);
@@ -162,13 +158,7 @@ fn resolve_records(question: &Question) -> Response {
         core::time::Duration::from_secs(3),
         question.tcp,
     ) {
-        Ok(packet)
-            if packet.len() >= 12
-                && packet[..2] == question.packet[..2]
-                && packet[2] & 0x80 != 0 =>
-        {
-            Response::Wire(packet)
-        }
+        Ok(packet) => Response::Wire(packet),
         Err(error) if error.raw_os_error() == Some(9501) => {
             // DNS_INFO_NO_RECORDS is NODATA, not a nonexistent name.
             Response::Addresses(Vec::new(), 0)

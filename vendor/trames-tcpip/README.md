@@ -6,7 +6,7 @@
 
 <p align="center">
   <code>#![no_std]</code> + <code>alloc</code> · <code>#![forbid(unsafe_code)]</code> · Zero external dependencies · Zero idle wakeups<br>
-  IPv4 &amp; IPv6 · TCP (SACK, RACK-TLP, PRR, ECN, Reno/CUBIC, experimental BBR) · UDP · ICMP · Raw IP · Flow Admission · Opt-in Private TCP Offloads
+  IPv4 &amp; IPv6 · TCP (SACK, RACK-TLP, PRR, ECN, Reno/CUBIC, experimental BBR) · UDP · ICMP · Raw IP · DNS · mDNS &amp; DNS-SD · Flow Admission · Opt-in Private TCP Offloads
 </p>
 
 <p align="center">
@@ -40,6 +40,16 @@
 - **Opt-In Private TCP Offloads**: Link owners controlling both endpoints can opt into [`iface::VirtualTcp`](crates/trames-tcpip-core/src/iface/virtual_tcp.rs) (typed peer transfer with per-connection lock isolation) or [`Device::tcp_gso_max_size`](crates/trames-tcpip-core/src/device.rs) (up to 64 logical segments / 65,535 IP bytes) while preserving MSS, congestion/receive windows, timers, and on-demand packet reconstruction for observers (`device::segment_tcp`).
 
 ---
+
+## DNS and service discovery
+
+Enable `dns` to resolve names over UDP with TCP fallback, follow aliases,
+cache positive and negative replies, and race IPv6 and IPv4 connections.
+With `autoconf`, use the DNS servers and search list learned on the link.
+Enable `mdns` for link-local DNS-SD browsing and publication over multicast.
+The [DNS guide](docs/dns.md) explains ownership, limits, timers and link
+changes. The [Rust example](crates/trames-tcpip-core/examples/dns.rs) and
+[Linux TAP test](validation/0.12/README.md) exercise both directions.
 
 ## Optional multicast
 
@@ -239,7 +249,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.11" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.12" }
 ```
 
 ### Driving an Interface
@@ -487,7 +497,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.11.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.12.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

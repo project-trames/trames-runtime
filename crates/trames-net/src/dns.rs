@@ -9,6 +9,7 @@ use trames_shared::{
     state::Slot,
     Readiness,
 };
+use trames_tcpip_core::wire::dns as wire;
 #[cfg(not(target_os = "none"))]
 mod host;
 
@@ -29,11 +30,7 @@ impl Lookup {
     }
     pub fn complete(self, response: Response) {
         let response = match response {
-            Response::Wire(ref packet)
-                if !(12..=MAX_MESSAGE).contains(&packet.len())
-                    || packet[..2] != self.question().packet[..2]
-                    || packet[2] & 0x80 == 0 =>
-            {
+            Response::Wire(ref packet) if !self.matches_reply(packet) => {
                 Response::Addresses(Vec::new(), 2)
             }
             other => other,
@@ -41,6 +38,15 @@ impl Lookup {
         if let Some(send) = self.0.complete.replace(None) {
             send(self.0.id, response);
         }
+    }
+    // A reused transaction ID does not identify the question. Apply the
+    // same check to Hosted and Guest completions. A TC reply may end in
+    // the middle of an answer, so only inspect its header and question.
+    fn matches_reply(&self, packet: &[u8]) -> bool {
+        let request = &self.question().packet;
+        wire::Question::single(request).is_ok_and(|(q, _)| {
+            q.matches_reply(u16::from_be_bytes([request[0], request[1]]), packet)
+        })
     }
 }
 impl Drop for Lookup {
@@ -216,6 +222,41 @@ mod tests {
         q.extend_from_slice(&kind.to_be_bytes());
         q.extend_from_slice(&class.to_be_bytes());
         q
+    }
+    #[test]
+    fn resident_wire_completion_matches_the_question_and_preserves_truncation() {
+        let queue = Arc::<Queue>::default();
+        let resolver = Resolver::resident(queue.clone());
+        let results = Arc::<Results>::default();
+        let request = query(wire::rr::TXT, wire::IN);
+        let complete = |packet: Vec<u8>| {
+            let (_answer, callback) = results.prepare();
+            let (ticket, kick) = resolver
+                .query_notify(parse(&request, false).unwrap(), callback)
+                .unwrap();
+            if let Some(kick) = kick {
+                kick()
+            }
+            queue.pop().unwrap().complete(Response::Wire(packet));
+            let (id, response) = results.pop().unwrap();
+            assert_eq!(id, ticket.id());
+            response.answer(&request, 512)
+        };
+        let mut reply = request.clone();
+        reply[2] |= 0x82;
+        reply[7] = 1;
+        reply[13] = b'L';
+        reply.extend_from_slice(&[0xc0, 12, 0]);
+        assert_eq!(complete(reply.clone()), reply);
+        for index in [0, 2, 5, 14, request.len() - 3, request.len() - 1] {
+            let mut other = reply.clone();
+            other[index] ^= if index == 2 { 8 } else { 1 };
+            let failure = complete(other);
+            assert_eq!(failure[3] & 15, 2);
+            assert_eq!(&failure[12..], &request[12..]);
+        }
+        assert_eq!(complete(reply[..14].to_vec())[3] & 15, 2);
+        assert_eq!(complete(vec![0; 2])[3] & 15, 2);
     }
     #[test]
     fn native_udp_and_tcp_return_local_nodata_with_matchable_replies() {

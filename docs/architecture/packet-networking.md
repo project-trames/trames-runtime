@@ -28,6 +28,22 @@ timestamp check and successful admission by a listening endpoint or
 forwarder. A stale SYN, a full backlog or a socket filter dropping the
 handshake leaves the old entry and its deadline intact.
 
+## DNS
+
+The native proxy and the virtual gateway share request ownership in
+[`trames-net`](../../crates/trames-net/src/dns.rs). Before a raw reply can
+complete a Hosted or Guest request, the [DNS codec](../../vendor/trames-tcpip/docs/dns.md)
+checks the transaction ID, response bit, opcode, single question, name,
+type and class. A truncated reply with a complete matching question can
+still reach the client for TCP retry. A mismatched reply completes the
+original request with SERVFAIL.
+
+The platform resolver still supplies host answers. Local `.trames` names
+follow live endpoint leases with TTL zero. `trames-kernel-net` keeps the
+dependency-free ABI, request policy and stream framing. The upstream stub
+resolver, Happy Eyeballs connector and DNS-SD publisher are opt-in library
+APIs. Updating the codec opens no new listeners or external connections.
+
 ## Multicast listeners
 
 Each guest Ethernet, bridge, veth, TAP or TUN link has its own

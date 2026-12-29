@@ -15,6 +15,8 @@
 //!   `TIME_WAIT` reuse), UDP, ICMP, and raw IP sockets.
 //! - [`storage`]: Bounded byte/record queues and ring buffers.
 //! - Optional `multicast` feature for IGMP, MLD and shared UDP delivery.
+//! - Optional `dns` for unicast resolution and connection racing, and
+//!   `mdns` for link-local DNS and service discovery.
 //! - [`time`]: Monotonic [`time::Instant`] and [`time::Duration`] types.
 //! - [`wire`]: Re-export of [`trames_tcpip_wire`].
 #![no_std]
@@ -24,9 +26,13 @@ pub use trames_tcpip_wire as wire;
 #[cfg(feature = "async")]
 pub mod asynchronous;
 pub mod device;
+#[cfg(feature = "dns")]
+pub mod dns;
 #[cfg(feature = "ethernet")]
 pub mod ethernet;
 pub mod iface;
+#[cfg(feature = "mdns")]
+pub mod mdns;
 #[cfg(feature = "multicast")]
 pub mod multicast;
 pub mod socket;

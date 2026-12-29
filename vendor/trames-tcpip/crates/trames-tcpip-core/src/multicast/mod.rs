@@ -94,7 +94,7 @@ impl Family {
 }
 
 // Only used for protocol timer jitter. No identifiers depend on it.
-fn jitter(seed: &mut u64, millis: u64) -> Duration {
+pub(crate) fn jitter(seed: &mut u64, millis: u64) -> Duration {
     *seed = seed
         .wrapping_mul(6364136223846793005)
         .wrapping_add(1442695040888963407);

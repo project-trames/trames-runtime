@@ -121,10 +121,10 @@ and the socket filter for each receiver. `udp::Fanout` expects a checksum-
 validated UDP datagram and applies per-receiver filtering and queue limits.
 
 Multicast routing, PIM, bridge snooping and querier election are outside
-the host implementation. The mDNS and SSDP checks exercise
-UDP transport only. The application owns service discovery and message
-formats. See [Linux validation](../validation/0.11/README.md) and the
-[example](../crates/trames-tcpip-core/examples/multicast.rs).
+the host implementation. The [0.11 checks](../validation/0.11/README.md)
+and [example](../crates/trames-tcpip-core/examples/multicast.rs) exercise
+UDP transport on the mDNS and SSDP groups. Enable [`mdns`](dns.md) for
+multicast DNS and DNS-SD. SSDP message handling stays with the application.
 
 Protocol references include [IGMPv3](https://www.rfc-editor.org/rfc/rfc9776.html),
 [MLDv2](https://www.rfc-editor.org/rfc/rfc9777.html),

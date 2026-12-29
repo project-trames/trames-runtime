@@ -53,6 +53,8 @@ including deprecated ones in use by older flows.
 `dns_servers()` and `search_domains()` after a change. DHCP values precede
 RA values, duplicates are removed, and names use DNS presentation format
 without a trailing dot. The caller chooses which resolver data to trust.
+With [`dns`](dns.md), `dns::Config::from_client` takes a snapshot of both
+lists. Reset the resolver when the network or trusted lists change.
 
 ## Source and next-hop selection
 

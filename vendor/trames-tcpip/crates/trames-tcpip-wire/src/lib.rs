@@ -33,6 +33,7 @@ pub mod buf;
 pub mod checksum;
 pub mod dhcpv4;
 pub mod dhcpv6;
+pub mod dns;
 pub mod domain;
 pub mod icmp;
 pub mod ip;
