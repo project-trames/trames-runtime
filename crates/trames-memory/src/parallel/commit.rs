@@ -395,6 +395,13 @@ impl Memory {
             return shared.borrow_mut().parallel_view(registry);
         }
         let view = self.prepare_view(registry)?;
+        if registry.fastmem {
+            // A later fault can move a SharedPage from a software window to
+            // hardware RAM without changing the guest mapping. Retire the
+            // coordinator's cached CPU addresses before exposing the View,
+            // just as on hardware handoff. PageBytes retains the actual RAM.
+            self.owner.mmu = None;
+        }
         self.owner
             .frames
             .expose(view.snapshot.anonymous.index().slots.as_ref());

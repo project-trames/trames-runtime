@@ -545,6 +545,50 @@ fn invalidation_during_lock_free_compile_rejects_stale_publication() {
 }
 
 #[test]
+fn fastmem_handoff_preserves_warm_local_reads_writes_and_fork() {
+    // ldr x1,[x0]; add x1,x1,#1; str x1,[x0]; svc #0
+    let mut mm = memory(&[0xf9400001, 0x91000421, 0xf9000001, 0xd4000001]);
+    // Beyond the eager small-mapping threshold. The local store leaves a
+    // cached CPU translation to the coordinator's original RAM window.
+    let page = 0x3_fffc_0000;
+    mm.map(page, 0x20000, Permissions::RW).unwrap();
+    mm.write_array(page, 41u64.to_le_bytes()).unwrap();
+    assert_eq!(mm.read_array(page), Ok(41u64.to_le_bytes()));
+    let mut registry = Cpu::memory_context();
+    let mut engine = super::super::Engine::default();
+    engine.set_statistics(true);
+    let mut increment = |memory: &mut Memory, expected: u64| {
+        Cpu::initialize_mm(memory).unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        Cpu::bind_access(&mut view);
+        let mut cpu = Cpu::new(0x10000, 0x23ff0);
+        cpu.set_x(0, page);
+        let outcome = cpu.run_cooperative(&mut engine, &mut view, u64::MAX);
+        assert!(
+            matches!(outcome, SliceOutcome::Syscall { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(cpu.x(1), expected);
+        Cpu::finish_execution(&mut engine);
+        drop(view);
+        memory.publish_joined().unwrap();
+        assert_eq!(memory.read_array(page), Ok(expected.to_le_bytes()));
+    };
+    increment(&mut mm, 42);
+    mm.write_array(page, 83u64.to_le_bytes()).unwrap();
+    increment(&mut mm, 84);
+    let mut child = mm.try_fork().unwrap();
+    increment(&mut child, 85);
+    assert_eq!(mm.read_array(page), Ok(84u64.to_le_bytes()));
+    increment(&mut mm, 85);
+    increment(&mut mm, 86);
+    assert_eq!(child.read_array(page), Ok(85u64.to_le_bytes()));
+    if trames_memory::host_mapping_granule() == 4096 {
+        assert!(engine.stats.fastmem_projections > 0);
+    }
+}
+
+#[test]
 fn rotating_live_mms_keep_native_execution_and_private_data() {
     // Run with a 512 GiB host AS limit to exercise the 39-bit budget on
     // wide development machines. The alignment scratch makes six residents.
