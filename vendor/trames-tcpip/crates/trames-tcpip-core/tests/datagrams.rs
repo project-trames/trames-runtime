@@ -579,3 +579,48 @@ fn ipv6_mtu_changes_replan_only_unsent_bytes_and_preserve_ipv4() {
         }
     }
 }
+#[test]
+fn unbound_udp_errors_and_echo_have_independent_backpressure() {
+    for (a, b) in pairs() {
+        let mut tx = iface(a.ip());
+        let mut rx = iface(b.ip());
+        let mut source = SocketSet::new(vec![]);
+        let mut sink = SocketSet::new(vec![]);
+        let mut link = Link {
+            credit: 128,
+            ..Default::default()
+        };
+        let mut sender = udp(a);
+        sender.send_slice(b"test", b).unwrap();
+        source.add(sender);
+        tx.poll(NOW, &mut link, &mut source);
+        let datagram = link.tx.pop_front().unwrap();
+        link.rx.resize(33, datagram.clone());
+        rx.poll(NOW, &mut link, &mut sink);
+        assert_eq!(link.tx.len(), 32);
+        assert_eq!(rx.protection_stats().icmp_errors_limited, 1);
+        link.tx.clear();
+        let mut ping = icmp::Socket::new_owned(2, 128);
+        ping.bind(9).unwrap();
+        let kind = if a.is_ipv4() { 8 } else { 128 };
+        ping.send(8, b.ip())
+            .unwrap()
+            .copy_from_slice(&[kind, 0, 0, 0, 0, 9, 0, 1]);
+        source.add(ping);
+        tx.poll(NOW, &mut link, &mut source);
+        let echo = link.tx.pop_front().unwrap();
+        link.rx.resize(33, echo.clone());
+        rx.poll(NOW, &mut link, &mut sink);
+        assert_eq!(link.tx.len(), 32);
+        assert_eq!(rx.protection_stats().echo_replies_limited, 1);
+        link.tx.clear();
+        link.rx.extend([echo, datagram.clone()]);
+        rx.poll(Instant::from_millis(10), &mut link, &mut sink);
+        assert_eq!(link.tx.len(), 1);
+        assert_eq!(rx.protection_stats().icmp_errors_limited, 2);
+        link.rx.push_back(datagram);
+        rx.poll(Instant::from_millis(100), &mut link, &mut sink);
+        assert_eq!(link.tx.len(), 2);
+        assert_eq!(rx.protection_stats().icmp_errors_limited, 2);
+    }
+}

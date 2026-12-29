@@ -72,6 +72,9 @@ impl VirtualTcp {
 
 impl Context {
     pub(super) fn flush_tcp(&mut self, parent: &mut Self) {
+        let stats = core::mem::take(&mut self.protection);
+        parent.protection.challenges_limited += stats.challenges_limited;
+        parent.protection.reassembly_limited += stats.reassembly_limited;
         let delta = core::mem::take(&mut self.counters);
         let totals = &mut parent.counters;
         totals.estab_resets += delta.estab_resets;

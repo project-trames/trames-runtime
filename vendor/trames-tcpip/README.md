@@ -309,7 +309,7 @@ trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git"
 ### Driving an Interface
 
 1. **Implement [`Device`](crates/trames-tcpip-core/src/device.rs)** for a layer-3 IP link. Transfer complete IP packets with ingress interface and mark metadata; return the original buffer on `Err(buf)` when a transmit must wait so the interface retains it across retries.
-2. **Construct [`Interface`](crates/trames-tcpip-core/src/iface/mod.rs)** with monotonic time and a fresh `Config::random_seed` per interface (the default seed is for deterministic tests). Configure local addresses and register sockets in a bounded [`SocketSet`](crates/trames-tcpip-core/src/iface/mod.rs).
+2. **Construct [`Interface`](crates/trames-tcpip-core/src/iface/mod.rs)** using `Interface::new_with_isn_key` with monotonic time, a fresh secret 16-byte key and an independent `Config::random_seed` per interface. See [transport limits and key provisioning](docs/transport-protection.md). Configure local addresses and register sockets in a bounded [`SocketSet`](crates/trames-tcpip-core/src/iface/mod.rs).
 3. **Poll on events only**: Call `poll` (or `poll_with_forwarder`) on packet arrival, application I/O, or timer expiry, and arm your next timer from `poll_at`. If `Progress::blocked` is set, wait for device writability before retrying.
 4. **Track generational handles**: Always retain the full `SocketHandle`; reused storage slots carry a new generation, and `SocketSet::contains` discards stale events after removal.
 
@@ -556,7 +556,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.15.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.15.1`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

@@ -711,17 +711,20 @@ fn udp_socket_with_buffers(receive: usize, send: usize) -> udp::Socket {
 }
 fn make_node(id: u8, now: trames_tcpip_core::time::Instant) -> Result<Box<Node>> {
     let port = Port::default();
-    let mut seed = [0; 8];
-    trames_shared::entropy::fill(&mut seed).map_err(|_| NetError(5))?;
+    // Keep the TCP sequence key independent of visible identifiers and
+    // protocol jitter. Abort node creation when deployment entropy fails.
+    let mut entropy = [0; 24];
+    trames_shared::entropy::fill(&mut entropy).map_err(|_| NetError(5))?;
+    let (seed, isn_key) = entropy.split_at(8);
     let config = Config {
         receive_clock: trames_shared::time::unix_nanos,
-        random_seed: u64::from_ne_bytes(seed),
+        random_seed: u64::from_ne_bytes(seed.try_into().unwrap()),
         // Both transport endpoints are local to a fabric or its virtual link.
         // Leave two delayed-ACK periods before the first loss probe.
         tcp_min_rto: Duration::from_millis(20),
         ..Config::default()
     };
-    let mut iface = Interface::new(config, now);
+    let mut iface = Interface::new_with_isn_key(config, now, isn_key.try_into().unwrap());
     iface.update_ip_addrs(|a| {
         a.push(IpCidr::new(v4(id).into(), 24));
         a.push(IpCidr::new(v6(id).into(), 64));

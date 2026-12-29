@@ -32,10 +32,17 @@ opening a transparent endpoint. The separate upstream flow admission API
 allows application-owned IP links to accept new flows. Runtime requires
 no host TUN device.
 
+Node creation obtains an independent 16-byte TCP sequence key and an
+8-byte general seed in one request to the deployment entropy provider.
+Both Hosted and Guest return an error if that source is unavailable.
+The [transport limits](../../vendor/trames-tcpip/docs/transport-protection.md)
+cover out-of-order storage, automatic replies and passive admission.
+
 A new SYN can replace a TIME_WAIT entry only after the sequence or
 timestamp check and successful admission by a listening endpoint or
-forwarder. A stale SYN, a full backlog or a socket filter dropping the
-handshake leaves the old entry and its deadline intact.
+forwarder. A full listener can recycle its oldest passive half-open slot.
+A stale SYN, a queue full of completed children or a rejecting socket
+filter leaves the old entry and its deadline intact.
 
 ## DNS
 

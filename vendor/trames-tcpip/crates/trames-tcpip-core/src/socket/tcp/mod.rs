@@ -143,6 +143,9 @@ pub struct Socket {
     cork: bool,
     no_reader: bool,
     reset: bool,
+    // Moves with the connection, even when an established socket is loaned.
+    challenges: crate::iface::Bucket<2, 500_000>,
+    passive_order: u64,
     syn_count: u16,
     syn_retries: u8,
     syn_timeout: Duration,
@@ -202,6 +205,8 @@ impl Socket {
             cork: false,
             no_reader: false,
             reset: false,
+            challenges: Default::default(),
+            passive_order: 0,
             syn_count: 0,
             syn_retries: 6,
             syn_timeout: Duration::from_secs(60),
@@ -242,6 +247,12 @@ impl Socket {
     }
     pub fn take_failure(&mut self) -> Option<Failure> {
         self.failure.take()
+    }
+    // A passive child keeps its original binding until accepted. Detached
+    // forwarder entries and simultaneous active opens have no such binding.
+    pub(crate) fn passive_since(&self) -> Option<(Instant, u64)> {
+        (self.state == State::SynReceived && self.binding.port != 0)
+            .then_some((self.last_rx, self.passive_order))
     }
     pub fn is_listening(&self) -> bool {
         self.state == State::Listen

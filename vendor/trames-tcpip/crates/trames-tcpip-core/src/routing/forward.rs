@@ -17,30 +17,7 @@ use core::net::IpAddr;
 
 // Per ingress, burst ten and one additional diagnostic per 100 ms.
 // Refill lazily so a quiet router needs no housekeeping timer.
-pub(super) struct Limiter {
-    last: Instant,
-    tokens: u64,
-}
-impl Default for Limiter {
-    fn default() -> Self {
-        Self {
-            last: Instant::ZERO,
-            tokens: 10,
-        }
-    }
-}
-impl Limiter {
-    fn allow(&mut self, now: Instant) -> bool {
-        let units = now.total_micros().saturating_sub(self.last.total_micros()) / 100_000;
-        self.tokens = (self.tokens + units).min(10);
-        self.last = Instant::from_micros(self.last.total_micros() + units * 100_000);
-        if self.tokens == 0 {
-            return false;
-        }
-        self.tokens -= 1;
-        true
-    }
-}
+pub(super) type Limiter = crate::iface::Bucket<10, 100_000>;
 
 enum Failure {
     NoRoute,

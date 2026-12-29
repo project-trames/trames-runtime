@@ -3,14 +3,11 @@
 //! is proportional to received data, independent of the size of the gap.
 use crate::time::Instant;
 use crate::wire::transport::{FIN, Tcp, URG};
-use alloc::{
-    collections::{BTreeMap, VecDeque},
-    vec::Vec,
-};
+use alloc::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug)]
 struct Span {
-    data: Vec<u8>,
+    data: VecDeque<u8>,
     stamp: u64,
 }
 #[derive(Debug, Default)]
@@ -192,9 +189,79 @@ impl Receive {
             }
         }
     }
-    /// Only fill holes. Earlier arrivals keep their bytes and timestamps.
-    fn insert(&mut self, mut pos: u64, mut data: &[u8], stamp: u64) {
+    // Charge for a data run and its possible SACK range. Payload is
+    // already bounded by the right edge. Keep a small allowance for
+    // tiny sockets and never retain more than 256 separate allocations.
+    fn span_limit(&self) -> usize {
+        const METADATA_CHARGE: usize = 128;
+        (self.budget / METADATA_CHARGE).clamp(4, 256)
+    }
+
+    // Only coalesce equal arrival stamps. A deque lets reverse arrivals
+    // grow at the front without repeatedly shifting the entire run.
+    fn store_gap(&mut self, pos: u64, bytes: &[u8], stamp: u64) -> bool {
+        let end = pos + bytes.len() as u64;
+        let left = self.gaps.range(..pos).next_back().and_then(|(&k, run)| {
+            (run.stamp == stamp && k + run.data.len() as u64 == pos).then_some(k)
+        });
+        let right = self.gaps.get(&end).is_some_and(|run| run.stamp == stamp);
+        if let Some(k) = left {
+            let next = right.then(|| self.gaps.remove(&end).unwrap());
+            let run = &mut self.gaps.get_mut(&k).unwrap().data;
+            run.extend(bytes);
+            if let Some(mut next) = next {
+                // Move only the smaller side when bridging two runs.
+                if run.len() < next.data.len() {
+                    for b in run.drain(..).rev() {
+                        next.data.push_front(b);
+                    }
+                    *run = next.data;
+                } else {
+                    run.append(&mut next.data);
+                }
+            }
+        } else if right {
+            let mut run = self.gaps.remove(&end).unwrap();
+            for &b in bytes.iter().rev() {
+                run.data.push_front(b);
+            }
+            self.gaps.insert(pos, run);
+        } else {
+            if self.gaps.len() >= self.span_limit() {
+                return false;
+            }
+            self.gaps.insert(
+                pos,
+                Span {
+                    data: bytes.iter().copied().collect(),
+                    stamp,
+                },
+            );
+        }
+        true
+    }
+    fn promote(&mut self, span: Span) {
+        let (a, b) = span.data.as_slices();
+        self.append(a, span.stamp);
+        self.append(b, span.stamp);
+    }
+    /// Return the first unretained offset. Earlier bytes keep their stamps.
+    fn insert(&mut self, mut pos: u64, mut data: &[u8], stamp: u64) -> u64 {
+        let end_pos = pos + data.len() as u64;
+        if pos == self.tail && self.gaps.is_empty() {
+            self.append(data, stamp);
+            return end_pos;
+        }
         while !data.is_empty() {
+            if pos == self.tail
+                && let Some(span) = self.gaps.remove(&pos)
+            {
+                let n = span.data.len().min(data.len());
+                self.promote(span);
+                pos += n as u64;
+                data = &data[n..];
+                continue;
+            }
             if let Some((&k, part)) = self.gaps.range(..=pos).next_back() {
                 let end = k + part.data.len() as u64;
                 if end > pos {
@@ -214,20 +281,14 @@ impl Receive {
                 .map_or(data.len(), |(&k, _)| data.len().min((k - pos) as usize));
             if pos == self.tail {
                 self.append(&data[..n], stamp);
-            } else {
-                self.gaps.insert(
-                    pos,
-                    Span {
-                        data: data[..n].to_vec(),
-                        stamp,
-                    },
-                );
+            } else if !self.store_gap(pos, &data[..n], stamp) {
+                return pos;
             }
             data = &data[n..];
             pos += n as u64;
         }
         while let Some(span) = self.gaps.remove(&self.tail) {
-            self.append(&span.data, span.stamp);
+            self.promote(span);
         }
         while self
             .ranges
@@ -236,6 +297,7 @@ impl Receive {
         {
             self.ranges.pop_first();
         }
+        end_pos
     }
     fn report(&mut self, mut first: u64, mut last: u64) {
         if let Some((&lo, &hi)) = self.ranges.range(..=first).next_back()
@@ -276,17 +338,39 @@ impl Receive {
         }
         delta < self.credit as i64 && (delta >= 0 || delta + n > 0)
     }
-    /// Return whether an immediate cumulative ACK is needed.
-    pub fn accept(&mut self, t: Tcp<'_>, stamp: u64) -> bool {
+    /// Return (immediate cumulative ACK, reassembly budget exhausted).
+    pub fn accept(&mut self, t: Tcp<'_>, stamp: u64) -> (bool, bool) {
         if self.finished() {
-            return true;
+            return (true, false);
         }
         let before = self.tail;
         let delta = t.seq.wrapping_sub(self.ack()) as i32 as i64;
         let end_delta = delta + t.payload.len() as i64;
+        let right = self.credit as i64;
+        let first = delta.max(0) as u64 + before;
+        let last = before + end_delta.clamp(0, right) as u64;
+        let last = last.min(self.fin.unwrap_or(u64::MAX));
+        if first < last {
+            let skip = (-delta).max(0) as usize;
+            let retained = self.insert(
+                first,
+                &t.payload[skip..skip + (last - first) as usize],
+                stamp,
+            );
+            if first > before && retained > first {
+                self.report(first, retained);
+            } else if skip != 0 {
+                self.duplicate = Some((t.seq, self.base.wrapping_add(before as u32)));
+            }
+            // Never SACK discarded bytes or remember FIN/URG from a
+            // truncated suffix. The sender can retransmit it later.
+            if retained < last {
+                return (true, true);
+            }
+        }
         if t.has(URG) && t.urgent != 0 {
             let rel = delta + i64::from(t.urgent) - 1;
-            if rel >= 0 && rel < self.credit as i64 {
+            if rel >= 0 && rel < right {
                 let mark = before + rel as u64;
                 if self.urgent.is_none_or(|old| old < mark) {
                     self.urgent = Some(mark);
@@ -294,38 +378,26 @@ impl Receive {
                 }
             }
         }
-        if t.has(FIN) && end_delta >= 0 && end_delta < self.credit as i64 && self.fin.is_none() {
+        if t.has(FIN) && end_delta >= 0 && end_delta < right && self.fin.is_none() {
             let fin = before + end_delta as u64;
-            if self
-                .gaps
-                .last_key_value()
-                .is_none_or(|(k, v)| k + v.data.len() as u64 <= fin)
+            if fin >= self.tail
+                && self
+                    .gaps
+                    .last_key_value()
+                    .is_none_or(|(k, v)| k + v.data.len() as u64 <= fin)
             {
                 self.fin = Some(fin);
             }
         }
-        let first = delta.max(0) as u64 + before;
-        let last = before + end_delta.clamp(0, self.credit as i64) as u64;
-        let last = last.min(self.fin.unwrap_or(u64::MAX));
-        if first < last {
-            let skip = (-delta).max(0) as usize;
-            if first > self.tail {
-                self.report(first, last);
-            } else if skip != 0 {
-                self.duplicate = Some((t.seq, self.ack()));
-            }
-            self.insert(
-                first,
-                &t.payload[skip..skip + (last - first) as usize],
-                stamp,
-            );
-        }
-        delta != 0
-            || self.tail - before != t.payload.len() as u64
-            || self.credit == 0
-            || self.data.len() >= self.budget
-            || t.has(FIN | URG)
-            || !self.gaps.is_empty()
+        (
+            delta != 0
+                || self.tail - before != t.payload.len() as u64
+                || self.credit == 0
+                || self.data.len() >= self.budget
+                || t.has(FIN | URG)
+                || !self.gaps.is_empty(),
+            false,
+        )
     }
     pub fn sacks(&self, max: usize) -> [(u32, u32); 4] {
         let mut out = [(0, 0); 4];
@@ -356,6 +428,99 @@ impl Receive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture(budget: usize) -> Receive {
+        let mut rx = Receive::new(budget);
+        rx.start(u32::MAX - 3);
+        rx.credit = budget;
+        rx
+    }
+
+    fn deliver(rx: &mut Receive, at: u32, bytes: &[u8], stamp: u64) -> bool {
+        rx.accept(
+            Tcp {
+                seq: rx.base.wrapping_add(at),
+                payload: bytes,
+                ..Tcp::default()
+            },
+            stamp,
+        )
+        .1
+    }
+
+    #[test]
+    fn bounded_runs_preserve_the_right_edge_and_allow_in_order_recovery() {
+        let mut rx = fixture(1 << 20);
+        assert_eq!(rx.span_limit(), 256);
+        for i in 0..rx.span_limit() {
+            assert!(!deliver(&mut rx, (2 * i + 1) as u32, b"a", 0));
+        }
+        let sacks = rx.sacks(4);
+        let credit = rx.credit;
+        for offset in [513, 1000, 8000, 65536] {
+            assert!(deliver(&mut rx, offset, b"b", 0));
+            assert_eq!(rx.sacks(4), sacks);
+        }
+        assert_eq!(rx.credit, credit);
+        assert_eq!(rx.gaps.len(), 256);
+        assert_eq!(rx.ranges.len(), 256);
+        // A bridge can still make room at the cap.
+        assert!(!deliver(&mut rx, 2, b"a", 0));
+        assert_eq!(rx.gaps.len(), 255);
+        assert!(!deliver(&mut rx, 513, b"b", 0));
+        rx.resize(1);
+        assert!(!deliver(&mut rx, 0, &[b'a'; 514], 0));
+        assert_eq!(rx.data.len(), 514);
+        assert_eq!(rx.data[513], b'b');
+        assert!(rx.gaps.is_empty() && rx.ranges.is_empty());
+        assert_eq!(rx.credit, credit - 514);
+    }
+
+    #[test]
+    fn bridges_and_overlap_keep_first_arrivals_and_individual_timestamps() {
+        let mut rx = fixture(1024);
+        rx.timestamping(true);
+        assert!(!deliver(&mut rx, 7, b"hij", 1));
+        assert!(!deliver(&mut rx, 6, b"g", 1));
+        assert!(!deliver(&mut rx, 2, b"c", 1));
+        assert!(!deliver(&mut rx, 1, b"b", 1));
+        assert!(!deliver(&mut rx, 3, b"def", 1));
+        assert_eq!(rx.gaps.len(), 1);
+        assert!(!deliver(&mut rx, 9, b"Xkl", 2));
+        assert_eq!(rx.gaps.len(), 2);
+        assert_eq!(rx.ranges.len(), 1);
+        assert!(!deliver(&mut rx, 0, b"aXXXXXXXXXXXm", 3));
+        assert!(rx.data.iter().copied().eq(b"abcdefghijklm".iter().copied()));
+        for (n, stamp) in [(1, 3), (2, 1), (10, 1), (11, 2), (12, 2), (13, 3)] {
+            assert_eq!(rx.timestamp(n), Some(stamp));
+        }
+    }
+
+    #[test]
+    fn partial_admission_reports_only_retained_bytes_and_defers_fin() {
+        let mut rx = fixture(512);
+        rx.timestamping(true);
+        for pos in [1, 3, 5] {
+            assert!(!deliver(&mut rx, pos, b"x", 1));
+        }
+        let arrives = Tcp {
+            seq: rx.base.wrapping_add(2),
+            payload: b"12345",
+            flags: FIN | URG,
+            urgent: 5,
+            ..Tcp::default()
+        };
+        assert_eq!(rx.accept(arrives, 2), (true, true));
+        assert_eq!(rx.sacks(1)[0], rx.wire_block(1, 4));
+        assert_eq!(rx.gaps.len(), 4);
+        assert_eq!(rx.fin, None);
+        assert_eq!(rx.urgent, None);
+        assert!(!deliver(&mut rx, 0, b"0", 3));
+        assert_eq!(rx.accept(arrives, 2), (true, false));
+        assert!(rx.finished());
+        assert!(rx.data.iter().copied().eq(*b"0x1x3x5"));
+        assert_eq!(rx.urgent_offset(), Some(6));
+    }
+
     #[test]
     fn scaled_window_shrink_preserves_the_old_edge_without_granting_more_bytes() {
         let mut rx = Receive::new(16);

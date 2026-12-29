@@ -255,8 +255,26 @@ impl Interface {
             },
         )
     }
-    fn icmp_reply(&self, h: IpHeader, m: icmp::Message<'_>) -> Option<Output> {
-        if h.source.is_unspecified() || h.source.is_multicast() || h.destination.is_multicast() {
+    fn reply_endpoints(&self, h: IpHeader) -> bool {
+        valid_source(h.source)
+            && valid_source(h.destination)
+            && !self
+                .cx
+                .addresses
+                .iter()
+                .any(|a| a.is_broadcast(h.source) || a.is_broadcast(h.destination))
+    }
+    fn icmp_reply(&mut self, h: IpHeader, m: icmp::Message<'_>) -> Option<Output> {
+        if !self.reply_endpoints(h) {
+            return None;
+        }
+        if matches!((h.source.is_ipv4(), m.kind), (true, 0) | (false, 129)) {
+            if !self.cx.echoes.allow(self.cx.now) {
+                self.cx.protection.echo_replies_limited += 1;
+                return None;
+            }
+        } else if !self.cx.errors.allow(self.cx.now) {
+            self.cx.protection.icmp_errors_limited += 1;
             return None;
         }
         let mut reply = IpHeader::new(
@@ -430,13 +448,14 @@ impl Interface {
                         s.specific,
                         s.device != 0,
                         s.is_listening(),
+                        s.passive_since().map(core::cmp::Reverse),
                         affinity(peer, local, s.rank),
                     );
                     Some((rank, handle))
                 })
                 .max_by_key(|(rank, _)| *rank);
             if let Some((rank, handle)) = best {
-                if !rank.2 {
+                if !rank.2 && (rank.3.is_none() || seg.has(transport::FIN)) {
                     return None;
                 }
                 owner = Some(handle);
@@ -448,6 +467,8 @@ impl Interface {
             socket.received_segments(segments);
             if let Some((old, sequence)) = reopening
                 && socket.state() == tcp::State::SynReceived
+                && socket.local_endpoint() == Some(local)
+                && socket.remote_endpoint() == Some(peer)
             {
                 socket.inherit_time_wait_sequence(sequence);
                 sockets
@@ -498,6 +519,13 @@ impl Interface {
             return None;
         }
         let reply = seg.reset()?;
+        if !self.reply_endpoints(h) {
+            return None;
+        }
+        if !self.cx.resets.allow(self.cx.now) {
+            self.cx.protection.resets_limited += 1;
+            return None;
+        }
         let envelope = IpHeader::new(h.destination, h.source, ip::TCP);
         let n = envelope.size();
         let mut bytes = vec![0; n + 20];

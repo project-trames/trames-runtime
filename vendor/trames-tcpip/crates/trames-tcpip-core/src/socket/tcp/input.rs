@@ -14,22 +14,7 @@ impl Socket {
         if self.state == State::SynReceived && self.binding.port != 0 {
             // A half-open passive slot can be reused. A completed child keeps
             // its addresses and error until the application's accept.
-            self.state = State::Listen;
-            self.local = None;
-            self.peer = None;
-            self.syn_count = 0;
-            self.tx.rto = None;
-            self.tx.resend = false;
-            self.handshake_until = None;
-            self.tx.last_window = None;
-            self.ts_peer = None;
-            self.learned_mtu = None;
-            self.soft_error = None;
-            self.ecn.enabled = false;
-            self.rx.credit = 0;
-            let mode = self.path.mode;
-            self.path = Path::default();
-            self.path.set_mode(mode);
+            self.reset_passive();
         } else {
             self.failure = Some(reason);
             self.state = State::Closed;
@@ -41,6 +26,27 @@ impl Socket {
             self.accept_at = None;
         }
         self.notify(cx);
+    }
+    fn reset_passive(&mut self) {
+        debug_assert!(self.passive_since().is_some());
+        self.state = State::Listen;
+        self.local = None;
+        self.peer = None;
+        self.syn_count = 0;
+        self.challenges = Default::default();
+        self.immediate = false;
+        self.tx.rto = None;
+        self.tx.resend = false;
+        self.handshake_until = None;
+        self.tx.last_window = None;
+        self.ts_peer = None;
+        self.learned_mtu = None;
+        self.soft_error = None;
+        self.ecn.enabled = false;
+        self.rx.credit = 0;
+        let mode = self.path.mode;
+        self.path = Path::default();
+        self.path.set_mode(mode);
     }
     fn handshake_options(&mut self, cx: &Context, t: Tcp<'_>) {
         self.rx.start(t.seq);
@@ -242,8 +248,34 @@ impl Socket {
             }
         }
         let was = self.readiness();
+        // Listener selection may give a new SYN the oldest half-open
+        // slot. Run the filter first and never replace a retransmission.
+        if self.passive_since().is_some() && (self.local != Some(local) || self.peer != Some(peer))
+        {
+            if !t.has(SYN) || t.has(ACK | RST | FIN) {
+                return;
+            }
+            self.reset_passive();
+            cx.counters.attempt_fails += 1;
+            cx.protection.half_open_recycled += 1;
+        }
         self.process(cx, local, peer, t, class);
+        // Recycling changes neither backlog occupancy nor accept readiness.
+        if was.0 == State::Listen
+            && self.state == State::SynReceived
+            && self.queued
+            && self.backlog > 1
+        {
+            cx.listener_filled(local);
+        }
         self.check_ready(was, cx);
+    }
+    fn allow_challenge(&mut self, cx: &mut Context) -> bool {
+        if self.challenges.allow(cx.now) {
+            return true;
+        }
+        cx.protection.challenges_limited += 1;
+        false
     }
     fn process(
         &mut self,
@@ -266,10 +298,12 @@ impl Socket {
             if after(self.ts_peer.unwrap(), ts)
                 && cx.now - self.ts_updated < Duration::from_secs(24 * 86400)
             {
-                if self.state == State::SynReceived {
-                    self.tx.resend = true;
-                } else {
-                    self.immediate = true;
+                if self.allow_challenge(cx) {
+                    if self.state == State::SynReceived {
+                        self.tx.resend = true;
+                    } else {
+                        self.immediate = true;
+                    }
                 }
                 return;
             }
@@ -288,9 +322,7 @@ impl Socket {
                 self.handshake_until = Some(cx.now + self.syn_timeout);
                 self.state = State::SynReceived;
                 self.last_rx = cx.now;
-                if self.queued && self.backlog > 1 {
-                    cx.listener_filled(local);
-                }
+                self.passive_order = cx.counters.passive_opens;
                 cx.counters.passive_opens += 1;
                 return;
             }
@@ -331,7 +363,9 @@ impl Socket {
                 }
                 if t.has(SYN) && t.seq.wrapping_add(1) == self.rx.ack() {
                     if !t.has(ACK) {
-                        self.tx.resend = true;
+                        if self.allow_challenge(cx) {
+                            self.tx.resend = true;
+                        }
                         return;
                     }
                     t.flags &= !SYN;
@@ -364,12 +398,15 @@ impl Socket {
                     Failure::Reset
                 };
                 self.fail(cx, failure);
-            } else if self.rx.in_window(t) {
+            } else if self.rx.in_window(t) && self.allow_challenge(cx) {
                 self.immediate = true;
             }
             return;
         }
         if t.has(SYN) || !self.rx.in_window(t) {
+            if !self.allow_challenge(cx) {
+                return;
+            }
             if self.sack && !t.has(SYN) && t.has(ACK) {
                 self.rx.old_duplicate(t);
             }
@@ -380,7 +417,9 @@ impl Socket {
             return;
         }
         if after(t.ack, self.tx.next()) {
-            self.immediate = true;
+            if self.allow_challenge(cx) {
+                self.immediate = true;
+            }
             return;
         }
         if let Some((ts, _)) = t.options.timestamp
@@ -412,7 +451,10 @@ impl Socket {
         };
         let was_finished = self.rx.finished();
         let queued = self.rx.data.len();
-        let ack_now = self.rx.accept(t, stamp);
+        let (ack_now, limited) = self.rx.accept(t, stamp);
+        if limited {
+            cx.protection.reassembly_limited += 1;
+        }
         self.receive_progress(cx.now, self.rx.data.len() - queued);
         // QUICKACK covers a data arrival. Completing an active handshake
         // or sending an unrelated control segment does not spend it.
@@ -441,6 +483,47 @@ impl Socket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn challenge_limits_are_per_connection_and_valid_resets_still_work() {
+        let mut iface = crate::iface::Interface::new(Default::default(), Instant::ZERO);
+        let cx = iface.context();
+        let local = "192.0.2.1:80".parse().unwrap();
+        let peer = "192.0.2.2:2000".parse().unwrap();
+        let ready = || {
+            let mut socket = Socket::new(1024, 1024);
+            socket.state = State::Established;
+            socket.rx.start(10);
+            socket.rx.credit = 1024;
+            socket
+        };
+        let mut first = ready();
+        let mut second = ready();
+        let reset = Tcp {
+            seq: 12,
+            flags: RST,
+            ..Default::default()
+        };
+        let future = Tcp {
+            seq: 11,
+            ack: 1,
+            flags: ACK,
+            ..Default::default()
+        };
+        for incoming in [reset, future] {
+            first.input(cx, local, peer, incoming, &[], 0);
+            assert!(first.immediate);
+            first.immediate = false;
+        }
+        first.input(cx, local, peer, reset, &[], 0);
+        assert!(!first.immediate);
+        assert_eq!(first.state, State::Established);
+        second.input(cx, local, "192.0.2.2:2001".parse().unwrap(), reset, &[], 0);
+        assert!(second.immediate);
+        assert_eq!(cx.protection.challenges_limited, 1);
+        first.input(cx, local, peer, Tcp { seq: 11, ..reset }, &[], 0);
+        assert_eq!(first.state, State::Closed);
+    }
 
     #[test]
     fn time_wait_reopen_compares_wrapped_sequences_and_timestamps() {

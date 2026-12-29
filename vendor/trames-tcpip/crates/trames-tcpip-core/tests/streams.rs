@@ -942,3 +942,6 @@ mod endurance;
 mod ingress;
 #[path = "streams/queues.rs"]
 mod queues;
+
+#[path = "streams/protection.rs"]
+mod protection;

@@ -1,7 +1,10 @@
 //! IP interface driven by packets, endpoint operations and protocol deadlines.
 mod forwarder;
 mod fragment;
+mod protection;
 mod queues;
+pub(crate) use protection::Bucket;
+pub use protection::ProtectionStats;
 mod source;
 #[cfg(feature = "routing")]
 pub(crate) use fragment::Transmit as Fragments;
@@ -127,6 +130,11 @@ pub struct Context {
     pub(crate) mtu: usize,
     pub(crate) ipv6_mtu: usize,
     seq: u32,
+    isn_key: [u8; 16],
+    resets: Bucket<64, 10_000>,
+    errors: Bucket<32, 100_000>,
+    echoes: Bucket<32, 10_000>,
+    pub(crate) protection: ProtectionStats,
     next_id: tcp_queue::IpIds,
     pub(crate) counters: TransportCounters,
     addresses: Vec<IpCidr>,
@@ -147,10 +155,10 @@ impl Context {
         self.next_id.reserve(count)
     }
     pub(crate) fn initial_sequence(&mut self, local: SocketAddr, peer: SocketAddr) -> u32 {
-        self.seq = self.seq.wrapping_add(65537);
-        (crate::socket::affinity(local, peer, self.config.random_seed) as u32)
+        self.seq = self.seq.wrapping_add(1);
+        protection::sequence_offset(&self.isn_key, local, peer)
             .wrapping_add(self.seq)
-            .wrapping_add((self.now.total_millis() as u32).wrapping_mul(250))
+            .wrapping_add((self.now.total_micros() / 4) as u32)
     }
     pub(crate) fn ready(&mut self, h: SocketHandle) {
         if self.tcp_ready.last() != Some(&h) {
@@ -227,7 +235,17 @@ pub struct Interface {
     prefer_output: bool,
 }
 impl Interface {
+    /// Compatibility constructor. Its sequence key is deterministic given
+    /// the seed, which is also used for non-secret protocol state.
+    /// Use [Self::new_with_isn_key] on untrusted networks.
     pub fn new(config: Config, now: Instant) -> Self {
+        let mut key = [0; 16];
+        key[..8].copy_from_slice(&config.random_seed.to_le_bytes());
+        Self::new_with_isn_key(config, now, key)
+    }
+    /// Supply a fresh, secret 128-bit key from a cryptographic random
+    /// source, independent of Config::random_seed. Keep it out of logs.
+    pub fn new_with_isn_key(config: Config, now: Instant, isn_key: [u8; 16]) -> Self {
         let serial = config.random_seed as u32;
         Self {
             cx: Context {
@@ -235,6 +253,11 @@ impl Interface {
                 mtu: 1500,
                 ipv6_mtu: 1500,
                 seq: 0,
+                isn_key,
+                resets: Default::default(),
+                errors: Default::default(),
+                echoes: Default::default(),
+                protection: Default::default(),
                 next_id: tcp_queue::IpIds::Local(serial as u16),
                 now,
                 config,
@@ -337,6 +360,9 @@ impl Interface {
                 .get_mut::<crate::socket::tcp::Socket>(h)
                 .fail_unresolved_syn(&mut self.cx, local, peer, sequence)
         })
+    }
+    pub fn protection_stats(&self) -> ProtectionStats {
+        self.cx.protection
     }
     pub fn transport_counters(&self) -> TransportCounters {
         self.cx.counters

@@ -16,6 +16,16 @@ such as `thumbv6m-none-eabi` it is `alloc::rc::Rc`. Keep those sockets and
 callbacks in one execution context, including when using interrupts. Both
 configurations require an allocator supplied by the embedding program.
 
+## TCP sequence keys and resource limits
+
+For live networks use `Interface::new_with_isn_key(config, now, key)` with
+16 fresh bytes from a cryptographic random source, independent of
+`Config::random_seed`. The compatibility constructor has only the shared
+seed and defaults to deterministic behavior. See the
+[embedding guide](https://github.com/project-trames/trames-tcpip/blob/main/docs/transport-protection.md)
+for passive handshakes, reassembly limits and automatic reply rates.
+`Interface::protection_stats()` returns pressure and suppression counters.
+
 ## Highlights
 
 - **Event-Driven & Indexed**: `Interface` maintains ordered listener, active-tuple, dirty-socket, and deadline indexes. Idle interfaces arm no periodic timer (`poll_at` returns `None`), avoiding full-table scans on application I/O.
@@ -206,7 +216,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.15.0`. The optional Ethernet port handles ARP, NDP and local next hops. Enable `routing` for multi-interface unicast forwarding. Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.15.1`. The optional Ethernet port handles ARP, NDP and local next hops. Enable `routing` for multi-interface unicast forwarding. Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
 
 ## License
 

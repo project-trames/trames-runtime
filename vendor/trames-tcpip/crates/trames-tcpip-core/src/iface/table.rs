@@ -331,7 +331,7 @@ impl<'a> SocketSet<'a> {
             let mut listener = None;
             let (key, at) = match &mut e.socket {
                 Socket::Tcp(s) => {
-                    if s.is_listening() || s.queued {
+                    if s.is_listening() || s.queued || s.passive_since().is_some() {
                         listener = Some(Key::Listener(s.listen_endpoint().port));
                     }
                     let key = if s.is_active() {
