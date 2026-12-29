@@ -235,6 +235,8 @@ pub(super) struct Gateway {
     #[cfg(test)]
     pub(super) benchmark_tcp_buffer: usize,
     udp_handles: HashMap<SocketAddr, SocketHandle>,
+    // Lazy, per gateway owner. Never allocate a 64 KiB buffer per flow.
+    udp_scratch: Vec<u8>,
     dns_udp: Vec<SocketHandle>,
     dns_bytes: BTreeMap<SocketHandle, usize>,
     dns_tcp: Vec<DnsTcp>,
@@ -272,6 +274,7 @@ impl Gateway {
             tcp: flows::Flows::default(),
             udp: flows::Flows::default(),
             udp_handles: HashMap::default(),
+            udp_scratch: Vec::new(),
             dns_udp,
             dns_bytes: BTreeMap::new(),
             dns_tcp: Vec::new(),
@@ -417,16 +420,16 @@ impl Gateway {
         nodes: &BTreeMap<u64, Box<Node>>,
         now: trames_tcpip_core::time::Instant,
     ) -> bool {
-        self.ingress_tcp_batch(key, Cow::Owned(p), h, nodes, now, 0)
+        self.ingress_record(key, Cow::Owned(p), h, nodes, now, 0)
     }
-    pub(super) fn ingress_tcp_batch(
+    pub(super) fn ingress_record(
         &mut self,
         key: u64,
         p: Cow<'_, [u8]>,
         h: &packet::Header,
         nodes: &BTreeMap<u64, Box<Node>>,
         now: trames_tcpip_core::time::Instant,
-        mss: u16,
+        size: u16,
     ) -> bool {
         let Some(ns) = nodes.get(&key).and_then(|n| n.owner.upgrade()) else {
             return false;
@@ -438,6 +441,11 @@ impl Gateway {
         let dest = tuple.destination;
 
         let local_gateway = gateway_ip(dest.ip());
+        let udp_size = if h.protocol == 17 { size } else { 0 };
+        let mss = if h.protocol == 6 { size } else { 0 };
+        if local_gateway && udp_size != 0 {
+            return false;
+        }
         // Managed IP links use this gateway's existing DNS service even though
         // their policy route is recorded for reply delivery. Routed container
         // destinations otherwise keep their normal native forwarding meaning.
@@ -606,9 +614,25 @@ impl Gateway {
                 if u.bind(dest).is_err() {
                     return false;
                 }
+                // Only the terminating gateway consumes this internal
+                // queue. Native sends below retain datagram boundaries.
+                u.set_gro(true);
                 self.udp_handles.insert(dest, self.node.sockets.add(u));
             }
-            let accepted = self.node.port.receive_packet(p.into_owned());
+            let accepted = if udp_size == 0 {
+                self.node.port.receive_packet(p.into_owned())
+            } else if self.node.port.rx.len() < packet::QUEUE {
+                self.node.port.rx.push_back((
+                    p.into_owned(),
+                    PacketMeta {
+                        udp_segment_size: udp_size,
+                        ..Default::default()
+                    },
+                ));
+                true
+            } else {
+                false
+            };
             self.node
                 .iface
                 .poll(now, &mut self.node.port, &mut self.node.sockets);
@@ -638,7 +662,7 @@ impl Gateway {
             bytes,
             route: None,
             mark: 0,
-            segment_size: 0,
+            segmentation: None,
         });
     }
     pub fn publish(
@@ -951,14 +975,21 @@ impl Gateway {
         }
         let handles: Vec<_> = self.udp_handles.iter().map(|(a, h)| (*a, *h)).collect();
         for (destination, h) in handles {
-            for _ in 0..16 {
-                let packet = match self.node.sockets.get_mut::<udp::Socket>(h).recv() {
-                    Ok((data, meta)) => Some((data, meta.endpoint)),
-                    Err(_) => None,
-                };
-                let Some((data, source)) = packet else {
+            // Yield by logical datagrams, completing at most one
+            // extra record atomically. flow_deadline schedules the rest.
+            let mut budget = 32usize;
+            while budget != 0 {
+                let Ok((data, meta)) = self.node.sockets.get_mut::<udp::Socket>(h).recv() else {
                     break;
                 };
+                let size = usize::from(meta.meta.udp_segment_size);
+                let count = if size == 0 {
+                    1
+                } else {
+                    data.len().div_ceil(size)
+                };
+                budget = budget.saturating_sub(count);
+                let source = meta.endpoint;
                 let tuple = Tuple {
                     source,
                     destination,
@@ -1029,14 +1060,26 @@ impl Gateway {
                 if flow.pending.is_some() {
                     continue;
                 }
-                #[cfg(test)]
-                {
-                    flow.io_attempts += 1;
-                }
-                match flow.native.send(&data, 0, None) {
-                    Ok(_) => flow.last = Instant::now(),
-                    Err(NetError(11)) => flow.pending = Some(data),
-                    Err(_) => {}
+                for index in 0..count {
+                    let payload = if size == 0 {
+                        &data[..] // including an empty datagram
+                    } else {
+                        &data[index * size..data.len().min((index + 1) * size)]
+                    };
+                    #[cfg(test)]
+                    {
+                        flow.io_attempts += 1;
+                    }
+                    match flow.native.send(payload, 0, None) {
+                        Ok(_) => flow.last = Instant::now(),
+                        Err(NetError(11)) => {
+                            // Match the plain path's single pending
+                            // datagram per nonblocking native socket.
+                            flow.pending = Some(payload.to_vec());
+                            break;
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
         }
@@ -1066,14 +1109,20 @@ impl Gateway {
             };
             let u = self.node.sockets.get_mut::<udp::Socket>(h);
             if u.can_send() && f.ready & (1 | 8 | 16 | 32) != 0 {
-                for _ in 0..4 {
+                self.udp_scratch.resize(65536, 0);
+                for _ in 0..16 {
+                    if !u.can_send() {
+                        break;
+                    }
                     #[cfg(test)]
                     {
                         f.io_attempts += 1;
                     }
-                    match f.native.recv(65535, 0) {
-                        Ok(r) => {
-                            if u.send_slice(&r.data, f.tuple.source).is_err() {
+                    match f.native.receive_gateway_udp(&mut self.udp_scratch) {
+                        Ok(n) => {
+                            if u.send_slice(&self.udp_scratch[..n], f.tuple.source)
+                                .is_err()
+                            {
                                 break;
                             }
                             f.last = Instant::now();

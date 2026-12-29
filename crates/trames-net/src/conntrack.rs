@@ -176,15 +176,15 @@ impl Track {
         })
     }
 }
-// Only established private TCP flows need an independent last-use clock.
+// Established private TCP and bidirectional UDP flows use an independent last-use clock.
 // The table owns it. Removal, NAT or a packet-path state transition retires
 // the old clock; a reused tuple never refreshes a different connection.
-pub(crate) struct TcpActivity {
+pub(crate) struct TransportActivity {
     origin: Instant,
     until: crate::shared_state::Cell<u64>,
 }
 
-impl TcpActivity {
+impl TransportActivity {
     fn new(now: Instant, expires: Instant) -> Self {
         Self {
             origin: now,
@@ -207,7 +207,7 @@ impl TcpActivity {
 struct Entry {
     track: Track,
     expires: Instant,
-    activity: Option<Arc<TcpActivity>>,
+    activity: Option<Arc<TransportActivity>>,
     seen_reply: bool,
 }
 impl Entry {
@@ -235,11 +235,15 @@ pub(crate) struct State {
 }
 impl State {
     // NAT survives rule deletion, so an empty ruleset alone is insufficient.
-    pub(crate) fn local_tcp(&mut self, key: Key, now: Instant) -> Option<Weak<TcpActivity>> {
+    pub(crate) fn local_transport(
+        &mut self,
+        key: Key,
+        now: Instant,
+    ) -> Option<Weak<TransportActivity>> {
         let &(id, _) = self.index.get(&(0, key))?;
         let entry = self.entries.get_mut(&id)?;
         let t = &entry.track;
-        if key.protocol != 6
+        if !matches!(key.protocol, 6 | 17)
             || !entry.seen_reply
             || entry.expires() <= now
             || t.closing
@@ -249,7 +253,7 @@ impl State {
             return None;
         }
         Some(Arc::downgrade(entry.activity.get_or_insert_with(|| {
-            Arc::new(TcpActivity::new(now, entry.expires))
+            Arc::new(TransportActivity::new(now, entry.expires))
         })))
     }
     pub fn original_destination(&self, key: Key) -> Option<SocketAddr> {
@@ -594,14 +598,14 @@ mod tests {
         let k = key(&syn).unwrap();
         let open = state.begin(&syn, 0).unwrap();
         state.finish(open, true);
-        assert!(state.local_tcp(k, Instant::now()).is_none());
+        assert!(state.local_transport(k, Instant::now()).is_none());
         let reply = state.begin(&message(b, a, 6, 18, b""), 0).unwrap();
         state.finish(reply, true);
         let time = Instant::now();
-        let first = state.local_tcp(k, time).unwrap();
+        let first = state.local_transport(k, time).unwrap();
         let before = first.upgrade().unwrap().expires();
         let active = time + Duration::from_secs(20);
-        let peer = state.local_tcp(k.reverse(), active).unwrap();
+        let peer = state.local_transport(k.reverse(), active).unwrap();
         assert_eq!(peer.upgrade().unwrap().expires(), before);
         first.upgrade().unwrap().record(active);
         assert_eq!(
@@ -609,7 +613,7 @@ mod tests {
             active + Duration::from_secs(300)
         );
         assert!(state
-            .local_tcp(k, active + Duration::from_secs(301))
+            .local_transport(k, active + Duration::from_secs(301))
             .is_none());
         let preview = state.clone();
         assert!(preview.entries[&open.id].activity.is_none());

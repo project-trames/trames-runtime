@@ -30,6 +30,11 @@ impl DeviceQueue {
 
 enum Output {
     Peer(Frame),
+    Udp {
+        protocol: u16,
+        bytes: Vec<u8>,
+        size: u16,
+    },
     Ip {
         protocol: u16,
         bytes: Vec<u8>,
@@ -49,6 +54,7 @@ pub struct EthernetGateway {
     mac: Mac,
     serial: u32,
     private_gso: bool,
+    private_udp: bool,
     // The hardware endpoint owns its actual IP stack. Peer frames
     // bypass the empty host interface, just like NAT replies.
     #[cfg(unix)]
@@ -78,6 +84,7 @@ impl EthernetGateway {
             mac: [2, 0x54, 0x72, 0x61, 0, id],
             serial: 0,
             private_gso: false,
+            private_udp: false,
             #[cfg(unix)]
             peers: None,
         })
@@ -93,6 +100,7 @@ impl EthernetGateway {
         if !(1..=crate::virtio::MAX_PAIRS).contains(&pairs)
             || !self.queues.is_empty()
             || self.private_gso
+            || self.private_udp
         {
             return Err(NetError(22));
         }
@@ -141,6 +149,7 @@ impl EthernetGateway {
             mac: first.mac,
             serial: 0,
             private_gso: false,
+            private_udp: false,
             #[cfg(unix)]
             peers: None,
         };
@@ -160,6 +169,40 @@ impl EthernetGateway {
             .port
             .offload = Some(gso::Device::Gateway(self.mac[5]));
         self.private_gso = true;
+    }
+
+    /// Configure every private owner at boot, before its first descriptor.
+    /// The driver confirmed support with the UDP boot image capability.
+    pub fn enable_private_udp_gso(&mut self) {
+        self.private_udp = true;
+    }
+
+    /// Dispatch explicit private tags on a monitor-owned immutable snapshot.
+    /// Invalid device metadata returns false. Frame and routing policy
+    /// failures are packet drops, just as on ordinary Ethernet ingress.
+    pub fn ingress_snapshot(&mut self, frame: &[u8], header: &[u8]) -> bool {
+        if header.get(1) != Some(&crate::virtio::udp::USO) {
+            return self.ingress_tcp_snapshot(frame, header);
+        }
+        if Frame::check_link(frame, false).is_err() {
+            return true;
+        }
+        if !self.private_udp {
+            return false;
+        }
+        let (eth, ip) = frame.split_first_chunk::<14>().unwrap();
+        let Some((group, size)) = crate::virtio::udp::parse(eth, ip, header) else {
+            return false;
+        };
+        let mut inner = self.network.0.fabric.0.borrow_mut();
+        let protocol = u16::from_be_bytes([eth[12], eth[13]]);
+        if eth[6..12] != self.mac
+            || eth[..6] != ROUTER
+            || !self.accept_ip(&mut inner, self.network.0.key, protocol, ip, size)
+        {
+            inner.stats.dropped += group.payloads().len() as u64;
+        }
+        true
     }
 
     /// Accept only an explicitly tagged aggregate. An invalid virtio
@@ -319,17 +362,20 @@ impl EthernetGateway {
         None
     }
 
-    fn accept_ip(&self, inner: &mut Inner, key: u64, protocol: u16, data: &[u8], mss: u16) -> bool {
+    fn accept_ip(
+        &self,
+        inner: &mut Inner,
+        key: u64,
+        protocol: u16,
+        data: &[u8],
+        size: u16,
+    ) -> bool {
         let Some(h) = packet::header(data) else {
             return false;
         };
-        // A guest cannot create another connection table entry by
-        // submitting a duplicate SYN on a different transmit ring.
-        let expected = if h.protocol == 6 && !h.fragmented {
-            crate::virtio::tcp_pair(self.pairs, h.tuple)
-        } else {
-            0
-        };
+        // Derive ownership from the original wire tuple before any
+        // address translation or creation of a native socket.
+        let expected = crate::virtio::route(self.pairs, &h, self.private_udp).0;
         if self.pair != expected {
             return false;
         }
@@ -364,15 +410,15 @@ impl EthernetGateway {
         }
         // A validated batch has no IP fragments. Retain the explicit
         // descriptor tag, never promote an ordinary reassembled datagram.
-        if mss != 0 {
+        if size != 0 {
             let now = inner.now();
-            return inner.gateway.ingress_tcp_batch(
+            return inner.gateway.ingress_record(
                 key,
                 alloc::borrow::Cow::Borrowed(data),
                 &h,
                 &inner.nodes,
                 now,
-                mss,
+                size,
             );
         }
         let input = &mut inner.nodes.get_mut(&key).unwrap().gateway_rx;
@@ -385,8 +431,8 @@ impl EthernetGateway {
         let Some(header) = packet::header(&ip) else {
             return false;
         };
-        if h.fragmented && header.protocol == 6 {
-            let owner = crate::virtio::tcp_pair(self.pairs, header.tuple);
+        if h.fragmented {
+            let owner = crate::virtio::route(self.pairs, &header, self.private_udp).0;
             if owner != 0 {
                 // The only cross-queue handoff is from queue zero to
                 // the completed datagram's owner. Never take the reverse
@@ -411,13 +457,23 @@ impl EthernetGateway {
     pub fn poll(&mut self) -> Vec<Frame> {
         let destination = self.mac;
         let mut out = Vec::new();
-        self.drain_output(|packet| {
-            out.push(match packet {
-                Output::Peer(frame) => frame,
-                Output::Ip {
-                    protocol, bytes, ..
-                } => Frame::build(ROUTER, destination, protocol, &bytes),
-            })
+        self.drain_output(|packet| match packet {
+            Output::Peer(frame) => out.push(frame),
+            Output::Ip {
+                protocol, bytes, ..
+            } => out.push(Frame::build(ROUTER, destination, protocol, &bytes)),
+            Output::Udp {
+                protocol,
+                bytes,
+                size,
+            } => {
+                if let Ok(run) = trames_tcpip_core::device::UdpSegments::parse(&bytes, size) {
+                    out.extend(
+                        run.packets()
+                            .map(|p| Frame::build(ROUTER, destination, protocol, &p)),
+                    );
+                }
+            }
         });
         out
     }
@@ -451,6 +507,15 @@ impl EthernetGateway {
                 let (eth, payload) = frame.0.split_first_chunk::<14>().unwrap();
                 receive(eth, payload, None)
             }
+            Output::Udp {
+                protocol,
+                bytes,
+                size,
+            } => receive(
+                &crate::ethernet::header(ROUTER, destination, *protocol),
+                bytes,
+                Some(crate::virtio::udp::header(*protocol, *size)),
+            ),
             Output::Ip {
                 protocol,
                 bytes,
@@ -541,7 +606,7 @@ impl EthernetGateway {
                 self.network.0.fabric.0.borrow_mut().stats.dropped += dropped as u64;
             }
         }
-        let packets = {
+        let mut packets = {
             let mut inner = self.network.0.fabric.0.borrow_mut();
             inner.tick();
             let node = inner.nodes.get_mut(&self.network.0.key).unwrap();
@@ -551,7 +616,7 @@ impl EthernetGateway {
         for frame in peers_out {
             emit(Output::Peer(frame));
         }
-        for (ip, meta) in packets {
+        while let Some((ip, meta)) = packets.pop_front() {
             let protocol = if ip[0] >> 4 == 4 { 0x0800 } else { 0x86dd };
             if meta.tcp_segment_size != 0 && self.private_gso {
                 emit(Output::Ip {
@@ -560,6 +625,17 @@ impl EthernetGateway {
                     mss: meta.tcp_segment_size,
                 });
                 continue;
+            }
+            if self.private_udp && ip.len() <= packet::MTU {
+                if let Some((bytes, size, count)) = coalesce_reply(&ip, meta, &mut packets) {
+                    self.serial = self.serial.wrapping_add(count as u32);
+                    emit(Output::Udp {
+                        protocol,
+                        bytes,
+                        size,
+                    });
+                    continue;
+                }
             }
             self.serial = self.serial.wrapping_add(1);
             if ip.len() <= packet::MTU {
@@ -776,5 +852,36 @@ fn flush(stream: &mut TcpStream, output: &[u8], sent: &mut usize) -> io::Result<
 
 #[cfg(target_os = "linux")]
 mod tap;
+// Replies have already traversed the gateway. Only merge adjacent,
+// ordinary packets in this turn. A metadata change, fragment or oversized
+// datagram keeps its original position and normal delivery semantics.
+fn coalesce_reply(
+    first: &[u8],
+    meta: trames_tcpip_core::device::PacketMeta,
+    packets: &mut VecDeque<trames_tcpip_core::device::Packet>,
+) -> Option<(Vec<u8>, u16, usize)> {
+    use trames_tcpip_core::device::UdpBurst;
+    let (second, next) = packets.front()?;
+    if meta != *next
+        || meta.udp_segment_size != 0
+        || meta.omit_udp_checksum
+        || second.len() > packet::MTU
+        || !crate::virtio::route(1, &packet::header(first)?, true).1
+    {
+        return None;
+    }
+    let mut burst = UdpBurst::from_pair(first, second, crate::virtio::GSO_IP)?;
+    packets.pop_front();
+    while let Some((bytes, tag)) = packets.front() {
+        if meta != *tag || bytes.len() > packet::MTU || !burst.try_push(bytes) {
+            break;
+        }
+        packets.pop_front();
+    }
+    let count = burst.segments();
+    let (bytes, size) = burst.finish();
+    Some((bytes, size, count))
+}
+
 #[cfg(test)]
 mod tests;

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! TCP segmentation for the private, terminating virtio gateway only.
+//! TCP and UDP segmentation for the private, terminating virtio gateway only.
 //! GSO is never inferred from a large raw IP datagram. Only the protocol
 //! engine can tag a transmission, and only the negotiated NIC can return one.
 //! Unlike the in-fabric typed link, a VM crossing always verifies checksums.
+mod datagrams;
 use super::*;
 use crate::ethernet::{Action, Frame, Mac};
 use trames_tcpip_core::{
@@ -42,12 +43,12 @@ impl Device {
 
 impl Node {
     // Revalidate immediately before delivery. An observer can be installed
-    // while the packet is in flight, after it left the opposite TCP engine.
+    // while the packet is in flight, after it left the opposite transport engine.
     fn gateway_path(
         &mut self,
         flow: crate::conntrack::Key,
         now: Tick,
-    ) -> Option<crate::netdev::TcpPath> {
+    ) -> Option<crate::netdev::TransportPath> {
         if !self.raw.is_empty() || self.packet_endpoint() {
             return None;
         }
@@ -60,14 +61,18 @@ impl Node {
         if Device::Guest(self.id).limit(t.source, t.destination) == 0 {
             return None;
         }
-        let h = self.sockets.tcp_flow(now, t.source, t.destination, 2)?;
-        if !self.sockets.get::<tcp::Socket>(h).can_aggregate() {
+        if flow.protocol == 6 {
+            let h = self.sockets.tcp_flow(now, t.source, t.destination, 2)?;
+            if !self.sockets.get::<tcp::Socket>(h).can_aggregate() {
+                return None;
+            }
+        } else if flow.protocol != 17 || !crate::virtio::udp::external(t) {
             return None;
         }
         owner
             .routing
             .get()?
-            .tcp_path(flow, Some((self.id, 1)), Instant::now())
+            .transport_path(flow, Some((self.id, 1)), Instant::now())
     }
 }
 
@@ -138,7 +143,7 @@ impl Inner {
                             bytes,
                             route: None,
                             mark: 0,
-                            segment_size: 0,
+                            segmentation: None,
                         },
                     ));
                 }

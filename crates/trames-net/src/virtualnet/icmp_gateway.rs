@@ -217,7 +217,7 @@ impl Gateway {
                     bytes: packet,
                     route: None,
                     mark: 0,
-                    segment_size: 0,
+                    segmentation: None,
                 });
             }
         }

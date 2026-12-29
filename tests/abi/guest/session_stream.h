@@ -215,7 +215,11 @@ static void net_open(void *ram) {
         int offer = ((uint64_t *)((unsigned char *)ram + 0x100000))[2] >= (512ull << 20);
         net_count = offer ? 32 : 256;
         struct net_layout layout = net_reserve_pairs(ram, net_count, offer ? NET_GSO_STRIDE : NET_STRIDE, &net_pairs);
-        gateway_open(layout, net_private_rx(ram));
+        int udp = offer && net_private_udp(ram);
+#ifdef SESSION_NET_STATS
+        if (getenv("TRAMES_TEST_NET_LEGACY_UDP")) udp = 0;
+#endif
+        gateway_open(layout, net_private_rx(ram), udp);
         return;
     }
 #endif

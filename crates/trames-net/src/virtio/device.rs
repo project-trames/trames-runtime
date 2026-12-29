@@ -102,6 +102,12 @@ impl Device {
 
     /// Pop one frame transmitted by the driver. Interrupt after a batch.
     pub fn pop_tx(&mut self) -> Result<Option<EthernetFrame>> {
+        Ok(self.pop_record(false)?.map(|(_, frame)| frame))
+    }
+    pub(super) fn pop_record(
+        &mut self,
+        tagged: bool,
+    ) -> Result<Option<([u8; HEADER], EthernetFrame)>> {
         let Some(slot) = self.front(1)? else {
             return Ok(None);
         };
@@ -113,7 +119,7 @@ impl Device {
                 .as_mut_ptr()
                 .copy_from_nonoverlapping(slot.data, HEADER)
         };
-        if header != [0; HEADER] {
+        if !tagged && header != [0; HEADER] {
             return Err(NetError(71));
         }
         let len = slot.len - HEADER;
@@ -127,11 +133,14 @@ impl Device {
             EthernetFrame(payload.assume_init(), 0)
         };
         self.complete(1, slot.id, 0);
-        Ok(Some(frame))
+        Ok(Some((header, frame)))
     }
 
     /// Supply one frame to the driver. False means wait for RX space.
     pub fn push_rx(&mut self, frame: &EthernetFrame) -> Result<bool> {
+        self.push_record(frame, [0; HEADER])
+    }
+    pub(super) fn push_record(&mut self, frame: &EthernetFrame, tag: [u8; HEADER]) -> Result<bool> {
         let Some(slot) = self.front(0)? else {
             return Ok(false);
         };
@@ -140,7 +149,7 @@ impl Device {
         }
         // SAFETY: only the validated, posted receive slot is written.
         unsafe {
-            slot.data.write_bytes(0, HEADER);
+            slot.data.copy_from_nonoverlapping(tag.as_ptr(), HEADER);
             slot.data
                 .add(HEADER)
                 .copy_from_nonoverlapping(frame.0.as_ptr(), frame.0.len());

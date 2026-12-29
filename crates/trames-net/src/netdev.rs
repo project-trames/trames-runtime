@@ -43,7 +43,7 @@ mod router;
 #[path = "netdev_tcp.rs"]
 mod tcp;
 pub(crate) use router::NativeForward;
-pub(crate) use tcp::TcpPath;
+pub(crate) use tcp::TransportPath;
 #[path = "netdev_ipv6.rs"]
 mod ipv6;
 #[path = "netdev_policy.rs"]

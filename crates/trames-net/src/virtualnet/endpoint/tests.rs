@@ -591,3 +591,106 @@ fn private_queue_retries_only_the_unsent_suffix_after_an_rx_refill() {
     );
     assert_eq!(observer.active_networks().count(), 2);
 }
+// Compose an ordinary Ethernet run, then exercise the exact immutable
+// descriptor API used by the monitor and the native UDP relay.
+#[test]
+fn udp_queue_validates_owner_and_preserves_datagrams_across_refill_and_fragments() {
+    use trames_tcpip_core::wire::ip::{IpHeader, UDP};
+    for ipv6 in [false, true] {
+        let mut gateway = EthernetGateway::new(2, NetworkMode::Full).unwrap();
+        gateway.host_services().unwrap();
+        let mac = gateway.mac;
+        let (guest, remote, protocol, host) = if ipv6 {
+            (
+                IpAddr::V6(v6(2)),
+                HOST_V6,
+                0x86dd,
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            )
+        } else {
+            (
+                IpAddr::V4(v4(2)),
+                HOST_V4,
+                0x0800,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )
+        };
+        let peer = UdpSocket::bind((host, 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let dst = peer.local_addr().unwrap().port();
+        let build = |src, payload: &[u8]| {
+            let ip = IpHeader::new(guest, remote, UDP);
+            let mut b = vec![0; ip.size() + 8 + payload.len()];
+            ip.emit(&mut b, 8 + payload.len()).unwrap();
+            Udp {
+                src_port: src,
+                dst_port: dst,
+                payload,
+            }
+            .emit(guest, remote, &mut b[ip.size()..])
+            .unwrap();
+            b
+        };
+        let src = (32000..32004)
+            .find(|port| {
+                crate::virtio::route(4, &packet::header(&build(*port, b"x")).unwrap(), true).0 == 2
+            })
+            .unwrap();
+        let (_, mut queues) = gateway.split_private(4).unwrap();
+        let frame = Frame::build(mac, ROUTER, protocol, &build(src, b"AAAABBBBcc"));
+        let tag = crate::virtio::udp::header(protocol, 4);
+        assert!(!queues[2].ingress_snapshot(&frame.0, &tag));
+        for q in &mut queues {
+            q.enable_private_udp_gso();
+        }
+        let mut bad = tag;
+        bad[9] = 1;
+        assert!(!queues[2].ingress_snapshot(&frame.0, &bad));
+        assert!(queues[0].ingress_snapshot(&frame.0, &tag));
+        queues[0].poll();
+        assert_eq!(queues[0].stats().native_flows, 0);
+        assert_eq!(queues[0].stats().dropped, 3);
+        assert!(queues[2].ingress_snapshot(&frame.0, &tag));
+        queues[2].poll();
+        let mut receive = [0; 5000];
+        let mut address = None;
+        for data in [b"AAAA".as_slice(), b"BBBB", b"cc"] {
+            let (n, addr) = peer.recv_from(&mut receive).unwrap();
+            assert_eq!(data, &receive[..n]);
+            assert_eq!(*address.get_or_insert(addr), addr);
+            peer.send_to(data, addr).unwrap();
+        }
+        wait(&queues[2]);
+        let mut offered = None;
+        queues[2].poll_device(|eth, ip, h| {
+            assert!(offered.is_none());
+            let (run, _) = crate::virtio::udp::parse(eth, ip, &h.unwrap()).unwrap();
+            assert_eq!(
+                run.payloads().collect::<Vec<_>>(),
+                [b"AAAA".as_slice(), b"BBBB", b"cc"]
+            );
+            offered = Some(ip.to_vec());
+            false
+        });
+        assert!(offered.is_some());
+        let plain = queues[2].poll();
+        assert_eq!(plain.len(), 3);
+        for (frame, expected) in plain.iter().zip([b"AAAA".as_slice(), b"BBBB", b"cc"]) {
+            assert!(packet::valid_transport(frame.payload()));
+            let h = packet::header(frame.payload()).unwrap();
+            assert_eq!(&frame.payload()[h.offset + 8..], expected);
+        }
+        let data = vec![7; 4096];
+        let fragments = packet::fragment_link(build(src, &data), packet::MTU, 314).unwrap();
+        for part in fragments.into_iter().rev() {
+            queues[0].ingress(&Frame::build(mac, ROUTER, protocol, &part));
+        }
+        queues[0].poll();
+        queues[2].poll();
+        let (n, addr) = peer.recv_from(&mut receive).unwrap();
+        assert_eq!(address, Some(addr));
+        assert_eq!(data, &receive[..n]);
+        assert_eq!(queues[0].stats().native_flows, 0);
+        assert_eq!(queues[2].stats().native_flows, 1);
+    }
+}

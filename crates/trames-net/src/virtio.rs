@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Ethernet over one or more split virtqueue pairs. The board negotiates coherent
-//! little-endian queues, optional private TCP GSO, no merged buffers or EVENT_IDX.
+//! little-endian queues, optional private TCP and UDP GSO, no merged buffers or EVENT_IDX.
 //! Only the device grant is DMA-visible. Each driver pair has one owner.
 use crate::{EthernetFrame, ExternalLink, LinkSignal, LinkWait};
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
@@ -19,6 +19,7 @@ use trames_shared::flows::Tuple;
 use trames_tcpip_core::iface::QueueMap;
 mod pair;
 pub(crate) use pair::Pair;
+pub(crate) mod udp;
 
 /// The board reserves up to 126 extra doorbells on its device page.
 pub const MAX_PAIRS: u16 = 64;
@@ -190,10 +191,13 @@ impl Queue {
 }
 
 // Device control, publications, DNS and IP reassembly share pair zero.
-// A TCP connection that terminates outside the router keeps the same
-// owner through SYN, data, reverse ACKs, GSO and FIN. Both sides derive
+// External TCP and negotiated UDP flows keep the same owner throughout
+// their lifetime, including reverse traffic and GSO. Both sides derive
 // this from wire addresses, never a guest-provided owner or host mapping.
 pub(crate) fn tcp_pair(count: u16, tuple: Tuple) -> u16 {
+    flow_owner(count, 6, tuple)
+}
+fn flow_owner(count: u16, protocol: u8, tuple: Tuple) -> u16 {
     if count <= 1
         || crate::virtualnet::gateway_ip(tuple.source.ip())
         || crate::virtualnet::gateway_ip(tuple.destination.ip())
@@ -205,15 +209,20 @@ pub(crate) fn tcp_pair(count: u16, tuple: Tuple) -> u16 {
         0x5452_4d53_4d51_3031,
     );
     map.with_port_striping()
-        .flow(6, tuple.source, tuple.destination) as u16
+        .flow(protocol, tuple.source, tuple.destination) as u16
+}
+pub(crate) fn route(count: u16, h: &crate::virtualnet::packet::Header, udp: bool) -> (u16, bool) {
+    if h.fragmented {
+        return (0, false);
+    }
+    match h.protocol {
+        6 => (tcp_pair(count, h.tuple), false),
+        17 if udp && udp::external(h.tuple) => (flow_owner(count, 17, h.tuple), true),
+        _ => (0, false),
+    }
 }
 pub(crate) fn packet_pair(count: u16, ip: &[u8]) -> u16 {
-    if count <= 1 {
-        return 0;
-    }
-    crate::virtualnet::packet::header(ip)
-        .filter(|h| h.protocol == 6 && !h.fragmented)
-        .map_or(0, |h| tcp_pair(count, h.tuple))
+    crate::virtualnet::packet::header(ip).map_or(0, |h| route(count, &h, false).0)
 }
 
 struct Completion {
@@ -261,6 +270,8 @@ pub struct Nic {
     next: usize,
     signal: Arc<LinkSignal>,
     private_gso: bool,
+    private_udp: bool,
+    udp_dropped: usize,
     events: Option<Arc<Completions>>,
 }
 impl Nic {
@@ -320,6 +331,10 @@ impl Nic {
             pairs.push(Some(Box::new(pair)));
         }
         // Do not acknowledge or post any descriptors on a partial offer.
+        let private_udp = pairs[0].as_ref()?.private_udp;
+        if pairs.iter().flatten().any(|p| p.private_udp != private_udp) {
+            return None;
+        }
         for pair in pairs.iter_mut().flatten() {
             pair.start();
         }
@@ -334,6 +349,8 @@ impl Nic {
             next: 0,
             signal,
             private_gso,
+            private_udp,
+            udp_dropped: 0,
             events,
         })
     }
@@ -367,30 +384,81 @@ impl Nic {
     pub(crate) fn take_pair(&mut self, index: u16) -> Option<Box<Pair>> {
         self.events.as_ref()?;
         let slot = self.pairs.get_mut(usize::from(index))?;
-        if !slot.as_ref()?.returned.is_empty() {
+        if !slot.as_ref()?.returned.is_empty() || slot.as_ref()?.udp_tx.is_some() {
             return None;
         }
         slot.take()
     }
     pub(crate) fn put_pair(&mut self, mut pair: Box<Pair>, returned: Vec<(u8, EthernetFrame)>) {
-        pair.returned.extend(returned);
+        // A borrowed owner can stop on the first datagram of a UDP
+        // aggregate. Preserve it ahead of the remaining datagrams.
+        for packet in returned.into_iter().rev() {
+            pair.returned.push_front(packet);
+        }
         if pair.broken {
             self.close();
         }
         let index = usize::from(pair.index);
         assert!(self.pairs[index].replace(pair).is_none());
     }
-    fn send_on(&mut self, at: u16, op: impl FnOnce(&mut Pair) -> usize) -> usize {
+    /// Keep explicit UDP metadata only for the private fabric consumer.
+    pub(crate) fn receive_private(
+        &mut self,
+        limit: usize,
+        out: &mut VecDeque<(u8, EthernetFrame, u16)>,
+    ) {
+        self.drain_rx(limit, out);
+    }
+    fn drain_rx(&mut self, limit: usize, out: &mut impl pair::Receive) {
+        if self.events.is_none() || limit <= out.len() {
+            return;
+        }
+        // One ring depth per visit. Rotate the first ring even when the
+        // first producer fills the entire control turn.
+        let mut remaining = limit - out.len();
+        for _ in 0..self.pairs.len() {
+            let index = self.next;
+            self.next = (index + 1) % self.pairs.len();
+            let Some(pair) = self.pairs[index].as_mut() else {
+                continue;
+            };
+            let n = remaining.min(pair.returned.len());
+            for (peer, frame) in pair.returned.drain(..n) {
+                out.packet(peer, frame, 0);
+            }
+            remaining -= n;
+            remaining -= pair.receive(remaining, out, None);
+            if pair.broken {
+                self.close();
+                break;
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    fn send_on(&mut self, at: u16, count: usize, op: impl FnOnce(&mut Pair) -> usize) -> usize {
         if self.events.is_none() {
-            return 1;
+            return count;
         }
         let Some(pair) = self.pairs[usize::from(at)].as_mut() else {
-            return 1;
+            return count;
         };
         let dropped = op(pair);
         if pair.broken {
             self.close();
         }
+        dropped
+    }
+    fn send_tcp_on(&mut self, index: u16, op: impl FnOnce(&mut Pair) -> usize) -> usize {
+        // TCP callers multiply drops by MSS segment count. Report any
+        // preceding datagram loss separately on the ordinary link flush.
+        let mut pending = 0;
+        let dropped = self.send_on(index, 1, |pair| {
+            pending = pair.flush_udp();
+            op(pair)
+        });
+        self.udp_dropped += pending;
         dropped
     }
 }
@@ -409,12 +477,29 @@ impl ExternalLink for Nic {
         if self.private_gso && frame.0.len() > 1514 {
             return 1;
         }
-        let index = if self.pairs.len() > 1 && matches!(frame.outer_protocol(), 0x0800 | 0x86dd) {
-            packet_pair(self.queue_pairs(), frame.payload())
+        let (index, udp) = if (self.pairs.len() > 1 || self.private_udp)
+            && matches!(frame.outer_protocol(), 0x0800 | 0x86dd)
+        {
+            crate::virtualnet::packet::header(frame.payload()).map_or((0, false), |h| {
+                route(self.queue_pairs(), &h, self.private_udp)
+            })
         } else {
-            0
+            (0, false)
         };
-        self.send_on(index, |pair| pair.submit(frame, [0; HEADER]))
+        let coalesce = udp
+            && frame.source() == [2, 0x54, 0x72, 0x61, 0, self.id]
+            && frame.destination() == [2, 0x54, 0x72, 0x61, 0, 1]
+            && matches!(
+                (frame.outer_protocol(), frame.payload()[0] >> 4),
+                (0x0800, 4) | (0x86dd, 6)
+            );
+        self.send_on(index, 1, |pair| {
+            if coalesce {
+                pair.send_udp(frame)
+            } else {
+                pair.flush_udp() + pair.submit(frame, [0; HEADER])
+            }
+        })
     }
     fn send_tcp_batch(&mut self, frame: EthernetFrame) -> usize {
         if !self.private_gso {
@@ -424,7 +509,7 @@ impl ExternalLink for Nic {
             return 1;
         };
         let index = packet_pair(self.queue_pairs(), frame.payload());
-        self.send_on(index, |pair| pair.submit(frame, header))
+        self.send_tcp_on(index, |pair| pair.submit(frame, header))
     }
     fn send_tcp_parts(
         &mut self,
@@ -440,13 +525,15 @@ impl ExternalLink for Nic {
             return 1;
         };
         let index = tcp_pair(self.queue_pairs(), batch.flow.tuple);
-        self.send_on(index, |pair| {
+        self.send_tcp_on(index, |pair| {
             pair.send_parts(source, destination, protocol, ip, batch.header())
         })
     }
     fn flush(&mut self) -> usize {
+        let mut dropped = core::mem::take(&mut self.udp_dropped);
         if self.events.is_some() {
             for pair in self.pairs.iter_mut().flatten() {
+                dropped += pair.flush_udp();
                 pair.flush();
                 if pair.broken {
                     self.close();
@@ -454,33 +541,10 @@ impl ExternalLink for Nic {
                 }
             }
         }
-        0
+        dropped
     }
     fn receive(&mut self, limit: usize, out: &mut Vec<(u8, EthernetFrame)>) {
-        if self.events.is_none() || limit <= out.len() {
-            return;
-        }
-        // One ring depth per visit. Rotate the first ring even when the
-        // first producer fills the entire control turn.
-        let mut remaining = limit - out.len();
-        for _ in 0..self.pairs.len() {
-            let index = self.next;
-            self.next = (index + 1) % self.pairs.len();
-            let Some(pair) = self.pairs[index].as_mut() else {
-                continue;
-            };
-            let n = remaining.min(pair.returned.len());
-            out.extend(pair.returned.drain(..n));
-            remaining -= n;
-            remaining -= pair.receive(remaining, out, None);
-            if pair.broken {
-                self.close();
-                break;
-            }
-            if remaining == 0 {
-                break;
-            }
-        }
+        self.drain_rx(limit, out);
     }
     fn has_pending(&self) -> bool {
         self.events.is_some() && self.pairs.iter().flatten().any(|p| p.runnable())

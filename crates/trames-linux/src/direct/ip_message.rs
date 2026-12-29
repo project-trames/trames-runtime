@@ -244,6 +244,13 @@ impl Message {
             Direction::Send
         };
         let count = if batch { direction.count(a[2]) } else { 1 };
+        // The guard is scoped to this progress attempt. No accepted
+        // prefix stays queued across a page fault, block or short return.
+        let mut udp = if number == 269 && count > 1 {
+            socket.udp_send_batch()
+        } else {
+            None
+        };
         loop {
             if state.partial.is_some() {
                 return self.partial_result(&mut state, memory).unwrap();
@@ -273,7 +280,7 @@ impl Message {
                         let input = state.input.get_or_insert_with(Default::default);
                         let reader = file_input::Reader::new(memory, input);
                         let result = (|| {
-                            let requested = if receive {
+                            let requested = if receive || udp.is_some() {
                                 0
                             } else {
                                 crate::network_batch::requested(&reader, header)?
@@ -293,7 +300,7 @@ impl Message {
                         }
                         result?
                     } else {
-                        let requested = if receive {
+                        let requested = if receive || udp.is_some() {
                             0
                         } else {
                             crate::network_batch::requested(memory, header)?
@@ -309,7 +316,11 @@ impl Message {
                             requested,
                         )
                     };
-                    state.batch.set_requested(requested);
+                    state.batch.set_requested(if udp.is_some() {
+                        prepared.datagram_length()
+                    } else {
+                        requested
+                    });
                     state.active = Some(prepared);
                 }
                 if state.recheck {
@@ -317,11 +328,14 @@ impl Message {
                     state.recheck = false;
                 }
                 let mut transfer = || {
-                    state
-                        .active
-                        .as_mut()
-                        .unwrap()
-                        .progress(socket, memory, true, &project, &mut send)
+                    state.active.as_mut().unwrap().progress(
+                        socket,
+                        memory,
+                        true,
+                        udp.as_mut(),
+                        &project,
+                        &mut send,
+                    )
                 };
                 // Rearm after each message that changes the event source.
                 let sent = if matches!(number, 206 | 211 | 269) && !socket.is_netlink() {

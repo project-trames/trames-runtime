@@ -32,6 +32,11 @@ static inline int net_private_v2(const void *ram) {
     memcpy(&tag, (const unsigned char *)ram + 0x10fe8, sizeof tag);
     return tag == UINT64_C(0x54524d534d513031);
 }
+static inline int net_private_udp(const void *ram) {
+    uint64_t tag;
+    memcpy(&tag, (const unsigned char *)ram + 0x10fe0, sizeof tag);
+    return net_private_v2(ram) && tag == UINT64_C(0x54524d5355443031);
+}
 static inline unsigned net_private_pairs(const void *ram) {
     const uint64_t *h = (const uint64_t *)((const unsigned char *)ram + 0x100000);
     if (!net_private_v2(ram) || h[2] < (512ull << 20) || h[16] < 2) return 1;

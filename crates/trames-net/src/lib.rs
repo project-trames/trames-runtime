@@ -610,6 +610,46 @@ pub struct Socket {
     _reservation: socket_quota::Reservation,
     changed: Arc<trames_shared::Readiness>,
 }
+/// A single sendmmsg turn on a virtual UDP socket. Messages still enter
+/// the original socket independently. No socket or fabric lock is held
+/// across user memory access. Drop also covers partial calls and faults.
+pub struct UdpSendBatch<'a> {
+    socket: &'a Socket,
+    guest: &'a virtualnet::Socket,
+    pending: usize,
+    bytes: usize,
+}
+impl UdpSendBatch<'_> {
+    pub fn send(
+        &mut self,
+        bytes: &[u8],
+        flags: u32,
+        destination: Option<SocketAddr>,
+        control: DatagramControl,
+    ) -> Result<usize> {
+        if self.pending >= 16 || self.bytes.saturating_add(bytes.len()) > 32768 {
+            self.flush();
+        }
+        let sent = self
+            .socket
+            .send_datagram_inner(bytes, flags, destination, control, true)?;
+        self.pending += 1;
+        self.bytes += sent;
+        Ok(sent)
+    }
+    pub fn flush(&mut self) {
+        if self.pending != 0 {
+            self.pending = 0;
+            self.bytes = 0;
+            self.guest.flush_udp_batch();
+        }
+    }
+}
+impl Drop for UdpSendBatch<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
 enum SocketBackend {
     Packet(Arc<packet_socket::Socket>),
     Hybrid(Arc<hybrid::Socket>),
@@ -1285,12 +1325,34 @@ impl Socket {
             },
         )
     }
+    /// Batching is local to an accepted call on the private Guest link.
+    pub fn udp_send_batch(&self) -> Option<UdpSendBatch<'_>> {
+        let SocketBackend::Virtual(guest) = &self.backend else {
+            return None;
+        };
+        (self.kind == 2 && guest.can_batch_udp()).then_some(UdpSendBatch {
+            socket: self,
+            guest,
+            pending: 0,
+            bytes: 0,
+        })
+    }
     pub fn send_datagram(
         &self,
         bytes: &[u8],
         flags: u32,
         destination: Option<SocketAddr>,
+        control: DatagramControl,
+    ) -> Result<usize> {
+        self.send_datagram_inner(bytes, flags, destination, control, false)
+    }
+    fn send_datagram_inner(
+        &self,
+        bytes: &[u8],
+        flags: u32,
+        destination: Option<SocketAddr>,
         mut control: DatagramControl,
+        defer: bool,
     ) -> Result<usize> {
         self.with_send(|| {
             if let Some(info) = &mut control.packet_info {
@@ -1326,7 +1388,9 @@ impl Socket {
             }
             match &self.backend {
                 SocketBackend::Native(s) => s.send_datagram(bytes, flags, destination, control),
-                SocketBackend::Virtual(s) => s.send_control(bytes, flags, destination, control),
+                SocketBackend::Virtual(s) => {
+                    s.send_control_inner(bytes, flags, destination, control, defer)
+                }
                 SocketBackend::Hybrid(s) => s.send_control(bytes, flags, destination, control),
                 _ => Err(NetError(95)),
             }

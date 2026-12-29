@@ -1533,6 +1533,26 @@ impl Socket {
         destination: Option<SocketAddr>,
         control: crate::DatagramControl,
     ) -> Result<usize> {
+        self.send_control_inner(bytes, flags, destination, control, false)
+    }
+    pub(crate) fn can_batch_udp(&self) -> bool {
+        self.network.0.fabric.0.borrow().private_gateway().is_some()
+    }
+    pub(crate) fn flush_udp_batch(&self) {
+        let mut i = self.network.0.fabric.0.borrow_mut();
+        i.tick();
+        if i.udp_pressure {
+            i.handoff_udp();
+        }
+    }
+    pub(crate) fn send_control_inner(
+        &self,
+        bytes: &[u8],
+        flags: u32,
+        destination: Option<SocketAddr>,
+        control: crate::DatagramControl,
+        defer: bool,
+    ) -> Result<usize> {
         // A paired endpoint revalidates both route revisions, its egress
         // grant and all observers. Unpaired sends keep the regular checks.
         if self.kind == 1
@@ -1766,6 +1786,19 @@ impl Socket {
                 udp::SendError::InvalidSegment => NetError(22),
             });
             drop(state);
+            // The batch guard owns the next pump, including on early
+            // return. Leave local delivery and control traffic immediate.
+            if defer
+                && sent.is_ok()
+                && segment == 0
+                && a.port() != 53
+                && !a.ip().is_loopback()
+                && !private_ip(a.ip())
+                && !gateway_ip(a.ip())
+                && i.private_gateway().is_some()
+            {
+                return Ok(written);
+            }
             // A full queue can still own pending IP fragments. Advance that
             // original resource before returning EAGAIN, as on successful IO.
             i.tick();

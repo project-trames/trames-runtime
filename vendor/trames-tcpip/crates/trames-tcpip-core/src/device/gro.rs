@@ -5,7 +5,7 @@ use crate::wire::{
     ip::{IpHeader, IpPacket, TCP, UDP},
     transport::{self, ACK, PSH, Tcp, Udp},
 };
-use alloc::collections::VecDeque;
+use alloc::{collections::VecDeque, vec::Vec};
 
 const TCP_MAX_SEGMENTS: usize = 64;
 const MAX_BYTES: usize = u16::MAX as usize;
@@ -25,6 +25,13 @@ struct Segment<'a> {
 impl<'a> Segment<'a> {
     fn parse(
         (bytes, meta): &'a Packet,
+        accept: impl FnOnce(IpHeader, u16, u16, u32) -> bool,
+    ) -> Option<Self> {
+        Self::checked(bytes, *meta, accept)
+    }
+    fn checked(
+        bytes: &'a [u8],
+        meta: PacketMeta,
         accept: impl FnOnce(IpHeader, u16, u16, u32) -> bool,
     ) -> Option<Self> {
         if meta.tcp_segment_size != 0 || meta.udp_segment_size != 0 || meta.omit_udp_checksum {
@@ -149,6 +156,90 @@ fn finish(ip: IpHeader, bytes: &mut [u8], meta: &mut PacketMeta, size: usize, pu
     }
     transport::fill_checksum(ip.source, ip.destination, ip.protocol, payload)
         .expect("validated transport header");
+}
+
+/// One bounded run of consecutive, checksummed UDP packets for a device
+/// that negotiated segmentation. Keep the first packet in its original
+/// storage until a second packet can join it. The caller must check link
+/// metadata, MTU and route eligibility for each packet before appending.
+pub struct UdpBurst {
+    bytes: Vec<u8>,
+    ip: IpHeader,
+    size: usize,
+    count: usize,
+    limit: usize,
+}
+
+impl UdpBurst {
+    /// Try to join two complete ordinary IP packets. `limit` includes the
+    /// IP and UDP headers and excludes any link header. Failure consumes
+    /// neither packet. Empty datagrams must travel separately.
+    pub fn from_pair(first: &[u8], second: &[u8], limit: usize) -> Option<Self> {
+        let limit = limit.min(MAX_BYTES);
+        let a = Self::parse(first)?;
+        let b = Self::parse(second)?;
+        let total = first.len() + b.data;
+        if total > limit || !b.follows(&a, 1) {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(total);
+        bytes.extend_from_slice(first);
+        bytes.extend_from_slice(&second[second.len() - b.data..]);
+        Some(Self {
+            bytes,
+            ip: a.ip,
+            size: a.data,
+            count: 2,
+            limit,
+        })
+    }
+    fn parse(bytes: &[u8]) -> Option<Segment<'_>> {
+        Segment::checked(bytes, PacketMeta::default(), |h, _, _, _| h.protocol == UDP)
+    }
+    /// On failure, finish the existing run before processing `packet`.
+    /// A short final datagram seals the run immediately.
+    pub fn try_push(&mut self, packet: &[u8]) -> bool {
+        let offset = self.ip.size() + 8;
+        if self.count == UDP_MAX_SEGMENTS || self.bytes.len() != offset + self.count * self.size {
+            return false;
+        }
+        let Some(next) = Self::parse(packet) else {
+            return false;
+        };
+        let first = Segment {
+            ip: self.ip,
+            header: &self.bytes[self.ip.size()..offset],
+            data: self.size,
+            seq: 0,
+            push: false,
+        };
+        let end = self.bytes.len() + next.data;
+        if end > self.limit || !next.follows(&first, self.count) {
+            return false;
+        }
+        if end > self.bytes.capacity() {
+            let target = if next.data == self.size {
+                (offset + (2 * self.count).min(UDP_MAX_SEGMENTS) * self.size).min(self.limit)
+            } else {
+                end
+            };
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
+        self.bytes
+            .extend_from_slice(&packet[packet.len() - next.data..]);
+        self.count += 1;
+        true
+    }
+    /// Number of original datagrams to charge against packet budgets.
+    pub fn segments(&self) -> usize {
+        self.count
+    }
+    /// Return the checksummed IP aggregate and its mandatory UDP segment size.
+    pub fn finish(mut self) -> (Vec<u8>, u16) {
+        let mut meta = PacketMeta::default();
+        finish(self.ip, &mut self.bytes, &mut meta, self.size, false);
+        (self.bytes, meta.udp_segment_size)
+    }
 }
 
 // Only the last entry of a private TCP ring can still grow. Its original

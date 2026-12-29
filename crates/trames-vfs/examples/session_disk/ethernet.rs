@@ -13,6 +13,11 @@ pub extern "C" fn session_net_tcp_gso(owner: &mut EthernetGateway) {
     owner.enable_private_tcp_gso();
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn session_net_udp_gso(owner: &mut EthernetGateway) {
+    owner.enable_private_udp_gso();
+}
+
 /// # Safety
 /// `owners` holds space for `pairs` unique data handles. The monitor
 /// closes all of them and the returned wait handle after joining CPUs.
@@ -70,7 +75,7 @@ pub unsafe extern "C" fn session_net_send_parts(
         return 0;
     };
     if hdr[0] != 0 || hdr[1] != 0 {
-        return i32::from(owner.ingress_tcp_snapshot(packet, hdr));
+        return i32::from(owner.ingress_snapshot(packet, hdr));
     }
     let Ok(frame) = EthernetFrame::new(packet) else {
         return 1;

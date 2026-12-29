@@ -281,14 +281,53 @@ the same optional offload negotiation. Below 512 MiB the device uses a
 single pair with 256 slots of 2 KiB per ring. Framed Ethernet streams
 and the inherited Linux vhost TAP remain single-pair devices.
 
-For external TCP the kernel and monitor derive the same queue index from
-the wire addresses and ports in either direction. The NET2 mapping uses
+For external TCP and negotiated unicast UDP, the kernel and monitor derive
+the same queue index from the wire addresses and ports in either direction.
+The NET2 mapping uses
 `QueueMap::with_port_striping` with seed `0x54524d534d513031`. Sequential
 ephemeral ports advance across queues within a 256-port block. Arbitrary
 flows can share a queue. A different queue cannot open a second native
 connection for the same tuple. Queue zero owns router traffic, publications,
-DNS, non-TCP traffic and fragment reassembly. A completed external TCP
-datagram can move from queue zero to its owner after reassembly.
+UDP ports 0 and 53, multicast, control traffic and fragment reassembly.
+A completed external IP datagram can move from queue zero to its transport
+owner after reassembly. Unnegotiated UDP stays on queue zero.
+
+UDP steering and segmentation require the `TRMSUD01` image marker at
+`0x10fe0`, the earlier `TRMSMQ01` marker and a large private ring. The
+monitor writes `0x5544` in the third offer word of every TX pair. The
+kernel verifies the complete set before posting descriptors. Older images
+and monitors keep their previous TCP behavior. These words are private
+to the terminating gateway. TAP, vhost and ordinary Ethernet links use
+individual datagrams.
+
+The private ten-byte header uses type 5 for UDP, a little-endian payload
+offset of 42 or 62 including Ethernet, and a nonzero UDP payload segment
+size. The other fields are zero. A tagged record carries at most 128
+datagrams. A short final datagram closes the run. Both ends validate the
+lengths, IP family, checksums and logical MTU even if the entire aggregate
+fits one MTU. Empty datagrams travel separately. An untagged large UDP
+datagram follows ordinary IP fragmentation.
+
+For `sendmmsg` the calling task can defer the fabric poll for a group
+of up to 16 messages, flushing before another message would cross 32 KiB.
+One larger message can travel on its own. Each message keeps its own
+destination, control data, return length and fault boundary. A partial
+return or wait flushes the accepted prefix. No queue lock spans a user
+memory access. `recvmmsg` retains the per-message copyout and truncation
+rules. Only sockets that enable `UDP_GRO` can receive a grouped payload
+and its segment size.
+
+The first exchange follows ordinary routing and connection tracking.
+Bidirectional, untranslated UDP can then reuse the private route for
+single packets and tagged runs. Each turn checks routing, policy, device,
+neighbor, observers and flow lifetime again. Loss of eligibility expands
+the run in order before the ordinary hooks. A queue may join consecutive
+compatible packets after those hooks. It flushes the run on a different
+header, control traffic or end of turn. The gateway still sends each
+datagram separately to the native socket. On return it only joins replies
+with matching metadata and recoverable headers. If the RX ring is full the
+pending output retains its tag. A bounded Guest receive turn may deliver a
+prefix and must drain its remaining datagrams before the next descriptor.
 
 The Guest moves a pair's cursors, posted slots and backlog together with
 its established sockets. Each pair signals its own waiting operations.
@@ -494,6 +533,9 @@ transfers over the private virtio link.
 The [0.15 report](../validation/trames-tcpip-guest-queues-20261229.md)
 compares one, two, four and eight Guest queue pairs on a fixed CPU grant,
 including throughput, CPU cost, concurrent echo latency and mixed versions.
+The [0.16 report](../validation/trames-tcpip-udp-20261230.md) covers
+Guest UDP, batch system calls, IPv4 and IPv6 HTTP/3, interactive probes
+and mixed generations of the monitor and kernel.
 
 ## Validation checkpoint — 2026-11-17
 

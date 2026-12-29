@@ -1,28 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Eligibility for a private, already established TCP path. Keep route
+//! Eligibility for a private, bidirectional transport path. Keep route
 //! selection, link metadata and the Linux device counters in the topology.
 use super::*;
 use crate::conntrack::Key;
 use trames_shared::time::Instant;
 
-pub(crate) struct TcpPath {
+pub(crate) struct TransportPath {
     view: View,
     revision: u64,
     remote: Option<(IpAddr, [u8; 6])>,
     stats: Arc<Counters>,
-    activity: alloc::sync::Weak<crate::conntrack::TcpActivity>,
+    activity: alloc::sync::Weak<crate::conntrack::TransportActivity>,
 }
 
 impl View {
     /// A local address or an already resolved, unicast Ethernet peer. No
     /// arbitrary gateways, policy routing, bridges, static neighbor overrides
     /// or translated connections are admitted.
-    pub(crate) fn tcp_path(
+    pub(crate) fn transport_path(
         &self,
         tuple: Key,
         ethernet: Option<(u8, u8)>,
         now: Instant,
-    ) -> Option<TcpPath> {
+    ) -> Option<TransportPath> {
         let id = self.namespace;
         let graph = self.graph.try_read().ok()?;
         let space = graph.spaces.get(&id)?;
@@ -80,8 +80,12 @@ impl View {
                 Some((next, mac(dst)))
             }
         };
-        let activity = space.connections.try_lock().ok()?.local_tcp(tuple, now)?;
-        Some(TcpPath {
+        let activity = space
+            .connections
+            .try_lock()
+            .ok()?
+            .local_transport(tuple, now)?;
+        Some(TransportPath {
             view: self.clone(),
             revision: graph.revision(),
             remote,
@@ -91,7 +95,7 @@ impl View {
     }
 }
 
-impl TcpPath {
+impl TransportPath {
     /// Never wait for a topology or conntrack writer while holding a stream.
     /// Return the stream to ordinary routing on the first conflicting edit.
     pub(crate) fn valid(&self, now: Instant) -> bool {

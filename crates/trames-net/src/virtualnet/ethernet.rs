@@ -70,7 +70,7 @@ impl Inner {
                     if !consumed && self.transit.len() < 96 {
                         if let Some(key) = self.node_key(&view, ns) {
                             self.transit.push_back(TransitPacket {
-                                segment_size: 0,
+                                segmentation: None,
                                 node: key,
                                 ingress: Some((index, frame.ingress_type(true))),
                                 route: None,
@@ -208,13 +208,18 @@ impl Inner {
         };
         let mut packets = core::mem::take(&mut link.deferred);
         if packets.is_empty() {
-            let mut fresh = Vec::new();
-            link.receive(64, &mut fresh);
-            packets = fresh.into();
+            if let super::link::Uplink::Nic(nic) = &mut link.link {
+                nic.receive_private(64, &mut packets);
+            } else {
+                let mut fresh = Vec::new();
+                link.receive(64, &mut fresh);
+                packets.extend(fresh.into_iter().map(|(peer, frame)| (peer, frame, 0)));
+            }
         }
         let id = link.local_id();
         let private = link.private_tcp_gso();
-        for (peer, frame) in &packets {
+        let private_udp = matches!(&link.link, link::Uplink::Nic(nic) if nic.udp_enabled());
+        for (peer, frame, _) in &packets {
             self.ethernet_switch
                 .learn(0, frame.source(), u32::from(*peer), 30000);
         }
@@ -226,7 +231,7 @@ impl Inner {
             .and_then(|o| o.routing.get().cloned());
         if let Some(view) = view {
             let mut count = 0;
-            while let Some((peer, frame)) = packets.pop_front() {
+            while let Some((peer, frame, udp_size)) = packets.pop_front() {
                 // A control record in front forces the following GSO
                 // record through software segmentation. Expanding an
                 // entire descriptor batch can overflow the transit port
@@ -235,13 +240,25 @@ impl Inner {
                 if private
                     && count != 0
                     && (!self.ethernet.is_empty() || !self.transit.is_empty())
-                    && (frame.0.len() > packet::MTU + 14 || count >= packet::QUEUE / 2)
+                    && (udp_size != 0
+                        || frame.0.len() > packet::MTU + 14
+                        || count >= packet::QUEUE / 2)
                 {
-                    packets.push_front((peer, frame));
+                    packets.push_front((peer, frame, udp_size));
                     self.external.as_mut().unwrap().deferred = packets;
                     break;
                 }
-                if private {
+                if udp_size != 0
+                    || (private_udp
+                        && frame.0.len() <= 14 + packet::MTU
+                        && match frame.outer_protocol() {
+                            0x0800 => frame.payload().get(9) == Some(&17),
+                            0x86dd => frame.payload().get(6) == Some(&17),
+                            _ => false,
+                        })
+                {
+                    self.receive_private_udp(&view, id, frame, udp_size, now);
+                } else if private {
                     self.receive_private_tcp(&view, id, frame, now);
                 } else {
                     self.queue_frames(&view, [Action::Receive(view.namespace, 2, frame)]);

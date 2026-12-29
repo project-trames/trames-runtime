@@ -413,3 +413,4 @@ fn different_private_queues_admit_application_io_concurrently() {
         assert_eq!(host.read(&mut tail).unwrap(), 0);
     }
 }
+mod datagrams;

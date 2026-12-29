@@ -43,12 +43,12 @@ static struct net_queue net_queue_at(struct net_layout r, unsigned index) {
     if (!tx) net_store(net_flags(&q), 1);
     return q;
 }
-// The two words follow used_event in the unused aligned tail of avail.
+// The TCP offer/ack and UDP offer follow used_event in the aligned tail.
 // Neither legacy stream devices nor vhost ever offer gateway offload.
 static inline uint16_t *net_gso_words(struct net_queue *tx) {
     struct net_layout *r = &tx->ring;
     size_t at = r->avail + 8 + 2 * r->count;
-    if (!tx->tx || r->stride != NET_GSO_STRIDE || at + 4 > r->used) return NULL;
+    if (!tx->tx || r->stride != NET_GSO_STRIDE || at + 6 > r->used) return NULL;
     return (uint16_t *)(r->base + at);
 }
 enum net_empty { NET_WAIT, NET_DROP };

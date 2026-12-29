@@ -73,9 +73,9 @@ impl EthernetFrame {
 }
 
 impl Queue {
-    /// The offer and acknowledgement occupy two unused words after the
-    /// available ring (including used_event). The old 2 KiB device, vhost
-    /// and an unmodified guest never exchange either word.
+    /// The TCP offer and acknowledgement occupy two unused words after
+    /// the available ring (including used_event). A third word confirms
+    /// the optional UDP boot capability before any pair starts.
     pub(super) fn offers_tcp_gso(&self) -> bool {
         let slot = self.layout.avail + 8 + 2 * usize::from(self.layout.count);
         self.layout.stride == GSO_STRIDE
@@ -85,5 +85,11 @@ impl Queue {
     pub(super) fn accept_tcp_gso(&self) {
         let slot = self.layout.avail + 8 + 2 * usize::from(self.layout.count);
         self.word(slot + 2).store(0x5347, Release);
+    }
+    pub(super) fn offers_udp_gso(&self) -> bool {
+        let slot = self.layout.avail + 8 + 2 * usize::from(self.layout.count);
+        self.offers_tcp_gso()
+            && slot + 6 <= self.layout.used
+            && self.word(slot + 4).load(Acquire) == 0x5544
     }
 }

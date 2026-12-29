@@ -60,7 +60,7 @@ pub(super) struct External {
     pub link: Uplink,
     pub nat: bool,
     // Remainder of one private receive turn, ahead of any new input.
-    pub deferred: VecDeque<(u8, Frame)>,
+    pub deferred: VecDeque<(u8, Frame, u16)>,
 }
 pub(super) enum Uplink {
     Device(Box<dyn ExternalLink>),

@@ -442,3 +442,79 @@ fn receiving_interface_checks_opt_in_and_rechecks_on_delivery() {
         assert_eq!(rx.poll_at(NOW, &mut set), None);
     }
 }
+#[test]
+fn bounded_udp_burst_recreates_each_datagram_and_short_tail() {
+    use trames_tcpip_core::device::{UdpBurst, UdpSegments};
+    for (a, b) in pairs() {
+        let (mut bytes, _) = aggregate(a, b);
+        if a.is_ipv4() {
+            bytes[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
+            ip::fill_v4_checksum(&mut bytes).unwrap();
+        }
+        let parts = segment_udp(&bytes, 1200).unwrap();
+        let [one, two, three, short] = parts.as_slice() else {
+            panic!()
+        };
+        assert!(UdpBurst::from_pair(one, two, one.len() + 1199).is_none());
+        let mut bounded = UdpBurst::from_pair(one, two, one.len() + 1200).unwrap();
+        assert!(!bounded.try_push(three));
+        assert_eq!(bounded.segments(), 2);
+        let (partial, size) = bounded.finish();
+        assert_eq!(segment_udp(&partial, size).unwrap(), parts[..2]);
+        let mut run = UdpBurst::from_pair(one, two, bytes.len()).unwrap();
+        assert!(run.try_push(three));
+        assert!(run.try_push(short));
+        assert!(!run.try_push(one));
+        assert_eq!(run.segments(), 4);
+        let (whole, size) = run.finish();
+        assert_eq!(whole, bytes);
+        let view = UdpSegments::parse(&whole, size).unwrap();
+        assert_eq!((view.source(), view.destination()), (a, b));
+        assert_eq!(view.packet_size(), one.len());
+        assert_eq!(view.ip_bytes(), parts.iter().map(Vec::len).sum::<usize>());
+        assert!(view.packets().rev().eq(parts.iter().rev().cloned()));
+        assert_eq!(
+            view.payloads().collect::<Vec<_>>(),
+            data().chunks(1200).collect::<Vec<_>>()
+        );
+        assert_eq!(view.packets().skip(2).collect::<Vec<_>>(), parts[2..]);
+        let mut broken = two.clone();
+        *broken.last_mut().unwrap() ^= 1;
+        assert!(UdpBurst::from_pair(one, &broken, usize::MAX).is_none());
+        if a.is_ipv4() {
+            assert!(UdpBurst::from_pair(one, three, usize::MAX).is_none());
+        } else {
+            let mut other = two.clone();
+            other[3] ^= 1;
+            assert!(UdpBurst::from_pair(one, &other, usize::MAX).is_none());
+        }
+    }
+}
+#[test]
+fn udp_burst_limits_segments_even_for_tiny_payloads() {
+    use trames_tcpip_core::device::UdpBurst;
+    for (a, b) in pairs() {
+        let packet = |id| {
+            let mut h = ip::IpHeader::new(a.ip(), b.ip(), ip::UDP);
+            h.id = id;
+            let mut bytes = vec![0; h.size() + 9];
+            h.emit(&mut bytes, 9).unwrap();
+            transport::Udp {
+                src_port: a.port(),
+                dst_port: b.port(),
+                payload: &[1],
+            }
+            .emit(a.ip(), b.ip(), &mut bytes[h.size()..])
+            .unwrap();
+            bytes
+        };
+        let mut run = UdpBurst::from_pair(&packet(0), &packet(1), usize::MAX).unwrap();
+        for index in 2..UDP_MAX_SEGMENTS {
+            assert!(run.try_push(&packet(index as u16)));
+        }
+        assert!(!run.try_push(&packet(UDP_MAX_SEGMENTS as u16)));
+        let (whole, size) = run.finish();
+        assert_eq!(size, 1);
+        assert_eq!(segment_udp(&whole, size).unwrap().len(), UDP_MAX_SEGMENTS);
+    }
+}

@@ -889,6 +889,31 @@ impl Socket {
         self.accept_stream_input(bytes, 0)?;
         Ok(n)
     }
+    /// Connected UDP relay. Keep one full-size scratch slice at the
+    /// gateway and run the same source policy and accounting as recv.
+    pub(crate) fn receive_gateway_udp(&self, scratch: &mut [u8]) -> Result<usize> {
+        if self.kind != 2 || scratch.len() != 65536 {
+            return Err(NetError(22));
+        }
+        if self.dns_peer.get()
+            || self.dns_receive_errors.get()
+            || !self.dns.borrow().is_empty()
+            || self.receive_controls.get() != 0
+        {
+            let r = self.recv(65535, 0)?;
+            scratch[..r.data.len()].copy_from_slice(&r.data);
+            return Ok(r.data.len());
+        }
+        for _ in 0..16 {
+            let (n, peer, _) = self.native.receive_datagram(scratch, false, false)?;
+            let data = scratch.get(..n).ok_or(NetError(5))?;
+            if self.policy_check_source(true, peer, data, 24, None).is_ok() {
+                self.network.account(Some(peer.ip()), n, false);
+                return Ok(n);
+            }
+        }
+        Err(NetError(11))
+    }
     pub fn recv(&self, count: usize, flags: u32) -> Result<Received> {
         // Host descriptors must stay nonblocking. MessageProgress retains
         // WAITALL across reads, whereas one datagram is always one result.

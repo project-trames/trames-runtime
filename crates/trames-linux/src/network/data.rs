@@ -329,12 +329,18 @@ impl Prepared {
             211 | 212 => {
                 let receive = number == 212;
                 let access = if receive { Access::Write } else { Access::Read };
-                Linux::check(memory, a[1], 56, access)?;
+                if receive {
+                    Linux::check(memory, a[1], 56, Access::Write)?;
+                }
                 Linux::check(memory, a[1], 56, Access::Read)?;
-                let name = u64_at(memory, a[1])?;
-                let name_size = u32_at(memory, a[1] + 8)?;
-                let control = u64_at(memory, a[1] + 32)?;
-                let control_size = u64_at(memory, a[1] + 40)?;
+                // Import one LP64 header per message. This keeps each
+                // recvmmsg entry at one guest-memory borrow, like AF_UNIX.
+                let header = memory.read_array::<56>(a[1]).map_err(|_| Errno(14))?;
+                let word = |at| u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
+                let name = word(0);
+                let name_size = u32::from_le_bytes(header[8..12].try_into().unwrap());
+                let control = word(32);
+                let control_size = word(40);
                 if control_size != 0 {
                     if control_size > trames_net::MAX_TRANSFER as u64 {
                         return Err(Errno(22));
@@ -353,8 +359,8 @@ impl Prepared {
                 };
                 let vectors = Vectors::prepare_prefix(
                     memory,
-                    u64_at(memory, a[1] + 16)?,
-                    u64_at(memory, a[1] + 24)?,
+                    word(16),
+                    word(24),
                     access,
                     receive || datagram_limit.is_none(),
                     if receive {
@@ -400,11 +406,20 @@ impl Prepared {
     pub fn partial(&self) -> Option<u64> {
         self.progress.partial()
     }
+    /// Datagram preparation validates the entire iovec and never shortens
+    /// the request. Use its captured size for sendmmsg short-write checks.
+    pub(crate) fn datagram_length(&self) -> u64 {
+        match &self.transfer {
+            Transfer::Send { bytes, .. } => bytes.len() as u64,
+            _ => unreachable!("only prepared datagram sends have a batch length"),
+        }
+    }
     pub fn progress(
         &mut self,
         socket: &trames_vfs::SocketOperation,
         memory: &mut impl CpuMemory,
         retained: bool,
+        udp: Option<&mut trames_net::UdpSendBatch<'_>>,
         project_credentials: impl Fn([u32; 3]) -> [u32; 3],
         send: impl FnMut(&[u8], u32, Option<&[u8]>) -> Result<usize>,
     ) -> Result<u64> {
@@ -414,6 +429,7 @@ impl Prepared {
                 socket,
                 &mut output,
                 retained,
+                udp,
                 project_credentials,
                 send,
                 &mut pending.packet,
@@ -429,6 +445,7 @@ impl Prepared {
             socket,
             memory,
             retained,
+            udp,
             project_credentials,
             send,
             &mut None,
@@ -443,6 +460,7 @@ impl Prepared {
         socket: &trames_vfs::SocketOperation,
         memory: &mut impl CpuMemory,
         retained: bool,
+        mut udp: Option<&mut trames_net::UdpSendBatch<'_>>,
         project_credentials: impl Fn([u32; 3]) -> [u32; 3],
         mut send: impl FnMut(&[u8], u32, Option<&[u8]>) -> Result<usize>,
         packet: &mut Option<trames_net::Received>,
@@ -450,7 +468,21 @@ impl Prepared {
         match &mut self.transfer {
             Transfer::Send { bytes, peer, info } => loop {
                 let remaining = &bytes[self.progress.offset()..];
-                let result = if let Some(info) = info {
+                let result = if let Some(batch) = udp.as_deref_mut() {
+                    let peer = peer
+                        .as_deref()
+                        .map(trames_net::decode_address)
+                        .transpose()
+                        .map_err(net)?;
+                    batch
+                        .send(
+                            remaining,
+                            self.progress.flags(),
+                            peer,
+                            info.unwrap_or_default(),
+                        )
+                        .map_err(net)
+                } else if let Some(info) = info {
                     let peer = peer
                         .as_deref()
                         .map(trames_net::decode_address)

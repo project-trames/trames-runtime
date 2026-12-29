@@ -5,12 +5,41 @@ use super::*;
 
 type Accept<'a> = dyn FnMut(&[u8; 14], &[u8], u16) -> bool + 'a;
 
+// A borrowed TCP turn or an ordinary link receives complete Ethernet
+// frames. Only the private fabric can retain an explicit UDP tag.
+pub(crate) trait Receive {
+    const UDP: bool;
+    fn len(&self) -> usize;
+    fn packet(&mut self, peer: u8, frame: EthernetFrame, size: u16);
+}
+impl Receive for Vec<(u8, EthernetFrame)> {
+    const UDP: bool = false;
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn packet(&mut self, peer: u8, frame: EthernetFrame, size: u16) {
+        debug_assert_eq!(size, 0);
+        self.push((peer, frame));
+    }
+}
+impl Receive for VecDeque<(u8, EthernetFrame, u16)> {
+    const UDP: bool = true;
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn packet(&mut self, peer: u8, frame: EthernetFrame, size: u16) {
+        self.push_back((peer, frame, size));
+    }
+}
+
 pub(crate) struct Pair {
     pub(super) index: u16,
     pub(super) rx: Queue,
     pub(super) tx: Queue,
     kick: fn(u16),
     pub(super) private_gso: bool,
+    pub(super) private_udp: bool,
+    pub(super) udp_tx: Option<udp::Pending>,
     pub(super) backlog: VecDeque<(EthernetFrame, [u8; HEADER])>,
     pub(super) returned: VecDeque<(u8, EthernetFrame)>,
     pub(crate) broken: bool,
@@ -21,12 +50,15 @@ impl Pair {
         let rx = Queue::new(base, dma, layout);
         let tx = Queue::new(base + layout.span, dma + layout.span as u64, layout);
         let private_gso = tx.offers_tcp_gso();
+        let private_udp = tx.offers_udp_gso();
         Self {
             rx,
             tx,
             index,
             kick,
             private_gso,
+            private_udp,
+            udp_tx: None,
             broken: false,
             backlog: VecDeque::new(),
             returned: VecDeque::new(),
@@ -135,10 +167,10 @@ impl Pair {
     /// A borrowed data owner stops at the first control record. It
     /// returns that frame ahead of the untouched suffix to the fabric.
     /// Ordinary control turns copy complete Ethernet frames directly.
-    pub(crate) fn receive(
+    pub(crate) fn receive<R: Receive>(
         &mut self,
         limit: usize,
-        out: &mut Vec<(u8, EthernetFrame)>,
+        out: &mut R,
         mut accept: Option<&mut Accept<'_>>,
     ) -> usize {
         if self.broken || limit == 0 {
@@ -146,6 +178,9 @@ impl Pair {
         }
         let mut retired = 0;
         for _ in 0..limit.min(usize::from(self.rx.layout.count)) {
+            if retired == limit {
+                break;
+            }
             let (id, len) = match self.rx.take() {
                 Ok(None) => break,
                 Ok(Some(entry)) => entry,
@@ -166,6 +201,40 @@ impl Pair {
             };
             let (header, bytes) = record.split_at(HEADER);
             let (eth, ip) = bytes.split_first_chunk::<14>().unwrap();
+            if header[1] == udp::USO {
+                if !self.private_udp || EthernetFrame::check_link(bytes, false).is_err() {
+                    continue;
+                }
+                let Some((group, size)) = udp::parse(eth, ip, header) else {
+                    continue;
+                };
+                let count = group.payloads().len();
+                if R::UDP && count <= limit - retired + 1 {
+                    out.packet(1, EthernetFrame(Arc::from(bytes), 0), size);
+                    retired += count - 1;
+                    continue;
+                }
+                let source = eth[6..12].try_into().unwrap();
+                let destination = eth[..6].try_into().unwrap();
+                let protocol = u16::from_be_bytes([eth[12], eth[13]]);
+                // Charge logical datagrams. At most one record's suffix
+                // can remain, ahead of the next descriptor. A TCP loan
+                // hands the whole run back to the regular receive path.
+                retired -= 1;
+                for packet in group.packets() {
+                    let frame = EthernetFrame::build(source, destination, protocol, &packet);
+                    if retired == limit || (accept.is_some() && out.len() > 0) {
+                        self.returned.push_back((1, frame));
+                    } else {
+                        out.packet(1, frame, 0);
+                        retired += 1;
+                    }
+                }
+                if accept.is_some() || !self.returned.is_empty() {
+                    break;
+                }
+                continue;
+            }
             let mss = if self.private_gso && bytes.len() > 1514 {
                 let Some(batch) = TcpBatch::parse(ip)
                     .filter(|b| b.protocol.to_be_bytes() == eth[12..] && b.header() == header)
@@ -182,7 +251,7 @@ impl Pair {
                 continue;
             }
             if let Ok(frame) = EthernetFrame::new(bytes) {
-                out.push((1, frame));
+                out.packet(1, frame, 0);
                 if accept.is_some() {
                     break;
                 }
@@ -198,10 +267,12 @@ impl Pair {
         self.rx.pending() != 0
             || self.tx.pending() != 0
             || self.tx.posted != self.tx.published
+            || self.udp_tx.is_some()
             || !self.returned.is_empty()
     }
     pub(super) fn close(&mut self) {
         self.broken = true;
+        self.udp_tx = None;
         self.backlog.clear();
         self.returned.clear();
     }

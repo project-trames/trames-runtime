@@ -32,17 +32,22 @@ pub(super) const MTU: usize = 1500;
 pub(super) const QUEUE: usize = 96;
 pub(crate) mod reassembly;
 use reassembly::{Fragment, Reassembly};
+pub(super) enum Segmentation {
+    Tcp(u16),
+    Udp(u16),
+}
 pub(super) struct Outgoing {
     pub bytes: Vec<u8>,
     pub route: Option<IpAddr>,
     pub mark: u32,
-    pub segment_size: u16,
+    pub segmentation: Option<Segmentation>,
 }
 #[derive(Default)]
 pub(crate) struct Port {
     pub rx: VecDeque<trames_tcpip_core::device::Packet>,
     pub(super) tx: VecDeque<Outgoing>,
     pub(super) offload: Option<super::gso::Device>,
+    pub(super) udp_offload: bool,
     // Benchmark-only propagation, absent from production builds. The caller
     // drives the existing fabric; no timer or background thread is introduced.
     #[cfg(test)]
@@ -104,7 +109,7 @@ impl Port {
             bytes: packet,
             route,
             mark,
-            segment_size: 0,
+            segmentation: None,
         });
         Ok(())
     }
@@ -175,6 +180,18 @@ impl Device for Port {
     fn tcp_gso_max_size(&self, local: SocketAddr, peer: SocketAddr) -> usize {
         self.offload.map_or(0, |link| link.limit(local, peer))
     }
+    fn udp_gso_max_size(&self, local: SocketAddr, peer: SocketAddr) -> usize {
+        if self.udp_offload
+            && crate::virtio::udp::external(Tuple {
+                source: local,
+                destination: peer,
+            })
+        {
+            self.offload.map_or(0, |link| link.limit(local, peer))
+        } else {
+            0
+        }
+    }
     fn fragments_at_egress(&self) -> bool {
         // L3 policy and NAT consume whole datagrams. The selected Ethernet,
         // packet or guest link owns actual MTU fragmentation.
@@ -206,7 +223,13 @@ impl Device for Port {
             bytes: p,
             route: None,
             mark: meta.mark,
-            segment_size: meta.tcp_segment_size,
+            segmentation: if meta.tcp_segment_size != 0 {
+                Some(Segmentation::Tcp(meta.tcp_segment_size))
+            } else if meta.udp_segment_size != 0 {
+                Some(Segmentation::Udp(meta.udp_segment_size))
+            } else {
+                None
+            },
         });
         Ok(())
     }

@@ -9,7 +9,7 @@
 //! or reacquires the fabric. Wake dispatch happens after releasing the pair.
 use super::sockets::TcpRead;
 use super::*;
-use crate::netdev::TcpPath;
+use crate::netdev::TransportPath;
 use trames_shared::{Custody, IoSignal, IoSubscription, Readiness};
 use trames_tcpip_core::{iface::VirtualTcp, time::Instant as Tick};
 
@@ -21,6 +21,14 @@ pub struct OffloadStats {
     pub tcp_segments: u64,
     pub tcp_payload_bytes: u64,
     pub tcp_aggregates: u64,
+    /// Private UDP aggregates retained through Guest IP routing.
+    pub udp_tx_aggregates: u64,
+    pub udp_rx_aggregates: u64,
+    pub udp_tx_datagrams: u64,
+    pub udp_rx_datagrams: u64,
+    /// Established individual datagrams using the same private route.
+    pub udp_tx_single: u64,
+    pub udp_rx_single: u64,
 }
 
 impl Fabric {
@@ -54,7 +62,7 @@ struct Half {
     socket: tcp::Socket,
     link: VirtualTcp,
     read: TcpRead,
-    path: Option<TcpPath>,
+    path: Option<TransportPath>,
     ready: Option<Arc<Readiness>>,
     outgoing: OffloadStats,
     ip_bytes: u64,
@@ -272,7 +280,7 @@ impl Inner {
                 destination: peer.address,
             },
         };
-        let path = owner.routing.get()?.tcp_path(tuple, ethernet, time)?;
+        let path = owner.routing.get()?.transport_path(tuple, ethernet, time)?;
         Some(Half {
             socket: tcp::Socket::new(0, 0),
             link: VirtualTcp::new(&node.iface),

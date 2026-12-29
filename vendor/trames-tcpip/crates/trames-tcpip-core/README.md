@@ -82,6 +82,8 @@ The `async` feature exposes `asynchronous::Driver` and `AsyncDevice` without add
 
 `device::Batch` takes and returns owned packet queues and supports partial writes. `Interface::coalesce` accepts TCP data and UDP datagrams with matching headers, valid checksums and a compatible destination socket. Set `udp::Socket::set_gro(true)` to receive UDP aggregates. Use `send_segmented_at` for outgoing datagrams and `device::segment_udp` on private links that need a wire representation. `tcp::Socket::send_with` fills a send queue directly.
 
+For short, consecutive bursts on a negotiated UDP link, `device::UdpBurst::from_pair` checks the first two packets and the aggregate byte limit. Keep link metadata and routing identical across the run. A failed `try_push` leaves the run intact. Finish and submit it before handling the next datagram. The resulting IP bytes require the returned UDP segment size, even below the MTU. `device::UdpSegments::parse` verifies the complete record. Use `payloads` for borrowed datagrams or `packets` to restore per-packet IPv4 IDs, lengths and checksums.
+
 `iface::QueueMap` assigns both directions and ICMP reports to the same owner. Independent owners can process their own socket sets concurrently. Use `iface::FragmentQueue` to reassemble fragmented IP traffic before transport dispatch.
 
 With a sequential ephemeral port allocator you can opt into
@@ -161,7 +163,7 @@ Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.15"
+trames-tcpip-core = "0.16"
 ```
 
 Implement `Device` for your layer-3 packet link, then drive `Interface` on packet arrival, socket I/O, or timer expiry:
@@ -217,7 +219,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.15.1`. The optional Ethernet port handles ARP, NDP and local next hops. Enable `routing` for multi-interface unicast forwarding. Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.16.0`. The optional Ethernet port handles ARP, NDP and local next hops. Enable `routing` for multi-interface unicast forwarding. Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
 
 ## License
 

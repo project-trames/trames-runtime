@@ -3,9 +3,9 @@ use alloc::{collections::VecDeque, vec::Vec};
 mod batch;
 pub(crate) mod gro;
 pub use batch::Batch;
-pub use gro::coalesce;
+pub use gro::{UdpBurst, coalesce};
 pub(crate) mod udp;
-pub use udp::{UDP_MAX_SEGMENTS, segment_udp};
+pub use udp::{UDP_MAX_SEGMENTS, UdpSegments, segment_udp};
 
 /// One owned IP packet and its link metadata.
 pub type Packet = (Vec<u8>, PacketMeta);

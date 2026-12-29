@@ -4,6 +4,7 @@
 typedef int (*net_receive_fn)(uint16_t, const unsigned char *, const unsigned char *, size_t, const unsigned char *);
 extern void *session_net_open(const void *device, uint16_t, void **);
 extern void session_net_tcp_gso(void *);
+extern void session_net_udp_gso(void *);
 extern int session_net_send_parts(void *, const unsigned char *, size_t);
 extern void session_net_poll_parts(void *, uint16_t, net_receive_fn);
 extern int session_net_wait(const void *, intptr_t, intptr_t, intptr_t);
@@ -16,7 +17,7 @@ static void net_irq(void);
 
 struct gateway_pair {
     struct net_queue rx, tx;
-    int tcp_gso;
+    int tcp_gso, udp_gso;
 #ifdef _MSC_VER
     volatile long busy;
 #else
@@ -24,6 +25,7 @@ struct gateway_pair {
 #endif
 #ifdef SESSION_NET_STATS
     unsigned long long gso_rx, gso_tx, gso_rx_bytes, gso_tx_bytes, direct, no_buffer;
+    unsigned long long udp_rx, udp_tx, udp_rx_packets, udp_tx_packets;
 #endif
 };
 static struct gateway_pair gateway[NET_MAX_PAIRS];
@@ -31,7 +33,7 @@ static void *net_engine[NET_MAX_PAIRS];
 static unsigned net_first;
 static enum net_empty gateway_rx_empty;
 
-static void gateway_open(struct net_layout r, enum net_empty rx_empty) {
+static void gateway_open(struct net_layout r, enum net_empty rx_empty, int udp) {
     gateway_rx_empty = rx_empty;
     net_owner = session_net_open(disk_device, (uint16_t)net_pairs, net_engine);
     if (!net_owner) net_invalid("gateway initialization");
@@ -42,17 +44,31 @@ static void gateway_open(struct net_layout r, enum net_empty rx_empty) {
         if (r.stride == NET_GSO_STRIDE) {
             uint16_t *words = net_gso_words(&pair->tx);
             if (!words) net_invalid("offload offer");
+            // The boot image advertises UDP before any vCPU runs. Fix
+            // the map once for all queues, even for fragment handoffs
+            // that precede the first TX doorbell on the target pair.
+            pair->udp_gso = udp;
+            if (udp) session_net_udp_gso(net_engine[i]);
+            net_store(words + 2, udp ? 0x5544 : 0);
             net_store(words + 1, 0);
             net_store(words, 0x5453);
         }
     }
 }
 
+#ifdef SESSION_NET_STATS
+static unsigned gateway_datagrams(const unsigned char *header, size_t length) {
+    unsigned start = header[2] | ((unsigned)header[3] << 8);
+    unsigned size = header[4] | ((unsigned)header[5] << 8);
+    return start < length && size ? (unsigned)((length - start + size - 1) / size) : 0;
+}
+#endif
 static int gateway_receive(uint16_t index, const unsigned char *eth, const unsigned char *payload,
                             size_t size, const unsigned char *header) {
     // The pair index came from gateway_turn_pair and is echoed by Rust.
     struct gateway_pair *pair = &gateway[index];
-    if (size > pair->rx.ring.stride - NET_HEADER - 14 || (header && !pair->tcp_gso))
+    if (size > pair->rx.ring.stride - NET_HEADER - 14 ||
+        (header && !(header[1] == 5 ? pair->udp_gso : pair->tcp_gso)))
         net_invalid("gateway packet");
     size_t length = 14 + size;
     struct net_buffer buf;
@@ -67,7 +83,10 @@ static int gateway_receive(uint16_t index, const unsigned char *eth, const unsig
         return gateway_rx_empty == NET_DROP;
     }
 #ifdef SESSION_NET_STATS
-    if (header) {
+    if (header && header[1] == 5) {
+        ++pair->udp_rx;
+        pair->udp_rx_packets += gateway_datagrams(header, length);
+    } else if (header) {
         ++pair->gso_rx;
         pair->gso_rx_bytes += length;
     }
@@ -118,7 +137,10 @@ static int gateway_turn_pair(uint16_t index, int direct) {
         if (!session_net_send_parts(owner, copy, buf.size))
             net_invalid("invalid or unnegotiated offload");
 #ifdef SESSION_NET_STATS
-        if (copy[1]) {
+        if (copy[1] == 5) {
+            ++pair->udp_tx;
+            pair->udp_tx_packets += gateway_datagrams(copy, buf.size - NET_HEADER);
+        } else if (copy[1]) {
             ++pair->gso_tx;
             pair->gso_tx_bytes += buf.size - NET_HEADER;
         }
@@ -171,6 +193,8 @@ static void gateway_close(void) {
                 i, net_pairs, p->rx.frames, p->tx.frames, p->direct, p->no_buffer, gateway_rx_empty == NET_WAIT);
         fprintf(stderr, "Ethernet gso=%d rx_batches=%llu tx_batches=%llu rx_bytes=%llu tx_bytes=%llu\n",
                 p->tcp_gso, p->gso_rx, p->gso_tx, p->gso_rx_bytes, p->gso_tx_bytes);
+        fprintf(stderr, "Ethernet uso=%d rx_batches=%llu tx_batches=%llu rx_datagrams=%llu tx_datagrams=%llu\n",
+                p->udp_gso, p->udp_rx, p->udp_tx, p->udp_rx_packets, p->udp_tx_packets);
         net_rx.frames += p->rx.frames;
         net_tx.frames += p->tx.frames;
 #endif

@@ -6,7 +6,7 @@
 
 <p align="center">
   <code>#![no_std]</code> + <code>alloc</code> · <code>#![forbid(unsafe_code)]</code> · Zero external dependencies · Zero idle wakeups<br>
-  IPv4 &amp; IPv6 · TCP (SACK, RACK-TLP, PRR, ECN, Reno/CUBIC, experimental BBR) · UDP · ICMP · Raw IP · Multi-interface routing · DNS · mDNS &amp; DNS-SD · Flow Admission · Opt-in Private TCP Offloads
+  IPv4 &amp; IPv6 · TCP (SACK, RACK-TLP, PRR, ECN, Reno/CUBIC, experimental BBR) · UDP · ICMP · Raw IP · Multi-interface routing · DNS · mDNS &amp; DNS-SD · Flow Admission · Opt-in Private TCP and UDP Offloads
 </p>
 
 <p align="center">
@@ -113,6 +113,8 @@ Use [`device::Batch`](crates/trames-tcpip-core/src/device/batch.rs) to hand a bo
 - `Interface::coalesce` merges compatible consecutive TCP data and opted-in UDP datagrams on ingress. All original checksums are verified. Gaps, changed options, packet marks, different interfaces and short final segments end a run. The interface rechecks the actual receiver at delivery. A UDP socket with `set_gro(true)` gets the original segment size in `UdpMetadata::meta.udp_segment_size`. Filters and raw observers see individual packets.
 - [`QueueMap`](crates/trames-tcpip-core/src/iface/queues.rs) selects the same queue for both directions and quoted ICMP errors. Keep the queue count and seed fixed while flows are live. For independent interfaces, keep a listener on each owner and choose an active open's queue before connecting. For one shared listener, use `TcpQueue` after acceptance. Steer fragments by ID to a budgeted `FragmentQueue` and drive `expire` at its deadline.
 - `tcp::Socket::send_with` hands a writable span of the retransmission queue to a nonblocking reader. The callback commits a prefix. Returning zero rolls back the reservation. This also works with a short read at a ring boundary.
+
+For private UDP links, [`device::UdpBurst`](crates/trames-tcpip-core/src/device/gro.rs) starts with two compatible wire packets. Append consecutive datagrams while the route, link headers and metadata still match. Call `finish` at the end of the turn or on the first failed append. Send the resulting IP packet with the returned segment size. [`device::UdpSegments`](crates/trames-tcpip-core/src/device/udp.rs) checks that tagged record and exposes borrowed payloads or complete packets on demand. The [0.16 validation notes](validation/0.16/README.md) cover the byte and packet limits, partial iteration and fallback.
 
 The runnable [UDP queue example](crates/trames-tcpip-core/examples/udp_queues.rs) compares three in-memory paths and verifies all bytes. Run `cargo run --release --example udp_queues -- 4 2048` to use four owners with 2,048 groups each. Each group carries 32 full 1,200-byte payloads and a 17-byte tail. The software path segments before the driver and reassembles with GRO. The private path preserves the aggregate across transfer. The timer includes worker startup and verification.
 
@@ -310,7 +312,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.15" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.16" }
 ```
 
 ### Driving an Interface
@@ -563,7 +565,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.15.1`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.16.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

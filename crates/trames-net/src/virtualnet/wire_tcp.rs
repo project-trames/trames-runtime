@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     ethernet::{Frame, Switch},
-    netdev::TcpPath,
+    netdev::TransportPath,
 };
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use trames_shared::{Custody, IoSignal, IoSubscription, Readiness};
@@ -81,7 +81,7 @@ struct Owner {
 
 struct Flow {
     handle: SocketHandle,
-    path: TcpPath,
+    path: TransportPath,
     read: TcpRead,
 }
 
@@ -189,7 +189,7 @@ impl Flow {
         {
             return None;
         }
-        let path = ns.routing.get()?.tcp_path(
+        let path = ns.routing.get()?.transport_path(
             crate::conntrack::Key {
                 protocol: 6,
                 tuple: end.tuple,
@@ -417,7 +417,8 @@ impl Inner {
                     bytes,
                     route: None,
                     mark: meta.mark,
-                    segment_size: meta.tcp_segment_size,
+                    segmentation: (meta.tcp_segment_size != 0)
+                        .then_some(packet::Segmentation::Tcp(meta.tcp_segment_size)),
                 });
             }
             node.dirty = true;

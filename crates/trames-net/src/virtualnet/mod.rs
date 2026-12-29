@@ -80,7 +80,7 @@ pub(crate) struct ProtocolSnapshot {
     pub native: Vec<(Arc<native::Socket>, u16)>,
 }
 struct TransitPacket {
-    segment_size: u16,
+    segmentation: Option<packet::Segmentation>,
     mark: u32,
     node: u64,
     ingress: Option<(u32, PacketType)>,
@@ -94,10 +94,10 @@ impl TransitPacket {
             bytes,
             route,
             mark,
-            segment_size,
+            segmentation,
         } = tx;
         Self {
-            segment_size,
+            segmentation,
             node,
             ingress: None,
             source: [0; 6],
@@ -1316,12 +1316,17 @@ impl Inner {
         self.pump_ethernet();
         let now = self.now();
         let private_nic = self.private_gateway();
+        let private_udp = self
+            .external
+            .as_ref()
+            .is_some_and(|e| matches!(&e.link, link::Uplink::Nic(nic) if nic.udp_enabled()));
         self.gateway.node.expire_fragments(time);
         for node in self.nodes.values_mut() {
             node.expire_fragments(time);
             node.port.offload = private_nic
                 .filter(|id| *id == node.id && node.raw.is_empty())
                 .map(gso::Device::Guest);
+            node.port.udp_offload = private_udp && node.port.offload.is_some();
             // Keep the last complete interface image on allocation failure.
             // The revision stays pending and the next fabric transaction retries.
             if node.configure_dynamic().is_err() {
@@ -1411,7 +1416,7 @@ impl Inner {
             // round for the next one, after its ingress and protocol work.
             for _ in 0..self.transit.len() {
                 let TransitPacket {
-                    segment_size,
+                    segmentation,
                     node: source,
                     ingress,
                     source: peer,
@@ -1419,8 +1424,13 @@ impl Inner {
                     mut mark,
                     bytes: mut p,
                 } = self.transit.pop_front().unwrap();
-                if segment_size != 0 {
-                    self.send_tcp_batch(source, segment_size, p, time);
+                if let Some(tag) = segmentation {
+                    match tag {
+                        packet::Segmentation::Tcp(mss) => self.send_tcp_batch(source, mss, p, time),
+                        packet::Segmentation::Udp(size) => {
+                            self.send_udp_batch(source, size, p, mark, time)
+                        }
+                    }
                     continue;
                 }
                 let injected = ingress.map(|(index, _)| index);
@@ -1428,6 +1438,17 @@ impl Inner {
                 // The packet stays immutable until fault injection, reassembly
                 // or the first routing hook. Reuse its verified header until then.
                 let mut parsed = packet::header(&p);
+                if private_udp
+                    && source != 0
+                    && ingress.is_none()
+                    && route.is_none()
+                    && mark == 0
+                    && parsed.as_ref().is_some_and(|h| {
+                        h.protocol == 17 && self.send_udp_single(source, &p, h, time)
+                    })
+                {
+                    continue;
+                }
                 let lo = route.map_or_else(
                     || {
                         parsed
@@ -2199,7 +2220,7 @@ impl Network {
             return Ok(());
         }
         inner.transit.push_back(TransitPacket {
-            segment_size: 0,
+            segmentation: None,
             node: self.0.key,
             ingress: Some((interface, PacketType::Host)),
             route: None,
