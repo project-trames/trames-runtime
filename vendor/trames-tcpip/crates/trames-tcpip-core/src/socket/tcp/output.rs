@@ -273,6 +273,17 @@ impl Socket {
                 0
             };
         let limit = if burst > 1 { burst.min(64) } else { 64 };
+        // Scope a more specific path limit to this sender. Other peers on
+        // the same link retain the driver's full MTU.
+        #[cfg(feature = "routing")]
+        let original = (cx.mtu, cx.ipv6_mtu);
+        #[cfg(feature = "routing")]
+        if let Some((local, peer)) = self.local.zip(self.peer)
+            && let Some(path) = device.local_route(cx, Some(local.ip()), peer.ip(), self.mark)
+        {
+            cx.mtu = cx.mtu.min(path.mtu);
+            cx.ipv6_mtu = cx.ipv6_mtu.min(path.mtu);
+        }
         let result = self.emit::<false>(cx, size, limit).and_then(|segment| {
             if burst > 1 && segment.segments > 1 {
                 segment.encode_run(pending)
@@ -280,6 +291,10 @@ impl Socket {
                 segment.encode()
             }
         });
+        #[cfg(feature = "routing")]
+        {
+            (cx.mtu, cx.ipv6_mtu) = original;
+        }
         self.check_ready(old, cx);
         result
     }

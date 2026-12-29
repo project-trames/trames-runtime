@@ -8,7 +8,7 @@ use crate::{
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::net::IpAddr;
 
-pub(super) struct Transmit {
+pub(crate) struct Transmit {
     packet: Vec<u8>,
     pos: usize,
     id: u32,
@@ -16,6 +16,14 @@ pub(super) struct Transmit {
     next_header: usize,
     chunk: usize,
     meta: PacketMeta,
+    #[cfg(feature = "routing")]
+    forwarded: Option<Forwarded>,
+}
+#[cfg(feature = "routing")]
+struct Forwarded {
+    offset: usize,
+    more: bool,
+    copied: Vec<u8>,
 }
 impl Transmit {
     pub fn new(packet: Vec<u8>, meta: PacketMeta, mtu: usize, id: u32) -> Option<Self> {
@@ -48,6 +56,59 @@ impl Transmit {
             prefix,
             next_header,
             chunk,
+            #[cfg(feature = "routing")]
+            forwarded: None,
+        })
+    }
+    /// Preserve the original ID, fragment offset and MF when splitting a
+    /// transit datagram. Only copy options with the copy bit on later parts.
+    #[cfg(feature = "routing")]
+    pub(crate) fn forward_v4(packet: Vec<u8>, meta: PacketMeta, mtu: usize) -> Option<Self> {
+        let p = IpPacket::parse(&packet).ok()?;
+        if p.header.source.is_ipv6() || p.header.dont_fragment {
+            return None;
+        }
+        let prefix = p.prefix.len();
+        let chunk = mtu.checked_sub(prefix)? & !7;
+        let offset = p.fragment.map_or(0, |f| usize::from(f.offset));
+        let more = p.fragment.is_some_and(|f| f.more);
+        if chunk == 0 || offset + p.payload.len() > 65535 - 20 || more && p.payload.len() % 8 != 0 {
+            return None;
+        }
+        let id = u32::from(p.header.id);
+        let mut copied = Vec::new();
+        let mut options = &p.prefix[20..];
+        while let Some(&kind) = options.first() {
+            match kind {
+                0 => break,
+                1 => options = &options[1..],
+                _ => {
+                    let len = usize::from(*options.get(1)?);
+                    if len < 2 {
+                        return None;
+                    }
+                    let (data, rest) = options.split_at_checked(len)?;
+                    if kind & 0x80 != 0 {
+                        copied.extend_from_slice(data);
+                    }
+                    options = rest;
+                }
+            }
+        }
+        copied.resize(copied.len().next_multiple_of(4), 0);
+        Some(Self {
+            packet,
+            pos: 0,
+            id,
+            prefix,
+            next_header: 9,
+            chunk,
+            meta,
+            forwarded: Some(Forwarded {
+                offset,
+                more,
+                copied,
+            }),
         })
     }
     pub fn done(&self) -> bool {
@@ -85,9 +146,23 @@ impl Transmit {
             part.extend_from_slice(&(self.pos as u16 | u16::from(more)).to_be_bytes());
             part.extend_from_slice(&self.id.to_be_bytes());
         } else {
-            part[2..4].copy_from_slice(&((self.prefix + end - start) as u16).to_be_bytes());
+            #[cfg(feature = "routing")]
+            let (pos, mf) = if let Some(f) = &self.forwarded {
+                if self.pos + f.offset != 0 {
+                    part.truncate(20);
+                    part.extend_from_slice(&f.copied);
+                    part[0] = 0x40 | (part.len() / 4) as u8;
+                }
+                (self.pos + f.offset, more || f.more)
+            } else {
+                (self.pos, more)
+            };
+            #[cfg(not(feature = "routing"))]
+            let (pos, mf) = (self.pos, more);
+            let length = part.len() + (end - start);
+            part[2..4].copy_from_slice(&(length as u16).to_be_bytes());
             part[4..6].copy_from_slice(&(self.id as u16).to_be_bytes());
-            let offset = (self.pos / 8) as u16 | if more { 0x2000 } else { 0 };
+            let offset = (pos / 8) as u16 | if mf { 0x2000 } else { 0 };
             part[6..8].copy_from_slice(&offset.to_be_bytes());
             fill_v4_checksum(&mut part).unwrap();
         }

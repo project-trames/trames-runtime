@@ -170,3 +170,96 @@ fn namespace_topology_and_automatic_names_grow_past_legacy_slots() {
     assert!(graph.read().unwrap().devices(id).is_empty());
     assert!(graph.read().unwrap().devices(peer).is_empty());
 }
+#[test]
+fn namespace_routes_keep_linux_order_and_per_device_broadcast_scope() {
+    let net = crate::Network::new(crate::NetworkMode::Loopback)
+        .isolated()
+        .unwrap();
+    let ns = net.namespace_id();
+    let mut g = net.1.graph.write().unwrap();
+    let a = g.create_dummy(ns, b"edge0").unwrap();
+    let b = g.create_dummy(ns, b"edge1").unwrap();
+    let addr = |s: &str, prefix: u8| Address {
+        ip: s.parse().unwrap(),
+        prefix,
+    };
+    for (index, v4, v6) in [
+        (a, addr("192.0.2.1", 24), addr("fd01::1", 64)),
+        (b, addr("198.51.100.2", 31), addr("fd02::1", 64)),
+    ] {
+        g.change_link(ns, index, None, None, Some(true), None, None, None, None)
+            .unwrap();
+        g.address(ns, index, v4, true, false).unwrap();
+        g.address(ns, index, v6, true, false).unwrap();
+    }
+    let broadcast = "192.0.2.255".parse().unwrap();
+    assert!(g.directed_broadcast(ns, Some(a), broadcast));
+    assert!(!g.directed_broadcast(ns, Some(b), broadcast));
+    assert!(!g.directed_broadcast(ns, None, "198.51.100.3".parse().unwrap()));
+    for (network, peer) in [
+        (addr("203.0.113.0", 24), addr("203.0.113.5", 32)),
+        (addr("2001:db8:55::", 64), addr("2001:db8:55::5", 128)),
+    ] {
+        for device in [b, a] {
+            g.route(
+                ns,
+                Route {
+                    destination: network,
+                    device,
+                    metric: 100,
+                    gateway: None,
+                    onlink: false,
+                    protocol: 3,
+                },
+                true,
+                false,
+                false,
+            )
+            .unwrap();
+        }
+        assert_eq!(g.source(ns, peer.ip).unwrap().1, b);
+        let bound = RouteContext {
+            device: Some(a),
+            ..Default::default()
+        };
+        assert_eq!(g.source_for(ns, peer.ip, bound).unwrap().1, a);
+        let precise = Route {
+            destination: peer,
+            device: a,
+            metric: 200,
+            gateway: None,
+            onlink: false,
+            protocol: 3,
+        };
+        g.route(ns, precise, true, false, false).unwrap();
+        assert_eq!(g.source(ns, peer.ip).unwrap().1, a);
+        g.route(ns, precise, false, false, false).unwrap();
+        let invalid = Route {
+            destination: Address {
+                prefix: peer.prefix + 1,
+                ..peer
+            },
+            ..precise
+        };
+        assert_eq!(g.route(ns, invalid, true, false, false), Err(NetError(95)));
+        assert_eq!(
+            g.policy_route(
+                ns,
+                100,
+                PolicyRoute {
+                    route: invalid,
+                    kind: 1
+                },
+                true,
+                false,
+                false
+            ),
+            Err(NetError(22))
+        );
+    }
+    g.change_link(ns, b, None, None, Some(false), None, None, None, None)
+        .unwrap();
+    for dst in ["203.0.113.5", "2001:db8:55::5"] {
+        assert_eq!(g.source(ns, dst.parse().unwrap()).unwrap().1, a);
+    }
+}

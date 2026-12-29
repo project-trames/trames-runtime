@@ -237,7 +237,7 @@ impl Topology {
             return Err(NetError(95));
         }
         let route = entry.route;
-        if route.destination != route.destination.network() {
+        if !route.destination.is_network() {
             return Err(NetError(22));
         }
         if !matches!(entry.kind, 6..=9) {

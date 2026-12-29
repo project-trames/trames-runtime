@@ -10,6 +10,8 @@
 pub mod autoconf;
 mod cache;
 mod control;
+#[cfg(feature = "routing")]
+mod routing;
 use crate::{
     device::{Device, Packet, PacketMeta},
     iface::{Interface, IpCidr},
@@ -95,7 +97,9 @@ pub struct Port {
     limit: usize,
     config: Config,
     stats: Stats,
-    rx: VecDeque<Packet>,
+    rx: VecDeque<Received>,
+    #[cfg(feature = "routing")]
+    router_v6: bool,
     tx: VecDeque<Frame>,
     cache: BTreeMap<IpAddr, cache::Entry>,
     deadlines: BTreeSet<(Instant, IpAddr)>,
@@ -103,6 +107,11 @@ pub struct Port {
     pending: usize,
     #[cfg(feature = "autoconf")]
     link: autoconf::Link,
+}
+struct Received {
+    packet: Packet,
+    #[cfg(feature = "routing")]
+    group: bool,
 }
 impl Port {
     /// MTU excludes Ethernet headers and FCS. The record limit bounds each
@@ -120,6 +129,8 @@ impl Port {
             config: Config::default(),
             stats: Stats::default(),
             rx: VecDeque::new(),
+            #[cfg(feature = "routing")]
+            router_v6: false,
             tx: VecDeque::new(),
             cache: BTreeMap::new(),
             deadlines: BTreeSet::new(),
@@ -212,11 +223,10 @@ impl Port {
         self.config.addresses.iter().any(|a| a.address() == addr)
     }
     fn broadcast(&self, addr: Ipv4Addr) -> bool {
-        self.config.addresses.iter().any(|a| {
-            a.prefix_len() < 31
-                && a.contains(addr.into())
-                && addr.to_bits().trailing_ones() >= 32 - u32::from(a.prefix_len())
-        })
+        self.config
+            .addresses
+            .iter()
+            .any(|a| a.is_broadcast(addr.into()))
     }
     /// Unicast neighbor selected for this destination. Multicast and
     /// broadcast delivery do not use a gateway.
@@ -319,7 +329,11 @@ impl Port {
         if self.rx.len() >= self.limit {
             return Err(Error::Exhausted);
         }
-        self.rx.push_back((f.payload[..n].to_vec(), meta));
+        self.rx.push_back(Received {
+            packet: (f.payload[..n].to_vec(), meta),
+            #[cfg(feature = "routing")]
+            group: f.destination[0] & 1 != 0,
+        });
         Ok(true)
     }
 
@@ -358,10 +372,10 @@ impl Device for Port {
         self.link.mtu
     }
     fn receive(&mut self) -> Option<Packet> {
-        self.rx.pop_front()
+        self.rx.pop_front().map(|r| r.packet)
     }
     fn transmit(&mut self, bytes: Vec<u8>, meta: PacketMeta) -> core::result::Result<(), Vec<u8>> {
-        self.send_ip(bytes, meta, false)
+        self.send_ip(bytes, meta, false, None)
     }
 }
 impl Port {
@@ -370,6 +384,7 @@ impl Port {
         bytes: Vec<u8>,
         meta: PacketMeta,
         managed_v6: bool,
+        next_hop: Option<IpAddr>,
     ) -> core::result::Result<(), Vec<u8>> {
         if self.tx.len() >= self.limit {
             return Err(bytes);
@@ -400,7 +415,7 @@ impl Port {
             self.data(mac, bytes);
         } else if matches!(destination,IpAddr::V4(v) if self.broadcast(v)) {
             self.data(BROADCAST, bytes);
-        } else if let Some(next) = self.next_hop_from(source, destination) {
+        } else if let Some(next) = next_hop.or_else(|| self.next_hop_from(source, destination)) {
             self.forward(next, bytes);
             #[cfg(feature = "autoconf")]
             if let IpAddr::V6(src) = source

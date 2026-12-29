@@ -147,6 +147,9 @@ impl Port {
                 target: nd.target,
                 mac: Some(self.mac),
                 advertisement: Some(Flags {
+                    #[cfg(feature = "routing")]
+                    router: self.router_v6,
+                    #[cfg(not(feature = "routing"))]
                     router: false,
                     solicited: !dad,
                     override_mac: true,

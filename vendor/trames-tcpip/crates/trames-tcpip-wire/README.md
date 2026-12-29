@@ -14,6 +14,12 @@ The `link` module includes Ethernet/IPv4 ARP. The `dhcpv4` module parses the pri
 
 ## Highlights
 
+Use `ip::decrement_hop_limit` after validating a transit packet. It
+updates IPv4 TTL and the header checksum or IPv6 Hop Limit. An expired
+packet stays intact for an ICMP quotation. The optional
+[core router](https://github.com/project-trames/trames-tcpip/blob/main/docs/routing.md)
+adds next-hop selection and per-link queues.
+
 `dns` reads and writes questions and resource records, preserves binary
 labels and TXT strings, expands compressed names, and frames messages for
 TCP. Use `Question::matches_reply` before accepting a truncated reply and
@@ -46,7 +52,7 @@ Add `trames-tcpip-wire` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-trames-tcpip-wire = "0.12"
+trames-tcpip-wire = "0.13"
 ```
 
 Emit and parse an IPv4 UDP packet:

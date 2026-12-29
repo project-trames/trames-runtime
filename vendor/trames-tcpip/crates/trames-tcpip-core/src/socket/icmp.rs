@@ -115,10 +115,10 @@ impl Socket {
     }
     pub(crate) fn output(
         &mut self,
-        source: impl FnOnce(IpAddr) -> Option<IpAddr>,
+        source: impl FnOnce(IpAddr, u32) -> Option<IpAddr>,
     ) -> Option<(Vec<u8>, PacketMeta)> {
         let (m, data) = self.tx.dequeue().ok()?;
-        let src = m.local.or_else(|| source(m.peer))?;
+        let src = m.local.or_else(|| source(m.peer, m.ip.mark))?;
         let mut h = IpHeader::new(
             src,
             m.peer,

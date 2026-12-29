@@ -14,6 +14,11 @@ pub struct Batch {
     tx: VecDeque<Packet>,
 }
 impl Batch {
+    #[cfg(feature = "routing")]
+    pub(crate) fn clear_link(&mut self) {
+        self.rx.clear();
+        self.tx.clear();
+    }
     /// Capacity is measured in packets independently for each direction.
     pub fn new(mtu: usize, capacity: usize) -> Self {
         Self {

@@ -110,6 +110,29 @@ pub fn fill_v4_checksum(bytes: &mut [u8]) -> Result<()> {
 pub fn valid_v4_checksum(bytes: &[u8]) -> bool {
     v4_header_len(bytes).is_ok_and(|n| checksum::internet(&bytes[..n]) == 0)
 }
+/// Consume a forwarding hop on a previously validated IP packet. Returns
+/// `false` without changing the header when TTL or Hop Limit has expired.
+/// IPv4 options are included in the updated header checksum. This operation
+/// does not inspect the payload or validate the original checksum.
+pub fn decrement_hop_limit(bytes: &mut [u8]) -> Result<bool> {
+    let offset = match bytes.first().ok_or(Error::Short)? >> 4 {
+        4 => {
+            v4_header_len(bytes)?;
+            8
+        }
+        6 if bytes.len() >= 40 => 7,
+        6 => return Err(Error::Short),
+        _ => return Err(Error::Invalid),
+    };
+    if bytes[offset] <= 1 {
+        return Ok(false);
+    }
+    bytes[offset] -= 1;
+    if offset == 8 {
+        fill_v4_checksum(bytes)?;
+    }
+    Ok(true)
+}
 pub fn set_flow_label(bytes: &mut [u8], label: u32) -> Result<()> {
     if bytes.len() < 40 {
         return Err(Error::Short);

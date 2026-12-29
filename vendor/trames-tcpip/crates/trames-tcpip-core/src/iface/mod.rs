@@ -3,6 +3,8 @@ mod forwarder;
 mod fragment;
 mod queues;
 mod source;
+#[cfg(feature = "routing")]
+pub(crate) use fragment::Transmit as Fragments;
 pub use fragment::fragment_ip;
 pub use queues::{FragmentQueue, QueueMap};
 pub use source::{Ipv6Source, select_ipv6_source};
@@ -52,14 +54,36 @@ pub struct IpCidr {
 }
 impl IpCidr {
     pub fn new(addr: IpAddr, prefix: u8) -> Self {
-        assert!(prefix <= if addr.is_ipv4() { 32 } else { 128 });
-        Self { addr, prefix }
+        Self::try_new(addr, prefix).expect("invalid IP prefix length")
+    }
+    /// Validate a prefix supplied at run time without panicking.
+    pub fn try_new(addr: IpAddr, prefix: u8) -> Option<Self> {
+        (prefix <= if addr.is_ipv4() { 32 } else { 128 }).then_some(Self { addr, prefix })
     }
     pub fn address(&self) -> IpAddr {
         self.addr
     }
     pub fn prefix_len(&self) -> u8 {
         self.prefix
+    }
+    /// Canonical prefix with all host bits cleared, including for a /0.
+    pub fn network(self) -> Self {
+        let n = u32::from(self.prefix);
+        let addr = match self.addr {
+            IpAddr::V4(a) => {
+                IpAddr::V4((a.to_bits() & u32::MAX.checked_shl(32 - n).unwrap_or(0)).into())
+            }
+            IpAddr::V6(a) => {
+                IpAddr::V6((a.to_bits() & u128::MAX.checked_shl(128 - n).unwrap_or(0)).into())
+            }
+        };
+        Self { addr, ..self }
+    }
+    /// IPv4 directed broadcast on this subnet. Both ends of a /31
+    /// point-to-point link are usable unicast addresses.
+    pub fn is_broadcast(self, ip: IpAddr) -> bool {
+        matches!(ip, IpAddr::V4(v) if self.prefix < 31 && self.contains(ip)
+            && v.to_bits().trailing_ones() >= 32 - u32::from(self.prefix))
     }
     pub fn contains(self, ip: IpAddr) -> bool {
         let same = match (self.addr, ip) {
@@ -112,6 +136,10 @@ pub struct Context {
     filled: Vec<SocketAddr>,
 }
 impl Context {
+    #[cfg(feature = "routing")]
+    pub(crate) fn addresses(&self) -> &[IpCidr] {
+        &self.addresses
+    }
     // Reserve a consecutive run for packets that will be segmented later.
     pub(crate) fn ipv4_id(&mut self, count: usize) -> u16 {
         self.next_id.reserve(count)
@@ -181,6 +209,8 @@ pub struct Interface {
     cx: Context,
     #[cfg(feature = "multicast")]
     multicast: Option<alloc::boxed::Box<multicast::Link>>,
+    #[cfg(all(feature = "routing", feature = "multicast"))]
+    route_index: Option<u32>,
     #[cfg(all(feature = "multicast", feature = "autoconf"))]
     tentative: Vec<core::net::Ipv6Addr>,
     any_ip: bool,
@@ -218,6 +248,8 @@ impl Interface {
             any_ip: false,
             #[cfg(feature = "multicast")]
             multicast: None,
+            #[cfg(all(feature = "routing", feature = "multicast"))]
+            route_index: None,
             #[cfg(all(feature = "multicast", feature = "autoconf"))]
             tentative: Vec::new(),
             retry: None,
@@ -239,13 +271,22 @@ impl Interface {
     pub fn context(&mut self) -> &mut Context {
         &mut self.cx
     }
+    #[cfg(feature = "routing")]
+    pub(crate) fn view(&self) -> &Context {
+        &self.cx
+    }
+    #[cfg(feature = "routing")]
+    pub(crate) fn next_fragment_id(&mut self) -> u32 {
+        self.serial = self.serial.wrapping_add(1);
+        self.serial
+    }
     pub fn set_any_ip(&mut self, enabled: bool) {
         self.any_ip = enabled;
     }
     /// Discard link-local queues without altering socket ownership. A
     /// packet stalled at the device boundary must not cross onto a new
     /// network, nor may fragments from different links be reassembled.
-    #[cfg(feature = "ethernet")]
+    #[cfg(any(feature = "ethernet", feature = "routing"))]
     pub(crate) fn reset_link(&mut self, _seed: u64) {
         #[cfg(feature = "multicast")]
         self.restart_multicast(_seed);
@@ -553,7 +594,7 @@ impl Interface {
                         {
                             udp_loop = Some(u.multicast_loop());
                         }
-                        let output = u.output(&mut self.cx, &mut mtu, device.fragments_at_egress());
+                        let output = u.output(&mut self.cx, &mut mtu, device);
                         if let Some((packet, meta)) = &output
                             && packet[0] >> 4 == 4
                         {
@@ -575,7 +616,13 @@ impl Interface {
                             },
                         )
                     }),
-                    Socket::Icmp(i) => i.output(|peer| self.cx.source_for(peer)),
+                    Socket::Icmp(i) => i.output(|peer, _mark| {
+                        #[cfg(feature = "routing")]
+                        if let Some(path) = device.local_route(&self.cx, None, peer, _mark) {
+                            return Some(path.source);
+                        }
+                        self.cx.source_for(peer)
+                    }),
                 }
             } else {
                 return progress;

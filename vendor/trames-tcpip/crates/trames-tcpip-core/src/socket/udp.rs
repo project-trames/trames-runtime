@@ -442,11 +442,22 @@ impl Socket {
         &mut self,
         cx: &mut crate::iface::Context,
         mtu: &mut usize,
-        egress: bool,
+        device: &impl crate::device::Device,
     ) -> Option<(Vec<u8>, PacketMeta)> {
         let (m, mut packet, start) = self.tx.dequeue_packet().ok()?;
         let dst = m.endpoint.ip();
-        if !egress {
+        let src = m
+            .local_address
+            .filter(|a| !a.is_unspecified() && !a.is_multicast());
+        #[cfg(feature = "routing")]
+        let route = device.local_route(cx, src, dst, m.meta.mark);
+        #[cfg(feature = "routing")]
+        let src = src.or_else(|| route.map(|p| p.source));
+        if !device.fragments_at_egress() {
+            #[cfg(feature = "routing")]
+            if let Some(path) = route {
+                *mtu = (*mtu).min(path.mtu);
+            }
             if dst.is_ipv6() {
                 *mtu = (*mtu).min(cx.ipv6_mtu);
             }
@@ -471,10 +482,7 @@ impl Socket {
                 return None;
             }
         }
-        let src = m
-            .local_address
-            .filter(|a| !a.is_unspecified() && !a.is_multicast())
-            .or_else(|| cx.source_for(dst))?;
+        let src = src.or_else(|| cx.source_for(dst))?;
         let mut h = ip::IpHeader::new(src, dst, ip::UDP);
         h.hop_limit = m.meta.hop_limit.unwrap_or(self.hops);
         h.traffic_class = m.meta.traffic_class;

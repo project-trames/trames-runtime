@@ -6,7 +6,7 @@
 
 <p align="center">
   <code>#![no_std]</code> + <code>alloc</code> · <code>#![forbid(unsafe_code)]</code> · Zero external dependencies · Zero idle wakeups<br>
-  IPv4 &amp; IPv6 · TCP (SACK, RACK-TLP, PRR, ECN, Reno/CUBIC, experimental BBR) · UDP · ICMP · Raw IP · DNS · mDNS &amp; DNS-SD · Flow Admission · Opt-in Private TCP Offloads
+  IPv4 &amp; IPv6 · TCP (SACK, RACK-TLP, PRR, ECN, Reno/CUBIC, experimental BBR) · UDP · ICMP · Raw IP · Multi-interface routing · DNS · mDNS &amp; DNS-SD · Flow Admission · Opt-in Private TCP Offloads
 </p>
 
 <p align="center">
@@ -41,6 +41,20 @@
 
 ---
 
+## Multiple interfaces and routing
+
+Enable `routing` to drive multiple IP devices from one `routing::Router`.
+Each link keeps its own sockets, deadlines, addresses and queues. Select
+an egress and source with `outbound` before opening a socket. Connected
+prefixes, static gateways and learned routes participate in longest-prefix
+selection. Rules can select another table by address, interface or mark.
+
+Forwarding is off by default. Enable it separately per input link and
+address family. The [guide](docs/routing.md) covers route changes, error
+handling and packet ownership. The [two-port example](crates/trames-tcpip-core/examples/routing.rs)
+connects two [isolated Linux networks](validation/0.13/README.md) with
+independent ARP and IPv6 neighbor caches.
+
 ## DNS and service discovery
 
 Enable `dns` to resolve names over UDP with TCP fallback, follow aliases,
@@ -63,7 +77,7 @@ loopback, shared payloads, compatibility and [Linux TAP tests](validation/0.11/R
 
 Enable the `ethernet` feature on `trames-tcpip-core` to put a single-host [`ethernet::Port`](crates/trames-tcpip-core/src/ethernet/mod.rs) below an IP interface. Configure the port and interface together, then use `Port::advance`, `ingest`, `Interface::poll` and `Port::front` / `complete`. A short or failed driver write keeps the frame at the front. Honor both deadlines and keep passing in control frames on backpressure. See the [TAP example](crates/trames-tcpip-core/examples/ip_echo.rs).
 
-The port handles [ARP](https://www.rfc-editor.org/rfc/rfc826) and [IPv6 Neighbor Discovery](https://www.rfc-editor.org/rfc/rfc4861), IP multicast mapping, per-family default gateways, pending packets and unicast reachability probes. Unresolved destinations share a bounded pending budget and never hold up a resolved destination. Inspect `stats()` for eviction and expiry drops. Addresses age lazily without an idle wakeup. VLAN policy, FCS, routing between interfaces and switching stay with the caller. The default feature set keeps the IP-only endpoint.
+The port handles [ARP](https://www.rfc-editor.org/rfc/rfc826) and [IPv6 Neighbor Discovery](https://www.rfc-editor.org/rfc/rfc4861), IP multicast mapping, per-family default gateways, pending packets and unicast reachability probes. Unresolved destinations share a bounded pending budget and never hold up a resolved destination. Inspect `stats()` for eviction and expiry drops. Addresses age lazily without an idle wakeup. Use the optional `routing` module to connect ports. VLAN policy, FCS and switching stay with the caller. The default feature set keeps the IP-only endpoint.
 
 ### Automatic address configuration
 
@@ -225,7 +239,7 @@ and starts a new curve after a timeout.
 
 ## Architecture
 
-`trames-tcpip` cleanly separates borrowed wire parsing from the caller-driven IP/transport engine, keeping routing, Ethernet switching, firewall policy, and host I/O in the embedding runtime:
+The wire crate parses borrowed packets. The core crate drives transports and optional routing. Callers retain control of Ethernet switching, firewall policy and host I/O.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/project-trames/trames-tcpip/main/docs/assets/architecture.svg" alt="trames-tcpip architecture" width="900">
@@ -236,7 +250,7 @@ and starts a new curve after a timeout.
 | Crate | Target | Responsibility |
 | :--- | :--- | :--- |
 | [`trames-tcpip-wire`](crates/trames-tcpip-wire) | `#![no_std]` + `alloc` | Borrowed Ethernet, IPv4, IPv6, ICMP, UDP, and TCP packet views, emitters, caller-selected checksums, truncated ICMP quotation parsing, and reusable packet storage. |
-| [`trames-tcpip-core`](crates/trames-tcpip-core) | `#![no_std]` + `alloc` | `Interface`, generational `SocketSet`, TCP/UDP/ICMP/raw sockets, `Forwarder` flow admission, IP fragmentation/reassembly, `VirtualTcp`, and GSO batch segmentation. |
+| [`trames-tcpip-core`](crates/trames-tcpip-core) | `#![no_std]` + `alloc` | `Interface`, generational `SocketSet`, TCP/UDP/ICMP/raw sockets, `Forwarder` flow admission, IP fragmentation/reassembly, optional `routing::Router`, `VirtualTcp`, and GSO batch segmentation. |
 
 ---
 
@@ -249,7 +263,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.12" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.13" }
 ```
 
 ### Driving an Interface
@@ -497,7 +511,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.12.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.13.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

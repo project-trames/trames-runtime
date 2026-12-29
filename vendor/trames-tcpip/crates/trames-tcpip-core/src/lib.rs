@@ -15,6 +15,8 @@
 //!   `TIME_WAIT` reuse), UDP, ICMP, and raw IP sockets.
 //! - [`storage`]: Bounded byte/record queues and ring buffers.
 //! - Optional `multicast` feature for IGMP, MLD and shared UDP delivery.
+//! - Optional `routing` feature for multiple links, policy routing and
+//!   IPv4 and IPv6 unicast forwarding.
 //! - Optional `dns` for unicast resolution and connection racing, and
 //!   `mdns` for link-local DNS and service discovery.
 //! - [`time`]: Monotonic [`time::Instant`] and [`time::Duration`] types.
@@ -35,6 +37,8 @@ pub mod iface;
 pub mod mdns;
 #[cfg(feature = "multicast")]
 pub mod multicast;
+#[cfg(feature = "routing")]
+pub mod routing;
 pub mod socket;
 pub mod storage;
 pub mod time;

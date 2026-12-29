@@ -18,11 +18,20 @@ pub(super) struct Link {
 }
 
 impl Interface {
+    #[cfg(feature = "routing")]
+    pub(crate) fn set_route_index(&mut self, index: Option<u32>) {
+        self.route_index = index;
+        if self.multicast.is_some() {
+            self.enable_multicast(index.unwrap_or(0));
+        }
+    }
     /// Enable IGMP and MLD, including implicit all-hosts and solicited-node
     /// listeners. A socket subscription also enables the default link
     /// (index zero). A nonzero index supplies missing receive metadata and
     /// rejects multicast received on other links.
     pub fn enable_multicast(&mut self, index: u32) {
+        #[cfg(feature = "routing")]
+        let index = self.route_index.unwrap_or(index);
         let seed = self.cx.config.random_seed;
         let link = self.multicast.get_or_insert_with(|| {
             Box::new(Link {

@@ -371,3 +371,33 @@ fn dhcpv4_round_trip_and_truncated_or_ambiguous_options() {
     bytes[end..end + 4].copy_from_slice(&[6, 1, 1, 255]);
     assert!(Message::parse(&bytes).is_err());
 }
+#[test]
+fn hop_consumption_preserves_options_and_expired_input_for_quoting() {
+    use trames_tcpip_wire::ip::{IpHeader, IpPacket, decrement_hop_limit, fill_v4_checksum};
+    for (src, dst) in [("192.0.2.1", "192.0.2.2"), ("fd00::1", "fd00::2")] {
+        let mut h = IpHeader::new(src.parse().unwrap(), dst.parse().unwrap(), 17);
+        h.hop_limit = 2;
+        let mut bytes = vec![0; h.size() + 12];
+        h.emit(&mut bytes, 12).unwrap();
+        if h.source.is_ipv4() {
+            bytes[0] = 0x46;
+            bytes[20..24].copy_from_slice(&[0x94, 4, 0, 0]);
+            fill_v4_checksum(&mut bytes).unwrap();
+        }
+        for n in 0..IpPacket::parse(&bytes).unwrap().prefix.len() {
+            let mut truncated = bytes[..n].to_vec();
+            assert!(decrement_hop_limit(&mut truncated).is_err());
+            assert_eq!(truncated, &bytes[..n]);
+        }
+        assert!(decrement_hop_limit(&mut bytes).unwrap());
+        let parsed = IpPacket::parse(&bytes).unwrap();
+        assert_eq!(parsed.header.hop_limit, 1);
+        assert!(parsed.valid_checksum());
+        if h.source.is_ipv4() {
+            assert_eq!(&parsed.prefix[20..], &[0x94, 4, 0, 0]);
+        }
+        let before = bytes.clone();
+        assert!(!decrement_hop_limit(&mut bytes).unwrap());
+        assert_eq!(bytes, before);
+    }
+}

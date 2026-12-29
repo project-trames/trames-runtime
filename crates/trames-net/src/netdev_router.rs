@@ -179,13 +179,8 @@ impl Topology {
                 if !self.forwarding(namespace, destination.is_ipv6()) {
                     return None;
                 }
-                let ttl = if packet[0] >> 4 == 4 { 8 } else { 7 };
-                if packet[ttl] <= 1 {
+                if !trames_tcpip_core::wire::ip::decrement_hop_limit(packet).ok()? {
                     return None;
-                }
-                packet[ttl] -= 1;
-                if packet[0] >> 4 == 4 {
-                    trames_tcpip_core::wire::ip::fill_v4_checksum(packet).expect("IPv4 header");
                 }
                 if !self.hook(
                     namespace,

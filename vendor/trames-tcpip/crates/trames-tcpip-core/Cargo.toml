@@ -11,10 +11,11 @@ keywords = ["tcp", "udp", "ip", "tun", "no-std"]
 categories = ["network-programming", "no-std"]
 
 [dependencies]
-trames-tcpip-wire = { path = "../trames-tcpip-wire", version = "=0.12.0" }
+trames-tcpip-wire = { path = "../trames-tcpip-wire", version = "=0.13.0" }
 
 [features]
 default = []
+routing = []
 ethernet = []
 multicast = []
 autoconf = ["ethernet"]

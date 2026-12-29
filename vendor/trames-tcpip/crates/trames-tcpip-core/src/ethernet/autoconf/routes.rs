@@ -56,23 +56,16 @@ impl Policy {
     }
     pub(super) fn default_router(&self) -> Option<Ipv6Addr> {
         self.select(None, |r| r.prefix.prefix_len() == 0)
+            .map(|r| r.via)
     }
-    fn select(
-        &self,
-        source: Option<Ipv6Addr>,
-        matches: impl Fn(&Route) -> bool,
-    ) -> Option<Ipv6Addr> {
+    fn select(&self, source: Option<Ipv6Addr>, matches: impl Fn(&Route) -> bool) -> Option<Route> {
         self.ranked(source, |r| !r.failed && matches(r))
             .or_else(|| self.ranked(source, matches))
     }
     // A bound source can constrain the choice of upstream. Among equal
     // destination prefixes prefer its advertisers before comparing router
     // preferences (RFC 8028 section 3.2). Keep more-specific routes first.
-    fn ranked(
-        &self,
-        source: Option<Ipv6Addr>,
-        matches: impl Fn(&Route) -> bool,
-    ) -> Option<Ipv6Addr> {
+    fn ranked(&self, source: Option<Ipv6Addr>, matches: impl Fn(&Route) -> bool) -> Option<Route> {
         let mut routes = self.routes.iter().filter(|r| matches(r));
         let first = routes.next()?;
         if let Some(ip) = source
@@ -81,11 +74,11 @@ impl Policy {
         {
             for route in routes.take_while(|r| r.prefix.prefix_len() == first.prefix.prefix_len()) {
                 if self.advertised(route.via, ip) {
-                    return Some(route.via);
+                    return Some(*route);
                 }
             }
         }
-        Some(first.via)
+        Some(*first)
     }
     pub(in crate::ethernet) fn via(
         &self,
@@ -93,6 +86,14 @@ impl Policy {
         src: Option<Ipv6Addr>,
         dst: Ipv6Addr,
     ) -> Option<Ipv6Addr> {
+        self.route(addrs, src, dst).map(|(_, hop)| hop)
+    }
+    pub(in crate::ethernet) fn route(
+        &self,
+        addrs: &[IpCidr],
+        src: Option<Ipv6Addr>,
+        dst: Ipv6Addr,
+    ) -> Option<(IpCidr, Ipv6Addr)> {
         let dest = IpAddr::V6(dst);
         if self.routes.is_empty()
             || dst.is_unicast_link_local()
@@ -102,9 +103,17 @@ impl Policy {
             return None;
         }
         self.select(src, |r| r.prefix.contains(dest))
+            .map(|r| (r.prefix, r.via))
     }
     pub(crate) fn source(&self, addrs: &[IpCidr], dst: Ipv6Addr) -> Option<Ipv6Addr> {
-        let via = self.via(addrs, None, dst);
+        self.source_via(addrs, dst, self.via(addrs, None, dst))
+    }
+    pub(crate) fn source_via(
+        &self,
+        addrs: &[IpCidr],
+        dst: Ipv6Addr,
+        via: Option<Ipv6Addr>,
+    ) -> Option<Ipv6Addr> {
         // Dynamic metadata is published in address order, after all
         // static addresses. Walk it once even with many assigned prefixes.
         let mut metadata = self.sources.iter().peekable();
@@ -177,10 +186,13 @@ impl Link {
         if self.failed.is_empty() || dest == via {
             return None;
         }
-        let best = self.policy.ranked(Some(source), |r| {
-            r.prefix.contains(dest)
-                && (r.via == via || self.failed.get(&r.via).is_some_and(|&at| at <= now))
-        })?;
+        let best = self
+            .policy
+            .ranked(Some(source), |r| {
+                r.prefix.contains(dest)
+                    && (r.via == via || self.failed.get(&r.via).is_some_and(|&at| at <= now))
+            })?
+            .via;
         if best == via {
             return None;
         }

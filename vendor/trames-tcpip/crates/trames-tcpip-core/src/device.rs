@@ -37,6 +37,17 @@ pub trait Device {
     fn ipv6_mtu(&self) -> usize {
         self.mtu()
     }
+    /// Optional bound-link route for source selection and transport sizing.
+    #[cfg(feature = "routing")]
+    fn local_route(
+        &self,
+        _cx: &crate::iface::Context,
+        _source: Option<core::net::IpAddr>,
+        _destination: core::net::IpAddr,
+        _mark: u32,
+    ) -> Option<crate::routing::Path> {
+        None
+    }
     /// A router can accept whole datagrams and fragment them after selecting
     /// the actual egress link. Ordinary IP devices (including TUN) receive
     /// MTU-sized packets. This does not change MSS or clear IPv4 DF.
@@ -72,6 +83,10 @@ pub struct Loopback {
     queue: VecDeque<(Vec<u8>, PacketMeta)>,
 }
 impl Loopback {
+    #[cfg(feature = "routing")]
+    pub(crate) fn clear_link(&mut self) {
+        self.queue.clear();
+    }
     pub fn new(mtu: usize) -> Self {
         Self {
             mtu,

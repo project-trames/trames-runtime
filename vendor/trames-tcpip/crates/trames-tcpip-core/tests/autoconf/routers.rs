@@ -431,3 +431,48 @@ fn prefix_only_advertisements_overlap_without_creating_addresses_or_routes() {
     assert_eq!(src(&mut i), addr("2001:db8:8::2"));
     assert_eq!(i.ip_addrs().len(), 3);
 }
+#[cfg(feature = "routing")]
+#[test]
+fn multi_link_lookup_includes_ra_specific_routes_and_follows_their_lifetime() {
+    use trames_tcpip_core::{
+        iface::SocketSet,
+        routing::{Link, Query, Router},
+    };
+    let mut r = Router::new();
+    for index in 1..=2 {
+        let (mut c, mut i) = start_v6();
+        routers(&mut c, &mut i);
+        if index == 2 {
+            let options = rio("2001:db8:8::", 64, 0, 3);
+            c.ingest(&advertisement(B, 0, 20, &options), Default::default())
+                .unwrap();
+        }
+        let mut link = Link::new(c, i, SocketSet::new(vec![]));
+        link.metric = index;
+        r.attach(index, link).unwrap();
+    }
+    r.advance(ms(3000));
+    let q = Query::new(addr(DEST).into());
+    let p = r.lookup(ms(3000), q).unwrap();
+    assert_eq!((p.index, p.prefix.prefix_len()), (2, 64));
+    assert_eq!(p.next_hop, addr(B));
+    assert_eq!(p.source, addr("2001:db8:2::2"));
+    r.advance(ms(6000));
+    let p = r.lookup(ms(6000), q).unwrap();
+    assert_eq!((p.index, p.prefix.prefix_len()), (1, 0));
+    assert_eq!(p.next_hop, addr(A));
+    let route = trames_tcpip_core::routing::Route::via(
+        trames_tcpip_core::iface::IpCidr::new(q.destination, 128),
+        1,
+        addr(B).into(),
+    );
+    r.add_route(route).unwrap();
+    let explicit = r.lookup(ms(6000), q).unwrap();
+    assert_eq!(explicit.next_hop, addr(B));
+    assert_eq!(explicit.source, addr("2001:db8:2::2"));
+    r.remove_route(route).unwrap();
+    r.down(1).unwrap();
+    assert_eq!(r.lookup(ms(6000), q).unwrap().index, 2);
+    r.up(1, ms(6001), 0x1234).unwrap();
+    assert_eq!(r.lookup(ms(6001), q).unwrap().index, 2);
+}

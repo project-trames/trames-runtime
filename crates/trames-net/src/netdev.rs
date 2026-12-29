@@ -9,6 +9,7 @@ use core::{
 };
 use trames_shared::prelude::*;
 use trames_shared::sync::{ControlRwLock as RwLock, Mutex};
+use trames_tcpip_core::iface::IpCidr;
 /// The same loopback flag is shared by topology and its packet-stack view.
 /// This metadata does not publish packet/guest bytes.
 pub(crate) struct Loopback(AtomicBool);
@@ -260,37 +261,19 @@ pub(crate) fn source_address(addresses: &[Address], destination: IpAddr) -> Opti
 }
 
 impl Address {
+    fn cidr(self) -> Option<IpCidr> {
+        IpCidr::try_new(self.ip, self.prefix)
+    }
     pub fn contains(self, ip: IpAddr) -> bool {
-        match (self.ip, ip) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => {
-                (u32::from(a) ^ u32::from(b)).leading_zeros() >= u32::from(self.prefix)
-            }
-            (IpAddr::V6(a), IpAddr::V6(b)) => {
-                (u128::from(a) ^ u128::from(b)).leading_zeros() >= u32::from(self.prefix)
-            }
-            _ => false,
-        }
+        self.cidr().is_some_and(|prefix| prefix.contains(ip))
+    }
+    fn is_network(self) -> bool {
+        self.cidr().is_some_and(|prefix| prefix.network() == prefix)
     }
     pub fn network(self) -> Self {
-        let ip = match self.ip {
-            IpAddr::V4(a) => IpAddr::V4(
-                (u32::from(a)
-                    & u32::MAX
-                        .checked_shl(32 - u32::from(self.prefix))
-                        .unwrap_or(0))
-                .into(),
-            ),
-            IpAddr::V6(a) => IpAddr::V6(
-                (u128::from(a)
-                    & u128::MAX
-                        .checked_shl(128 - u32::from(self.prefix))
-                        .unwrap_or(0))
-                .into(),
-            ),
-        };
         Self {
-            ip,
-            prefix: self.prefix,
+            ip: IpCidr::new(self.ip, self.prefix).network().address(),
+            ..self
         }
     }
 }
@@ -1252,10 +1235,7 @@ impl Topology {
         add: bool,
         replace: bool,
     ) -> Result<()> {
-        if address.prefix > if address.ip.is_ipv4() { 32 } else { 128 }
-            || address.ip.is_unspecified()
-            || address.ip.is_multicast()
-        {
+        if address.cidr().is_none() || address.ip.is_unspecified() || address.ip.is_multicast() {
             return Err(NetError(22));
         }
         let d = self.devices.get(&(id, index)).ok_or(NetError(19))?;
@@ -1336,7 +1316,7 @@ impl Topology {
         let d = self.devices.get(&(id, route.device)).ok_or(NetError(19))?;
         let up = self.device_up(d);
         if d.kind == DeviceKind::Direct && !self.spaces[&id].managed_uplink
-            || route.destination != route.destination.network()
+            || !route.destination.is_network()
         {
             return Err(NetError(95));
         }
@@ -1463,8 +1443,11 @@ impl Topology {
     }
     pub(super) fn directed_broadcast(&self, id: u64, interface: Option<u32>, ip: Ipv4Addr) -> bool {
         let range = (id, interface.unwrap_or(0))..=(id, interface.unwrap_or(u32::MAX));
-        self.devices.range(range).any(|(_,d)| d.addresses.iter().any(|a|
-            matches!(a.ip, IpAddr::V4(local) if a.prefix<=30 && u32::from(local) | u32::MAX.checked_shr(a.prefix.into()).unwrap_or(0)==u32::from(ip))))
+        self.devices.range(range).any(|(_, d)| {
+            d.addresses
+                .iter()
+                .any(|a| a.cidr().is_some_and(|p| p.is_broadcast(ip.into())))
+        })
     }
     pub fn interface_address(&self, id: u64, index: u32, ipv4: bool) -> Option<IpAddr> {
         self.devices

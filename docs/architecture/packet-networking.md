@@ -14,6 +14,15 @@ the [upstream source](https://github.com/project-trames/trames-tcpip).
 `trames-net` owns the Linux socket API, policy, routing, neighbors, Ethernet
 and native egress. Hosted and Guest callers use the same protocol implementation.
 
+The namespace tables and netlink handlers use the stack's `IpCidr` for
+prefix validation, network addresses and directed broadcast detection.
+The forwarding hook calls `wire::ip::decrement_hop_limit` exactly once
+after choosing an egress and before the forward filter. Linux rule order,
+route ties, marks and connection tracking stay in `trames-net`. The
+[multi-interface router](../../vendor/trames-tcpip/docs/routing.md)
+is an optional driver for standalone embeddings. Runtime does not enable
+an additional routing pass on guest traffic.
+
 Each node supplies its own address list, entropy seed, monotonic clock and
 queue-backed IP port. The interface indexes listeners, connected tuples,
 pending work and deadlines. Handles distinguish generations of a reused

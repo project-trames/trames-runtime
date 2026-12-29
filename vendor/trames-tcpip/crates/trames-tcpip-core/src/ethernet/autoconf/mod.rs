@@ -119,7 +119,7 @@ fn valid(ip: Ipv4Addr) -> bool {
 }
 
 pub struct Client {
-    port: Port,
+    pub(super) port: Port,
     base: Config,
     dhcp: Option<dhcp::State>,
     v6: Option<slaac::State>,
@@ -433,7 +433,7 @@ impl Device for Client {
         self.port.receive()
     }
     fn transmit(&mut self, b: Vec<u8>, meta: PacketMeta) -> core::result::Result<(), Vec<u8>> {
-        self.port.send_ip(b, meta, self.v6.is_some())
+        self.port.send_ip(b, meta, self.v6.is_some(), None)
     }
 }
 
