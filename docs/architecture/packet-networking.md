@@ -246,19 +246,54 @@ segment, unknown flow or change in eligibility hands the channel and
 unprocessed input back in order. Control operations recover the same
 slot generations, ready events, counters, partial frames and write offsets
 before accessing sockets. NAT, packet observation, raw input, filtering and
-policy routes retain ordinary packet processing. These queues cover the
-Hosted Wire link. Guest split rings, external devices, TUN and TAP retain
-their own queue arrangements.
+policy routes retain ordinary packet processing. Hosted Wire and the
+private Guest NIC share this transport handoff. Their framing, queue
+selection and readiness sources remain device specific.
 
 ### Private Guest gateway
 
-A Session monitor terminating a private outbound grant can negotiate TCP
-segmentation with its Guest. For boards with at least 512 MiB of RAM, each
-split ring reserves 32 slots of 64 KiB, adding 3 MiB across both rings
-compared with the original two sets of 256 slots of 2 KiB. The offer and
-acknowledgement occupy unused words after the TX available ring and its event
-index. An old peer never acknowledges the offer. Smaller boards, external
-streams, TAP and vhost use their existing layouts.
+The HVF and WHPX monitors negotiate a private, fixed set of virtio-net
+split rings at boot for a terminating gateway. A Guest carrying the
+`TRMSMQ01` boot tag can accept a `NET2` grant. The monitor uses the
+active CPU count, capped at 64 pairs and one pair per 128 MiB of boot
+RAM. It reduces the count until all pairs fit together on one side of
+the device hole. The kernel checks the complete extent against the launch
+prefix, RAM limit and CPU grant before acknowledging any pair. Ring
+indices and doorbell offsets stay fixed for the life of the device.
+
+At 512 MiB or more, each pair reserves two rings with 32 slots of 64 KiB
+plus ring metadata. The TCP offload offer and acknowledgement occupy
+unused words after each TX available ring and its event index. An older
+monitor, older kernel or single CPU uses the original `NET1` pair with
+the same optional offload negotiation. Below 512 MiB the device uses a
+single pair with 256 slots of 2 KiB per ring. Framed Ethernet streams
+and the inherited Linux vhost TAP remain single-pair devices.
+
+For external TCP the kernel and monitor derive the same queue index from
+the wire addresses and ports in either direction. The NET2 mapping uses
+`QueueMap::with_port_striping` with seed `0x54524d534d513031`. Sequential
+ephemeral ports advance across queues within a 256-port block. Arbitrary
+flows can share a queue. A different queue cannot open a second native
+connection for the same tuple. Queue zero owns router traffic, publications,
+DNS, non-TCP traffic and fragment reassembly. A completed external TCP
+datagram can move from queue zero to its owner after reassembly.
+
+The Guest moves a pair's cursors, posted slots and backlog together with
+its established sockets. Each pair signals its own waiting operations.
+The existing shared interrupt also signals the fabric for control traffic
+and deadlines. A wait registration can inspect driver state without
+reclaiming unrelated queues. A control change reserves active queues
+before restoration and releases its permits on contention. A busy
+queue yields its next admission to a waiting control operation.
+
+The monitor keeps independent connection tables, native sockets and
+timers for each pair. Its existing event loop combines native waits and
+rotates the first pair on each turn. A vCPU handling a TX doorbell can
+advance a burst of at least four outstanding descriptors on its pair.
+Only one caller advances each pair at a time. A contended caller skips
+that turn and the doorbell wakes the event loop. No new thread or exit
+is required to assist. This is a private board ABI with a shared interrupt.
+It has no guest-programmable RSS table or run-time queue resizing.
 
 Only a negotiated descriptor can carry a TCPv4 or TCPv6 batch. The virtio
 header declares the TCP payload limit and header length. There are no partial
@@ -283,7 +318,30 @@ checked IP record directly to `Interface::receive_tcp`. This still runs
 TCP sequence, timestamp, checksum and window checks and accounts for the
 original segment count. A pending record, changed socket or new observer
 returns the packet to ordered processing with its segmentation metadata.
-Both directions continue to use the Session's one pair of split rings.
+When a control packet precedes a batch, the Guest retains the suffix
+for the next turn so that expanding several aggregates cannot overrun
+the transit port. A `TRMSMQ01` image also supports RX refill notifications
+on a single pair, including the small-memory layout. When such a ring
+runs out of slots, the monitor arms a refill doorbell and retains the
+unsent suffix of one bounded turn. It suspends native readiness for that
+pair until the Guest returns space. The remaining queues continue
+independently. An older kernel keeps the original drop-on-full policy.
+
+When a Session exits normally, the last executor gives closing TCP
+connections on the Guest NIC one shared second to receive their final
+ACKs. It subscribes to the existing completion signal before processing
+the rings and releases the fabric before waiting for a completion or
+protocol deadline. Acknowledged FINs no longer turn into resets during
+namespace teardown. An ordinary descriptor close keeps its asynchronous
+behavior. An aborted Session or namespace drop skips this wait.
+
+The gateway can acknowledge Guest data before the host socket accepts
+the last bytes. After joining the vCPUs, the monitor gives streams that
+received a Guest FIN one additional second in total to write this suffix.
+It waits for native writability across all pairs without holding a fabric
+lock. It accepts no new connections during this step. These bounds apply
+only after the application has finished. If a peer never reads, either
+side can still discard pending data on timeout.
 
 ## Linux controls
 
@@ -421,6 +479,9 @@ contention, bidirectional traffic, queue reads and cross-version transfers.
 The [0.14 report](../validation/trames-tcpip-ingress-20261229.md) measures
 Hosted gateway concurrency, Wire throughput and latency, and Guest
 transfers over the private virtio link.
+The [0.15 report](../validation/trames-tcpip-guest-queues-20261229.md)
+compares one, two, four and eight Guest queue pairs on a fixed CPU grant,
+including throughput, CPU cost, concurrent echo latency and mixed versions.
 
 ## Validation checkpoint — 2026-11-17
 

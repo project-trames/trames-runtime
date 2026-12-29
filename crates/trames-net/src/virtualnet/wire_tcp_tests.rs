@@ -513,6 +513,9 @@ fn driver_arms_cork_deadline_and_delivers_data_edge_without_an_application_turn(
     assert!(timer <= Instant::now() + Duration::from_millis(205));
     let active = |socket: &ApiSocket| endpoint(socket).unwrap().owner.data.borrow().is_some();
     assert!(active(&tx) && active(&rx));
+    assert_eq!(tx.wait_delay(), None);
+    assert_eq!(rx.wait_interests().1, None);
+    assert!(active(&tx) && active(&rx), "observer recalled a transport");
     std::thread::sleep(timer.saturating_duration_since(Instant::now()) + Duration::from_millis(2));
     turn(&lab.a);
     let until = Instant::now() + Duration::from_secs(3);

@@ -23,8 +23,9 @@ pub mod virtio;
 #[cfg(not(target_os = "none"))]
 pub use host_wait::{wait, wait_with_fds};
 mod wait;
+pub use virtualnet::WireQueueStats;
 #[cfg(not(target_os = "none"))]
-pub use virtualnet::{WireQueueStats, WireSource, WireWait};
+pub use virtualnet::{WireSource, WireWait};
 pub use wait::WaitSource;
 mod hybrid;
 mod interfaces;
@@ -508,9 +509,9 @@ impl Network {
     }
     pub fn finish(&self) {
         if let Some(stack) = self.1.stack.get() {
-            stack.finish();
+            stack.finish_session();
         } else if let Backend::Virtual(n) = &self.0 {
-            n.finish();
+            n.finish_session();
         }
     }
     pub fn socket(&self, family: u32, kind: u32, protocol: u32) -> Result<Arc<Socket>> {

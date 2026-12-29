@@ -73,6 +73,18 @@ The `async` feature exposes `asynchronous::Driver` and `AsyncDevice` without add
 
 `iface::QueueMap` assigns both directions and ICMP reports to the same owner. Independent owners can process their own socket sets concurrently. Use `iface::FragmentQueue` to reassemble fragmented IP traffic before transport dispatch.
 
+With a sequential ephemeral port allocator you can opt into
+`QueueMap::with_port_striping`. Within each 256-port block, adjacent
+ports for the same peer advance to the next queue. Keep the same count,
+seed and policy for both directions for the lifetime of each flow.
+
+For private multiqueue devices, `TcpQueue::set_tcp_offload` enables a
+negotiated maximum IP record size on one queue. Each transmit credit then
+covers one descriptor. `TcpQueue::receive_direct` delivers checked
+`TcpIngress` records from stable slots into the assigned sockets. Queued
+input takes precedence. Keep a rejected record and the remaining suffix
+in order, and poll for output and timers after each batch.
+
 For one shared listener, use `iface::TcpQueue` after accepting a connection. Each queue owns the original sockets, protocol deadlines and packet rings for its assigned flows. Keep routing and port allocation on the parent. Poll on I/O and timer events, pass on readiness with the original handles, and drain output in order. Use `poll_with_credit` to bound output to available device slots while continuing to process input. Before control changes or closing, restore the queue to its original interface and table. The application supplies workers and packet steering.
 
 `TcpQueue::receive_slice` accepts a borrowed IP packet from a reusable
@@ -138,7 +150,7 @@ Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.14"
+trames-tcpip-core = "0.15"
 ```
 
 Implement `Device` for your layer-3 packet link, then drive `Interface` on packet arrival, socket I/O, or timer expiry:
@@ -194,7 +206,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.14.0`. The optional Ethernet port handles ARP, NDP and local next hops. Enable `routing` for multi-interface unicast forwarding. Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.15.0`. The optional Ethernet port handles ARP, NDP and local next hops. Enable `routing` for multi-interface unicast forwarding. Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
 
 ## License
 

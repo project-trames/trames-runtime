@@ -1119,6 +1119,34 @@ impl Gateway {
         }
         self.dns_service(nodes, egress);
     }
+    // Native sockets are nonblocking. After the Guest has sent FIN,
+    // the relay can still own bytes that its TCP stack acknowledged.
+    // Do not accept new connections or read new host data at teardown.
+    #[cfg(not(target_os = "none"))]
+    pub(super) fn drain_writes(&mut self, blocked: &mut Vec<(Arc<native::Socket>, u16)>) -> usize {
+        let mut remaining = 0usize;
+        for (_, flow) in self.tcp.entries_mut() {
+            let Some(h) = flow.handle else { continue };
+            let t = self.node.sockets.get_mut::<tcp::Socket>(h);
+            if t.can_recv()
+                && matches!(
+                    t.state(),
+                    tcp::State::CloseWait
+                        | tcp::State::LastAck
+                        | tcp::State::Closing
+                        | tcp::State::TimeWait
+                )
+            {
+                flow.ready = 4;
+                if flow.relay(t) && t.can_recv() {
+                    remaining = remaining.saturating_add(t.recv_queue());
+                    blocked.push((flow.native.clone(), 4));
+                }
+            }
+        }
+        remaining
+    }
+
     pub fn waiters(&self) -> Vec<(Arc<native::Socket>, u16)> {
         let mut waiters: Vec<_> = self
             .published

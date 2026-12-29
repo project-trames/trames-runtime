@@ -33,9 +33,10 @@ struct net_buffer {
 static uint16_t *net_flags(struct net_queue *q) {
     return (uint16_t *)(q->ring.base + q->ring.used);
 }
-static struct net_queue net_queue_at(struct net_layout r, unsigned tx) {
-    r.base += tx * r.span;
-    r.dma += tx * r.span;
+static struct net_queue net_queue_at(struct net_layout r, unsigned index) {
+    r.base += index * r.span;
+    r.dma += index * r.span;
+    unsigned tx = index & 1;
     struct net_queue q = {r, tx, 0, 0};
     // Before the first vCPU runs there is no pending frame. Only TX
     // needs a doorbell, even if the device loop has not run yet.
@@ -44,13 +45,16 @@ static struct net_queue net_queue_at(struct net_layout r, unsigned tx) {
 }
 // The two words follow used_event in the unused aligned tail of avail.
 // Neither legacy stream devices nor vhost ever offer gateway offload.
-static uint16_t *net_gso_words(struct net_queue *tx) {
+static inline uint16_t *net_gso_words(struct net_queue *tx) {
     struct net_layout *r = &tx->ring;
     size_t at = r->avail + 8 + 2 * r->count;
     if (!tx->tx || r->stride != NET_GSO_STRIDE || at + 4 > r->used) return NULL;
     return (uint16_t *)(r->base + at);
 }
 enum net_empty { NET_WAIT, NET_DROP };
+static inline enum net_empty net_private_rx(const void *ram) {
+    return net_private_v2(ram) ? NET_WAIT : NET_DROP;
+}
 static int net_next(struct net_queue *q, struct net_buffer *buf, enum net_empty empty) {
     const struct net_layout *r = &q->ring;
     uint16_t *avail = (uint16_t *)(r->base + r->avail);

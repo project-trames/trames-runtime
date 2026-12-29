@@ -78,6 +78,12 @@ impl<'a> TcpIngress<'a> {
             mss => self.tcp.payload.len().div_ceil(usize::from(mss)),
         }
     }
+    /// IP bytes after segmentation, counting the IP and TCP headers of
+    /// each original packet. This excludes any device or Ethernet header.
+    pub fn ip_bytes(&self) -> usize {
+        let payload = self.tcp.payload.len();
+        payload + (self.bytes.len() - payload) * self.segments()
+    }
 }
 
 impl Interface {

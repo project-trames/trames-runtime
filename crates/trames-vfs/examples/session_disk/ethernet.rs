@@ -1,20 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Adapter for a monitor-owned NIC. All operations, including destruction,
-//! run on the same device loop. No Guest pointers enter the gateway.
+//! A separate monitor wait handle observes every data owner. Each pair
+//! has one caller at a time. No Guest pointers enter the gateway.
 use trames_net::{EthernetFrame, EthernetGateway, NetworkMode};
 use trames_platform::fd::BorrowedFd;
 
 // Fourteen bytes of Ethernet header, payload and its length, then an
 // optional ten-byte virtio header. All borrowed until the callback returns.
-type Receive = extern "C" fn(*const u8, *const u8, usize, *const u8);
+type Receive = extern "C" fn(u16, *const u8, *const u8, usize, *const u8) -> i32;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn session_net_tcp_gso(owner: &mut EthernetGateway) {
     owner.enable_private_tcp_gso();
 }
 
+/// # Safety
+/// `owners` holds space for `pairs` unique data handles. The monitor
+/// closes all of them and the returned wait handle after joining CPUs.
 #[unsafe(no_mangle)]
-pub extern "C" fn session_net_open(devices: &super::Devices) -> *mut EthernetGateway {
+pub unsafe extern "C" fn session_net_open(
+    devices: &super::Devices,
+    pairs: u16,
+    owners: *mut *mut EthernetGateway,
+) -> *mut EthernetGateway {
     let mode = if devices.host {
         NetworkMode::Full
     } else {
@@ -31,10 +38,16 @@ pub extern "C" fn session_net_open(devices: &super::Devices) -> *mut EthernetGat
                 eprintln!("Guest: binding {family} publication #{}", index + 1);
             })?;
         }
-        Ok(gateway)
+        gateway.split_private(pairs)
     });
     match gateway {
-        Ok(g) => Box::into_raw(Box::new(g)),
+        Ok((observer, queues)) => {
+            for (index, queue) in queues.into_iter().enumerate() {
+                // SAFETY: split_private produced exactly pairs entries.
+                unsafe { owners.add(index).write(Box::into_raw(Box::new(queue))) }
+            }
+            Box::into_raw(Box::new(observer))
+        }
         Err(e) => {
             eprintln!("network grant failed {e}");
             std::ptr::null_mut()
@@ -44,13 +57,12 @@ pub extern "C" fn session_net_open(devices: &super::Devices) -> *mut EthernetGat
 
 /// # Safety
 /// The monitor holds the unique gateway and an immutable host copy of a
-/// complete frame. The callback copies each reply synchronously.
+/// complete frame. Replies are drained in order by session_net_poll_parts.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn session_net_send_parts(
     owner: &mut EthernetGateway,
     data: *const u8,
     size: usize,
-    receive: Receive,
 ) -> i32 {
     // SAFETY: the length was checked against the monitor's private buffer.
     let snapshot = unsafe { std::slice::from_raw_parts(data, size) };
@@ -63,27 +75,20 @@ pub unsafe extern "C" fn session_net_send_parts(
     let Ok(frame) = EthernetFrame::new(packet) else {
         return 1;
     };
-    if let Some(reply) = owner.ingress(&frame) {
-        let (eth, payload) = reply.0.split_first_chunk::<14>().unwrap();
-        receive(
-            eth.as_ptr(),
-            payload.as_ptr(),
-            payload.len(),
-            std::ptr::null(),
-        );
-    }
+    owner.ingress_device(&frame);
     1
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn session_net_poll_parts(owner: &mut EthernetGateway, receive: Receive) {
-    owner.poll_slices(|eth, payload, header| {
+pub extern "C" fn session_net_poll_parts(owner: &mut EthernetGateway, pair: u16, receive: Receive) {
+    owner.poll_device(|eth, payload, header| {
         receive(
+            pair,
             eth.as_ptr(),
             payload.as_ptr(),
             payload.len(),
             header.as_ref().map_or(std::ptr::null(), |h| h.as_ptr()),
-        );
+        ) != 0
     });
 }
 
@@ -120,6 +125,13 @@ pub unsafe extern "C" fn session_net_wait(
             -1
         }
     }
+}
+
+/// Called once on the observer after joining all processors and before
+/// closing the data handles. The monitor has stopped reading guest slots.
+#[unsafe(no_mangle)]
+pub extern "C" fn session_net_finish(observer: &EthernetGateway) -> usize {
+    observer.finish_device(std::time::Duration::from_secs(1))
 }
 
 /// # Safety

@@ -3,6 +3,7 @@
 //! fabric node. No guest fd, pointer or socket registry crosses the link.
 use super::*;
 use crate::ethernet::{Frame, Mac};
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::net::TcpStream;
 use trames_platform::fd::{AsFd, BorrowedFd};
 use trames_shared::io::{self, Read, Write};
@@ -10,12 +11,28 @@ use trames_shared::io::{self, Read, Write};
 const ROUTER: Mac = [2, 0x54, 0x72, 0x61, 0, 1];
 const FRAME: usize = packet::MTU + 14;
 
-enum Output<'a> {
-    #[cfg(unix)]
+struct DeviceQueue {
+    network: Network,
+    // Only queue zero can receive a publication before Guest TX.
+    started: AtomicBool,
+    // This is a wait-set hint. Ring indices and fabric custody publish
+    // the actual data. A refill always wakes the monitor separately.
+    paused: AtomicBool,
+}
+
+impl DeviceQueue {
+    fn start(&self) {
+        if !self.started.load(Relaxed) {
+            self.started.store(true, Relaxed);
+        }
+    }
+}
+
+enum Output {
     Peer(Frame),
     Ip {
         protocol: u16,
-        bytes: &'a [u8],
+        bytes: Vec<u8>,
         mss: u16,
     },
 }
@@ -25,6 +42,10 @@ enum Output<'a> {
 /// namespace, including outstanding connects, native flows and DNS tickets.
 pub struct EthernetGateway {
     network: Network,
+    pair: u16,
+    pairs: u16,
+    queues: Arc<[DeviceQueue]>,
+    pending: VecDeque<Output>,
     mac: Mac,
     serial: u32,
     private_gso: bool,
@@ -50,12 +71,80 @@ impl EthernetGateway {
             .packet_endpoint = true;
         Ok(Self {
             network,
+            pair: 0,
+            pairs: 1,
+            queues: Arc::default(),
+            pending: VecDeque::new(),
             mac: [2, 0x54, 0x72, 0x61, 0, id],
             serial: 0,
             private_gso: false,
             #[cfg(unix)]
             peers: None,
         })
+    }
+
+    /// Split a fresh private NIC grant, after host mappings and port
+    /// publications, before the first guest instruction. The first
+    /// result observes all queues with `wait_device` or `interest`. Use
+    /// one unique data handle per RX/TX pair. Its fabric, TCP sockets,
+    /// deadlines and native readiness can advance on a different CPU.
+    /// Queue zero retains the publications, DNS and reassembly state.
+    pub fn split_private(mut self, pairs: u16) -> Result<(Self, Vec<Self>)> {
+        if !(1..=crate::virtio::MAX_PAIRS).contains(&pairs)
+            || !self.queues.is_empty()
+            || self.private_gso
+        {
+            return Err(NetError(22));
+        }
+        #[cfg(unix)]
+        if self.peers.is_some() {
+            return Err(NetError(22));
+        }
+        let mappings = self.network.0.fabric.0.borrow().gateway.mappings.clone();
+        self.pairs = pairs;
+        let mut queues = Vec::with_capacity(usize::from(pairs));
+        queues.push(self);
+        for pair in 1..pairs {
+            let first = &queues[0];
+            let mut extra = Self::new(first.mac[5], first.network.0.mode)?;
+            extra
+                .network
+                .0
+                .fabric
+                .0
+                .borrow_mut()
+                .gateway
+                .mappings
+                .clone_from(&mappings);
+            extra.pair = pair;
+            extra.pairs = pairs;
+            queues.push(extra);
+        }
+        let group: Arc<[_]> = queues
+            .iter()
+            .map(|owner| DeviceQueue {
+                network: owner.network.clone(),
+                started: AtomicBool::new(owner.pair == 0),
+                paused: AtomicBool::new(false),
+            })
+            .collect();
+        for owner in &mut queues {
+            owner.queues = group.clone();
+        }
+        let first = &queues[0];
+        let observer = Self {
+            network: first.network.clone(),
+            queues: group,
+            pending: VecDeque::new(),
+            pair: 0,
+            pairs,
+            mac: first.mac,
+            serial: 0,
+            private_gso: false,
+            #[cfg(unix)]
+            peers: None,
+        };
+        Ok((observer, queues))
     }
 
     /// Enable the private device only after it acknowledged the offer.
@@ -119,7 +208,7 @@ impl EthernetGateway {
     /// The endpoint keeps its existing router, publication and egress policy.
     #[cfg(unix)]
     pub fn attach_named(&mut self, directory: &std::path::Path, name: Option<&str>) -> Result<()> {
-        if self.peers.is_some() {
+        if self.peers.is_some() || !self.queues.is_empty() {
             return Err(NetError(16));
         }
         let mut inner = self.network.0.fabric.0.borrow_mut();
@@ -130,6 +219,9 @@ impl EthernetGateway {
     /// Give this private fabric an explicit host loopback alias. Direct
     /// loopback destinations in frames remain invalid in every mode.
     pub fn host_services(&mut self) -> Result<()> {
+        if !self.queues.is_empty() {
+            return Err(NetError(22));
+        }
         if self.network.0.mode != NetworkMode::Full {
             return Err(NetError(13));
         }
@@ -145,6 +237,9 @@ impl EthernetGateway {
     }
     /// Only the host can request an inbound mapping, to this endpoint.
     pub fn publish(&mut self, host: SocketAddr, guest_port: u16, kind: u32) -> Result<SocketAddr> {
+        if self.pair != 0 {
+            return Err(NetError(22));
+        }
         if self.network.0.mode != NetworkMode::Full {
             return Err(NetError(13));
         }
@@ -162,7 +257,23 @@ impl EthernetGateway {
             .publish_bound(host, SocketAddr::new(ip, guest_port), kind)
     }
     pub fn unpublish(&mut self, host: SocketAddr, kind: u32) -> Result<()> {
+        if self.pair != 0 {
+            return Err(NetError(22));
+        }
         self.network.0.fabric.unpublish(host, kind)
+    }
+
+    /// Accept a complete device frame. Keep immediate ARP and neighbor
+    /// replies in order behind any outstanding RX completion. One turn
+    /// can supply at most 256 descriptors on the legacy ring.
+    pub fn ingress_device(&mut self, frame: &Frame) {
+        if let Some(reply) = self.ingress(frame) {
+            if self.pending.len() < 256 {
+                self.pending.push_back(Output::Peer(reply));
+            } else {
+                self.network.0.fabric.0.borrow_mut().stats.dropped += 1;
+            }
+        }
     }
 
     /// Accept one frame and return a local ARP/NDP answer if needed.
@@ -173,11 +284,15 @@ impl EthernetGateway {
         if !(14..=FRAME).contains(&frame.0.len())
             || frame.source() != self.mac
             || frame.outer_protocol() == 0x8100
+            || self.pair != 0 && !matches!(frame.outer_protocol(), 0x0800 | 0x86dd)
         {
             inner.stats.dropped += 1;
             return None;
         }
-        if let Some(reply) = crate::netdev::ethernet_gateway(frame, ROUTER, v4(1), v6(1)) {
+        if let Some(reply) = (self.pair == 0)
+            .then(|| crate::netdev::ethernet_gateway(frame, ROUTER, v4(1), v6(1)))
+            .flatten()
+        {
             return Some(reply);
         }
         #[cfg(unix)]
@@ -208,6 +323,16 @@ impl EthernetGateway {
         let Some(h) = packet::header(data) else {
             return false;
         };
+        // A guest cannot create another connection table entry by
+        // submitting a duplicate SYN on a different transmit ring.
+        let expected = if h.protocol == 6 && !h.fragmented {
+            crate::virtio::tcp_pair(self.pairs, h.tuple)
+        } else {
+            0
+        };
+        if self.pair != expected {
+            return false;
+        }
         let src = h.tuple.source.ip();
         let dst = h.tuple.destination.ip();
         let info = self.info();
@@ -234,6 +359,9 @@ impl EthernetGateway {
         {
             return false;
         }
+        if let Some(device) = self.queues.get(usize::from(self.pair)) {
+            device.start();
+        }
         // A validated batch has no IP fragments. Retain the explicit
         // descriptor tag, never promote an ordinary reassembled datagram.
         if mss != 0 {
@@ -257,6 +385,23 @@ impl EthernetGateway {
         let Some(header) = packet::header(&ip) else {
             return false;
         };
+        if h.fragmented && header.protocol == 6 {
+            let owner = crate::virtio::tcp_pair(self.pairs, header.tuple);
+            if owner != 0 {
+                // The only cross-queue handoff is from queue zero to
+                // the completed datagram's owner. Never take the reverse
+                // lock order or admit partial fragments on a data queue.
+                let queue = &self.queues[usize::from(owner)];
+                queue.start();
+                let target = &queue.network;
+                let mut state = target.0.fabric.0.borrow_mut();
+                let now = state.now();
+                let state = &mut *state;
+                return state
+                    .gateway
+                    .ingress(target.0.key, ip, &header, &state.nodes, now);
+            }
+        }
         let now = inner.now();
         inner.gateway.ingress(key, ip, &header, &inner.nodes, now)
     }
@@ -268,11 +413,10 @@ impl EthernetGateway {
         let mut out = Vec::new();
         self.drain_output(|packet| {
             out.push(match packet {
-                #[cfg(unix)]
                 Output::Peer(frame) => frame,
                 Output::Ip {
                     protocol, bytes, ..
-                } => Frame::build(ROUTER, destination, protocol, bytes),
+                } => Frame::build(ROUTER, destination, protocol, &bytes),
             })
         });
         out
@@ -282,38 +426,96 @@ impl EthernetGateway {
     /// header separately. A monitor can copy directly into a posted slot.
     /// Ordering, grants and fragmentation match `poll`.
     pub fn poll_slices(&mut self, mut receive: impl FnMut(&[u8; 14], &[u8], Option<[u8; 10]>)) {
+        self.poll_device(|eth, body, header| {
+            receive(eth, body, header);
+            true
+        });
+    }
+
+    /// Drain the offered prefix in order. Returning false means the
+    /// monitor armed a refill doorbell and could not consume this record.
+    /// Retain at most one bounded fabric turn and stop watching this
+    /// queue's native sockets until RX space returns. No packet is copied
+    /// into a second buffer while waiting for descriptors.
+    pub fn poll_device(
+        &mut self,
+        mut receive: impl FnMut(&[u8; 14], &[u8], Option<[u8; 10]>) -> bool,
+    ) {
+        let device = self.queues.get(usize::from(self.pair));
+        if device.is_some_and(|q| !q.started.load(Relaxed)) {
+            return;
+        }
         let destination = self.mac;
-        self.drain_output(|packet| match packet {
-            #[cfg(unix)]
+        let mut deliver = |packet: &Output| match packet {
             Output::Peer(frame) => {
                 let (eth, payload) = frame.0.split_first_chunk::<14>().unwrap();
-                receive(eth, payload, None);
+                receive(eth, payload, None)
             }
             Output::Ip {
                 protocol,
                 bytes,
                 mss,
             } => {
-                let header = if mss == 0 {
+                let header = if *mss == 0 {
                     None
                 } else {
                     let Some(batch) =
-                        crate::virtio::TcpBatch::parse(bytes).filter(|b| b.mss == mss)
+                        crate::virtio::TcpBatch::parse(bytes).filter(|b| b.mss == *mss)
                     else {
-                        return;
+                        return true;
                     };
                     Some(batch.header())
                 };
                 receive(
-                    &crate::ethernet::header(ROUTER, destination, protocol),
+                    &crate::ethernet::header(ROUTER, destination, *protocol),
                     bytes,
                     header,
-                );
+                )
+            }
+        };
+        while let Some(front) = self.pending.front() {
+            if !deliver(front) {
+                if let Some(queue) = device {
+                    queue.paused.store(true, Relaxed);
+                }
+                return;
+            }
+            self.pending.pop_front();
+        }
+        let mut pending = core::mem::take(&mut self.pending);
+        self.drain_output(|packet| {
+            if !pending.is_empty() || !deliver(&packet) {
+                pending.push_back(packet);
             }
         });
+        self.pending = pending;
+        if let Some(queue) = self.queues.get(usize::from(self.pair)) {
+            queue.paused.store(!self.pending.is_empty(), Relaxed);
+        }
     }
 
-    fn drain_output(&mut self, mut emit: impl FnMut(Output<'_>)) {
+    fn active_networks(&self) -> impl Iterator<Item = &Network> {
+        self.queues
+            .is_empty()
+            .then_some(&self.network)
+            .into_iter()
+            .chain(
+                self.queues
+                    .iter()
+                    .filter(|q| q.started.load(Relaxed) && !q.paused.load(Relaxed))
+                    .map(|q| &q.network),
+            )
+    }
+
+    fn drain_output(&mut self, mut emit: impl FnMut(Output)) {
+        // The caller may switch from posted RX slots to full frames.
+        // poll_device already delivered this prefix when it gets here.
+        if !self.pending.is_empty() {
+            self.pending.drain(..).for_each(&mut emit);
+            if let Some(queue) = self.queues.get(usize::from(self.pair)) {
+                queue.paused.store(false, Relaxed);
+            }
+        }
         #[cfg(unix)]
         let mut peers_out = Vec::new();
         #[cfg(unix)]
@@ -354,7 +556,7 @@ impl EthernetGateway {
             if meta.tcp_segment_size != 0 && self.private_gso {
                 emit(Output::Ip {
                     protocol,
-                    bytes: &ip,
+                    bytes: ip,
                     mss: meta.tcp_segment_size,
                 });
                 continue;
@@ -363,17 +565,45 @@ impl EthernetGateway {
             if ip.len() <= packet::MTU {
                 emit(Output::Ip {
                     protocol,
-                    bytes: &ip,
+                    bytes: ip,
                     mss: 0,
                 });
             } else if let Some(parts) = packet::fragment_link(ip, packet::MTU, self.serial) {
                 for part in parts {
                     emit(Output::Ip {
                         protocol,
-                        bytes: &part,
+                        bytes: part,
                         mss: 0,
                     });
                 }
+            }
+        }
+    }
+
+    /// After joining the vCPUs, finish accepted writes on streams with
+    /// a Guest FIN. All pairs share one time budget. Returns the number
+    /// of buffered bytes still blocked at the deadline or on wait failure.
+    pub fn finish_device(&self, budget: Duration) -> usize {
+        let until = Instant::now().checked_add(budget);
+        let mut blocked = Vec::new();
+        loop {
+            blocked.clear();
+            let mut remaining = 0usize;
+            for q in self.queues.iter().filter(|q| q.started.load(Relaxed)) {
+                let mut inner = q.network.0.fabric.0.borrow_mut();
+                remaining = remaining.saturating_add(inner.gateway.drain_writes(&mut blocked));
+            }
+            if blocked.is_empty() {
+                return 0;
+            }
+            let Some(left) = until.and_then(|end| end.checked_duration_since(Instant::now()))
+            else {
+                return remaining;
+            };
+            if left < Duration::from_millis(1)
+                || native::wait_with_fds(&blocked, &[], left).is_err()
+            {
+                return remaining;
             }
         }
     }
@@ -388,18 +618,20 @@ impl EthernetGateway {
                 wait.wake().notify();
             }
         }
-        let mut inner = self.network.0.fabric.0.borrow_mut();
-        if let Some(delay) = Fabric::protocol_delay(&mut inner) {
-            if let Some(at) = Instant::now().checked_add(delay) {
-                wait.until(at);
+        for network in self.active_networks() {
+            let mut inner = network.0.fabric.0.borrow_mut();
+            if let Some(delay) = Fabric::protocol_delay(&mut inner) {
+                if let Some(at) = Instant::now().checked_add(delay) {
+                    wait.until(at);
+                }
             }
-        }
-        if let Some((signal, expiry)) = inner.gateway.dns_wait() {
-            wait.until(expiry);
-            wait.watch(signal.receiver()?.as_fd(), false)?;
-        }
-        for (socket, events) in inner.gateway.waiters() {
-            socket.gateway_interest(wait, events)?;
+            if let Some((signal, expiry)) = inner.gateway.dns_wait() {
+                wait.until(expiry);
+                wait.watch(signal.receiver()?.as_fd(), false)?;
+            }
+            for (socket, events) in inner.gateway.waiters() {
+                socket.gateway_interest(wait, events)?;
+            }
         }
         Ok(())
     }
@@ -432,13 +664,19 @@ impl EthernetGateway {
         events: &[BorrowedFd<'_>],
         shutdown: Option<BorrowedFd<'_>>,
     ) -> io::Result<bool> {
-        let fabric = &self.network.0.fabric;
-        let (native, dns, delay) = {
-            let mut inner = fabric.0.borrow_mut();
-            let delay = Fabric::protocol_delay(&mut inner);
-            (inner.gateway.waiters(), inner.gateway.dns_wait(), delay)
-        };
-        let mut timeout = delay.unwrap_or(Duration::MAX);
+        let mut native = Vec::new();
+        let mut dns = None;
+        let mut timeout = Duration::MAX;
+        // Only the primary receives DNS. Snapshot every runnable owner
+        // before entering the combined OS wait without any fabric borrows.
+        for network in self.active_networks() {
+            let mut inner = network.0.fabric.0.borrow_mut();
+            if let Some(delay) = Fabric::protocol_delay(&mut inner) {
+                timeout = timeout.min(delay);
+            }
+            dns = dns.or_else(|| inner.gateway.dns_wait());
+            native.extend(inner.gateway.waiters());
+        }
         let mut extra = events.to_vec();
         #[cfg(unix)]
         if let Some(peers) = &self.peers {

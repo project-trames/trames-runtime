@@ -1,78 +1,180 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The existing monitor loop services native egress directly. No extra forwarding thread or per-packet VM control protocol.
-typedef void (*net_receive_fn)(const unsigned char *, const unsigned char *, size_t, const unsigned char *);
-extern void *session_net_open(const void *device);
+// The monitor observes native readiness. A vCPU handling a TX doorbell
+// can service that pair concurrently with a turn on any other pair.
+typedef int (*net_receive_fn)(uint16_t, const unsigned char *, const unsigned char *, size_t, const unsigned char *);
+extern void *session_net_open(const void *device, uint16_t, void **);
 extern void session_net_tcp_gso(void *);
-extern int session_net_send_parts(void *, const unsigned char *, size_t, net_receive_fn);
-extern void session_net_poll_parts(void *, net_receive_fn);
+extern int session_net_send_parts(void *, const unsigned char *, size_t);
+extern void session_net_poll_parts(void *, uint16_t, net_receive_fn);
 extern int session_net_wait(const void *, intptr_t, intptr_t, intptr_t);
+extern size_t session_net_finish(const void *);
 extern void session_net_close(void *);
 static void *net_owner;
-static int net_tcp_gso;
-#ifdef SESSION_NET_STATS
-static unsigned long long net_gso_rx, net_gso_tx, net_gso_rx_bytes, net_gso_tx_bytes;
-#endif
 static void net_invalid(const char *reason);
 static void net_kick(void);
+static void net_irq(void);
 
-static void gateway_receive(const unsigned char *eth, const unsigned char *payload,
+struct gateway_pair {
+    struct net_queue rx, tx;
+    int tcp_gso;
+#ifdef _MSC_VER
+    volatile long busy;
+#else
+    int busy;
+#endif
+#ifdef SESSION_NET_STATS
+    unsigned long long gso_rx, gso_tx, gso_rx_bytes, gso_tx_bytes, direct, no_buffer;
+#endif
+};
+static struct gateway_pair gateway[NET_MAX_PAIRS];
+static void *net_engine[NET_MAX_PAIRS];
+static unsigned net_first;
+static enum net_empty gateway_rx_empty;
+
+static void gateway_open(struct net_layout r, enum net_empty rx_empty) {
+    gateway_rx_empty = rx_empty;
+    net_owner = session_net_open(disk_device, (uint16_t)net_pairs, net_engine);
+    if (!net_owner) net_invalid("gateway initialization");
+    for (unsigned i = 0; i < net_pairs; ++i) {
+        struct gateway_pair *pair = &gateway[i];
+        pair->rx = net_queue_at(r, 2 * i);
+        pair->tx = net_queue_at(r, 2 * i + 1);
+        if (r.stride == NET_GSO_STRIDE) {
+            uint16_t *words = net_gso_words(&pair->tx);
+            if (!words) net_invalid("offload offer");
+            net_store(words + 1, 0);
+            net_store(words, 0x5453);
+        }
+    }
+}
+
+static int gateway_receive(uint16_t index, const unsigned char *eth, const unsigned char *payload,
                             size_t size, const unsigned char *header) {
-    if (size > net_rx.ring.stride - NET_HEADER - 14 || (header && !net_tcp_gso))
+    // The pair index came from gateway_turn_pair and is echoed by Rust.
+    struct gateway_pair *pair = &gateway[index];
+    if (size > pair->rx.ring.stride - NET_HEADER - 14 || (header && !pair->tcp_gso))
         net_invalid("gateway packet");
     size_t length = 14 + size;
     struct net_buffer buf;
-    int ready = net_next(&net_rx, &buf, NET_DROP);
+    int ready = net_next(&pair->rx, &buf, gateway_rx_empty);
     if (ready < 0) net_invalid("receive descriptor");
-    // No receive buffers posted. Drop at the device rather than allowing
-    // an idle guest to grow a host-side queue without bound.
-    if (!ready) return;
+    // If the driver supports refill notifications, the monitor keeps
+    // the suffix of one bounded turn after arming the RX doorbell.
+    if (!ready) {
+#ifdef SESSION_NET_STATS
+        ++pair->no_buffer;
+#endif
+        return gateway_rx_empty == NET_DROP;
+    }
 #ifdef SESSION_NET_STATS
     if (header) {
-        ++net_gso_rx;
-        net_gso_rx_bytes += length;
+        ++pair->gso_rx;
+        pair->gso_rx_bytes += length;
     }
 #endif
     if (header) memcpy(buf.data, header, NET_HEADER);
     else memset(buf.data, 0, NET_HEADER);
     memcpy(buf.data + NET_HEADER, eth, 14);
     memcpy(buf.data + NET_HEADER + 14, payload, size);
-    net_complete(&net_rx, buf.id, NET_HEADER + (unsigned)length);
+    net_complete(&pair->rx, buf.id, NET_HEADER + (unsigned)length);
+    return 1;
 }
 
-// Both directions publish once per batch. Only TX waits for descriptors.
-// RX retains no pending frame, so it stays suppressed for the whole grant.
-// Bound each turn by the ring depth to service CPU exit and console events.
-static int gateway_turn(void) {
-    unsigned long long received = net_rx.frames;
-    uint16_t *words = net_gso_words(&net_tx);
-    if (words && !net_tcp_gso && net_load(words + 1) == 0x5347) {
-        session_net_tcp_gso(net_owner);
-        net_tcp_gso = 1;
+// The busy bit protects both device cursors, the negotiated flag and
+// the unique Rust data handle. Never spin or wait for another CPU. A
+// concurrent doorbell always reaches the monitor after the inline turn.
+static int gateway_turn_pair(uint16_t index, int direct) {
+    struct gateway_pair *pair = &gateway[index];
+#ifdef _MSC_VER
+    if (_InterlockedCompareExchange(&pair->busy, 1, 0)) return 0;
+#else
+    if (__atomic_exchange_n(&pair->busy, 1, __ATOMIC_ACQUIRE)) return 0;
+#endif
+    void *owner = net_engine[index];
+    struct net_queue *tx = &pair->tx;
+    if (gateway_rx_empty == NET_WAIT) net_store(net_flags(&pair->rx), 1);
+    unsigned long long received = pair->rx.frames;
+    uint16_t *words = net_gso_words(tx);
+    if (words && !pair->tcp_gso && net_load(words + 1) == 0x5347) {
+        session_net_tcp_gso(owner);
+        pair->tcp_gso = 1;
     }
-    net_store(net_flags(&net_tx), 1);
+    net_store(net_flags(tx), 1);
     unsigned n = 0;
-    for (; n < net_tx.ring.count; ++n) {
+    for (; n < tx->ring.count; ++n) {
         struct net_buffer buf;
-        int ready = net_next(&net_tx, &buf, NET_WAIT);
+        int ready = net_next(tx, &buf, NET_WAIT);
         if (ready < 0) net_invalid("transmit descriptor");
         if (!ready) break;
-        // Snapshot the header and its payload together before validation.
-        // The negotiated stride and net_next bound this host-only buffer.
+        // The first avail.idx may have been published after the offer
+        // check above. Its acquire now covers the matching guest ACK.
+        if (words && !pair->tcp_gso && net_load(words + 1) == 0x5347) {
+            session_net_tcp_gso(owner);
+            pair->tcp_gso = 1;
+        }
+        // Take one immutable host snapshot, including the offload header.
         unsigned char copy[NET_GSO_STRIDE];
         memcpy(copy, buf.data, buf.size);
-        if (!session_net_send_parts(net_owner, copy, buf.size, gateway_receive))
+        if (!session_net_send_parts(owner, copy, buf.size))
             net_invalid("invalid or unnegotiated offload");
 #ifdef SESSION_NET_STATS
         if (copy[1]) {
-            ++net_gso_tx;
-            net_gso_tx_bytes += buf.size - NET_HEADER;
+            ++pair->gso_tx;
+            pair->gso_tx_bytes += buf.size - NET_HEADER;
         }
+        if (direct) ++pair->direct;
 #endif
-        net_complete(&net_tx, buf.id, 0);
+        net_complete(tx, buf.id, 0);
     }
-    session_net_poll_parts(net_owner, gateway_receive);
-    if (n) net_publish(&net_tx);
-    if (n == net_tx.ring.count) net_kick();
-    if (received != net_rx.frames) net_publish(&net_rx);
-    return n || received != net_rx.frames;
+    session_net_poll_parts(owner, index, gateway_receive);
+    if (n) net_publish(tx);
+    int full = n == tx->ring.count;
+    int rx = received != pair->rx.frames;
+    if (rx) net_publish(&pair->rx);
+#ifdef _MSC_VER
+    _InterlockedExchange(&pair->busy, 0);
+#else
+    __atomic_store_n(&pair->busy, 0, __ATOMIC_RELEASE);
+#endif
+    if (full && !direct) net_kick();
+    return n || rx;
+}
+
+// Keep a short doorbell asynchronous. A burst of four pending descriptors
+// can amortize the native readiness check on the notifying vCPU. Only
+// shared indices are sampled here. Recheck ownership and the actual
+// descriptors in gateway_turn_pair even when this hint is stale.
+static int gateway_assist(unsigned index) {
+    const struct net_layout *r = &gateway[index].tx.ring;
+    uint16_t avail = net_load((uint16_t *)(r->base + r->avail + 2));
+    uint16_t used = net_load((uint16_t *)(r->base + r->used + 2));
+    return (uint16_t)(avail - used) >= 4;
+}
+
+static int gateway_turn(void) {
+    int changed = 0;
+    for (unsigned n = 0; n < net_pairs; ++n)
+        changed |= gateway_turn_pair((uint16_t)((net_first + n) % net_pairs), 0);
+    net_first = (net_first + 1) % net_pairs;
+    return changed;
+}
+
+static void gateway_close(void) {
+    if (!net_owner) return;
+    size_t remaining = session_net_finish(net_owner);
+    if (remaining)
+        fprintf(stderr, "Ethernet shutdown with %zu bytes still blocked on host sockets\n", remaining);
+    for (unsigned i = 0; i < net_pairs; ++i) {
+#ifdef SESSION_NET_STATS
+        struct gateway_pair *p = &gateway[i];
+        fprintf(stderr, "Ethernet pair=%u pairs=%u rx=%llu tx=%llu direct=%llu no_buffer=%llu refill=%d\n",
+                i, net_pairs, p->rx.frames, p->tx.frames, p->direct, p->no_buffer, gateway_rx_empty == NET_WAIT);
+        fprintf(stderr, "Ethernet gso=%d rx_batches=%llu tx_batches=%llu rx_bytes=%llu tx_bytes=%llu\n",
+                p->tcp_gso, p->gso_rx, p->gso_tx, p->gso_rx_bytes, p->gso_tx_bytes);
+        net_rx.frames += p->rx.frames;
+        net_tx.frames += p->tx.frames;
+#endif
+        session_net_close(net_engine[i]);
+    }
+    session_net_close(net_owner);
 }

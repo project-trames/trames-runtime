@@ -206,8 +206,12 @@ impl Inner {
         let Some(link) = &mut self.external else {
             return;
         };
-        let mut packets = Vec::new();
-        link.receive(64, &mut packets);
+        let mut packets = core::mem::take(&mut link.deferred);
+        if packets.is_empty() {
+            let mut fresh = Vec::new();
+            link.receive(64, &mut fresh);
+            packets = fresh.into();
+        }
         let id = link.local_id();
         let private = link.private_tcp_gso();
         for (peer, frame) in &packets {
@@ -221,12 +225,28 @@ impl Inner {
             .and_then(|n| n.owner.upgrade())
             .and_then(|o| o.routing.get().cloned());
         if let Some(view) = view {
-            for (_, frame) in packets {
-                if private && frame.0.len() > packet::MTU + 14 {
-                    self.receive_tcp_batch(&view, id, frame, now);
+            let mut count = 0;
+            while let Some((peer, frame)) = packets.pop_front() {
+                // A control record in front forces the following GSO
+                // record through software segmentation. Expanding an
+                // entire descriptor batch can overflow the transit port
+                // before TCP sees a single packet. Finish the prefix
+                // first. Always allow the first record to make progress.
+                if private
+                    && count != 0
+                    && (!self.ethernet.is_empty() || !self.transit.is_empty())
+                    && (frame.0.len() > packet::MTU + 14 || count >= packet::QUEUE / 2)
+                {
+                    packets.push_front((peer, frame));
+                    self.external.as_mut().unwrap().deferred = packets;
+                    break;
+                }
+                if private {
+                    self.receive_private_tcp(&view, id, frame, now);
                 } else {
                     self.queue_frames(&view, [Action::Receive(view.namespace, 2, frame)]);
                 }
+                count += 1;
             }
         }
     }

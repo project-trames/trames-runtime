@@ -147,7 +147,7 @@ impl Inner {
         }
     }
 
-    pub(super) fn receive_tcp_batch(
+    pub(super) fn receive_private_tcp(
         &mut self,
         view: &crate::netdev::View,
         id: u8,
@@ -155,33 +155,55 @@ impl Inner {
         now: Tick,
     ) {
         let ip = frame.payload();
-        let Some(batch) = crate::virtio::TcpBatch::parse(ip) else {
-            self.stats.dropped += 1;
-            return;
+        let mss = if frame.0.len() > packet::MTU + 14 {
+            let Some(batch) = crate::virtio::TcpBatch::parse(ip) else {
+                self.stats.dropped += 1;
+                return;
+            };
+            batch.mss
+        } else {
+            0
         };
-        if frame.source() != ROUTER
-            || frame.destination() != mac(id)
-            || frame.outer_protocol() != batch.protocol
-        {
-            self.stats.dropped += 1;
-            return;
-        }
+        // A short final segment or pure ACK can precede a whole run of
+        // aggregates. Apply the very same receipt, route and observer
+        // checks to all of them. Untagged control stays on the L2 path.
         let meta = PacketMeta {
             ingress_index: 2,
-            tcp_segment_size: batch.mss,
+            tcp_segment_size: mss,
             ..Default::default()
         };
-        let Ok(record) = TcpIngress::parse(ip, meta) else {
-            self.stats.dropped += 1;
+        let record = TcpIngress::parse(ip, meta).ok().filter(|record| {
+            frame.source() == ROUTER
+                && frame.destination() == mac(id)
+                && frame.outer_protocol()
+                    == if record.source().is_ipv4() {
+                        0x0800
+                    } else {
+                        0x86dd
+                    }
+        });
+        let Some(record) = record else {
+            if mss == 0 {
+                self.queue_frames(view, [Action::Receive(view.namespace, 2, frame)]);
+            } else {
+                self.stats.dropped += 1;
+            }
             return;
+        };
+        let flow = crate::conntrack::Key {
+            protocol: 6,
+            tuple: Tuple {
+                source: record.destination(),
+                destination: record.source(),
+            },
         };
         // Never move data ahead of a control packet waiting for L3 input.
         if self.transit.is_empty() && self.ethernet.is_empty() && self.private_gateway() == Some(id)
         {
             if let Some(node) = self.nodes.values_mut().find(|n| n.id == id) {
-                if let Some(path) = node.gateway_path(batch.flow.reverse(), now) {
-                    let bytes = batch.ip_bytes(ip);
-                    let segments = batch.segments();
+                if let Some(path) = node.gateway_path(flow, now) {
+                    let bytes = record.ip_bytes() as u64;
+                    let segments = record.segments() as u64;
                     path.record_traffic(Instant::now());
                     path.account(bytes, segments, false);
                     node.links[1].tx_bytes += bytes;
@@ -198,21 +220,25 @@ impl Inner {
                         && node.iface.receive_tcp(now, &mut node.sockets, record)
                     {
                         node.dirty = true;
-                    } else if !node.port.receive_batch(ip.to_vec(), 2, batch.mss) {
+                    } else if !node.port.receive_batch(ip.to_vec(), 2, mss) {
                         self.stats.dropped += segments
                     }
                     return;
                 }
             }
         }
-        match segment_tcp(ip, batch.mss) {
+        if mss == 0 {
+            self.queue_frames(view, [Action::Receive(view.namespace, 2, frame)]);
+            return;
+        }
+        match segment_tcp(ip, mss) {
             Ok(parts) => self.queue_frames(
                 view,
                 parts.into_iter().map(|p| {
                     Action::Receive(
                         view.namespace,
                         2,
-                        Frame::build(ROUTER, mac(id), batch.protocol, &p),
+                        Frame::build(ROUTER, mac(id), frame.outer_protocol(), &p),
                     )
                 }),
             ),

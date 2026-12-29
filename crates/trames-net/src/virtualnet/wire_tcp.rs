@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Established streams to a directly connected Trames peer. A queue borrows
-//! the original TCP sockets and both directions of its Wire channel together.
+//! Established streams to a Trames peer or private gateway. A queue borrows
+//! the original TCP sockets and both directions of its channel together.
 //! Only a short registry transaction changes ownership. Data turns take one
 //! queue and never wait for the fabric or a topology writer while holding it.
 use super::{
+    queue_link::{mac, Channel, QueueKey},
     sockets::TcpRead,
-    wire::{mac, Channel, QueueKey},
     *,
 };
 use crate::{
     ethernet::{Frame, Switch},
     netdev::TcpPath,
 };
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use trames_shared::{Custody, IoSignal, IoSubscription, Readiness};
 use trames_tcpip_core::{
     device::{Packet, PacketMeta},
@@ -37,11 +38,16 @@ pub struct WireQueueStats {
 impl Fabric {
     pub fn wire_queue_stats(&self) -> WireQueueStats {
         let inner = self.0.borrow();
-        let mut stats = inner.wire_tcp.stats;
+        #[cfg(not(target_os = "none"))]
         if let Some(link::Uplink::Wire(wire)) = inner.external.as_ref().map(|e| &e.link) {
-            (stats.write_waits, stats.write_wait_ns) = wire.queue_waits();
+            let (write_waits, write_wait_ns) = wire.queue_waits();
+            return WireQueueStats {
+                write_waits,
+                write_wait_ns,
+                ..inner.wire_tcp.stats
+            };
         }
-        stats
+        inner.wire_tcp.stats
     }
 }
 
@@ -65,6 +71,10 @@ pub(super) struct Endpoint {
 
 struct Owner {
     key: QueueKey,
+    signal: Option<Arc<LinkSignal>>,
+    // A control retry that lost this particular queue to a bulk
+    // writer gets a chance before that writer borrows it again.
+    recall: AtomicBool,
     turn: Custody<()>,
     data: Custody<Option<Box<Exchange>>>,
 }
@@ -102,7 +112,7 @@ impl Queues {
         local: SocketAddr,
         remote: SocketAddr,
     ) -> bool {
-        let Some(link::Uplink::Wire(wire)) = external.as_ref().map(|ext| &ext.link) else {
+        let Some(wire) = external.as_ref() else {
             return false;
         };
         let tuple = Tuple {
@@ -115,6 +125,8 @@ impl Queues {
         let group = self.owners.entry((node, key)).or_insert_with(|| Group {
             owner: Arc::new(Owner {
                 key,
+                signal: wire.queue_signal(key),
+                recall: AtomicBool::new(false),
                 turn: Custody::new(()),
                 data: Custody::new(None),
             }),
@@ -225,23 +237,23 @@ impl Inner {
         if !node.port.propagation.is_zero() {
             return None;
         }
-        let link::Uplink::Wire(wire) = &mut self.external.as_mut()?.link else {
-            return None;
-        };
-        if wire.id != node.id || wire.queue_key(end.tuple) != Some(end.owner.key) {
+        let wire = self.external.as_mut()?;
+        if wire.local_id() != node.id || wire.queue_key(end.tuple) != Some(end.owner.key) {
             return None;
         }
         let flow = Flow::prepare(node, ns, socket, end, now)?;
         let first = held.is_none();
         if first {
             let channel = wire.take_channel(end.owner.key)?;
+            let mut queue = TcpQueue::new(&mut node.iface, &mut node.sockets, packet::MTU, 256);
+            queue.set_tcp_offload(channel.offload());
             *held = Some(Box::new(Exchange {
                 node: key,
                 peer: remote,
                 started: self.started,
                 switch: self.ethernet_switch.clone(),
                 settings: node.port.ip_settings.clone(),
-                queue: TcpQueue::new(&mut node.iface, &mut node.sockets, packet::MTU, 256),
+                queue,
                 channel,
                 flows: BTreeMap::new(),
                 waiters: BTreeMap::new(),
@@ -304,6 +316,7 @@ impl Inner {
             return Ok(None);
         }
         let external = self.external.as_ref().unwrap().waiter();
+        #[cfg(not(target_os = "none"))]
         external.drain();
         let mut deadline = self.deadline();
         let time = clock();
@@ -339,7 +352,7 @@ impl Inner {
                 data.ingress(now, time);
                 data.progress(now, time);
                 data.finish(now, &mut self.notifications);
-                if !data.rx.is_empty() || data.channel.broken() {
+                if data.handoff() {
                     return Ok(None);
                 }
             }
@@ -364,21 +377,51 @@ impl Inner {
         &mut self,
         signal: Option<&Arc<IoSignal>>,
     ) -> core::result::Result<(), IoSubscription> {
+        // Reserve the turns before moving any sockets. Otherwise a
+        // retry can repeatedly detach and reattach the same prefix
+        // while another owner keeps making progress. Never wait with
+        // a permit held. Unrelated application queues can still run.
+        let mut turns = Vec::new();
+        if let Some(signal) = signal {
+            for owner in &self.wire_tcp.active {
+                match owner.turn.admit_on(signal) {
+                    Ok(turn) => turns.push(turn),
+                    Err(wait) => {
+                        owner.recall.store(true, Relaxed);
+                        return Err(wait);
+                    }
+                }
+            }
+        }
         while let Some(owner) = self.wire_tcp.active.last() {
-            let _turn = signal.map(|s| owner.turn.admit_on(s)).transpose()?;
             let mut held = match signal {
-                Some(s) => owner.data.borrow_mut_on(s)?,
+                Some(s) => owner
+                    .data
+                    .borrow_mut_on(s)
+                    .inspect_err(|_| owner.recall.store(true, Relaxed))?,
                 None => owner.data.borrow_mut_control(),
             };
             let mut data = held.take().expect("active Wire queue");
+            owner.recall.store(false, Relaxed);
             drop(held);
             self.wire_tcp.active.pop();
             let node = self.nodes.get_mut(&data.node).unwrap();
             assert!(data.queue.restore(&mut node.iface, &mut node.sockets));
+            // A nonstandard peer MSS or a path-MTU reduction may have
+            // produced an aggregate outside the NIC's fixed shape. Put
+            // it and its suffix back through ordinary segmentation in
+            // order, ahead of new output from the restored transports.
+            for (mut bytes, meta) in data.tx {
+                packet::auto_flow_label(&mut bytes, data.settings.as_deref());
+                node.port.tx.push_back(packet::Outgoing {
+                    bytes,
+                    route: None,
+                    mark: meta.mark,
+                    segment_size: meta.tcp_segment_size,
+                });
+            }
             node.dirty = true;
-            let link::Uplink::Wire(wire) = &mut self.external.as_mut().unwrap().link else {
-                unreachable!()
-            };
+            let wire = self.external.as_mut().unwrap();
             wire.put_channel(data.channel, data.rx);
             self.driver_dirty = true;
             let stats = data.stats;
@@ -408,14 +451,14 @@ struct Traffic<'a> {
     packets: u64,
 }
 impl<'a> Traffic<'a> {
-    fn add(&mut self, flow: &'a Flow, len: u64, time: Instant, tx: bool) {
+    fn add(&mut self, flow: &'a Flow, len: u64, packets: u64, time: Instant, tx: bool) {
         if self.flow.is_none_or(|prev| prev.handle != flow.handle) {
             self.flush(tx);
             flow.path.record_traffic(time);
             self.flow = Some(flow);
         }
         self.bytes += len;
-        self.packets += 1;
+        self.packets += packets;
     }
 
     fn flush(&mut self, tx: bool) {
@@ -448,10 +491,12 @@ impl Exchange {
             .filter(|f| f.handle == end.handle)
     }
 
+    fn handoff(&self) -> bool {
+        !self.rx.is_empty() || !self.tx.is_empty() || self.channel.broken()
+    }
+
     fn valid(&self, time: Instant) -> bool {
-        self.rx.is_empty()
-            && !self.channel.broken()
-            && self.flows.values().all(|f| f.path.valid(time))
+        !self.handoff() && self.flows.values().all(|f| f.path.valid(time))
     }
 
     fn tick(&self, time: Instant) -> Tick {
@@ -461,10 +506,12 @@ impl Exchange {
     fn ingress(&mut self, now: Tick, time: Instant) {
         let before = self.stats.rx_packets;
         let mut traffic = Traffic::default();
+        let direct = self.channel.offload() != 0;
         self.channel
-            .receive_ip(64, &mut self.rx, |protocol, bytes| {
+            .receive_ip(64, &mut self.rx, |protocol, bytes, mss| {
                 let meta = PacketMeta {
                     ingress_index: 2,
+                    tcp_segment_size: mss,
                     ..Default::default()
                 };
                 let Ok(record) = TcpIngress::parse(bytes, meta) else {
@@ -485,12 +532,19 @@ impl Exchange {
                 }) else {
                     return false;
                 };
-                if !self.queue.receive_checked(now, record) {
+                let len = record.ip_bytes() as u64;
+                let packets = record.segments() as u64;
+                let accepted = if direct {
+                    self.queue.receive_direct(now, record)
+                } else {
+                    self.queue.receive_checked(now, record)
+                };
+                if !accepted {
                     return false;
                 }
-                self.stats.rx_packets += 1;
-                self.stats.rx_bytes += bytes.len() as u64;
-                traffic.add(flow, bytes.len() as u64, time, false);
+                self.stats.rx_packets += packets;
+                self.stats.rx_bytes += len;
+                traffic.add(flow, len, packets, time, false);
                 true
             });
         traffic.flush(false);
@@ -507,19 +561,33 @@ impl Exchange {
         self.queue.transmit_batch(&mut self.tx);
         let mut traffic = Traffic::default();
         let single = (self.flows.len() == 1).then(|| self.flows.values().next().unwrap());
-        for (mut bytes, _) in self.tx.drain(..) {
+        while let Some((mut bytes, meta)) = self.tx.pop_front() {
             packet::auto_flow_label(&mut bytes, self.settings.as_deref());
-            let len = bytes.len() as u64;
+            let batch = if meta.tcp_segment_size == 0 {
+                None
+            } else {
+                let Some(batch) = crate::virtio::TcpBatch::parse(&bytes)
+                    .filter(|batch| batch.mss == meta.tcp_segment_size)
+                else {
+                    self.tx.push_front((bytes, meta));
+                    break;
+                };
+                Some(batch)
+            };
+            let (len, packets) = batch.as_ref().map_or((bytes.len() as u64, 1), |b| {
+                (b.ip_bytes(&bytes), b.segments())
+            });
             let flow =
                 single.or_else(|| packet::header(&bytes).and_then(|h| self.flows.get(&h.tuple)));
-            if !self.channel.send_ip(bytes) {
-                self.stats.tx_dropped += 1;
+            if !self.channel.send_ip(bytes, batch.as_ref()) {
+                self.stats.tx_dropped += packets;
             }
-            self.stats.tx_packets += 1;
+            self.stats.tx_packets += packets;
             self.stats.tx_bytes += len;
             traffic.add(
                 flow.expect("output from assigned TCP socket"),
                 len,
+                packets,
                 time,
                 true,
             );
@@ -534,9 +602,12 @@ impl Exchange {
     }
 
     fn finish(&mut self, now: Tick, notifications: &mut Vec<Arc<Readiness>>) -> bool {
-        let next = if !self.rx.is_empty() || self.channel.broken() || self.channel.runnable() {
+        // Reclaiming a completed descriptor can move a queued frame to
+        // the avail ring. Check for newly posted work after reclamation.
+        let credit = self.channel.tx_credit();
+        let next = if self.handoff() || self.channel.runnable() {
             Some(now)
-        } else if self.channel.tx_credit() == 0 {
+        } else if credit == 0 {
             // The channel already watches writability. New ingress can
             // still make progress even if both peers have a full writer.
             None
@@ -560,6 +631,10 @@ impl Exchange {
 }
 
 impl Socket {
+    pub(crate) fn queue_signal(&self) -> Option<Arc<LinkSignal>> {
+        self.wire_tcp.get()?.owner.signal.clone()
+    }
+
     pub(super) fn admit_wire_tcp(
         &self,
         signal: &Arc<IoSignal>,
@@ -568,6 +643,9 @@ impl Socket {
             return Ok(None);
         };
         let owner = &end.owner;
+        if owner.recall.load(Relaxed) {
+            return Ok(None);
+        }
         let turn = owner.turn.admit_on(signal)?;
         let mut held = owner.data.borrow_mut_on(signal)?;
         if !held.as_ref().is_some_and(|x| x.member(end).is_some()) {
@@ -633,11 +711,12 @@ impl Socket {
             data.ingress(now, time);
             data.progress(now, time);
         }
+        let handoff = data.handoff();
         let socket = data.queue.socket(end.handle)?;
         // Even a prefix ending at a control packet may have made other
         // sockets readable. Publish those edges before falling back, and
         // never retry the application operation after it has run.
-        let result = if !data.rx.is_empty() || data.channel.broken() || !socket.can_aggregate() {
+        let result = if handoff || !socket.can_aggregate() {
             None
         } else {
             let result = op(socket, read);

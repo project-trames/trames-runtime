@@ -302,6 +302,29 @@ fn gro_boundaries_preserve_metadata_corruption_and_order() {
 }
 
 #[test]
+fn consecutive_client_ports_cover_every_queue_in_both_directions() {
+    use trames_tcpip_core::iface::QueueMap;
+    for width in [1, 2, 3, 4, 7, 8, 64] {
+        let map = QueueMap::new(width.try_into().unwrap(), u64::MAX).with_port_striping();
+        for (mut a, b) in pairs() {
+            for protocol in [ip::UDP, ip::TCP] {
+                let mut count = vec![0; width];
+                for port in (65536 - width)..65536 {
+                    a.set_port(port as u16);
+                    let owner = map.flow(protocol, a, b);
+                    assert_eq!(map.flow(protocol, b, a), owner);
+                    if protocol == ip::UDP {
+                        let (p, _) = aggregate(a, b);
+                        assert_eq!(map.packet(&p), Ok(owner));
+                    }
+                    count[owner] += 1;
+                }
+                assert_eq!(count, vec![1; width]);
+            }
+        }
+    }
+}
+#[test]
 fn queue_maps_follow_quotes_and_reordered_fragments() {
     use trames_tcpip_core::{
         iface::{FragmentQueue, QueueMap, fragment_ip},

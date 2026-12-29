@@ -64,7 +64,24 @@ static void check_queue(struct net_queue q) {
     }
 }
 
+static void check_registers(uint64_t first, uint64_t extra) {
+    assert(net_register_index(first, first, extra, 0) == -1);
+    assert(net_register_index(first, first, extra, NET_MAX_PAIRS + 1) == -1);
+    for (unsigned pairs = 1; pairs <= NET_MAX_PAIRS; ++pairs) {
+        for (unsigned i = 0; i < 2 * pairs; ++i) {
+            uint64_t address = i < 2 ? first + 4 * i : extra + 4 * (i - 2);
+            assert(net_register_index(address, first, extra, pairs) == (int)i);
+            assert(net_register_index(address + 1, first, extra, pairs) == -1);
+        }
+        assert(net_register_index(first + 8, first, extra, pairs) == -1);
+        assert(net_register_index(extra + 8 * (pairs - 1), first, extra, pairs) == -1);
+        assert(net_register_index(UINT64_MAX - 3, first, extra, pairs) == -1);
+    }
+}
+
 int main(void) {
+    check_registers(UINT64_C(0xd0000100), UINT64_C(0xd0000200));
+    check_registers(0xe0, 0x1000);
     assert(!net_depth(0) && !net_depth(3) && !net_depth(65536));
     assert(net_depth(1) && net_depth(32768));
     unsigned char *ram = calloc(1, HIGH_IPA);
@@ -92,6 +109,47 @@ int main(void) {
     check_queue(net_queue_at(r, 0));
     check_queue(tx);
     assert(net_load(offer) == 0x5453 && net_load(offer + 1) == 0x5347);
+    memset(ram, 0, HIGH_IPA);
+    h[2] = UINT64_C(1024) << 20;
+    h[16] = 8;
+    assert(net_private_pairs(ram) == 1 && net_private_rx(ram) == NET_DROP);
+    uint64_t marker = UINT64_C(0x54524d534d513031);
+    memcpy(ram + 0x10fe8, &marker, sizeof marker);
+    assert(net_private_pairs(ram) == 8 && net_private_rx(ram) == NET_WAIT);
+    h[16] = 1;
+    assert(net_private_pairs(ram) == 1 && net_private_rx(ram) == NET_WAIT);
+    h[16] = 3;
+    assert(net_private_pairs(ram) == 3);
+    h[16] = 1000;
+    h[2] = UINT64_C(512) << 20;
+    assert(net_private_pairs(ram) == 4);
+    --h[2];
+    assert(net_private_pairs(ram) == 1 && net_private_rx(ram) == NET_WAIT);
+    h[2] = UINT64_C(1) << 40;
+    assert(net_private_pairs(ram) == NET_MAX_PAIRS);
+    // A grant near the device hole is reduced to the number of whole
+    // pairs that fit. Queue offsets and descriptor validation stay local.
+    h[2] = HIGH_IPA;
+    h[5] = LOW_RAM - 4096;
+    unsigned pairs = 8;
+    r = net_reserve_pairs(ram, 1, NET_GSO_STRIDE, &pairs);
+    assert(pairs == (HIGH_IPA - LOW_RAM - 8192) / (2 * r.span) && pairs > 1);
+    assert(h[19] == UINT64_C(0x54524d534e455432) && h[5] == LOW_RAM + 2 * pairs * r.span);
+    for (unsigned i = 0; i < 2 * pairs; ++i) {
+        struct net_queue q = net_queue_at(r, i);
+        assert(q.ring.base == ram + LOW_RAM + i * r.span);
+        assert(q.ring.dma == HIGH_IPA + i * r.span && q.tx == (i & 1));
+        check_queue(q);
+    }
+    memset(ram, 0, HIGH_IPA);
+    assert(net_private_rx(ram) == NET_DROP);
+    memcpy(ram + 0x10fe8, &marker, sizeof marker);
+    h[2] = HIGH_IPA;
+    h[5] = HIGH_IPA - 2 * r.span - 8192;
+    pairs = 8;
+    r = net_reserve_pairs(ram, 1, NET_GSO_STRIDE, &pairs);
+    assert(pairs == 1 && h[19] == UINT64_C(0x54524d534e455431));
+    assert(net_private_rx(ram) == NET_WAIT);
     free(ram);
     puts("split queue geometry, descriptors, ownership and wrap passed");
     return 0;

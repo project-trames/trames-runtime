@@ -275,8 +275,9 @@ static void *interrupt(void *unused) {
 #ifdef SESSION_STREAM
 #include "session_stream.h"
 static bool net_mmio(uint64_t address) {
-    if (!net_enabled() || (address != ENDPOINT + 0x100 && address != ENDPOINT + 0x104)) return false;
-    net_kick();
+    int queue = net_register(address, ENDPOINT + 0x100, ENDPOINT + 0x200);
+    if (queue < 0) return false;
+    net_doorbell((unsigned)queue);
     return true;
 }
 #endif

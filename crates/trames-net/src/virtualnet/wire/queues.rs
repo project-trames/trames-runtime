@@ -8,16 +8,7 @@ use alloc::collections::BTreeSet;
 use core::{net::IpAddr, num::NonZeroUsize};
 use trames_tcpip_core::iface::QueueMap;
 
-type Mac = [u8; 6];
-pub(in crate::virtualnet) fn mac(id: u8) -> Mac {
-    [2, 0x54, 0x72, 0x61, 0, id]
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(in crate::virtualnet) struct QueueKey {
-    pub peer: u8,
-    pub index: u16,
-}
+use crate::virtualnet::queue_link::QueueKey;
 fn address(id: u8, ip: IpAddr) -> bool {
     ip == IpAddr::V4(v4(id)) || ip == IpAddr::V6(v6(id))
 }

@@ -10,7 +10,9 @@ SECTIONS {
     .boot 0x10000 : { KEEP(*(.text.boot)) } :boot
     /* Same boot page and ABI. Counts and feature tags are data, even when
        their low byte happens to decode as an instruction prefix. */
-    .boot_info 0x10ff0 : { KEEP(*(.rodata.boot)) . = 0x10ff8; QUAD(trames_boot_cpus) } :boot
+    /* TRMSMQ01 lets a new monitor enlarge the private network grant.
+       Leave the older AVX and CPU fields at their original offsets. */
+    .boot_info 0x10fe8 : { QUAD(0x54524d534d513031) KEEP(*(.rodata.boot)) . = 0x10ff8; QUAD(trames_boot_cpus) } :boot
     ASSERT(. <= 0x11000, "identity boot page overflow")
     .text trames_text : { KEEP(*(.text.entry)) *(.text .text.*) } :code
     .rodata ALIGN(4096) : { *(.rodata .rodata.*) } :ro

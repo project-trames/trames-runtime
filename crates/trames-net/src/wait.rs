@@ -62,6 +62,18 @@ impl Socket {
             .into_iter()
             .flat_map(|socket| socket.wait_interests())
             .collect();
+        // The protocol driver still owns control traffic and timers.
+        // A parked data caller may resume directly on its queue's IRQ.
+        let queue = match &self.backend {
+            SocketBackend::Virtual(socket) => socket.queue_signal(),
+            SocketBackend::Hybrid(socket) if socket.uses_guest_transport() => {
+                socket.active_guest().and_then(|s| s.queue_signal())
+            }
+            _ => None,
+        };
+        if let Some(queue) = queue {
+            sources.push(WaitSource::Local(queue));
+        }
         if let Some(link) = external {
             match link {
                 LinkWait::Local(s) => sources.push(WaitSource::Local(s)),

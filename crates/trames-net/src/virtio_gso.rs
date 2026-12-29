@@ -76,15 +76,14 @@ impl Queue {
     /// The offer and acknowledgement occupy two unused words after the
     /// available ring (including used_event). The old 2 KiB device, vhost
     /// and an unmodified guest never exchange either word.
-    pub(super) fn negotiate_tcp_gso(&self) -> bool {
+    pub(super) fn offers_tcp_gso(&self) -> bool {
         let slot = self.layout.avail + 8 + 2 * usize::from(self.layout.count);
-        if self.layout.stride != GSO_STRIDE
-            || slot + 4 > self.layout.used
-            || self.word(slot).load(Acquire) != 0x5453
-        {
-            return false;
-        }
+        self.layout.stride == GSO_STRIDE
+            && slot + 4 <= self.layout.used
+            && self.word(slot).load(Acquire) == 0x5453
+    }
+    pub(super) fn accept_tcp_gso(&self) {
+        let slot = self.layout.avail + 8 + 2 * usize::from(self.layout.count);
         self.word(slot + 2).store(0x5347, Release);
-        true
     }
 }

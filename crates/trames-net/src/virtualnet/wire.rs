@@ -16,8 +16,9 @@ use trames_shared::{io::IoSlice, io::Read};
 use trames_shared::{HostEvents, HostSubscription};
 use trames_shared::{HostFd, IoSignal, IoWake};
 mod queues;
+use super::queue_link::mac;
+pub(super) use queues::Channel;
 use queues::Queues;
-pub(super) use queues::{mac, Channel, QueueKey};
 impl ExternalLink for Wire {
     fn local_id(&self) -> u8 {
         self.id
@@ -103,6 +104,7 @@ impl super::Fabric {
         inner.external = Some(super::link::External {
             link: super::link::Uplink::Wire(link),
             nat,
+            deferred: Default::default(),
         });
         inner.uplink_changed();
         Ok(())

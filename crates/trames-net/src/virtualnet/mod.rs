@@ -13,14 +13,13 @@ mod ethernet;
 #[cfg(not(target_os = "none"))]
 pub use endpoint::EthernetGateway;
 mod multicast;
+mod queue_link;
 #[cfg(not(target_os = "none"))]
 mod wire;
-#[cfg(not(target_os = "none"))]
 mod wire_tcp;
 use trames_shared::flows;
 #[cfg(not(target_os = "none"))]
 pub use wire::{WireSource, WireWait};
-#[cfg(not(target_os = "none"))]
 pub use wire_tcp::WireQueueStats;
 mod gateway;
 mod gso;
@@ -114,7 +113,6 @@ struct Inner {
     transaction: u64,
     drivers: Vec<Weak<trames_shared::Readiness>>,
     active_tcp: Vec<Arc<local_tcp::Pair>>,
-    #[cfg(not(target_os = "none"))]
     wire_tcp: wire_tcp::Queues,
     offload_stats: local_tcp::OffloadStats,
     driver_dirty: bool,
@@ -442,7 +440,6 @@ pub(super) struct SocketMeta {
     // retains the gate, never a second socket or a close callback.
     state: FabricMember<Inner, State>,
     local_tcp: trames_shared::Published<local_tcp::Endpoint>,
-    #[cfg(not(target_os = "none"))]
     wire_tcp: trames_shared::Published<Box<wire_tcp::Endpoint>>,
     empty_udp_at: Cell<u64>,
     // SO_LINGER is one socket option. A final close with no wait needs
@@ -777,7 +774,6 @@ impl Fabric {
             transaction: 1,
             drivers: Vec::new(),
             active_tcp: Vec::new(),
-            #[cfg(not(target_os = "none"))]
             wire_tcp: Default::default(),
             offload_stats: Default::default(),
             driver_dirty: false,
@@ -803,9 +799,18 @@ impl Fabric {
     /// Attach a trusted host-provided uplink without filesystem discovery.
     /// NAT policy belongs to the attachment, independent of L2 transport.
     pub fn attach_link(&self, uplink: Box<dyn ExternalLink>, nat: bool) -> Result<()> {
+        self.attach_uplink(link::Uplink::Device(uplink), nat)
+    }
+    /// Attach a board NIC. Only the negotiated private multiqueue
+    /// grant can lend queue pairs to established transports.
+    pub fn attach_nic(&self, nic: crate::virtio::Nic) -> Result<()> {
+        self.attach_uplink(link::Uplink::Nic(Box::new(nic)), false)
+    }
+    fn attach_uplink(&self, link: link::Uplink, nat: bool) -> Result<()> {
         let uplink = link::External {
-            link: link::Uplink::Device(uplink),
+            link,
             nat,
+            deferred: VecDeque::new(),
         };
         if !(2..=254).contains(&uplink.local_id()) || nat && uplink.owns_gateway() {
             return Err(NetError(22));
@@ -839,6 +844,13 @@ impl Fabric {
         &self,
         signal: &Arc<trames_shared::IoSignal>,
     ) -> core::result::Result<ProtocolSnapshot, trames_shared::IoSubscription> {
+        #[cfg(target_os = "none")]
+        {
+            let mut registry = self.0.borrow_registry_on(signal)?;
+            if let Some(snapshot) = registry.wire_turn(signal, Instant::now)? {
+                return Ok(snapshot);
+            }
+        }
         #[cfg(not(target_os = "none"))]
         {
             // Draining native observers may enter the OS. Keep only the
@@ -879,7 +891,11 @@ impl Fabric {
         let now = inner.now();
         if !inner.ethernet.is_empty()
             || !inner.transit.is_empty()
-            || inner.external.as_ref().is_some_and(|e| e.has_pending())
+            || !inner.gateway.node.port.rx.is_empty()
+            || inner
+                .external
+                .as_ref()
+                .is_some_and(|e| !e.deferred.is_empty() || e.has_pending())
             || inner
                 .nodes
                 .values()
@@ -1150,7 +1166,10 @@ impl Fabric {
         inner.tick();
     }
     pub(super) fn driven(&self) -> bool {
-        self.0.borrow().driven()
+        // Waiting for one socket only observes the driver registrations.
+        // Reclaiming every live transport here would serialize all peers
+        // each time an unrelated reader exhausts its receive queue.
+        self.0.borrow_registry().driven()
     }
     pub(super) fn next_wait(&self) -> Duration {
         let mut i = self.0.borrow_mut();
@@ -1190,7 +1209,6 @@ impl crate::shared_state::AfterUnlock for Inner {
         signal: Option<&Arc<trames_shared::IoSignal>>,
     ) -> core::result::Result<(), trames_shared::IoSubscription> {
         self.transaction = self.transaction.wrapping_add(1).max(1);
-        #[cfg(not(target_os = "none"))]
         self.restore_wire(signal)?;
         self.restore_tcp(signal)
     }
@@ -1765,9 +1783,9 @@ impl Inner {
                         match node.sockets.get::<tcp::Socket>(h).state() {
                             tcp::State::Established | tcp::State::CloseWait => {
                                 state.connection = Connection::Connected;
-                                #[cfg(not(target_os = "none"))]
                                 if let Some((local, peer)) = state.bound.zip(state.peer) {
                                     if self.external.is_none() {
+                                        #[cfg(not(target_os = "none"))]
                                         self.gateway.pair_open(_key, &socket, h, local, peer);
                                     } else {
                                         self.wire_tcp.register(
@@ -2039,15 +2057,86 @@ impl Node {
     }
 }
 impl NamespaceData {
-    fn finish(&self) {
+    // Only a successful Session exit may wait. A namespace drop, an
+    // aborted run and an ordinary descriptor close must stay nonblocking.
+    // One deadline covers all connections, including a peer with no window.
+    fn drain_nic(&self, budget: Duration) {
+        let until = Instant::now() + budget;
+        let wake = {
+            let inner = self.fabric.0.borrow();
+            let Some(link) = inner.external.as_ref() else {
+                return;
+            };
+            if !matches!(link.link, link::Uplink::Nic(_))
+                || inner
+                    .nodes
+                    .get(&self.key)
+                    .is_none_or(|n| n.detached.is_empty())
+            {
+                return;
+            }
+            match link.waiter() {
+                LinkWait::Local(signal) => signal,
+                #[cfg(not(target_os = "none"))]
+                LinkWait::Wire(_) => return,
+            }
+        };
+        let Ok(mut wait) = trames_shared::EmbeddingWait::new() else {
+            return;
+        };
+        let _wake = wake.ready.subscribe(wait.signal());
+        loop {
+            // Register before the last check. A completion before begin()
+            // is already visible to pump. Never hold a fabric guard in wait.
+            wait.begin();
+            wait.until(until);
+            {
+                let mut inner = self.fabric.0.borrow_mut();
+                inner.pump();
+                let Some(n) = inner.nodes.get(&self.key) else {
+                    return;
+                };
+                if !n.detached.iter().any(|d| {
+                    let t = n.sockets.get::<tcp::Socket>(d.handle);
+                    matches!(
+                        t.state(),
+                        tcp::State::FinWait1 | tcp::State::Closing | tcp::State::LastAck
+                    ) && t.local_endpoint().zip(t.remote_endpoint()).is_some_and(
+                        |(local, remote)| gso::Device::Guest(n.id).limit(local, remote) != 0,
+                    )
+                }) {
+                    return;
+                }
+                if let Some(next) = inner.deadline() {
+                    wait.until(next);
+                }
+            }
+            if Instant::now() >= until || wait.wait().is_err() {
+                return;
+            }
+        }
+    }
+
+    fn finish(&self, session: bool) {
         if self.finished.replace(true) {
             return;
         }
         let mut i = self.fabric.0.borrow_mut();
         let now = i.now();
+        let nic_exit = session
+            && matches!(
+                i.external.as_ref().map(|l| &l.link),
+                Some(link::Uplink::Nic(_))
+            );
         if let Some(n) = i.nodes.get_mut(&self.key) {
             for (_, item) in n.sockets.iter_mut() {
                 if let trames_tcpip_core::socket::Socket::Tcp(t) = item {
+                    // The gateway has already acknowledged these FINs.
+                    // A reset here could discard its pending native writes.
+                    if nic_exit && matches!(t.state(), tcp::State::FinWait2 | tcp::State::TimeWait)
+                    {
+                        continue;
+                    }
                     t.abort();
                 }
             }
@@ -2063,7 +2152,7 @@ impl NamespaceData {
 }
 impl Drop for Namespace {
     fn drop(&mut self) {
-        self.finish();
+        self.finish(false);
     }
 }
 impl Network {
@@ -2269,7 +2358,11 @@ impl Network {
         self.0.info
     }
     pub fn finish(&self) {
-        self.0.finish();
+        self.0.finish(false);
+    }
+    pub(super) fn finish_session(&self) {
+        self.0.drain_nic(Duration::from_secs(1));
+        self.0.finish(true);
     }
     fn reserve(&self) -> Result<Reservation> {
         if self.0.finished.get() {
@@ -2379,7 +2472,6 @@ impl Network {
                 protocol,
                 state: self.0.fabric.0.member(state),
                 local_tcp: Default::default(),
-                #[cfg(not(target_os = "none"))]
                 wire_tcp: Default::default(),
                 empty_udp_at: Cell::new(0),
                 linger_policy: Cell::default(),
@@ -2403,7 +2495,6 @@ impl Drop for Socket {
         let mut i = self.network.0.fabric.0.borrow_mut();
         let now = i.now();
         let mut pending_fin = false;
-        #[cfg(not(target_os = "none"))]
         if let Some(end) = self.wire_tcp.get() {
             i.wire_tcp.unregister(self.network.0.key, end);
         }

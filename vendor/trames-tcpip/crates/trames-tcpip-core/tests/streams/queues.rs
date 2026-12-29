@@ -8,6 +8,96 @@ fn queue(side: &mut Side, capacity: usize) -> TcpQueue {
 }
 
 #[test]
+fn private_queue_credits_cover_complete_descriptors_in_both_directions() {
+    use trames_tcpip_core::iface::TcpIngress;
+    for v6 in [false, true] {
+        let (mut a, mut b) = connected(v6, 65536);
+        let now = Instant::from_millis(10);
+        let before = b.iface.transport_counters().in_segs;
+        let mss = a.socket().send_mss();
+        let mut tx = queue(&mut a, 16);
+        let mut rx = queue(&mut b, 1);
+        tx.set_tcp_offload(65512);
+        let data: Vec<_> = (0..4 * mss + 23).map(|n| (n % 251) as u8).collect();
+        tx.socket(a.h).unwrap().set_nagle_enabled(false);
+        tx.socket(a.h).unwrap().send_slice(&data).unwrap();
+        assert_eq!(tx.poll_with_credit(now, 0).transmitted, 0);
+        assert_eq!(tx.poll_with_credit(now, 1).transmitted, 1);
+        assert_eq!(tx.transmit_batch(&mut b.link.rx), 1);
+        let (mut bytes, meta) = b.link.rx.pop_front().unwrap();
+        assert_eq!(usize::from(meta.tcp_segment_size), mss);
+        let record = || TcpIngress::parse(&bytes, meta).unwrap();
+        assert_eq!(record().segments(), 5);
+        assert_eq!(record().ip_bytes(), data.len() + (1500 - mss) * 5);
+        assert!(!rx.receive_direct(now, record()));
+        rx.set_tcp_offload(bytes.len() - 1);
+        assert!(!rx.receive_direct(now, record()));
+        rx.set_tcp_offload(bytes.len());
+        let untagged = TcpIngress::parse(
+            &bytes,
+            PacketMeta {
+                tcp_segment_size: 0,
+                ..meta
+            },
+        )
+        .unwrap();
+        assert!(!rx.receive_direct(now, untagged));
+        let too_wide = TcpIngress::parse(
+            &bytes,
+            PacketMeta {
+                tcp_segment_size: mss as u16 + 1,
+                ..meta
+            },
+        )
+        .unwrap();
+        assert!(!rx.receive_direct(now, too_wide));
+        assert!(!rx.receive_checked(now, record()));
+        assert!(rx.receive_direct(now, record()));
+        assert!(!rx.receive_direct(now, record()));
+        bytes.fill(0);
+        assert_eq!(rx.socket(b.h).unwrap().peek(data.len()).unwrap(), data);
+        assert_eq!(rx.poll_with_credit(now, 0).received, 0);
+        assert!(rx.drain_ready().any(|id| id == b.h));
+        rx.poll(now);
+        rx.transmit_batch(&mut a.link.rx);
+        assert!(rx.restore(&mut b.iface, &mut b.set));
+        assert_eq!(b.iface.transport_counters().in_segs - before, 5);
+        assert!(tx.restore(&mut a.iface, &mut a.set));
+        a.poll(11);
+        assert_eq!(a.socket().send_queue(), 0);
+    }
+}
+
+#[test]
+fn direct_and_queued_input_share_credit_and_preserve_order() {
+    use trames_tcpip_core::iface::TcpIngress;
+    let (mut a, mut b) = connected(false, 65536);
+    let now = Instant::from_millis(10);
+    let mss = a.socket().send_mss();
+    let data = vec![0x91; 4 * mss];
+    let mut rx = queue(&mut b, 2);
+    a.socket().send_slice(&data).unwrap();
+    a.send(&mut b, 10);
+    let (bytes, meta) = &b.link.rx[0];
+    assert!(rx.receive_slice(now, bytes, *meta));
+    let input = |n: usize| {
+        let (bytes, meta) = &b.link.rx[n];
+        TcpIngress::parse(bytes, *meta).unwrap()
+    };
+    assert!(!rx.receive_direct(now, input(1)));
+    assert_eq!(rx.poll(now).received, 1);
+    assert!(rx.receive_direct(now, input(1)));
+    assert!(rx.receive_checked(now, input(2)));
+    assert!(!rx.receive_checked(now, input(3)));
+    assert_eq!(rx.poll(now).received, 1);
+    assert!(rx.receive_direct(now, input(3)));
+    assert_eq!(rx.socket(b.h).unwrap().peek(data.len()).unwrap(), data);
+    rx.poll(now);
+    rx.transmit_batch(&mut a.link.rx);
+    assert!(rx.restore(&mut b.iface, &mut b.set));
+}
+
+#[test]
 fn borrowed_ingress_coalesces_only_checked_segments_and_preserves_capacity() {
     for v6 in [false, true] {
         let (mut a, mut b) = connected(v6, 65536);
@@ -390,6 +480,46 @@ fn two_streams() -> (Side, Side, Side, SocketHandle) {
     assert_eq!(a.set.get::<Socket>(h).state(), State::Established);
     b.socket().leave_accept_queue();
     (a, first, b, h)
+}
+
+#[test]
+fn a_stalled_private_queue_never_spends_another_queues_credit() {
+    use trames_tcpip_core::iface::TcpIngress;
+    let (mut a, mut b, mut c, h) = two_streams();
+    let mut left = queue(&mut a, 1);
+    let mut right = TcpQueue::new(&mut a.iface, &mut a.set, 1500, 1);
+    assert!(right.attach(&mut a.set, h));
+    left.set_tcp_offload(65512);
+    for (peer, byte) in [(&mut b, 5), (&mut c, 9)] {
+        peer.link.gso = 65512;
+        peer.socket().send_slice(&[byte; 8000]).unwrap();
+        peer.poll(10);
+        assert_eq!(peer.link.tx.len(), 1);
+    }
+    let now = Instant::from_millis(11);
+    let (p, m) = b.link.tx.pop_front().unwrap();
+    assert!(left.receive_direct(now, TcpIngress::parse(&p, m).unwrap()));
+    assert!(left.poll_with_credit(now, 0).blocked);
+    assert_eq!(left.transmit_batch(&mut b.link.rx), 0);
+    let (p, m) = c.link.tx.pop_front().unwrap();
+    let second = || TcpIngress::parse(&p, m).unwrap();
+    assert!(!left.receive_direct(now, second()));
+    assert!(!right.receive_direct(now, second()));
+    right.set_tcp_offload(65512);
+    assert!(right.receive_direct(now, second()));
+    assert_eq!(right.poll_with_credit(now, 1).transmitted, 1);
+    assert_eq!(right.transmit_batch(&mut c.link.rx), 1);
+    c.poll(12);
+    assert_eq!(c.socket().send_queue(), 0);
+    assert_eq!(b.socket().send_queue(), 8000);
+    assert!(right.restore(&mut a.iface, &mut a.set));
+    assert_eq!(a.set.get_mut::<Socket>(h).peek(8000).unwrap(), [9; 8000]);
+    assert_eq!(left.poll_with_credit(now, 1).transmitted, 1);
+    assert_eq!(left.transmit_batch(&mut b.link.rx), 1);
+    b.poll(12);
+    assert_eq!(b.socket().send_queue(), 0);
+    assert!(left.restore(&mut a.iface, &mut a.set));
+    assert_eq!(a.socket().peek(8000).unwrap(), [5; 8000]);
 }
 
 #[test]

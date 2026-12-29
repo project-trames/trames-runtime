@@ -102,8 +102,13 @@ pub fn notify_console() {
     unsafe { asm!("out 0xf9,eax", in("eax") 1u32, options(nostack)) }
 }
 pub fn notify_net(queue: u16) {
+    let port = if queue < 2 {
+        0xe0 + 4 * queue
+    } else {
+        0x1000 + 4 * (queue - 2)
+    };
     // SAFETY: board-owned 32-bit queue doorbells, outside user I/O access.
-    unsafe { asm!("out dx, eax", in("dx") 0xe0u16 + 4 * queue, in("eax") 0u32, options(nostack)) }
+    unsafe { asm!("out dx, eax", in("dx") port, in("eax") 0u32, options(nostack)) }
 }
 pub fn offline() -> ! {
     crate::arch::kernel_map::park();

@@ -136,7 +136,6 @@ impl Inner {
         handle: SocketHandle,
     ) {
         let server = accepted.network.0.key;
-        #[cfg(not(target_os = "none"))]
         if self
             .wire_tcp
             .register(&self.external, server, &accepted.meta, handle, local, peer)
@@ -521,10 +520,7 @@ impl Socket {
         signal: &Arc<IoSignal>,
     ) -> core::result::Result<Option<trames_shared::Admission<()>>, IoSubscription> {
         let Some(end) = self.local_tcp.get() else {
-            #[cfg(not(target_os = "none"))]
             return self.admit_wire_tcp(signal);
-            #[cfg(target_os = "none")]
-            return Ok(None);
         };
         let pair = &end.pair;
         let turn = pair.turn.admit_on(signal)?;
@@ -551,10 +547,7 @@ impl Socket {
         op: impl FnOnce(&mut tcp::Socket, TcpRead) -> Result<T>,
     ) -> Option<Result<T>> {
         let Some(end) = self.local_tcp.get() else {
-            #[cfg(not(target_os = "none"))]
             return self.wire_io(receive, op);
-            #[cfg(target_os = "none")]
-            return None;
         };
         let fabric = &self.network.0.fabric.0;
         let pair = &end.pair;

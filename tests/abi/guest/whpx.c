@@ -182,7 +182,8 @@ static DWORD WINAPI execute(void *arg) {
         screen = session && screen_port && io->PortNumber == 0xf9;
 #endif
 #ifdef SESSION_STREAM
-        bell = net_enabled() && (io->PortNumber == 0xe0 || io->PortNumber == 0xe4);
+        int queue = net_register(io->PortNumber, 0xe0, 0x1000);
+        bell = queue >= 0;
 #endif
 #ifdef SESSION_DISK
         int disk = session && io->PortNumber == 0xf8;
@@ -199,7 +200,9 @@ static DWORD WINAPI execute(void *arg) {
         struct service_sample *service = begin_service(&p->samples, p->index, p->entries, io->PortNumber);
 #endif
 #ifdef SESSION_STREAM
-        if (bell || screen) {
+        if (bell) {
+            net_doorbell((unsigned)queue);
+        } else if (screen) {
             net_kick();
         } else
 #endif

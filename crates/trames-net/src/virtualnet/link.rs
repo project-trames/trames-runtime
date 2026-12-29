@@ -59,9 +59,12 @@ pub trait ExternalLink: Send {
 pub(super) struct External {
     pub link: Uplink,
     pub nat: bool,
+    // Remainder of one private receive turn, ahead of any new input.
+    pub deferred: VecDeque<(u8, Frame)>,
 }
 pub(super) enum Uplink {
     Device(Box<dyn ExternalLink>),
+    Nic(Box<crate::virtio::Nic>),
     #[cfg(not(target_os = "none"))]
     Wire(Box<wire::Wire>),
 }
@@ -70,6 +73,7 @@ impl core::ops::Deref for External {
     fn deref(&self) -> &Self::Target {
         match &self.link {
             Uplink::Device(link) => &**link,
+            Uplink::Nic(link) => &**link,
             #[cfg(not(target_os = "none"))]
             Uplink::Wire(link) => &**link,
         }
@@ -79,6 +83,7 @@ impl core::ops::DerefMut for External {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match &mut self.link {
             Uplink::Device(link) => &mut **link,
+            Uplink::Nic(link) => &mut **link,
             #[cfg(not(target_os = "none"))]
             Uplink::Wire(link) => &mut **link,
         }
@@ -238,6 +243,53 @@ mod tests {
         assert!(state.lock().closed);
     }
 
+    #[test]
+    fn a_control_prefix_defers_large_aggregates_until_the_next_turn() {
+        let state = Arc::new(parking_lot::Mutex::new(State {
+            private: true,
+            ..Default::default()
+        }));
+        let fabric = Fabric::new().unwrap();
+        let _net = crate::Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+        fabric
+            .attach_link(
+                Box::new(MemoryLink {
+                    id: 2,
+                    state: state.clone(),
+                    wait: Arc::default(),
+                }),
+                false,
+            )
+            .unwrap();
+        let src = "192.0.2.2:80".parse().unwrap();
+        let dst = "10.0.0.2:9090".parse().unwrap();
+        let frame = |value, n| {
+            Frame::build(
+                gso::ROUTER,
+                queue_link::mac(2),
+                0x0800,
+                &crate::conntrack::message(src, dst, 6, 0x18, &vec![value; n]),
+            )
+        };
+        state.lock().incoming = vec![
+            (1, frame(1, 16)),
+            (1, frame(2, 64000)),
+            (1, frame(3, 64000)),
+            (1, frame(4, 64000)),
+        ];
+        let mut inner = fabric.0.borrow_mut();
+        for (i, expected) in [1, 44, 44, 44].into_iter().enumerate() {
+            let now = inner.now();
+            inner.receive_external(now);
+            inner.pump_ethernet();
+            assert_eq!(inner.transit.len(), expected);
+            assert!(inner.transit.drain(..).all(|p| p.bytes[40] == i as u8 + 1));
+            assert_eq!(inner.external.as_ref().unwrap().deferred.len(), 3 - i);
+            if i < 3 {
+                assert_eq!(Fabric::protocol_delay(&mut inner), Some(Duration::ZERO));
+            }
+        }
+    }
     #[test]
     fn private_gateway_transfers_batches_but_resegments_before_a_new_tap() {
         use std::net::TcpListener;

@@ -9,7 +9,7 @@ use core::net::SocketAddr;
 pub struct Batch {
     mtu: usize,
     capacity: usize,
-    offload: usize,
+    pub(crate) offload: usize,
     pub(crate) rx: VecDeque<Packet>,
     tx: VecDeque<Packet>,
 }

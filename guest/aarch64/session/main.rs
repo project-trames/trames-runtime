@@ -115,8 +115,14 @@ mod time {
         }
     }
     pub fn notify_net(queue: u16) {
-        let port = super::ENDPOINT + 0x100 + 4 * u64::from(queue);
-        // SAFETY: the board maps these two write-only doorbells as device memory.
+        // The original pair precedes the disk and console registers.
+        let port = super::ENDPOINT
+            + if queue < 2 {
+                0x100 + 4 * u64::from(queue)
+            } else {
+                0x200 + 4 * u64::from(queue - 2)
+            };
+        // SAFETY: the grant bounds the index within this device page.
         unsafe { core::arch::asm!("dsb oshst","str wzr, [{}]", in(reg) port,options(nostack)) }
     }
     pub fn offline() -> ! {

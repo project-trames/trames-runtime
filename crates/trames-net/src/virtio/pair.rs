@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! One transferable driver owner. The ring cursors, posted IDs and
+//! unsubmitted suffix always move together, including across handoff.
+use super::*;
+
+type Accept<'a> = dyn FnMut(&[u8; 14], &[u8], u16) -> bool + 'a;
+
+pub(crate) struct Pair {
+    pub(super) index: u16,
+    pub(super) rx: Queue,
+    pub(super) tx: Queue,
+    kick: fn(u16),
+    pub(super) private_gso: bool,
+    pub(super) backlog: VecDeque<(EthernetFrame, [u8; HEADER])>,
+    pub(super) returned: VecDeque<(u8, EthernetFrame)>,
+    pub(crate) broken: bool,
+}
+
+impl Pair {
+    pub(super) fn new(base: usize, dma: u64, layout: Layout, index: u16, kick: fn(u16)) -> Self {
+        let rx = Queue::new(base, dma, layout);
+        let tx = Queue::new(base + layout.span, dma + layout.span as u64, layout);
+        let private_gso = tx.offers_tcp_gso();
+        Self {
+            rx,
+            tx,
+            index,
+            kick,
+            private_gso,
+            broken: false,
+            backlog: VecDeque::new(),
+            returned: VecDeque::new(),
+        }
+    }
+
+    pub(super) fn start(&mut self) {
+        if self.private_gso {
+            self.tx.accept_tcp_gso();
+        }
+        self.refill();
+    }
+
+    fn refill(&mut self) {
+        while !self.rx.free.is_empty() {
+            self.rx.post(None);
+        }
+        if self.rx.publish() {
+            (self.kick)(2 * self.index);
+        }
+    }
+
+    pub(super) fn submit(&mut self, frame: EthernetFrame, header: [u8; HEADER]) -> usize {
+        if self.broken || frame.0.len() > self.tx.layout.stride - HEADER {
+            return 1;
+        }
+        if self.tx.free.is_empty() {
+            self.drain_tx();
+        }
+        if self.broken {
+            return 1;
+        }
+        if !self.tx.free.is_empty() {
+            self.tx.post(Some(Transmission::frame(&frame, header)));
+        } else if self.backlog.len() < usize::from(self.tx.layout.count) {
+            self.backlog.push_back((frame, header));
+        } else {
+            return 1;
+        }
+        0
+    }
+    pub(super) fn drain_tx(&mut self) {
+        for _ in 0..self.tx.layout.count {
+            match self.tx.take() {
+                Ok(Some((id, _))) => self.tx.free.push(id),
+                Ok(None) => break,
+                Err(()) => {
+                    self.close();
+                    return;
+                }
+            }
+        }
+        while !self.tx.free.is_empty() {
+            let Some((frame, header)) = self.backlog.pop_front() else {
+                break;
+            };
+            self.tx.post(Some(Transmission::frame(&frame, header)));
+        }
+    }
+
+    pub(crate) fn send_parts(
+        &mut self,
+        source: [u8; 6],
+        destination: [u8; 6],
+        protocol: u16,
+        ip: &[u8],
+        header: [u8; HEADER],
+    ) -> usize {
+        if self.broken || ip.len() > self.tx.layout.stride - HEADER - 14 {
+            return 1;
+        }
+        if self.tx.free.is_empty() {
+            return self.submit(
+                EthernetFrame::build(source, destination, protocol, ip),
+                header,
+            );
+        }
+        self.tx.post(Some(Transmission {
+            header,
+            ethernet: Some(crate::ethernet::header(source, destination, protocol)),
+            bytes: ip,
+        }));
+        0
+    }
+
+    pub(crate) fn tx_credit(&mut self) -> usize {
+        if !self.broken {
+            self.drain_tx();
+        }
+        if self.broken {
+            0
+        } else {
+            self.tx.free.len()
+        }
+    }
+
+    pub(crate) fn flush(&mut self) {
+        if !self.broken {
+            self.drain_tx();
+            if !self.broken && self.tx.publish() {
+                (self.kick)(2 * self.index + 1);
+            }
+        }
+    }
+
+    /// A borrowed data owner stops at the first control record. It
+    /// returns that frame ahead of the untouched suffix to the fabric.
+    /// Ordinary control turns copy complete Ethernet frames directly.
+    pub(crate) fn receive(
+        &mut self,
+        limit: usize,
+        out: &mut Vec<(u8, EthernetFrame)>,
+        mut accept: Option<&mut Accept<'_>>,
+    ) -> usize {
+        if self.broken || limit == 0 {
+            return 0;
+        }
+        let mut retired = 0;
+        for _ in 0..limit.min(usize::from(self.rx.layout.count)) {
+            let (id, len) = match self.rx.take() {
+                Ok(None) => break,
+                Ok(Some(entry)) => entry,
+                Err(()) => {
+                    self.close();
+                    return retired;
+                }
+            };
+            retired += 1;
+            self.rx.free.push(id);
+            if !(HEADER + 14..=self.rx.layout.stride).contains(&len) {
+                continue;
+            }
+            // SAFETY: this slot was returned by the device. It stays
+            // exclusively owned through validation, TCP input or copying.
+            let record = unsafe {
+                core::slice::from_raw_parts((self.rx.base + self.rx.slot(id)) as *const u8, len)
+            };
+            let (header, bytes) = record.split_at(HEADER);
+            let (eth, ip) = bytes.split_first_chunk::<14>().unwrap();
+            let mss = if self.private_gso && bytes.len() > 1514 {
+                let Some(batch) = TcpBatch::parse(ip)
+                    .filter(|b| b.protocol.to_be_bytes() == eth[12..] && b.header() == header)
+                else {
+                    continue;
+                };
+                batch.mss
+            } else if header[0] == 0 && header[1] == 0 {
+                0
+            } else {
+                continue;
+            };
+            if accept.as_mut().is_some_and(|f| f(eth, ip, mss)) {
+                continue;
+            }
+            if let Ok(frame) = EthernetFrame::new(bytes) {
+                out.push((1, frame));
+                if accept.is_some() {
+                    break;
+                }
+            }
+        }
+        // Retire the entire prefix before offering any ID back. An
+        // invalid duplicate must never alias a freshly posted slot.
+        self.refill();
+        retired
+    }
+
+    pub(crate) fn runnable(&self) -> bool {
+        self.rx.pending() != 0
+            || self.tx.pending() != 0
+            || self.tx.posted != self.tx.published
+            || !self.returned.is_empty()
+    }
+    pub(super) fn close(&mut self) {
+        self.broken = true;
+        self.backlog.clear();
+        self.returned.clear();
+    }
+}

@@ -11,7 +11,7 @@ keywords = ["tcp", "udp", "ip", "tun", "no-std"]
 categories = ["network-programming", "no-std"]
 
 [dependencies]
-trames-tcpip-wire = { path = "../trames-tcpip-wire", version = "=0.14.0" }
+trames-tcpip-wire = { path = "../trames-tcpip-wire", version = "=0.15.0" }
 
 [features]
 default = []

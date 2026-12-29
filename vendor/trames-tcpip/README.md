@@ -149,7 +149,21 @@ and [receiver timings](validation/0.14/README.md).
 
 Run `cargo test -p trames-tcpip-core --test streams queues::` for [working examples](crates/trames-tcpip-core/tests/streams/queues.rs) covering concurrent workers, loss, short writes, slot reuse and FIN handoff.
 
-Each transmit credit buys one physical IP packet. A private queue can prepare
+With 0.15, a private device can negotiate TCP segmentation independently
+for each queue. Set `queue.set_tcp_offload(max_ip_bytes)` on both ends.
+Pass a checked `TcpIngress` to `queue.receive_direct(now, record)` to consume
+data or ACKs from a stable slot. This call updates the original socket
+immediately. It refuses to pass earlier queued input. Each accepted record
+uses one receive slot until poll. Each transmit credit buys one descriptor,
+including its segment size. Preserve the tag across a private link and
+segment before ordinary wire delivery. A zero maximum keeps offload disabled.
+
+For sequential ephemeral ports, `QueueMap::with_port_striping` spreads
+adjacent connections to the same listener across queues. The default map
+still hashes the complete tuple. See the [private queue checks](validation/0.15/README.md)
+for the ordering, credit and port allocation assumptions.
+
+On ordinary links each transmit credit buys one physical IP packet. A private queue can prepare
 up to 64 packets from one contiguous range of TCP sequence space, limited by
 the pacing budget, congestion and receive windows, ring capacity and remaining
 poll work. It reserves consecutive IPv4 IDs and computes individual checksums.
@@ -289,7 +303,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.14" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.15" }
 ```
 
 ### Driving an Interface
@@ -542,7 +556,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.14.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.15.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

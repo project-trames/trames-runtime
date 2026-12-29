@@ -396,3 +396,198 @@ fn attached_devices_route_peer_frames_by_lease_and_wake_the_monitor() {
     drop(left);
     std::fs::remove_dir_all(root).unwrap();
 }
+#[test]
+fn private_queue_checks_the_owner_and_hands_reassembled_tcp_to_it() {
+    for v6 in [false, true] {
+        let mut gateway = EthernetGateway::new(2, NetworkMode::Full).unwrap();
+        gateway.host_services().unwrap();
+        let loopback: IpAddr = if v6 {
+            Ipv6Addr::LOCALHOST.into()
+        } else {
+            Ipv4Addr::LOCALHOST.into()
+        };
+        let listener = TcpListener::bind((loopback, 0)).unwrap();
+        let (guest, remote, protocol) = if v6 {
+            (IpAddr::V6(super::v6(2)), HOST_V6, 0x86dd)
+        } else {
+            (IpAddr::V4(v4(2)), HOST_V4, 0x0800)
+        };
+        let destination = SocketAddr::new(remote, listener.local_addr().unwrap().port());
+        let source = (30000..31000)
+            .map(|port| SocketAddr::new(guest, port))
+            .find(|&source| {
+                crate::virtio::tcp_pair(
+                    4,
+                    Tuple {
+                        source,
+                        destination,
+                    },
+                ) == 2
+            })
+            .unwrap();
+        let mac = gateway.mac;
+        let (observer, mut queues) = gateway.split_private(4).unwrap();
+        assert_eq!(observer.active_networks().count(), 1);
+        let syn = crate::conntrack::message(source, destination, 6, SYN, &[]);
+        let frame = Frame::build(mac, ROUTER, protocol, &syn);
+        for i in [0, 1, 3] {
+            queues[i].ingress(&frame);
+            assert_eq!(queues[i].stats().dropped, 1);
+            assert_eq!(queues[i].stats().native_flows, 0);
+        }
+        let packet = crate::conntrack::message(source, destination, 6, SYN, &[0x55; 2048]);
+        let fragments = packet::fragment_link(packet, packet::MTU, 17).unwrap();
+        assert!(fragments.len() > 1);
+        for fragment in fragments.iter().rev() {
+            assert_eq!(crate::virtio::packet_pair(4, fragment), 0);
+            queues[0].ingress(&Frame::build(mac, ROUTER, protocol, fragment));
+        }
+        assert_eq!(queues[0].stats().native_flows, 0);
+        assert_eq!(queues[2].stats().native_flows, 1);
+        assert_eq!(observer.active_networks().count(), 2);
+        assert_eq!(queues[2].stats().dropped, 0);
+        queues[2].ingress(&frame);
+        assert_eq!(queues[2].stats().native_flows, 1);
+        let fabric = queues[2].network.0.fabric.clone();
+        drop(queues);
+        drop(observer);
+        assert_eq!(fabric.stats().native_flows, 0);
+        assert_eq!(fabric.stats().environments, 0);
+    }
+}
+
+#[test]
+fn private_queue_owners_have_disjoint_progress_locks_and_one_publication() {
+    let mut gateway = EthernetGateway::new(2, NetworkMode::Full).unwrap();
+    let addr = gateway
+        .publish((Ipv4Addr::LOCALHOST, 0).into(), 9901, 2)
+        .unwrap();
+    let (observer, mut queues) = gateway.split_private(3).unwrap();
+    let peer = client();
+    peer.send_to(b"published", addr).unwrap();
+    // Hold one owner for the entire turn on the other two. The original
+    // listener can still receive, and a distinct data owner can poll.
+    let (left, right) = queues.split_at_mut(1);
+    let first = left[0].network.0.fabric.clone();
+    let _held = first.0.borrow_mut();
+    std::thread::scope(|scope| {
+        for owner in right {
+            scope.spawn(move || {
+                assert!(owner.poll().is_empty());
+                assert!(owner.network.0.fabric.native_waiters().is_empty());
+            });
+        }
+    });
+    drop(_held);
+    drop(first);
+    wait(&observer);
+    let frame = queues[0].poll().pop().unwrap();
+    assert_eq!(
+        packet::header(frame.payload())
+            .unwrap()
+            .tuple
+            .destination
+            .port(),
+        9901
+    );
+    drop(queues);
+    drop(observer);
+    UdpSocket::bind(addr).unwrap();
+}
+
+#[test]
+fn private_neighbor_replies_survive_a_full_control_ring_in_order() {
+    let gateway = EthernetGateway::new(2, NetworkMode::Full).unwrap();
+    let (observer, mut queues) = gateway.split_private(2).unwrap();
+    let request = |gateway: &mut EthernetGateway, last| {
+        let mut arp = vec![0, 1, 8, 0, 6, 4, 0, 1];
+        arp.extend_from_slice(&gateway.mac);
+        arp.extend_from_slice(&[10, 0, 0, last]);
+        arp.extend_from_slice(&[0; 6]);
+        arp.extend_from_slice(&v4(1).octets());
+        gateway.ingress_device(&Frame::build(gateway.mac, [255; 6], 0x0806, &arp));
+    };
+    assert!(queues[0].host_services().is_err());
+    assert!(queues[1]
+        .publish((Ipv4Addr::LOCALHOST, 0).into(), 80, 1)
+        .is_err());
+    request(&mut queues[1], 4);
+    assert!(queues[1].pending.is_empty());
+    let owner = &mut queues[0];
+    request(owner, 2);
+    owner.poll_device(|_, _, _| false);
+    assert_eq!(observer.active_networks().count(), 0);
+    request(owner, 3);
+    let mut delivered = Vec::new();
+    owner.poll_device(|eth, arp, header| {
+        assert!(header.is_none());
+        assert_eq!(&eth[12..], &[8, 6]);
+        delivered.push(arp[27]);
+        true
+    });
+    assert_eq!(delivered, [2, 3]);
+    assert_eq!(observer.active_networks().count(), 1);
+}
+
+// Simulate a single posted RX descriptor. A whole packet and its offload
+// tag must survive multiple wakes without another native receive turn.
+#[test]
+fn private_queue_retries_only_the_unsent_suffix_after_an_rx_refill() {
+    let gateway = EthernetGateway::new(2, NetworkMode::Outbound).unwrap();
+    let (observer, mut queues) = gateway.split_private(3).unwrap();
+    let data = &mut queues[1];
+    // This fixture injects output below ingress, so enable the owner
+    // just as its first valid TX would. Queue two remains dormant.
+    data.queues[1].start();
+    data.enable_private_tcp_gso();
+    let inject = |network: &Network, value| {
+        let mut inner = network.0.fabric.0.borrow_mut();
+        let port = &mut inner.nodes.get_mut(&network.0.key).unwrap().port;
+        let ip = crate::conntrack::message(
+            "192.0.2.2:80".parse().unwrap(),
+            "10.0.0.2:10000".parse().unwrap(),
+            6,
+            0x18,
+            &[value; 4000],
+        );
+        assert!(port.receive_batch(ip, 2, 1460));
+    };
+    for n in 1..=3 {
+        inject(&data.network, n);
+    }
+    let mut seen = Vec::new();
+    data.poll_device(|_, bytes, header| {
+        assert!(header.is_some());
+        seen.push(bytes[40]);
+        bytes[40] == 1
+    });
+    assert_eq!(seen, [1, 2]);
+    assert_eq!(observer.active_networks().count(), 1);
+    assert_eq!(data.pending.len(), 2);
+    inject(&data.network, 4);
+    data.poll_device(|_, bytes, _| {
+        assert_eq!(bytes[40], 2);
+        false
+    });
+    assert_eq!(data.pending.len(), 2);
+    assert_eq!(observer.active_networks().count(), 1);
+    seen.clear();
+    data.poll_device(|eth, bytes, header| {
+        assert_eq!(eth[..6], [2, 0x54, 0x72, 0x61, 0, 2]);
+        assert_eq!(header.unwrap()[4..6], 1460u16.to_le_bytes());
+        seen.push(bytes[40]);
+        true
+    });
+    assert_eq!(seen, [2, 3, 4]);
+    assert!(data.pending.is_empty());
+    assert_eq!(observer.active_networks().count(), 2);
+    inject(&data.network, 5);
+    data.poll_device(|_, _, _| false);
+    inject(&data.network, 6);
+    let frames = data.poll();
+    assert_eq!(
+        frames.iter().map(|p| p.payload()[40]).collect::<Vec<_>>(),
+        [5, 6]
+    );
+    assert_eq!(observer.active_networks().count(), 2);
+}

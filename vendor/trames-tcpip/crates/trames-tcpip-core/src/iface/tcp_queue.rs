@@ -2,7 +2,7 @@
 //! binding and connection admission remain on the original interface.
 use super::{Instant, Interface, SocketHandle, SocketSet, TcpIngress};
 use crate::{
-    device::{Batch, Packet, PacketMeta, gro::TcpGro},
+    device::{Batch, Device, Packet, PacketMeta, gro::TcpGro},
     socket::{Shared, tcp},
 };
 use alloc::{
@@ -77,6 +77,7 @@ pub struct TcpQueue {
     handles: BTreeMap<SocketHandle, SocketHandle>,
     link: Batch,
     gro: TcpGro,
+    direct: usize,
     export_retry: bool,
 }
 
@@ -104,6 +105,7 @@ impl TcpQueue {
             handles: BTreeMap::new(),
             link: Batch::new(mtu, capacity),
             gro: TcpGro::default(),
+            direct: 0,
             export_retry: true,
         }
     }
@@ -131,6 +133,45 @@ impl TcpQueue {
 
     pub fn socket(&mut self, h: SocketHandle) -> Option<&mut tcp::Socket> {
         self.sockets.try_get_mut(*self.handles.get(&h)?)
+    }
+
+    /// Set the maximum complete IP record size negotiated by this queue's
+    /// private device. Zero (the default) disables TCP segmentation offload.
+    /// Each credit covers one descriptor, including a tagged aggregate.
+    /// Drain old output before switching devices. The caller must preserve
+    /// the segment size or segment the output before sending on a wire.
+    pub fn set_tcp_offload(&mut self, maximum: usize) {
+        self.link.set_offload(maximum);
+    }
+
+    /// Consume one checked data or ACK record directly from a stable
+    /// device slot, including a negotiated TCP aggregate. An untagged
+    /// record must fit in the link MTU. Complete routing,
+    /// filtering and observation first. No reference survives this call.
+    /// Each success uses one receive credit until the next poll. It is
+    /// already reflected in socket state and transport counters, so it
+    /// does not count as another receive in the poll result.
+    ///
+    /// Queued input always goes first. On false retain the record and
+    /// its suffix for ordered retry or handoff. Poll for output and timers
+    /// after each batch, even when transmit credit is zero.
+    pub fn receive_direct(&mut self, now: Instant, record: TcpIngress<'_>) -> bool {
+        if !self.link.rx.is_empty() || !self.has_room() {
+            return false;
+        }
+        let mss = usize::from(record.meta.tcp_segment_size);
+        let headers = record.bytes.len() - record.tcp.payload.len();
+        if mss == 0 && record.bytes.len() > self.link.mtu()
+            || mss != 0
+                && (record.bytes.len() > self.link.offload || headers + mss > self.link.mtu())
+        {
+            return false;
+        }
+        if !self.iface.receive_tcp(now, &mut self.sockets, record) {
+            return false;
+        }
+        self.direct += 1;
+        true
     }
 
     /// Accept only ordinary, complete data or ACK packets for an assigned
@@ -194,7 +235,7 @@ impl TcpQueue {
     }
 
     fn has_room(&self) -> bool {
-        self.link.receive_capacity() > self.gro.extra
+        self.link.receive_capacity() > self.gro.extra + self.direct
     }
 
     fn accepts(
@@ -221,6 +262,7 @@ impl TcpQueue {
     /// When blocked, resume on transmit capacity or new input. A due send in
     /// [Self::poll_at] alone cannot make progress without credit.
     pub fn poll_with_credit(&mut self, now: Instant, packets: usize) -> super::Progress {
+        self.direct = 0;
         self.gro.seal(&mut self.link.rx, false);
         self.gro.extra = 0;
         self.iface
@@ -240,7 +282,13 @@ impl TcpQueue {
         } else {
             packets.min(turns)
         };
-        let room = self.link.transmit_capacity().min(turns).min(credit);
+        // Software bursts reserve a slot for each segment. A negotiated
+        // device can carry a whole checked aggregate in one slot instead.
+        let room = if self.link.offload > self.link.mtu() {
+            0
+        } else {
+            self.link.transmit_capacity().min(turns).min(credit)
+        };
         let mut progress =
             self.iface
                 .exchange(now, &mut self.link, &mut self.sockets, None, credit, room);
@@ -304,6 +352,7 @@ impl TcpQueue {
         for (original, local) in core::mem::take(&mut self.handles) {
             set.put(original, self.sockets.remove(local));
         }
+        self.direct = 0;
         self.iface.cx.flush_tcp(&mut parent.cx);
         true
     }

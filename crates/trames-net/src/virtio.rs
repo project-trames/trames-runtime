@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Ethernet over a pair of split virtqueues. The board negotiates coherent
+//! Ethernet over one or more split virtqueue pairs. The board negotiates coherent
 //! little-endian queues, optional private TCP GSO, no merged buffers or EVENT_IDX.
-//! Only the device grant is DMA-visible. The fabric owns both driver cursors.
+//! Only the device grant is DMA-visible. Each driver pair has one owner.
 use crate::{EthernetFrame, ExternalLink, LinkSignal, LinkWait};
-use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{fence, AtomicU16, Ordering::*};
 
 #[path = "virtio_gso.rs"]
@@ -15,6 +15,13 @@ mod device;
 #[cfg(not(target_os = "none"))]
 pub use device::Device;
 
+use trames_shared::flows::Tuple;
+use trames_tcpip_core::iface::QueueMap;
+mod pair;
+pub(crate) use pair::Pair;
+
+/// The board reserves up to 126 extra doorbells on its device page.
+pub const MAX_PAIRS: u16 = 64;
 const HEADER: usize = 10;
 const WRITE: u16 = 2;
 const NO_NOTIFY: u16 = 1;
@@ -182,36 +189,78 @@ impl Queue {
     }
 }
 
-/// The interrupt side can only observe producer and consumer indices.
-/// The fabric remains the sole owner of descriptor validation and retirement.
+// Device control, publications, DNS and IP reassembly share pair zero.
+// A TCP connection that terminates outside the router keeps the same
+// owner through SYN, data, reverse ACKs, GSO and FIN. Both sides derive
+// this from wire addresses, never a guest-provided owner or host mapping.
+pub(crate) fn tcp_pair(count: u16, tuple: Tuple) -> u16 {
+    if count <= 1
+        || crate::virtualnet::gateway_ip(tuple.source.ip())
+        || crate::virtualnet::gateway_ip(tuple.destination.ip())
+    {
+        return 0;
+    }
+    let map = QueueMap::new(
+        usize::from(count).try_into().unwrap(),
+        0x5452_4d53_4d51_3031,
+    );
+    map.with_port_striping()
+        .flow(6, tuple.source, tuple.destination) as u16
+}
+pub(crate) fn packet_pair(count: u16, ip: &[u8]) -> u16 {
+    if count <= 1 {
+        return 0;
+    }
+    crate::virtualnet::packet::header(ip)
+        .filter(|h| h.protocol == 6 && !h.fragmented)
+        .map_or(0, |h| tcp_pair(count, h.tuple))
+}
+
+struct Completion {
+    rings: [(usize, Arc<AtomicU16>); 2],
+    signal: Arc<LinkSignal>,
+}
+
+/// The shared interrupt observes producer and consumer indices only.
+/// One interrupt can cover completions on several independent pairs.
 pub struct Completions {
-    queues: [(usize, Arc<AtomicU16>); 2],
+    pairs: Vec<Completion>,
     signal: Arc<LinkSignal>,
 }
 impl Completions {
     /// # Safety
-    /// The DMA grant supplied to Nic::new must still be mapped and coherent.
+    /// The entire DMA grant must still be mapped and coherent.
     pub unsafe fn interrupt(&self) -> bool {
-        for (index, retired) in &self.queues {
-            // SAFETY: both used.idx words are aligned inside this grant.
-            let used = unsafe { &*(*index as *const AtomicU16) };
-            if used.load(Acquire) != retired.load(Acquire) {
-                self.signal.wake();
-                return true;
+        let mut pending = false;
+        for pair in &self.pairs {
+            if pair.rings.iter().any(|(index, retired)| {
+                // SAFETY: both used.idx words are aligned inside this grant.
+                let used = unsafe { &*(*index as *const AtomicU16) };
+                used.load(Acquire) != retired.load(Acquire)
+            }) {
+                if self.pairs.len() > 1 {
+                    pair.signal.wake();
+                }
+                pending = true;
             }
         }
-        false
+        if pending {
+            // The fabric driver handles control traffic and timers. A
+            // blocked data operation can also observe just its own pair.
+            self.signal.wake();
+        }
+        pending
     }
 }
 
 pub struct Nic {
     id: u8,
-    rx: Queue,
-    tx: Queue,
-    kick: fn(u16),
+    // An empty slot is on loan to its established TCP queue. No full
+    // control turn may run until the original owner has returned it.
+    pairs: Vec<Option<Box<Pair>>>,
+    next: usize,
     signal: Arc<LinkSignal>,
     private_gso: bool,
-    backlog: VecDeque<(EthernetFrame, [u8; HEADER])>,
     events: Option<Arc<Completions>>,
 }
 impl Nic {
@@ -226,33 +275,66 @@ impl Nic {
         signal: Arc<LinkSignal>,
         kick: fn(u16),
     ) -> Option<Self> {
-        if base == 0 || !base.is_multiple_of(PAGE) || !dma.is_multiple_of(PAGE as u64) {
+        // SAFETY: this caller grants exactly one pair.
+        unsafe { Self::new_pairs(base, dma, layout, 1, signal, kick) }
+    }
+
+    /// Bind the private board's fixed RX/TX pairs. Each has its own
+    /// cursors, free lists, bounded backlog and notification flags.
+    ///
+    /// # Safety
+    /// As for [Nic::new], with `count * layout.bytes()` consecutive
+    /// bytes and exclusive driver access to every queue. The monitor
+    /// reserves all pairs and their doorbells before starting any CPU.
+    pub unsafe fn new_pairs(
+        base: usize,
+        dma: u64,
+        layout: Layout,
+        count: u16,
+        signal: Arc<LinkSignal>,
+        kick: fn(u16),
+    ) -> Option<Self> {
+        if base == 0
+            || !base.is_multiple_of(PAGE)
+            || !dma.is_multiple_of(PAGE as u64)
+            || !(1..=MAX_PAIRS).contains(&count)
+        {
             return None;
         }
-        base.checked_add(layout.bytes())?;
-        dma.checked_add(layout.bytes() as u64)?;
-        let mut rx = Queue::new(base, dma, layout);
-        let tx = Queue::new(base + layout.span, dma + layout.span as u64, layout);
-        let private_gso = tx.negotiate_tcp_gso();
-        for _ in 0..layout.count {
-            rx.post(None);
+        let bytes = layout.bytes().checked_mul(count.into())?;
+        base.checked_add(bytes)?;
+        dma.checked_add(bytes as u64)?;
+        let mut pairs = Vec::with_capacity(count.into());
+        let mut interrupts = Vec::with_capacity(count.into());
+        for index in 0..count {
+            let at = layout.bytes() * usize::from(index);
+            let pair = Pair::new(base + at, dma + at as u64, layout, index, kick);
+            if count > 1 && !pair.private_gso {
+                return None;
+            }
+            interrupts.push(Completion {
+                rings: [&pair.rx, &pair.tx]
+                    .map(|q| (q.base + q.layout.used + 2, q.retired.clone())),
+                signal: Arc::default(),
+            });
+            pairs.push(Some(Box::new(pair)));
         }
-        if rx.publish() {
-            kick(0);
+        // Do not acknowledge or post any descriptors on a partial offer.
+        for pair in pairs.iter_mut().flatten() {
+            pair.start();
         }
-        let events = Arc::new(Completions {
-            queues: [&rx, &tx].map(|q| (q.base + q.layout.used + 2, q.retired.clone())),
+        let private_gso = pairs[0].as_ref()?.private_gso;
+        let events = Some(Arc::new(Completions {
+            pairs: interrupts,
             signal: signal.clone(),
-        });
+        }));
         Some(Self {
             id: 2,
-            rx,
-            tx,
-            kick,
+            pairs,
+            next: 0,
             signal,
             private_gso,
-            backlog: VecDeque::new(),
-            events: Some(events),
+            events,
         })
     }
     /// Use the board's node number for this endpoint. Fabric::attach_link
@@ -265,44 +347,54 @@ impl Nic {
     pub fn completions(&self) -> alloc::sync::Weak<Completions> {
         self.events.as_ref().map(Arc::downgrade).unwrap_or_default()
     }
-    fn submit(&mut self, frame: EthernetFrame, header: [u8; HEADER]) -> usize {
-        if self.events.is_none() || frame.0.len() > self.tx.layout.stride - HEADER {
-            return 1;
+    pub fn queue_pairs(&self) -> u16 {
+        self.pairs.len() as u16
+    }
+    pub(crate) fn flow_pair(&self, flow: Tuple) -> Option<u16> {
+        (self.events.is_some() && self.queue_pairs() > 1)
+            .then(|| tcp_pair(self.queue_pairs(), flow))
+    }
+    pub(crate) fn pair_signal(&self, index: u16) -> Option<Arc<LinkSignal>> {
+        Some(
+            self.events
+                .as_ref()?
+                .pairs
+                .get(usize::from(index))?
+                .signal
+                .clone(),
+        )
+    }
+    pub(crate) fn take_pair(&mut self, index: u16) -> Option<Box<Pair>> {
+        self.events.as_ref()?;
+        let slot = self.pairs.get_mut(usize::from(index))?;
+        if !slot.as_ref()?.returned.is_empty() {
+            return None;
         }
-        if self.tx.free.is_empty() {
-            self.drain_tx();
+        slot.take()
+    }
+    pub(crate) fn put_pair(&mut self, mut pair: Box<Pair>, returned: Vec<(u8, EthernetFrame)>) {
+        pair.returned.extend(returned);
+        if pair.broken {
+            self.close();
         }
+        let index = usize::from(pair.index);
+        assert!(self.pairs[index].replace(pair).is_none());
+    }
+    fn send_on(&mut self, at: u16, op: impl FnOnce(&mut Pair) -> usize) -> usize {
         if self.events.is_none() {
             return 1;
         }
-        if !self.tx.free.is_empty() {
-            self.tx.post(Some(Transmission::frame(&frame, header)));
-        } else if self.backlog.len() < usize::from(self.tx.layout.count) {
-            self.backlog.push_back((frame, header));
-        } else {
+        let Some(pair) = self.pairs[usize::from(at)].as_mut() else {
             return 1;
+        };
+        let dropped = op(pair);
+        if pair.broken {
+            self.close();
         }
-        0
-    }
-    fn drain_tx(&mut self) {
-        for _ in 0..self.tx.layout.count {
-            match self.tx.take() {
-                Ok(Some((id, _))) => self.tx.free.push(id),
-                Ok(None) => break,
-                Err(()) => {
-                    self.close();
-                    return;
-                }
-            }
-        }
-        while !self.tx.free.is_empty() {
-            let Some((frame, header)) = self.backlog.pop_front() else {
-                break;
-            };
-            self.tx.post(Some(Transmission::frame(&frame, header)));
-        }
+        dropped
     }
 }
+
 impl ExternalLink for Nic {
     fn local_id(&self) -> u8 {
         self.id
@@ -317,7 +409,12 @@ impl ExternalLink for Nic {
         if self.private_gso && frame.0.len() > 1514 {
             return 1;
         }
-        self.submit(frame, [0; HEADER])
+        let index = if self.pairs.len() > 1 && matches!(frame.outer_protocol(), 0x0800 | 0x86dd) {
+            packet_pair(self.queue_pairs(), frame.payload())
+        } else {
+            0
+        };
+        self.send_on(index, |pair| pair.submit(frame, [0; HEADER]))
     }
     fn send_tcp_batch(&mut self, frame: EthernetFrame) -> usize {
         if !self.private_gso {
@@ -326,7 +423,8 @@ impl ExternalLink for Nic {
         let Some(header) = frame.tcp_gso_header() else {
             return 1;
         };
-        self.submit(frame, header)
+        let index = packet_pair(self.queue_pairs(), frame.payload());
+        self.send_on(index, |pair| pair.submit(frame, header))
     }
     fn send_tcp_parts(
         &mut self,
@@ -335,91 +433,66 @@ impl ExternalLink for Nic {
         protocol: u16,
         ip: &[u8],
     ) -> usize {
-        if !self.private_gso || self.events.is_none() {
+        if !self.private_gso {
             return 1;
         }
         let Some(batch) = TcpBatch::parse(ip).filter(|b| b.protocol == protocol) else {
             return 1;
         };
-        if self.tx.free.is_empty() {
-            // Let the existing completion and backlog path take ownership.
-            return self.submit(
-                EthernetFrame::build(source, destination, protocol, ip),
-                batch.header(),
-            );
-        }
-        self.tx.post(Some(Transmission {
-            header: batch.header(),
-            ethernet: Some(crate::ethernet::header(source, destination, protocol)),
-            bytes: ip,
-        }));
-        0
+        let index = tcp_pair(self.queue_pairs(), batch.flow.tuple);
+        self.send_on(index, |pair| {
+            pair.send_parts(source, destination, protocol, ip, batch.header())
+        })
     }
     fn flush(&mut self) -> usize {
         if self.events.is_some() {
-            self.drain_tx();
-            if self.events.is_some() && self.tx.publish() {
-                (self.kick)(1);
+            for pair in self.pairs.iter_mut().flatten() {
+                pair.flush();
+                if pair.broken {
+                    self.close();
+                    break;
+                }
             }
         }
         0
     }
     fn receive(&mut self, limit: usize, out: &mut Vec<(u8, EthernetFrame)>) {
-        if self.events.is_none() {
+        if self.events.is_none() || limit <= out.len() {
             return;
         }
-        for _ in 0..limit
-            .saturating_sub(out.len())
-            .min(usize::from(self.rx.layout.count))
-        {
-            let (id, len) = match self.rx.take() {
-                Ok(None) => break,
-                Ok(Some(entry)) => entry,
-                Err(()) => {
-                    self.close();
-                    return;
-                }
+        // One ring depth per visit. Rotate the first ring even when the
+        // first producer fills the entire control turn.
+        let mut remaining = limit - out.len();
+        for _ in 0..self.pairs.len() {
+            let index = self.next;
+            self.next = (index + 1) % self.pairs.len();
+            let Some(pair) = self.pairs[index].as_mut() else {
+                continue;
             };
-            if (HEADER + 14..=self.rx.layout.stride).contains(&len) {
-                // SAFETY: this slot was returned by the device. Copy into
-                // the original frame storage before recycling the slot.
-                let bytes = unsafe {
-                    core::slice::from_raw_parts((self.rx.base + self.rx.slot(id)) as *const u8, len)
-                };
-                if let Ok(f) = EthernetFrame::new(&bytes[HEADER..]) {
-                    let allowed = if self.private_gso && f.0.len() > 1514 {
-                        f.tcp_gso_header().is_some_and(|h| h == bytes[..HEADER])
-                    } else {
-                        bytes[0] == 0 && bytes[1] == 0 && (!self.private_gso || f.0.len() <= 1514)
-                    };
-                    if allowed {
-                        out.push((1, f));
-                    }
-                }
+            let n = remaining.min(pair.returned.len());
+            out.extend(pair.returned.drain(..n));
+            remaining -= n;
+            remaining -= pair.receive(remaining, out, None);
+            if pair.broken {
+                self.close();
+                break;
             }
-            self.rx.free.push(id);
-        }
-        // Keep every returned ID retired until the whole completion batch
-        // has been checked. A duplicate must not alias a freshly posted slot.
-        while !self.rx.free.is_empty() {
-            self.rx.post(None);
-        }
-        if self.rx.publish() {
-            (self.kick)(0);
+            if remaining == 0 {
+                break;
+            }
         }
     }
     fn has_pending(&self) -> bool {
-        self.events.is_some()
-            && (self.rx.pending() != 0
-                || self.tx.pending() != 0
-                || self.tx.posted != self.tx.published)
+        self.events.is_some() && self.pairs.iter().flatten().any(|p| p.runnable())
     }
     fn waiter(&self) -> LinkWait {
         LinkWait::Local(self.signal.clone())
     }
     fn close(&mut self) {
         self.events = None;
-        self.backlog.clear();
+        for pair in self.pairs.iter_mut().flatten() {
+            pair.close();
+        }
     }
 }
 

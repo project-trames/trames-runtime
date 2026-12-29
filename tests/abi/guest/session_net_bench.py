@@ -9,6 +9,12 @@ That mode preserves the configured home and skips setup and package changes.
 Only loopback listeners are opened on the host. The published route goes out of
 the guest and back into the same VM, so it counts two gateway traversals.
 CSV goes to stdout. Boot, package setup and file verification are outside timing.
+For host tests, --probe adds a concurrent one-byte TCP echo through BusyBox
+and records its RTT samples in the JSON report. Unix child CPU time includes
+the entire CLI invocation and its monitor, including boot and shutdown.
+Monitors built with SESSION_NET_STATS include per-queue descriptor counts
+in each raw report. Only the instrumented build accepts TRAMES_TEST_NET_PAIRS.
+Select host6 and host6-reverse to use the IPv6 host alias and ::1.
 """
 import argparse
 import contextlib
@@ -27,6 +33,7 @@ import threading
 import time
 
 HOST = '192.0.2.2'
+HOST6 = '2001:db8::2'
 CASES = ('loopback', 'local-ip', 'published', 'host', 'host-reverse', 'download', 'file', 'https')
 ALPINE = {
     'aarch64': '821565fa8f3953eefd12497b166b4b50add2f7c57fb312e75862f5867e06fefe',
@@ -38,9 +45,9 @@ def log(*values):
     print(*values, file=sys.stderr, flush=True)
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
+def free_port(ipv6=False):
+    with socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET) as sock:
+        sock.bind(('::1' if ipv6 else '127.0.0.1', 0))
         return sock.getsockname()[1]
 
 
@@ -82,15 +89,17 @@ def download_server(path, mib):
 
 @contextlib.contextmanager
 def peer(case, native):
-    port = free_port()
+    ipv6 = case.startswith('host6')
+    port = free_port(ipv6)
     if case.startswith('host'):
-        with subprocess.Popen([native.resolve(), '-s', '-1', '-B', '127.0.0.1', '-p', str(port)],
+        bind = '::1' if ipv6 else '127.0.0.1'
+        with subprocess.Popen([native.resolve(), '-s', '-1', '-B', bind, '-p', str(port)],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as server:
             try:
                 time.sleep(0.2)
                 if server.poll() is not None:
                     raise RuntimeError(f'host iperf3 exited with {server.returncode} before port {port} was used')
-                yield HOST, port, ['--host'], ''
+                yield HOST6 if ipv6 else HOST, port, ['--host'], ''
                 if server.wait(timeout=10):
                     raise RuntimeError(f'host iperf3 exited with {server.returncode}')
             finally:
@@ -111,15 +120,76 @@ sleep 1
 '''
 
 
+@contextlib.contextmanager
+def echo_probe(seconds, ipv6):
+    # Keep the timing clock and the only listener on host loopback. A
+    # single outstanding byte measures application latency under load.
+    samples = []
+    errors = []
+    done = threading.Event()
+    with socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET) as listener:
+        listener.bind(('::1' if ipv6 else '127.0.0.1', 0))
+        listener.listen(1)
+        listener.settimeout(0.25)
+        port = listener.getsockname()[1]
+
+        def measure():
+            try:
+                while not done.is_set():
+                    try:
+                        conn, _ = listener.accept()
+                        break
+                    except socket.timeout:
+                        continue
+                else:
+                    return
+                with conn:
+                    conn.settimeout(5)
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    start = time.monotonic()
+                    while not done.wait(0.002):
+                        sent = time.monotonic_ns()
+                        conn.sendall(b'x')
+                        reply = conn.recv(1)
+                        rtt = (time.monotonic_ns() - sent) / 1000
+                        if not reply:
+                            break
+                        if reply != b'x':
+                            raise ValueError('incorrect echo')
+                        elapsed = time.monotonic() - start
+                        if 0.25 <= elapsed <= seconds:
+                            samples.append(rtt)
+            except (ConnectionResetError, BrokenPipeError):
+                pass  # The guest closes the probe when iperf exits.
+            except (OSError, ValueError) as e:
+                errors.append(e)
+
+        thread = threading.Thread(target=measure)
+        thread.start()
+        try:
+            yield (f'busybox nc -n {HOST6 if ipv6 else HOST} {port} -e /bin/cat >/dev/null &\n'
+                   'echo_pid=$!\ntrap \'kill "$echo_pid" 2>/dev/null || true\' EXIT\n'), samples
+        finally:
+            done.set()
+            thread.join()
+    if errors or len(samples) < 10:
+        raise RuntimeError(f'echo probe failed ({len(samples)} samples, {errors})')
+
+
 def iperf(run, args, case, streams):
     with peer(case, args.host_iperf) as (address, port, options, start):
-        reverse = '-R' if case == 'host-reverse' else ''
+        reverse = '-R' if case.endswith('-reverse') else ''
         script = (start + f'timeout {args.seconds + 20} iperf3 -J -c {address} -p {port} '
                   f'-t {args.seconds} -P {streams} {reverse}\n')
         if start:
             script += 'wait "$pid"\ntrap - EXIT\n'
-        output = run(script, options)
+        probe = args.probe and case.startswith('host')
+        echo = echo_probe(args.seconds, address == HOST6) if probe else contextlib.nullcontext(('', []))
+        with echo as (prefix, samples):
+            output = run(prefix + script, options)
         report = json.loads(output)
+        if probe:
+            report['echo_us'] = samples
         if 'error' in report:
             raise RuntimeError(report['error'])
         connected = report['start']['connected']
@@ -159,19 +229,35 @@ trap 'rm -f "$file"' EXIT
 
 def benchmark(args, home):
     env = dict(os.environ)
+    cpu = None
+    ethernet = []
     if not args.environment:
         env['TRAMES_HOME'] = str(home / 'store')
 
     def cli(*params):
+        nonlocal cpu
+        ethernet.clear()
+        if os.name == 'posix':
+            import resource
+            before = resource.getrusage(resource.RUSAGE_CHILDREN)
         p = subprocess.run([args.runner.resolve(), *params], stdin=subprocess.DEVNULL,
                            env=env, capture_output=True, timeout=max(180, args.seconds + 90))
+        if os.name == 'posix':
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            cpu = after.ru_utime - before.ru_utime + after.ru_stime - before.ru_stime
         if p.returncode:
             raise RuntimeError((params, p.returncode, p.stdout[-1400:], p.stderr[-1400:]))
         # Instrumented monitors can report the negotiated device and actual
         # descriptor counts. Preserve those separately from application JSON.
         for line in p.stderr.decode(errors='replace').splitlines():
-            if line.startswith(('Ethernet gso=', 'Ethernet rx=')):
+            if line.startswith(('Ethernet gso=', 'Ethernet rx=', 'Ethernet pair=')):
                 log(line)
+            if line.startswith('Ethernet pair='):
+                ethernet.append({})
+            if ethernet and line.startswith(('Ethernet pair=', 'Ethernet gso=')):
+                for item in line.split()[1:]:
+                    name, value = item.split('=')
+                    ethernet[-1][name] = int(value)
         return p.stdout.decode().strip()
 
     def run(script, options):
@@ -216,6 +302,10 @@ def benchmark(args, home):
                             raise RuntimeError('invalid measurement')
                         if args.raw:
                             path = args.raw / f'{case}-{streams}-{sample}.json'
+                            if cpu is not None:
+                                raw['cli_cpu_seconds'] = cpu
+                            if ethernet:
+                                raw['ethernet_queues'] = ethernet
                             path.write_text(json.dumps(raw, indent=2) + '\n')
                         writer.writerow(key + [size, seconds, f'{8 * size / seconds / 1e9:.6f}', 'ok'])
                     except (ValueError, KeyError, TypeError, RuntimeError, OSError, subprocess.TimeoutExpired) as e:
@@ -237,10 +327,11 @@ def main():
     p.add_argument('--samples', type=int, default=3)
     p.add_argument('--streams', type=int, nargs='+', default=[1, 4])
     p.add_argument('--mib', type=int, default=128, help='size of the host file')
-    p.add_argument('--cases', choices=(*CASES, 'shm'), nargs='+',
+    p.add_argument('--cases', choices=(*CASES, 'shm', 'host6', 'host6-reverse'), nargs='+',
                    help='shm is opt-in and requires a writable /dev/shm with enough space')
     p.add_argument('--host-iperf', type=Path, help='native iperf3 peer for host and host-reverse')
     p.add_argument('--raw', type=Path, help='directory for individual JSON reports')
+    p.add_argument('--probe', action='store_true', help='sample TCP echo RTT during host iperf3')
     args = p.parse_args()
     if bool(args.archive) == bool(args.environment):
         p.error('specify either the Alpine archive or --environment')
@@ -250,6 +341,8 @@ def main():
         args.cases = [c for c in CASES if args.host_iperf or not c.startswith('host')]
     if not args.host_iperf and any(c.startswith('host') for c in args.cases):
         p.error('--host-iperf is required for a host peer')
+    if args.probe and not args.raw:
+        p.error('--probe requires --raw for the individual RTT samples')
     if args.raw:
         args.raw.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(prefix='trames-guest-net-') as tmp:
