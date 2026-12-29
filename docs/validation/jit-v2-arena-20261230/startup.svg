@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 496" width="768" height="366.28" role="img" aria-labelledby="title desc">
+<title id="title">X40 上运行 Android 13 的冷启动时间</title>
+<desc id="desc">第一轮最终版约 230 秒到桌面，比对照少 147 秒。第二轮最终版约 221 秒。第二轮对照在看到桌面前因电量停测。</desc>
+<rect width="1040" height="496" fill="#ffffff" rx="14"/>
+<g font-family="PingFang SC, Noto Sans CJK SC, Hiragino Sans GB, Microsoft YaHei, sans-serif">
+<text x="34.0" y="48" fill="#142e43" font-size="28" font-weight="650" text-anchor="start">X40 上的 Android 13 冷启动</text>
+<text x="1006.0" y="46" fill="#425d71" font-size="16" font-weight="500" text-anchor="end">JIT v2   /   4 GiB   /   4 个 CPU 槽位</text>
+<rect x="36.0" y="81" width="17.0" height="17" fill="#2253a4"/>
+<text x="62.0" y="96" fill="#425d71" font-size="17" font-weight="400" text-anchor="start">开始测试到启动动画</text>
+<rect x="314.0" y="81" width="17.0" height="17" fill="#1b7268"/>
+<text x="340.0" y="96" fill="#425d71" font-size="17" font-weight="400" text-anchor="start">动画开始到系统报告开机完成</text>
+<rect x="665.0" y="81" width="17.0" height="17" fill="#f5cf8b"/>
+<text x="691.0" y="96" fill="#425d71" font-size="17" font-weight="400" text-anchor="start">系统报告完成到看见桌面</text>
+<rect x="195.0" y="149" width="1.0" height="251" fill="#dce5ec"/>
+<text x="195.0" y="137" fill="#425d71" font-size="15" font-weight="400" text-anchor="middle">0</text>
+<rect x="303.6" y="149" width="1.0" height="251" fill="#dce5ec"/>
+<text x="303.6" y="137" fill="#425d71" font-size="15" font-weight="400" text-anchor="middle">60</text>
+<rect x="412.1" y="149" width="1.0" height="251" fill="#dce5ec"/>
+<text x="412.1" y="137" fill="#425d71" font-size="15" font-weight="400" text-anchor="middle">120</text>
+<rect x="520.7" y="149" width="1.0" height="251" fill="#dce5ec"/>
+<text x="520.7" y="137" fill="#425d71" font-size="15" font-weight="400" text-anchor="middle">180</text>
+<rect x="629.3" y="149" width="1.0" height="251" fill="#dce5ec"/>
+<text x="629.3" y="137" fill="#425d71" font-size="15" font-weight="400" text-anchor="middle">240</text>
+<rect x="737.9" y="149" width="1.0" height="251" fill="#dce5ec"/>
+<text x="737.9" y="137" fill="#425d71" font-size="15" font-weight="400" text-anchor="middle">300</text>
+<rect x="846.4" y="149" width="1.0" height="251" fill="#dce5ec"/>
+<text x="846.4" y="137" fill="#425d71" font-size="15" font-weight="400" text-anchor="middle">360</text>
+<rect x="955.0" y="149" width="1.0" height="251" fill="#dce5ec"/>
+<text x="955.0" y="137" fill="#425d71" font-size="15" font-weight="400" text-anchor="middle">420</text>
+<rect x="35.0" y="272" width="966.0" height="1" fill="#dce5ec"/>
+<text x="36.0" y="187" fill="#142e43" font-size="18" font-weight="550" text-anchor="start">第一轮  ·  对照</text>
+<rect x="195.0" y="160" width="300.9" height="40" fill="#2253a4"/>
+<text x="345.4" y="186" fill="#ffffff" font-size="18" font-weight="600" text-anchor="middle">166</text>
+<rect x="495.9" y="160" width="257.3" height="40" fill="#1b7268"/>
+<text x="624.5" y="186" fill="#ffffff" font-size="18" font-weight="600" text-anchor="middle">142</text>
+<rect x="753.2" y="160" width="124.2" height="40" fill="#f5cf8b"/>
+<text x="815.3" y="186" fill="#142e43" font-size="18" font-weight="600" text-anchor="middle">69</text>
+<text x="889.4" y="187" fill="#142e43" font-size="19" font-weight="650" text-anchor="start">377 秒</text>
+<text x="36.0" y="246" fill="#142e43" font-size="18" font-weight="550" text-anchor="start">第一轮  ·  最终版</text>
+<rect x="195.0" y="219" width="43.4" height="40" fill="#2253a4"/>
+<text x="216.7" y="245" fill="#ffffff" font-size="16" font-weight="600" text-anchor="middle">24</text>
+<rect x="238.4" y="219" width="257.3" height="40" fill="#1b7268"/>
+<text x="367.1" y="245" fill="#ffffff" font-size="18" font-weight="600" text-anchor="middle">142</text>
+<rect x="495.7" y="219" width="115.4" height="40" fill="#f5cf8b"/>
+<text x="553.4" y="245" fill="#142e43" font-size="18" font-weight="600" text-anchor="middle">64</text>
+<text x="623.1" y="246" fill="#142e43" font-size="19" font-weight="650" text-anchor="start">230 秒</text>
+<text x="36.0" y="314" fill="#142e43" font-size="18" font-weight="550" text-anchor="start">第二轮  ·  最终版</text>
+<rect x="195.0" y="287" width="36.5" height="40" fill="#2253a4"/>
+<text x="213.2" y="313" fill="#ffffff" font-size="16" font-weight="600" text-anchor="middle">20</text>
+<rect x="231.5" y="287" width="257.4" height="40" fill="#1b7268"/>
+<text x="360.1" y="313" fill="#ffffff" font-size="18" font-weight="600" text-anchor="middle">142</text>
+<rect x="488.8" y="287" width="106.4" height="40" fill="#f5cf8b"/>
+<text x="542.0" y="313" fill="#142e43" font-size="18" font-weight="600" text-anchor="middle">59</text>
+<text x="607.3" y="314" fill="#142e43" font-size="19" font-weight="650" text-anchor="start">221 秒</text>
+<text x="36.0" y="373" fill="#142e43" font-size="18" font-weight="550" text-anchor="start">第二轮  ·  对照</text>
+<rect x="195.0" y="346" width="284.9" height="40" fill="#2253a4"/>
+<text x="337.4" y="372" fill="#ffffff" font-size="18" font-weight="600" text-anchor="middle">157</text>
+<rect x="479.9" y="346" width="346.0" height="40" fill="#1b7268"/>
+<text x="652.9" y="372" fill="#ffffff" font-size="18" font-weight="600" text-anchor="middle">191</text>
+<rect x="828.9" y="346" width="2.0" height="40" fill="#425d71"/>
+<text x="840.9" y="372" fill="#425d71" font-size="17" font-weight="500" text-anchor="start">桌面未采到</text>
+<text x="35.0" y="438" fill="#425d71" font-size="16" font-weight="400" text-anchor="start">条内数字为分段秒数，右侧为到达桌面的总时间。第二轮对照只画到系统报告完成，之后因电量停测。</text>
+<text x="35.0" y="466" fill="#425d71" font-size="16" font-weight="400" text-anchor="start">宿主约每 5 秒采样一次，按首次观测时间分段。各段分别取整，合计可能与总时间相差 1 秒。</text>
+</g>
+</svg>

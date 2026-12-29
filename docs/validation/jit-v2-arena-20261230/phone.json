@@ -1,0 +1,495 @@
+{
+  "source_base": "a1db0f44e7de2d33ae3af57842e6f7714dae9aca",
+  "seed_sha256": "b6669ff9434f3054209e9109a29979d441e1268ef5e41686ac83820f6b43b72f",
+  "seed_files": 7560,
+  "control_runtime": "0259fd5ef87f38ce0759c7429969125255c455c8",
+  "ship_runtime": "7828c07d2b9a2eeaf9a5ed17d41ba65855b79473",
+  "clk_tck": 100,
+  "device_probe": "pagesize=4096 mte=0 finite_as=0 total_kib=11564476",
+  "runs": {
+    "prod": {
+      "apk_sha256": "cfaa5505788b87bc33e829cd02ea9723c52cc438d5ef2ba97c534be6838dd834",
+      "guest_init_s": {
+        "class_start_main": 12.757,
+        "class_start_late": 13.148,
+        "flags_exit": 14.955,
+        "start_bootanim": 17.546,
+        "boot_completed": 155.552,
+        "exit_bootanim": 162.016
+      },
+      "first_watch_s": {
+        "System server process": 45,
+        "Making services ready": 85,
+        "processing action (sys.boot_completed=1)": 160
+      },
+      "screens": {
+        "launcher": {
+          "watch_s": 215,
+          "sample_start_s": 220.099,
+          "sha256": "1a4fc2c027f7e2825e61f0c48c0d8f3230b9441e97ba1fa1301ebe85135266d7"
+        },
+        "calendar": {
+          "watch_s": 275,
+          "sample_start_s": 278.989,
+          "sha256": "c264e23425caa990efc6fdbf201057ed23674d65cad50d600e6369044b590b3e"
+        },
+        "back": {
+          "watch_s": 295,
+          "sample_start_s": 298.903,
+          "sha256": "0ffe1e929cdd91034bf9cbf788e11d30b12b17952962dcef41b4f3cd445c7de7"
+        }
+      },
+      "click_ms": [
+        222723,
+        283630
+      ],
+      "native_fatal_signals": [],
+      "launcher_watch_s": {
+        "proc": 125,
+        "resumed": 160,
+        "timeout": 210,
+        "focus": 215
+      },
+      "focus_before_timeout_line": false,
+      "process_starts_after_resumed_before_focus": 11,
+      "init_status_127": [
+        "media",
+        "vendor.camera-provider-2-7-ext",
+        "vendor.cas-hal-1-2",
+        "vendor.media.omx"
+      ],
+      "foreground_s": {
+        "launcher": 220.099,
+        "calendar": 278.989,
+        "back": 298.903
+      },
+      "first_sample_s": {
+        "animation": 23.921,
+        "system_server": 48.448,
+        "services_ready": 87.671,
+        "completed": 161.234,
+        "animation_exit": 166.131,
+        "launcher": 220.099
+      },
+      "host_at_120s": {
+        "sample_start_s": 121.991,
+        "watch_s": 120,
+        "user_ticks": 33396,
+        "system_ticks": 6462,
+        "minor": 1556534,
+        "major": 280632,
+        "vma": 30119
+      },
+      "host_to_launcher": {
+        "samples": 45,
+        "max_vma": 39516,
+        "max_hwm_kib": 5605912,
+        "min_available_kib": 382132
+      },
+      "host_complete": {
+        "samples": 61,
+        "max_vma": 41242,
+        "max_hwm_kib": 6788536,
+        "min_available_kib": 149524
+      },
+      "battery_C": [
+        35.0,
+        39.0
+      ],
+      "guest_markers": {
+        "am_anr ": 0,
+        "am_crash ": 0,
+        "FATAL EXCEPTION": 0,
+        "ANR in ": 0
+      },
+      "finish_s": 302.781,
+      "logs": {
+        "boot.log": "cbc17e8fa5967f3d20111a138bb092ee29aab86bdda62f5dadcf127f8b4c8e03",
+        "kernel-end": "21038644a9c3f515447077b3b13c5cfe06e833c6cde5f3894e111dd3d0638ecf"
+      }
+    },
+    "reference": {
+      "apk_sha256": "5129b636ebf3f30488a99c13192908f1d20a70d4989cca6bf8f3ba57aae94d4f",
+      "guest_init_s": {
+        "class_start_main": 32.78,
+        "class_start_late": 58.398,
+        "flags_exit": 122.383,
+        "start_bootanim": 164.542,
+        "boot_completed": 303.513,
+        "exit_bootanim": 316.335
+      },
+      "first_watch_s": {
+        "System server process": 190,
+        "Making services ready": 230,
+        "processing action (sys.boot_completed=1)": 305
+      },
+      "screens": {
+        "launcher": {
+          "watch_s": 375,
+          "sample_start_s": 377.106,
+          "sha256": "0a3c835c14413dc649efb8454aa5f08d4eaee2c547dca1cef00ecd5cd79b53ca"
+        },
+        "calendar": {
+          "watch_s": 541,
+          "sample_start_s": 543.313,
+          "sha256": "39db66134aac2da83bc45f8ba088839619520f2730dc135ad3167176a59a5822"
+        },
+        "retry_launcher": {
+          "watch_s": 511,
+          "sha256": "3f830bb8f4e9622ccafc71da3af5b984819855c04efe9450b9a19c983b9b8981"
+        },
+        "retry_calendar": {
+          "watch_s": 546,
+          "sha256": "468eaafc40e504804ae5db6ca22726bb1539983b44493dc647aa752ffcbd4857"
+        },
+        "retry_back": {
+          "watch_s": 561,
+          "sha256": "f4111a361976ac4ff9d4c2a74f5d66329b91067818c94dd370ac75e2427afb63"
+        }
+      },
+      "click_ms": [
+        379017,
+        515619,
+        554961
+      ],
+      "native_fatal_signals": [],
+      "launcher_watch_s": {
+        "proc": 270,
+        "fallback_pause_timeout": 310,
+        "resumed": 310,
+        "timeout": 360,
+        "focus": 370
+      },
+      "focus_before_timeout_line": false,
+      "process_starts_after_resumed_before_focus": 8,
+      "init_status_127": [
+        "media",
+        "vendor.camera-provider-2-7-ext",
+        "vendor.cas-hal-1-2",
+        "vendor.media.omx"
+      ],
+      "foreground_s": {
+        "launcher": 377.106
+      },
+      "retry": "First click logged but no calendar launch. Checked Launcher again before retry. The retry controller stopped the app after Home and the original polling loop reported Stopped early.",
+      "first_sample_s": {
+        "animation": 166.26,
+        "system_server": 190.762,
+        "services_ready": 234.901,
+        "completed": 308.457,
+        "animation_exit": 323.16,
+        "launcher": 377.106
+      },
+      "host_at_120s": {
+        "sample_start_s": 122.122,
+        "watch_s": 120,
+        "user_ticks": 14969,
+        "system_ticks": 20375,
+        "minor": 3692572,
+        "major": 56783,
+        "vma": 5749
+      },
+      "host_to_launcher": {
+        "samples": 77,
+        "max_vma": 29138,
+        "max_hwm_kib": 5421760,
+        "min_available_kib": 1589456
+      },
+      "host_complete": {
+        "samples": 115,
+        "max_vma": 34506,
+        "max_hwm_kib": 7187004,
+        "min_available_kib": 203364
+      },
+      "battery_C": [
+        40.0,
+        42.0
+      ],
+      "guest_markers": {
+        "am_anr ": 0,
+        "am_crash ": 0,
+        "FATAL EXCEPTION": 0,
+        "ANR in ": 0
+      },
+      "finish_s": 570.984,
+      "logs": {
+        "boot.log": "b9017f80a0d887613ab352fef58be940b2840b6fcf88f5ca3b4d5ff8d28b30f4",
+        "kernel-end": "f1fc94985d3cb2ba2bbfba30aa88fea7d925fcdc6460885d864004213941e463"
+      }
+    },
+    "ship": {
+      "apk_sha256": "a3a5e35e3cb58332c5ae1c703cc2f849be39db42351cb9d792c2cfa0b9ad22fd",
+      "guest_init_s": {
+        "class_start_main": 12.653,
+        "class_start_late": 13.413,
+        "flags_exit": 15.35,
+        "start_bootanim": 17.712,
+        "boot_completed": 163.276,
+        "exit_bootanim": 158.294
+      },
+      "first_watch_s": {
+        "System server process": 45,
+        "Making services ready": 90,
+        "processing action (sys.boot_completed=1)": 165
+      },
+      "screens": {
+        "launcher": {
+          "watch_s": 225,
+          "sample_start_s": 229.97,
+          "sha256": "7c5e9654cc5c5dbe6e13426872de40d2504ec734cc185916b08e67b5c73141ef"
+        },
+        "calendar": {
+          "watch_s": 270,
+          "sample_start_s": 275.034,
+          "sha256": "c5079b1dd15acc7dd6fc3b5fbd66313b942294c84a6be55bbfc60c7e7e68763b"
+        },
+        "back": {
+          "watch_s": 280,
+          "sample_start_s": 284.839,
+          "sha256": "66c932d35c3909aebcad6c6f3c84a4a54b1462c504d4ed2d1258505f4ef660f0"
+        }
+      },
+      "click_ms": [
+        237504,
+        278347
+      ],
+      "native_fatal_signals": [],
+      "launcher_watch_s": {
+        "proc": 125,
+        "fallback_pause_timeout": 170,
+        "resumed": 170,
+        "timeout": 220,
+        "focus": 225
+      },
+      "focus_before_timeout_line": false,
+      "process_starts_after_resumed_before_focus": 13,
+      "init_status_127": [
+        "media",
+        "vendor.camera-provider-2-7-ext",
+        "vendor.cas-hal-1-2",
+        "vendor.media.omx"
+      ],
+      "foreground_s": {
+        "launcher": 234.879,
+        "calendar": 275.034,
+        "back": 289.752
+      },
+      "first_sample_s": {
+        "animation": 24.001,
+        "system_server": 48.515,
+        "services_ready": 92.66,
+        "animation_exit": 161.317,
+        "completed": 166.198,
+        "launcher": 229.97
+      },
+      "host_at_120s": {
+        "sample_start_s": 122.084,
+        "watch_s": 120,
+        "user_ticks": 33273,
+        "system_ticks": 6259,
+        "minor": 1467305,
+        "major": 280216,
+        "vma": 31561
+      },
+      "host_to_launcher": {
+        "samples": 47,
+        "max_vma": 38347,
+        "max_hwm_kib": 5635832,
+        "min_available_kib": 1260940
+      },
+      "host_complete": {
+        "samples": 59,
+        "max_vma": 38347,
+        "max_hwm_kib": 6771020,
+        "min_available_kib": 189412
+      },
+      "battery_C": [
+        40.0,
+        43.0
+      ],
+      "guest_markers": {
+        "am_anr ": 0,
+        "am_crash ": 0,
+        "FATAL EXCEPTION": 0,
+        "ANR in ": 0
+      },
+      "finish_s": 297.898,
+      "logs": {
+        "boot.log": "1c0337a9baa8508c0036a5b0a7ac3f35ae552fbb6beab40d38e484ba72cc0849",
+        "kernel-end": "7c4c803b59bae9512e25718f63bc5125f1731418b74fd7809aeae9f805a493f3"
+      }
+    },
+    "ship_home": {
+      "apk_sha256": "a3a5e35e3cb58332c5ae1c703cc2f849be39db42351cb9d792c2cfa0b9ad22fd",
+      "guest_init_s": {
+        "class_start_main": 12.367,
+        "class_start_late": 13.026,
+        "flags_exit": 14.854,
+        "start_bootanim": 16.965,
+        "boot_completed": 157.049,
+        "exit_bootanim": 151.86
+      },
+      "first_watch_s": {
+        "System server process": 40,
+        "Making services ready": 85,
+        "processing action (sys.boot_completed=1)": 160
+      },
+      "screens": {
+        "launcher": {
+          "watch_s": 220,
+          "sample_start_s": 221.196,
+          "sha256": "b86ab54cc60ecadacd0735966a54330876d528a59ad096edc3036f22a1c71ead"
+        }
+      },
+      "click_ms": [],
+      "native_fatal_signals": [],
+      "launcher_watch_s": {
+        "proc": 115,
+        "fallback_pause_timeout": 165,
+        "resumed": 170,
+        "focus": 215,
+        "timeout": 215
+      },
+      "focus_before_timeout_line": true,
+      "process_starts_after_resumed_before_focus": 9,
+      "init_status_127": [
+        "media",
+        "vendor.camera-provider-2-7-ext",
+        "vendor.cas-hal-1-2",
+        "vendor.media.omx"
+      ],
+      "foreground_s": {
+        "launcher": 226.113
+      },
+      "first_sample_s": {
+        "animation": 20.149,
+        "system_server": 44.687,
+        "services_ready": 88.8,
+        "animation_exit": 157.472,
+        "completed": 162.37,
+        "launcher": 221.196
+      },
+      "host_at_120s": {
+        "sample_start_s": 123.127,
+        "watch_s": 120,
+        "user_ticks": 33906,
+        "system_ticks": 6365,
+        "minor": 1538580,
+        "major": 291848,
+        "vma": 37709
+      },
+      "host_to_launcher": {
+        "samples": 46,
+        "max_vma": 39479,
+        "max_hwm_kib": 5607056,
+        "min_available_kib": 1371604
+      },
+      "host_complete": {
+        "samples": 47,
+        "max_vma": 39479,
+        "max_hwm_kib": 5721484,
+        "min_available_kib": 1185352
+      },
+      "battery_C": [
+        37.0,
+        40.0
+      ],
+      "guest_markers": {
+        "am_anr ": 0,
+        "am_crash ": 0,
+        "FATAL EXCEPTION": 0,
+        "ANR in ": 0
+      },
+      "finish_s": 229.485,
+      "logs": {
+        "boot.log": "b257aac3fe4f9c8277bb8a90a7dc31807a78fa08dbd4f96451e292768d6b95c9",
+        "kernel-end": "d528dd028bc2a6f9add60c8cbf9ab2b98c8292f0279c2b6e80fe020b37988d8e"
+      }
+    },
+    "reference_home": {
+      "apk_sha256": "5129b636ebf3f30488a99c13192908f1d20a70d4989cca6bf8f3ba57aae94d4f",
+      "guest_init_s": {
+        "class_start_main": 49.651,
+        "class_start_late": 74.33,
+        "flags_exit": 127.823,
+        "start_bootanim": 151.323,
+        "boot_completed": 342.32,
+        "exit_bootanim": 371.26
+      },
+      "first_watch_s": {
+        "System server process": 185,
+        "Making services ready": 245,
+        "processing action (sys.boot_completed=1)": 345
+      },
+      "screens": {},
+      "click_ms": [],
+      "native_fatal_signals": [
+        [
+          "6 (SIGABRT)",
+          "traced_probes"
+        ]
+      ],
+      "traced_probes": {
+        "wdog_reason": 3,
+        "init_received_signal_s": 147.719,
+        "init_restarted_s": 147.778
+      },
+      "launcher_watch_s": {
+        "proc": 285,
+        "fallback_pause_timeout": 350,
+        "resumed": 355
+      },
+      "focus_before_timeout_line": null,
+      "process_starts_after_resumed_before_focus": null,
+      "init_status_127": [
+        "media",
+        "vendor.camera-provider-2-7-ext",
+        "vendor.cas-hal-1-2",
+        "vendor.media.omx"
+      ],
+      "foreground_s": {},
+      "stopped": {
+        "reason": "battery_floor",
+        "battery_percent": 30,
+        "last_screen_sample_s": 382.984
+      },
+      "first_sample_s": {
+        "animation": 157.418,
+        "system_server": 186.829,
+        "services_ready": 250.582,
+        "completed": 348.646,
+        "animation_exit": 378.083
+      },
+      "host_at_120s": {
+        "sample_start_s": 123.093,
+        "watch_s": 120,
+        "user_ticks": 14843,
+        "system_ticks": 20644,
+        "minor": 3889975,
+        "major": 57338,
+        "vma": 5865
+      },
+      "host_complete": {
+        "samples": 80,
+        "max_vma": 27172,
+        "max_hwm_kib": 4814912,
+        "min_available_kib": 1813732
+      },
+      "battery_C": [
+        40.0,
+        42.0
+      ],
+      "guest_markers": {
+        "am_anr ": 0,
+        "am_crash ": 0,
+        "FATAL EXCEPTION": 0,
+        "ANR in ": 0
+      },
+      "finish_s": 389.587,
+      "logs": {
+        "boot.log": "fceb262ff3724e6eb77896535069f8c59d754a6c02486c0a51dc01e10098d27b",
+        "kernel-end": "b1e519487124edd6588fba1aac0d94cbd66e98209ad479da4f7506d2afa0c201"
+      }
+    }
+  }
+}
