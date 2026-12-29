@@ -104,6 +104,12 @@ impl State {
         let fixed = 48 + 4 + 4 + self.config.duid.len() + 134 + 6 + 10 + 16;
         self.limit.min((1280 - fixed) / 28)
     }
+    #[cfg(feature = "multicast")]
+    pub fn tentative(&self) -> impl Iterator<Item = Ipv6Addr> + '_ {
+        self.addresses
+            .iter()
+            .filter_map(|(&ip, a)| a.tentative().then_some(ip))
+    }
     pub fn leases(&self) -> impl Iterator<Item = Dhcpv6Lease> + '_ {
         self.addresses
             .iter()

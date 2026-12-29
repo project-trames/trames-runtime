@@ -17,6 +17,46 @@ behavior are separate evidence. The inventory is an overlay of saved runs,
 not a fresh full-suite run. A changed upstream skip requires review; it does
 not silently become a pass or an implementation gap.
 
+## Dual-stack multicast listeners
+
+Use a Linux host with KVM, a matching `trames-run`, an unpacked Alpine
+root filesystem and static C libraries. The two native fixtures use fresh
+network namespaces. One sets up a dummy interface for local socket behavior.
+The other creates a private bridge with three veth peers. The OCI tests use
+`--network virtual` and run the same binary without Linux capabilities.
+
+```sh
+work=$(mktemp -d)
+testdir=tests/network/multicast
+cc -Wall -Wextra -Werror -O2 -static -fno-strict-aliasing \
+  "$testdir/listeners.c" -o "$work/listeners"
+sudo unshare -n sh "$testdir/links.sh" "$work/listeners" linux > "$work/native.tsv"
+sudo unshare -n python3 -I "$testdir/segment-linux.py" "$work/listeners"
+python3 -I "$testdir/compare.py" --binary "$TRAMES_RUN" --rootfs "$ALPINE" \
+  --probe "$work/listeners" --reference "$work/native.tsv"
+cargo test --locked -p trames-net --all-features --lib multicast_tests
+```
+
+The local program checks 24 combinations of membership state and operation,
+whole-filter replacement, source order and truncation, shared-port delivery,
+loopback and leave. Two senders then target six sockets on a third node.
+The receiver checks eight one-hop deliveries, sender addresses, source
+exclusion, duplicates and the received hop limit. It separately counts
+zero-hop packets with the sender unjoined and joined, each with loopback
+off and on. Trames requires all four counts to be zero for each address
+family. See the [observations](../../docs/validation/trames-tcpip-multicast-20261229.md).
+
+On arm64 macOS copy the arm64 Linux executable and `native.tsv` from the
+same run. Use the signed Mac runner with the two-CPU 1024 MiB Session image
+and an Alpine archive. This runs the 31 local checks on a private bridge in
+each backend. The three-node tests use the Linux OCI frontend.
+
+```sh
+python3 -I tests/network/multicast/compare.py --mac \
+  --binary "$MAC_RUN" --rootfs "$ALPINE_ARCHIVE" \
+  --probe "$work/listeners" --reference "$work/native.tsv"
+```
+
 ## IPv6 source selection in Hosted and Guest
 
 On Linux with KVM, provide a matching `trames-run` binary and an unpacked

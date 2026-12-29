@@ -32,6 +32,10 @@ impl Interface {
         dst: u16,
         index: u32,
     ) -> bool {
+        #[cfg(feature = "multicast")]
+        if h.destination.is_multicast() && self.multicast.is_some() {
+            return false;
+        }
         let local = SocketAddr::new(h.destination, dst);
         let peer = SocketAddr::new(h.source, src);
         if sockets
@@ -164,6 +168,11 @@ impl Interface {
         }
         let peer = SocketAddr::new(h.source, message.src_port);
         let local = SocketAddr::new(h.destination, message.dst_port);
+        #[cfg(feature = "multicast")]
+        if h.destination.is_multicast() && self.multicast.is_some() {
+            self.receive_multicast(sockets, peer, local, meta, payload);
+            return None;
+        }
         if let Some(handle) = self.udp_owner(sockets, local, peer, meta.ingress_index) {
             let socket = sockets.udp_receiver(handle);
             let empty = !socket.can_recv();

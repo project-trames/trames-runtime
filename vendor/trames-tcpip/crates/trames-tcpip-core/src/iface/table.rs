@@ -33,6 +33,8 @@ pub(super) enum Key {
 #[derive(Debug)]
 struct Entry {
     socket: Socket,
+    #[cfg(feature = "multicast")]
+    subscription: Option<Shared<()>>,
     key: Option<Key>,
     listener: Option<Key>,
     work: Option<(Instant, u64)>,
@@ -80,6 +82,9 @@ pub struct SocketSet<'a> {
     // Allocated only when TCP queues borrow slots. Two socket sets may
     // contain exactly the same slot numbers and generations.
     pub(super) identity: Option<Shared<()>>,
+    // Pointer identity distinguishes changes and switches between socket sets.
+    #[cfg(feature = "multicast")]
+    pub(super) subscriptions: Option<Shared<()>>,
     free: BTreeSet<usize>,
     index: BTreeMap<Key, BTreeSet<SocketHandle>>,
     touched: Vec<SocketHandle>,
@@ -93,6 +98,8 @@ impl<'a> SocketSet<'a> {
         let mut set = Self {
             slots,
             identity: None,
+            #[cfg(feature = "multicast")]
+            subscriptions: None,
             free,
             index: BTreeMap::new(),
             touched: Vec::new(),
@@ -101,6 +108,10 @@ impl<'a> SocketSet<'a> {
         };
         for (i, slot) in set.slots.iter_mut().enumerate() {
             if let Some(e) = &mut slot.0 {
+                #[cfg(feature = "multicast")]
+                {
+                    e.subscription = None;
+                }
                 e.key = None;
                 e.listener = None;
                 e.work = None;
@@ -131,6 +142,8 @@ impl<'a> SocketSet<'a> {
         debug_assert!(slot.0.is_none() && slot.1 == h.1 && !self.free.contains(&h.0));
         slot.0 = Some(Entry {
             socket,
+            #[cfg(feature = "multicast")]
+            subscription: None,
             key: None,
             listener: None,
             work: None,
@@ -174,6 +187,10 @@ impl<'a> SocketSet<'a> {
     pub(super) fn take(&mut self, h: SocketHandle) -> Socket {
         assert_eq!(self.slots[h.0].1, h.1, "stale socket handle");
         let entry = self.slots[h.0].0.take().expect("socket already removed");
+        #[cfg(feature = "multicast")]
+        if entry.subscription.is_some() {
+            self.subscriptions = Some(Shared::new(()));
+        }
         if let Some(i) = entry.touched {
             self.touched.swap_remove(i);
             if let Some(next) = self.touched.get(i) {
@@ -298,6 +315,19 @@ impl<'a> SocketSet<'a> {
             let e = self.slots[h.0].0.as_mut().unwrap();
             debug_assert_eq!(e.touched, Some(self.touched.len()));
             e.touched = None;
+            #[cfg(feature = "multicast")]
+            {
+                // Detect replacement through a mutable borrow, including
+                // swaps of two sockets with already reconciled subscriptions.
+                let token = match &e.socket {
+                    Socket::Udp(s) => s.multicast.as_ref().and_then(|o| o.token.as_ref()),
+                    _ => None,
+                };
+                if !same_token(e.subscription.as_ref(), token) {
+                    e.subscription = token.cloned();
+                    self.subscriptions = Some(Shared::new(()));
+                }
+            }
             let mut listener = None;
             let (key, at) = match &mut e.socket {
                 Socket::Tcp(s) => {
@@ -379,5 +409,14 @@ impl SocketSet<'_> {
                 f(&mut self.slots[h.0].0.as_mut().unwrap().socket);
             }
         }
+    }
+}
+
+#[cfg(feature = "multicast")]
+pub(super) fn same_token(a: Option<&Shared<()>>, b: Option<&Shared<()>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Shared::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
     }
 }

@@ -587,8 +587,22 @@ impl Socket {
         });
         Ok((ready | other, epoch))
     }
+    pub fn multicast_filter(&self, level: u32, name: u32, query: &[u8]) -> Result<Vec<u8>> {
+        if self.path.get() != Path::Guest {
+            return Err(NetError(92));
+        }
+        self.guest()?.multicast_filter(level, name, query)
+    }
     pub fn set_option_bytes(&self, level: u32, name: u32, value: &[u8]) -> Result<()> {
         let path = self.path.get();
+        // Membership operations are state changes on this link. They
+        // cannot be replayed as scalar options on a different backend.
+        if matches!((level, name), (0, 35..=48) | (41, 20 | 21 | 42..=48)) {
+            if path != Path::Guest {
+                return Err(NetError(92));
+            }
+            return self.guest()?.set_option_bytes(level, name, value);
+        }
         // These controls belong to the guest network stack. A wildcard socket
         // also owns a BSD listener, so reject before changing either half.
         if path == Path::Both

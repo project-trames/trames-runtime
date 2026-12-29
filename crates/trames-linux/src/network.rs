@@ -138,6 +138,28 @@ pub(super) fn control(
         }
         209 => {
             let option = (a[1] as u32, a[2] as u32);
+            if matches!(option, (0, 41 | 48) | (41, 48)) {
+                // Linux takes the maximum source count from the filter
+                // header. Return the actual count even for a partial list.
+                let size = if option.1 == 41 { 16 } else { 144 };
+                Linux::check(memory, a[4], 4, Access::Write)?;
+                if (u32_at(memory, a[4])? as i32) < size as i32 {
+                    return Err(Errno(22));
+                }
+                let mut query = [0; 144];
+                memory
+                    .read(a[3], &mut query[..size])
+                    .map_err(|_| Errno(14))?;
+                let result = socket
+                    .multicast_filter(option.0, option.1, &query[..size])
+                    .map_err(net)?;
+                Linux::check(memory, a[3], result.len(), Access::Write)?;
+                memory.write(a[3], &result).map_err(|_| Errno(14))?;
+                memory
+                    .write(a[4], &(result.len() as u32).to_le_bytes())
+                    .map_err(|_| Errno(14))?;
+                return Ok(0);
+            }
             if matches!(option, (0, 66 | 67) | (41, 68 | 69)) {
                 let family = if option.0 == 0 { 2 } else { 10 };
                 let domain = socket.get_option(1, 39).map_err(net)?;

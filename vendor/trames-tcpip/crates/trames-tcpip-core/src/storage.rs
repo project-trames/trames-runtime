@@ -1,11 +1,38 @@
 //! Datagram queues account separately for records and payload, including
 //! empty messages. Shrinking only restricts subsequent admission.
+#[cfg(feature = "multicast")]
+use crate::socket::Shared;
 use crate::wire::{Error, Result};
 use alloc::{collections::VecDeque, vec, vec::Vec};
 
+// Owned unicast packets keep their original Vec and protocol headroom.
+// Only fan-out records incur reference counting.
+#[derive(Debug)]
+enum Buffer {
+    Owned(Vec<u8>),
+    #[cfg(feature = "multicast")]
+    Shared(Shared<Vec<u8>>),
+}
+impl Buffer {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v,
+            #[cfg(feature = "multicast")]
+            Self::Shared(v) => v,
+        }
+    }
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Owned(v) => v,
+            #[cfg(feature = "multicast")]
+            Self::Shared(v) => Shared::try_unwrap(v).unwrap_or_else(|shared| (*shared).clone()),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PacketQueue<M> {
-    items: VecDeque<(M, Vec<u8>, usize)>,
+    items: VecDeque<(M, Buffer, usize)>,
     records: usize,
     limit: usize,
     bytes: usize,
@@ -63,9 +90,14 @@ impl<M> PacketQueue<M> {
         if !self.admits(size) {
             return Err(Error::Exhausted);
         }
-        self.items.push_back((meta, vec![0; prefix + size], prefix));
+        self.items
+            .push_back((meta, Buffer::Owned(vec![0; prefix + size]), prefix));
         self.bytes += size;
-        Ok(&mut self.items.back_mut().unwrap().1[prefix..])
+        match &mut self.items.back_mut().unwrap().1 {
+            Buffer::Owned(v) => Ok(&mut v[prefix..]),
+            #[cfg(feature = "multicast")]
+            Buffer::Shared(_) => unreachable!(),
+        }
     }
     pub fn push(&mut self, meta: M, bytes: &[u8]) -> Result<()> {
         self.push_datagram(meta, bytes, false)
@@ -77,7 +109,8 @@ impl<M> PacketQueue<M> {
         allow_oversized: bool,
     ) -> Result<()> {
         self.check_datagram(bytes.len(), allow_oversized)?;
-        self.items.push_back((meta, bytes.to_vec(), 0));
+        self.items
+            .push_back((meta, Buffer::Owned(bytes.to_vec()), 0));
         self.bytes += bytes.len();
         Ok(())
     }
@@ -109,14 +142,14 @@ impl<M> PacketQueue<M> {
             packet.copy_within(range, 0);
             packet.truncate(n);
         }
-        self.items.push_back((meta, packet, 0));
+        self.items.push_back((meta, Buffer::Owned(packet), 0));
         self.bytes += n;
         Ok(())
     }
     pub fn peek(&self) -> Result<(&M, &[u8])> {
         self.items
             .front()
-            .map(|(m, b, start)| (m, &b[*start..]))
+            .map(|(m, b, start)| (m, &b.bytes()[*start..]))
             .ok_or(Error::Exhausted)
     }
     pub fn dequeue(&mut self) -> Result<(M, Vec<u8>)> {
@@ -127,8 +160,38 @@ impl<M> PacketQueue<M> {
         Ok((m, data))
     }
     pub(crate) fn dequeue_packet(&mut self) -> Result<(M, Vec<u8>, usize)> {
-        let record = self.items.pop_front().ok_or(Error::Exhausted)?;
-        self.bytes -= record.1.len() - record.2;
-        Ok(record)
+        let (meta, packet, start) = self.items.pop_front().ok_or(Error::Exhausted)?;
+        self.bytes -= packet.bytes().len() - start;
+        Ok((meta, packet.into_vec(), start))
+    }
+    #[cfg(feature = "multicast")]
+    pub(crate) fn push_shared(
+        &mut self,
+        meta: M,
+        bytes: &[u8],
+        shared: &mut Option<Shared<Vec<u8>>>,
+        oversized: bool,
+    ) -> Result<()> {
+        self.check_datagram(bytes.len(), oversized)?;
+        let data = shared.get_or_insert_with(|| Shared::new(bytes.to_vec()));
+        self.items
+            .push_back((meta, Buffer::Shared(data.clone()), 0));
+        self.bytes += bytes.len();
+        Ok(())
+    }
+    #[cfg(feature = "multicast")]
+    pub(crate) fn dequeue_shared(&mut self) -> Result<(M, Shared<Vec<u8>>)> {
+        let (meta, packet, start) = self.items.pop_front().ok_or(Error::Exhausted)?;
+        self.bytes -= packet.bytes().len() - start;
+        let data = match packet {
+            Buffer::Shared(data) => data,
+            Buffer::Owned(mut data) => {
+                if start != 0 {
+                    data.drain(..start);
+                }
+                Shared::new(data)
+            }
+        };
+        Ok((meta, data))
     }
 }

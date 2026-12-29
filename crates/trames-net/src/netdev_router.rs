@@ -56,7 +56,7 @@ impl Topology {
             state,
         )
     }
-    pub fn udp_group_hooks(
+    pub fn group_hooks(
         &self,
         ns: u64,
         index: u32,

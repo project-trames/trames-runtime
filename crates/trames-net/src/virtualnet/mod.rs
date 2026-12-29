@@ -235,6 +235,7 @@ struct Node {
     filter_rx: Port,
     gateway_rx: Port,
     registry: Vec<Weak<SocketMeta>>,
+    multicast: multicast::Links,
     // The fabric owns transitions into and out of Connecting. Idle sockets
     // and accepted streams never participate in handshake completion.
     opening: Vec<Weak<SocketMeta>>,
@@ -752,6 +753,7 @@ fn make_node(id: u8, now: trames_tcpip_core::time::Instant) -> Result<Box<Node>>
         filter_rx: Port::default(),
         gateway_rx: Port::default(),
         registry: Vec::new(),
+        multicast: Default::default(),
         opening: Vec::new(),
         raw: Vec::new(),
         icmp_identifiers: BTreeMap::new(),
@@ -888,7 +890,7 @@ impl Fabric {
         let mut next = inner
             .nodes
             .values()
-            .filter_map(|n| n.next_poll)
+            .flat_map(|n| n.next_poll.into_iter().chain(n.multicast.deadline()))
             .chain(gateway.iface.poll_at(now, &mut gateway.sockets))
             .min()
             .map(|at| at - now);
@@ -1301,7 +1303,9 @@ impl Inner {
             if node.configure_dynamic().is_err() {
                 node.dirty = true;
             }
+            node.sync_groups(now);
         }
+        self.multicast_reports(now);
         self.gateway.sample_native();
         self.receive_external();
         self.pump_ethernet();
@@ -1445,6 +1449,7 @@ impl Inner {
                     .and_then(|ns| ns.routing.get().cloned());
                 // Reassemble before route lookup, L4 matching and NAT. The
                 // last fragment need not carry the transport header.
+                let was_fragmented = h.fragmented;
                 if h.fragmented && (source == 0 || dynamic.is_some()) {
                     let rx = if source == 0 {
                         &mut self.gateway.node.filter_rx
@@ -1483,6 +1488,12 @@ impl Inner {
                 };
                 let mut delivery = None;
                 let target = if let Some(view) = &dynamic {
+                    if let Some(index) = injected.filter(|_| multicast::control_packet(&h, &p)) {
+                        if !was_fragmented {
+                            self.multicast_control(source, view, index, packet_type, &mut p, mark);
+                        }
+                        continue;
+                    }
                     if !packet::valid_transport_after_header(&p, &h) {
                         // Raw sockets observe local IP traffic before the protocol validates its
                         // header. Keep invalid transport data off forwarding paths and
@@ -1920,6 +1931,7 @@ impl Node {
             (revision, loopback, addresses, expected)
         };
         self.dirty = true;
+        self.multicast.dirty = true;
         self.iface.set_any_ip(true);
         // The IP-medium ICMPv4 socket uses the interface's primary address.
         // Preserve the real link address before loopback when installing a view.
@@ -2394,6 +2406,8 @@ impl Drop for Socket {
             // Unlink at final close, even if an observer still owns metadata.
             let other = |weak: &Weak<SocketMeta>| weak.as_ptr() != Arc::as_ptr(&self.meta);
             n.registry.retain(other);
+            let memberships = state.has_memberships();
+            n.multicast.dirty |= memberships;
             if self.kind == 4 {
                 n.raw.retain(other);
             }
@@ -2459,7 +2473,7 @@ impl Drop for Socket {
             // just like send(), while we still own the transport. A sleeping
             // peer need not poll or reacquire the fabric to deliver its reset.
             drop(state);
-            if !n.port.tx.is_empty() {
+            if memberships || !n.port.tx.is_empty() {
                 i.tick();
             }
         }

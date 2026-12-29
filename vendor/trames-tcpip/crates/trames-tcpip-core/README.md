@@ -24,6 +24,15 @@ configurations require an allocator supplied by the embedding program.
 - **Opt-In Private TCP Offloads**: Control-plane owners managing both endpoints can enable [`iface::VirtualTcp`](https://docs.rs/trames-tcpip-core/latest/trames_tcpip_core/iface/index.html) (per-connection typed transfer without wire serialization) or [`Device::tcp_gso_max_size`](https://docs.rs/trames-tcpip-core/latest/trames_tcpip_core/device/trait.Device.html) (bounded 64 KiB GSO batches with `device::segment_tcp` fallback for wire/BPF observers), preserving MSS, congestion/receive windows, and timers.
 - **Generational Handles**: `SocketSet` operates over caller-bounded storage slices; reused slots bump their generation so stale events are discarded safely.
 
+## Optional multicast
+
+Enable `multicast` to join IPv4 and IPv6 groups on UDP sockets. `Interface`
+aggregates per-socket source filters and drives IGMPv1/v2/v3 and MLDv1/v2
+reports on its existing clock. `recv_shared` shares a payload across
+receivers with independent queue limits. Multi-interface embedders can
+use one `multicast::Host` per link. See the
+[guide and example](https://github.com/project-trames/trames-tcpip/blob/main/docs/multicast.md).
+
 ## Optional Ethernet
 
 With `features = ["ethernet"]`, use `ethernet::Port` as a device for Ethernet II frames. It owns ARP, IPv6 neighbor discovery, default next hops, retry deadlines and bounded queues. The caller owns driver I/O, VLAN selection and the clock. See the module docs for the event loop order.
@@ -91,7 +100,7 @@ Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.10"
+trames-tcpip-core = "0.11"
 ```
 
 Implement `Device` for your layer-3 packet link, then drive `Interface` on packet arrival, socket I/O, or timer expiry:
@@ -147,7 +156,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.10.0`. The optional Ethernet port handles ARP, NDP and local next hops. Inter-interface routing, Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.11.0`. The optional Ethernet port handles ARP, NDP and local next hops. Inter-interface routing, Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
 
 ## License
 

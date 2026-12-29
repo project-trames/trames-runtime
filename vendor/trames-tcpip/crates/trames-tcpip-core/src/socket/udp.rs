@@ -8,6 +8,10 @@ use crate::{
 use crate::{time::Instant, wire::icmp::Report};
 use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
+#[cfg(feature = "multicast")]
+mod multicast;
+#[cfg(feature = "multicast")]
+pub use multicast::Fanout;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendError {
@@ -67,6 +71,8 @@ impl From<(IpAddr, u16)> for UdpMetadata {
 }
 #[derive(Debug)]
 pub struct Socket {
+    #[cfg(feature = "multicast")]
+    pub(crate) multicast: Option<alloc::boxed::Box<multicast::Options>>,
     local: Binding,
     peer: Option<SocketAddr>,
     rx: PacketQueue<UdpMetadata>,
@@ -86,6 +92,8 @@ pub struct Socket {
 impl Socket {
     pub fn new(rx: PacketQueue<UdpMetadata>, tx: PacketQueue<UdpMetadata>) -> Self {
         Self {
+            #[cfg(feature = "multicast")]
+            multicast: None,
             local: Binding::default(),
             peer: None,
             rx,
@@ -108,10 +116,24 @@ impl Socket {
         if self.local.port != 0 || binding.port == 0 {
             return Err(Error::Invalid);
         }
+        #[cfg(feature = "multicast")]
+        if let Some(a) = binding.addr
+            && self
+                .multicast
+                .as_ref()
+                .is_some_and(|o| o.groups.keys().any(|g| g.is_ipv4() != a.is_ipv4()))
+        {
+            return Err(Error::Invalid);
+        }
         self.local = binding;
         Ok(())
     }
     pub fn release_binding(&mut self) {
+        #[cfg(feature = "multicast")]
+        if let Some(o) = self.multicast.as_mut() {
+            o.groups.clear();
+            o.changed();
+        }
         self.local = Binding::default();
         self.peer = None;
         self.reader = None;
@@ -125,6 +147,12 @@ impl Socket {
         self.peer = peer
     }
     pub fn set_ingress_device(&mut self, device: u32) {
+        #[cfg(feature = "multicast")]
+        if let Some(o) = self.multicast.as_mut()
+            && self.device != device
+        {
+            o.changed();
+        }
         self.device = device
     }
     pub fn set_bind_priority(&mut self, order: u64, specific: bool) {
@@ -283,6 +311,18 @@ impl Socket {
             return Err(SendError::TooLarge);
         }
         meta.local_port = self.local.port;
+        #[cfg(feature = "multicast")]
+        {
+            // A group bind or received destination is never a valid source.
+            meta.local_address = meta.local_address.filter(|a| !a.is_multicast());
+            if target.ip().is_multicast() {
+                meta.meta.hop_limit.get_or_insert(self.multicast_hops());
+                meta.local_address = meta
+                    .local_address
+                    .filter(|a| !a.is_unspecified())
+                    .or_else(|| self.multicast_source(target.is_ipv6()));
+            }
+        }
         meta.local_address = meta.local_address.or(self.local.addr);
         meta.meta.hop_limit.get_or_insert(self.hops);
         let prefix = if target.is_ipv4() { 28 } else { 48 };
@@ -433,7 +473,7 @@ impl Socket {
         }
         let src = m
             .local_address
-            .filter(|a| !a.is_unspecified())
+            .filter(|a| !a.is_unspecified() && !a.is_multicast())
             .or_else(|| cx.source_for(dst))?;
         let mut h = ip::IpHeader::new(src, dst, ip::UDP);
         h.hop_limit = m.meta.hop_limit.unwrap_or(self.hops);

@@ -37,6 +37,7 @@ pub mod domain;
 pub mod icmp;
 pub mod ip;
 pub mod link;
+pub mod multicast;
 pub mod ndp;
 pub mod transport;
 

@@ -45,12 +45,22 @@
     {
       "feature": "UDP",
       "implementation": "partial",
-      "scope": "Dual-stack datagrams, buffering, multicast, error queues, MSG_MORE, UDP_CORK, UDP_SEGMENT and UDP_GRO on virtual sockets.",
+      "scope": "Dual-stack datagrams, buffering, multicast listener and source filters, error queues, MSG_MORE, UDP_CORK, UDP_SEGMENT and UDP_GRO on virtual sockets.",
       "source": {
         "path": "crates/trames-net/src/virtualnet/sockets.rs",
         "anchor": "fn set_udp_cork("
       },
       "validation": "capability presence only; see case-level evidence"
+    },
+    {
+      "feature": "IGMP_MLD_listeners",
+      "implementation": "partial",
+      "scope": "Per-link IGMPv1/v2/v3 and MLDv1/v2 reports and queries on guest Ethernet and TUN, with INCLUDE and EXCLUDE aggregation. No multicast router, querier election or bridge snooping.",
+      "source": {
+        "path": "crates/trames-net/src/virtualnet/multicast/control.rs",
+        "anchor": "fn multicast_reports("
+      },
+      "validation": "crates/trames-net/src/multicast_tests.rs and tests/network/multicast/compare.py"
     },
     {
       "feature": "ICMP",

@@ -167,7 +167,7 @@ impl Client {
     /// make only static addresses usable until acquisition succeeds again.
     pub fn restart(&mut self, now: Instant, iface: &mut Interface, seed: u64) {
         self.port.flush();
-        iface.reset_link();
+        iface.reset_link(seed);
         self.port.now = self.port.now.max(now);
         self.port.config.clone_from(&self.base);
         if let Some(d) = &mut self.dhcp {
@@ -373,6 +373,8 @@ impl Client {
                 || self.v6_at[usize::from(self.port.tx.len() < self.port.limit)] <= self.port.now)
         {
             self.dirty |= s.advance(&mut self.port);
+            #[cfg(feature = "multicast")]
+            iface.tentative_addresses(s.tentative());
             self.v6_at = [s.deadline(false), s.deadline(true)];
         }
         if !core::mem::take(&mut self.dirty) {

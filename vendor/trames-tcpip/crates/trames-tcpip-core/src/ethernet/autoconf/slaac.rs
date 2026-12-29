@@ -40,6 +40,14 @@ impl State {
     pub fn identifier(&self) -> [u8; 8] {
         (self.link.to_bits() as u64).to_be_bytes()
     }
+    #[cfg(feature = "multicast")]
+    pub fn tentative(&self) -> impl Iterator<Item = Ipv6Addr> + '_ {
+        self.addresses
+            .iter()
+            .filter_map(|(&ip, a)| a.tentative().then_some(ip))
+            .chain(self.privacy.tentative())
+            .chain(self.dhcp.iter().flat_map(dhcpv6::State::tentative))
+    }
     pub fn owns(&self, addr: IpAddr) -> bool {
         matches!(addr,IpAddr::V6(ip) if self.addresses.get(&ip).is_some_and(Address::usable) || self.privacy.owns(ip) || self.dhcp.as_ref().is_some_and(|d| d.owns(ip)))
     }

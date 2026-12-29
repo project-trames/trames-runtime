@@ -14,6 +14,7 @@
 //! - [`socket`]: TCP (SACK, timestamps, window scaling, Reno/CUBIC, optional BBR, validated
 //!   `TIME_WAIT` reuse), UDP, ICMP, and raw IP sockets.
 //! - [`storage`]: Bounded byte/record queues and ring buffers.
+//! - Optional `multicast` feature for IGMP, MLD and shared UDP delivery.
 //! - [`time`]: Monotonic [`time::Instant`] and [`time::Duration`] types.
 //! - [`wire`]: Re-export of [`trames_tcpip_wire`].
 #![no_std]
@@ -26,6 +27,8 @@ pub mod device;
 #[cfg(feature = "ethernet")]
 pub mod ethernet;
 pub mod iface;
+#[cfg(feature = "multicast")]
+pub mod multicast;
 pub mod socket;
 pub mod storage;
 pub mod time;

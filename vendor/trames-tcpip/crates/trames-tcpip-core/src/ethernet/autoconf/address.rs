@@ -32,6 +32,10 @@ impl Address {
     pub fn duplicate(&self) -> bool {
         self.dad == Dad::Duplicate
     }
+    #[cfg(feature = "multicast")]
+    pub fn tentative(&self) -> bool {
+        !self.usable() && !self.duplicate()
+    }
     pub fn conflict(&mut self) -> bool {
         if matches!(self.dad, Dad::Waiting(_) | Dad::Queued | Dad::Unsent(_)) {
             self.dad = Dad::Duplicate;

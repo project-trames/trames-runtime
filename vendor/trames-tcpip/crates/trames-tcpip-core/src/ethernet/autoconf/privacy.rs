@@ -53,6 +53,12 @@ impl Privacy {
     pub fn owns(&self, ip: Ipv6Addr) -> bool {
         self.addresses.get(&ip).is_some_and(|t| t.address.usable())
     }
+    #[cfg(feature = "multicast")]
+    pub fn tentative(&self) -> impl Iterator<Item = Ipv6Addr> + '_ {
+        self.addresses
+            .iter()
+            .filter_map(|(&ip, t)| t.address.tentative().then_some(ip))
+    }
     pub fn probe(&mut self, ip: Ipv6Addr, sent_until: Option<Instant>) -> bool {
         self.addresses
             .get_mut(&ip)

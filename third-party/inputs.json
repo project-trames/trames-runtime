@@ -1,4 +1,4 @@
 {
-  "Cargo.lock": "da94eb3676998960cca6bdc1e6850cae9798e2622040abb4aa8d71ad668890fc",
+  "Cargo.lock": "4572feca699994e378380c59f09d69e5b1c4f2afba981b3f40714ab464462d19",
   "vendor/wayland-backend/Cargo.lock": "8425c06013be503aef48355a3d56476fbec307dbb4aa5f0045dacfd2964ee9aa"
 }

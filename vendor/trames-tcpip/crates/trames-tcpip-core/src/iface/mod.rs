@@ -12,6 +12,8 @@ mod virtual_tcp;
 pub use forwarder::{Decision, Flow, Forwarder};
 pub use virtual_tcp::{VirtualTcp, VirtualTransfer};
 mod input;
+#[cfg(feature = "multicast")]
+mod multicast;
 mod table;
 use crate::{
     device::{Device, PacketMeta},
@@ -177,6 +179,10 @@ pub struct Progress {
 }
 pub struct Interface {
     cx: Context,
+    #[cfg(feature = "multicast")]
+    multicast: Option<alloc::boxed::Box<multicast::Link>>,
+    #[cfg(all(feature = "multicast", feature = "autoconf"))]
+    tentative: Vec<core::net::Ipv6Addr>,
     any_ip: bool,
     retry: Option<Output>,
     fragments: Option<fragment::Transmit>,
@@ -210,6 +216,10 @@ impl Interface {
                 filled: Vec::new(),
             },
             any_ip: false,
+            #[cfg(feature = "multicast")]
+            multicast: None,
+            #[cfg(all(feature = "multicast", feature = "autoconf"))]
+            tentative: Vec::new(),
             retry: None,
             fragments: None,
             segments: None,
@@ -236,7 +246,11 @@ impl Interface {
     /// packet stalled at the device boundary must not cross onto a new
     /// network, nor may fragments from different links be reassembled.
     #[cfg(feature = "ethernet")]
-    pub(crate) fn reset_link(&mut self) {
+    pub(crate) fn reset_link(&mut self, _seed: u64) {
+        #[cfg(feature = "multicast")]
+        self.restart_multicast(_seed);
+        #[cfg(all(feature = "multicast", feature = "autoconf"))]
+        self.tentative.clear();
         self.retry = None;
         self.fragments = None;
         self.segments = None;
@@ -250,6 +264,10 @@ impl Interface {
     }
     pub fn update_ip_addrs(&mut self, f: impl FnOnce(&mut Vec<IpCidr>)) {
         f(&mut self.cx.addresses);
+        #[cfg(feature = "multicast")]
+        if let Some(link) = &mut self.multicast {
+            link.addresses_dirty = true;
+        }
         #[cfg(feature = "autoconf")]
         {
             self.cx.ipv6 = Default::default();
@@ -294,6 +312,8 @@ impl Interface {
     }
     pub fn poll_at(&mut self, now: Instant, sockets: &mut SocketSet<'_>) -> Option<Instant> {
         sockets.reconcile(now);
+        #[cfg(feature = "multicast")]
+        self.sync_multicast(now, sockets);
         if self.more
             || self.retry.is_some()
             || self.fragments.is_some()
@@ -302,11 +322,13 @@ impl Interface {
         {
             return Some(now);
         }
-        sockets
+        let deadlines = sockets
             .deadline()
             .into_iter()
-            .chain(self.reassembly.deadline())
-            .min()
+            .chain(self.reassembly.deadline());
+        #[cfg(feature = "multicast")]
+        let deadlines = deadlines.chain(self.multicast_deadline());
+        deadlines.min()
     }
 
     /// Exchange a bounded batch. On backpressure the interface owns exactly
@@ -411,6 +433,8 @@ impl Interface {
         let limit = self.cx.config.batch.max(1);
         self.more = false;
         sockets.reconcile(now);
+        #[cfg(feature = "multicast")]
+        self.sync_multicast(now, sockets);
         // A blocked descriptor or expired work budget may span a route
         // change. Never hand a retained aggregate to an ordinary device.
         if let Some((p, meta)) = &self.retry
@@ -469,22 +493,43 @@ impl Interface {
                 self.queue_output(device, packet, meta, self.cx.mtu);
                 continue;
             }
+            let due = sockets.deadline().is_some_and(|at| at <= now);
+            #[cfg(feature = "multicast")]
+            let (control, can_send) = {
+                let control = self.multicast_deadline().is_some_and(|at| at <= now);
+                (control, due || control)
+            };
+            #[cfg(not(feature = "multicast"))]
+            let can_send = due;
             let from_device = self.ingress.is_none();
-            let incoming =
-                if writable && self.prefer_output && sockets.deadline().is_some_and(|at| at <= now)
-                {
-                    None
-                } else if let Some((parts, meta)) = &mut self.ingress {
-                    let next = parts.next().map(|packet| (packet, *meta));
-                    if parts.len() == 0 {
-                        self.ingress = None;
-                    }
-                    next
-                } else {
-                    device.receive()
-                };
+            let incoming = if writable && self.prefer_output && can_send {
+                None
+            } else if let Some((parts, meta)) = &mut self.ingress {
+                let next = parts.next().map(|packet| (packet, *meta));
+                if parts.len() == 0 {
+                    self.ingress = None;
+                }
+                next
+            } else {
+                device.receive()
+            };
             self.prefer_output = incoming.is_some();
+            #[cfg(feature = "multicast")]
+            if incoming.is_none() && writable && control && self.control_turn(due) {
+                use crate::multicast::Dispatch;
+                match self.dispatch_multicast(now, device) {
+                    Dispatch::Sent => progress.transmitted += 1,
+                    Dispatch::Blocked | Dispatch::SmallMtu => {
+                        progress.blocked = true;
+                        return progress;
+                    }
+                    Dispatch::Skipped | Dispatch::Idle => {}
+                }
+                continue;
+            }
             let mut mtu = self.cx.mtu;
+            #[cfg(feature = "multicast")]
+            let mut udp_loop = None;
             let output = if let Some((p, meta)) = incoming {
                 progress.received += usize::from(from_device);
                 let result = self.input(sockets, p, meta, &mut forwarder);
@@ -493,7 +538,7 @@ impl Interface {
             } else if !writable {
                 // TCP queues can still consume ACKs and receive data while
                 // output is stopped. Never advance a blocked sender's state.
-                progress.blocked = sockets.deadline().is_some_and(|at| at <= now);
+                progress.blocked = can_send;
                 return progress;
             } else if let Some((_handle, s)) = sockets.pop_due(now) {
                 match s {
@@ -504,6 +549,10 @@ impl Interface {
                         s.output(&mut self.cx, device, burst, &mut self.segments)
                     }
                     Socket::Udp(u) => {
+                        #[cfg(feature = "multicast")]
+                        {
+                            udp_loop = Some(u.multicast_loop());
+                        }
                         let output = u.output(&mut self.cx, &mut mtu, device.fragments_at_egress());
                         if let Some((packet, meta)) = &output
                             && packet[0] >> 4 == 4
@@ -533,6 +582,14 @@ impl Interface {
             };
             sockets.reconcile(now);
             if let Some((packet, meta)) = output {
+                #[cfg(feature = "multicast")]
+                if let Some(enabled) = udp_loop {
+                    let local_only = self.loop_multicast(sockets, &packet, meta, enabled);
+                    progress.udp_pressure = self.cx.udp_pressure;
+                    if local_only {
+                        continue;
+                    }
+                }
                 self.queue_output(device, packet, meta, mtu);
             }
         }
@@ -549,7 +606,18 @@ impl Interface {
         forwarder: &mut Option<&mut dyn Forwarder>,
     ) -> Option<Output> {
         let mut p = IpPacket::parse(&bytes).ok()?;
-        if !p.valid_checksum() || (!self.any_ip && !self.cx.local(p.header.destination)) {
+        if !p.valid_checksum() {
+            return None;
+        }
+        #[cfg(feature = "multicast")]
+        let managed = self.multicast.is_some() && p.header.destination.is_multicast();
+        #[cfg(not(feature = "multicast"))]
+        let managed = false;
+        if !managed && !self.any_ip && !self.cx.local(p.header.destination) {
+            return None;
+        }
+        #[cfg(feature = "multicast")]
+        if self.multicast.is_some() && !self.multicast_admit(sockets, &bytes, p, &mut meta) {
             return None;
         }
         if (meta.tcp_segment_size != 0 || meta.udp_segment_size != 0)
@@ -569,6 +637,9 @@ impl Interface {
         meta.traffic_class = p.header.traffic_class;
         meta.hop_limit = Some(p.header.hop_limit);
         let raw = self.raw_input(sockets, &bytes, p.header, meta);
+        if managed && p.header.protocol == ip::TCP {
+            return None;
+        }
         match p.header.protocol {
             ip::TCP => self.tcp_input(sockets, p, meta, forwarder),
             ip::UDP => {

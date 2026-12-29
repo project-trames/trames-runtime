@@ -158,7 +158,8 @@ impl Port {
         }
         if self.config != config {
             self.flush();
-            iface.reset_link();
+            let seed = iface.context().config.random_seed;
+            iface.reset_link(seed);
             self.config = config;
         }
         iface.update_ip_addrs(|v| v.clone_from(&self.config.addresses));
@@ -379,9 +380,17 @@ impl Port {
         };
         let source = ip.header.source;
         let destination = ip.header.destination;
+        let foreign = managed_v6 && destination.is_ipv6() && !self.local(source);
+        // Before link-local DAD completes, MLD listeners use the unspecified
+        // source. This exception never applies to ordinary IPv6 traffic.
+        #[cfg(feature = "multicast")]
+        let foreign = foreign
+            && !(source.is_unspecified()
+                && destination.is_multicast()
+                && crate::wire::multicast::parse(&bytes).is_ok());
         if bytes.len() > self.mtu
             || destination.is_ipv6() && bytes.len() > self.ipv6_mtu()
-            || managed_v6 && destination.is_ipv6() && !self.local(ip.header.source)
+            || foreign
             || meta.udp_segment_size != 0
             || meta.tcp_segment_size != 0
             || ip.prefix.len() + ip.payload.len() != bytes.len()

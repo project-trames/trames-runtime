@@ -28,6 +28,38 @@ timestamp check and successful admission by a listening endpoint or
 forwarder. A stale SYN, a full backlog or a socket filter dropping the
 handshake leaves the old entry and its deadline intact.
 
+## Multicast listeners
+
+Each guest Ethernet, bridge, veth, TAP or TUN link has its own
+[IGMP and MLD host](../../vendor/trames-tcpip/docs/multicast.md).
+The existing fabric advances query timers and retransmits reports. A link
+joins a source when any socket wants it, and withdraws that interest when
+the last such socket leaves or closes. The socket keeps its own INCLUDE or
+EXCLUDE list. Address replacement and link recovery reannounce subscriptions.
+Loopback keeps local filters without emitting reports.
+
+On static guest links the existing neighbor discovery path handles solicited
+nodes immediately. The first IPv6 subscription or valid MLD query starts
+advertising the solicited-node groups. This keeps an idle unicast link free
+of unsolicited control traffic. TUN carries IP packets directly. Ethernet
+uses multicast MAC addresses. Incoming and outgoing control packets use
+the namespace packet hooks and do not create tracked connections.
+
+Virtual UDP sockets implement IPv4 source membership options and the
+protocol-independent `MCAST_*` group and source filters. The virtual stack
+allows any-source joins on source-specific group ranges for Linux applications.
+The standalone interface defaults to requiring explicit sources there.
+Each matching socket has its own packet filter, queue budget and readiness
+notification. Receivers can share the same payload. A zero multicast TTL
+or hop limit always suppresses link transmission. The
+[Linux comparison](../validation/trames-tcpip-multicast-20261229.md)
+records the cases where that differs from the reference kernel.
+
+This scope covers guest-managed sockets. A wildcard hybrid socket spanning
+both host and guest networks rejects membership changes. The bridge retains
+its existing multicast flooding policy. Multicast routing, PIM, snooping
+and application-level service discovery remain outside this listener API.
+
 ## Data path
 
 An IP socket resolves its actual next hop with ARP or IPv6 NDP. The resulting

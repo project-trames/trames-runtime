@@ -2,7 +2,51 @@
 //! UDP group delivery on the guest's selected link.
 use super::*;
 use crate::{Device, DeviceKind};
+use trames_tcpip_core::multicast::{Filter, Mode, SsmPolicy};
 use trames_tcpip_core::wire::transport;
+mod options;
+use options::{Action, Membership};
+mod control;
+pub(super) use control::{control_packet, Links};
+
+fn multicast_link(kind: DeviceKind) -> bool {
+    matches!(
+        kind,
+        DeviceKind::Ethernet
+            | DeviceKind::Bridge
+            | DeviceKind::Tap
+            | DeviceKind::Tun
+            | DeviceKind::Veth { .. }
+    )
+}
+
+fn tun_output(
+    graph: &crate::netdev::Topology,
+    ns: u64,
+    index: u32,
+    packet: Vec<u8>,
+    wakes: &mut Vec<Arc<trames_shared::Readiness>>,
+) -> bool {
+    graph.observe(ns, index, [0; 6], &packet, true, wakes);
+    let len = packet.len();
+    let delivered = graph.transmit_tun(ns, index, packet, wakes);
+    graph.account(ns, index, len, true, !delivered);
+    delivered
+}
+
+fn destination_mac(dst: IpAddr) -> [u8; 6] {
+    match dst {
+        IpAddr::V4(ip) if ip.is_multicast() => {
+            let [_, b, c, d] = ip.octets();
+            [1, 0, 94, b & 127, c, d]
+        }
+        IpAddr::V4(_) => [255; 6],
+        IpAddr::V6(ip) => {
+            let b = ip.octets();
+            [0x33, 0x33, b[12], b[13], b[14], b[15]]
+        }
+    }
+}
 
 pub(super) fn group(ip: IpAddr) -> bool {
     ip.is_multicast() || matches!(ip, IpAddr::V4(v) if v.is_broadcast())
@@ -30,7 +74,7 @@ pub(super) struct Options {
     v6_hops: u8,
     v6_loop: bool,
     v6_all: bool,
-    groups: Vec<(IpAddr, u32)>,
+    groups: BTreeMap<(IpAddr, u32), Membership>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -44,29 +88,23 @@ impl Default for Options {
             v6_hops: 1,
             v6_loop: true,
             v6_all: true,
-            groups: Vec::new(),
+            groups: BTreeMap::new(),
         }
     }
 }
 impl State {
-    fn change_membership(&mut self, group: IpAddr, index: u32, join: bool) -> Result<()> {
-        let o = self.multicast.get_or_insert_with(Default::default);
-        let at = o
-            .groups
-            .iter()
-            .position(|&(ip, i)| ip == group && (index == 0 || i == index));
-        if join {
-            if at.is_some() {
-                return Err(NetError(98));
-            }
-            if group.is_ipv4() && o.groups.iter().filter(|(ip, _)| ip.is_ipv4()).count() >= 20 {
-                return Err(NetError(105));
-            }
-            o.groups.push((group, index));
-        } else {
-            o.groups.swap_remove(at.ok_or(NetError(99))?);
-        }
-        Ok(())
+    pub(super) fn has_memberships(&self) -> bool {
+        self.multicast
+            .as_ref()
+            .is_some_and(|o| !o.groups.is_empty())
+    }
+    fn accepts_group(&self, group: IpAddr, index: u32, src: IpAddr) -> bool {
+        self.multicast.as_ref().is_none_or(|o| {
+            o.groups.get(&(group, index)).map_or_else(
+                || if group.is_ipv6() { o.v6_all } else { o.all },
+                |m| m.filter.accepts(src),
+            )
+        })
     }
     pub(super) fn accepts_raw(&self, tuple: packet::Tuple, index: u32) -> bool {
         self.bound
@@ -187,8 +225,8 @@ impl Socket {
                 .0
                 .index
         };
-        let mut state = self.state.borrow_mut();
         if name == 32 {
+            let mut state = self.state.borrow_mut();
             if key != 0 && state.device.is_some_and(|bound| bound != key) {
                 return Err(NetError(22));
             }
@@ -197,7 +235,15 @@ impl Socket {
             o.address = local;
             return Ok(());
         }
-        state.change_membership(group.into(), key, name == 35)
+        self.update_group(
+            group.into(),
+            key,
+            if name == 35 {
+                Action::Join
+            } else {
+                Action::Leave
+            },
+        )
     }
 
     pub(super) fn ipv6_membership(&self, join: bool, value: &[u8]) -> Result<()> {
@@ -207,22 +253,23 @@ impl Socket {
             return Err(NetError(22));
         }
         let index = u32::from_ne_bytes(req[16..].try_into().unwrap());
-        let mut state = self.state.borrow_mut();
         if !join {
-            return state.change_membership(group.into(), index, false);
+            return self.update_group(group.into(), index, Action::Leave);
         }
         if index == 0
-            && state
+            && self
+                .state
+                .borrow()
                 .multicast
                 .as_ref()
-                .is_some_and(|o| o.groups.iter().any(|&(ip, _)| ip == group))
+                .is_some_and(|o| o.groups.keys().any(|&(ip, _)| ip == group))
         {
             return Err(NetError(98));
         }
         let (dev, _) = self
             .group_link(index, Ipv6Addr::UNSPECIFIED.into(), group.into())
             .map_err(|e| if e == NetError(101) { NetError(19) } else { e })?;
-        state.change_membership(group.into(), dev.index, true)
+        self.update_group(group.into(), dev.index, Action::Join)
     }
     pub(super) fn group_source(
         &self,
@@ -288,13 +335,8 @@ impl Socket {
             return Err(NetError(100));
         }
         if dev.index != 1
-            && !matches!(
-                dev.kind,
-                DeviceKind::Ethernet
-                    | DeviceKind::Bridge
-                    | DeviceKind::Tap
-                    | DeviceKind::Veth { .. }
-            )
+            && (!multicast_link(dev.kind)
+                || dev.kind == DeviceKind::Tun && !dest.ip().is_multicast())
         {
             return Err(NetError(95));
         }
@@ -442,7 +484,7 @@ impl Socket {
         let single = parts.is_none().then_some(packet);
         for mut packet in single.into_iter().chain(parts.into_iter().flatten()) {
             let mut mark = self.mark.get();
-            if !view.graph.read().unwrap().udp_group_hooks(
+            if !view.graph.read().unwrap().group_hooks(
                 view.namespace,
                 dev.index,
                 None,
@@ -469,17 +511,19 @@ impl Socket {
             }
             let interface_local = matches!(dest.ip(), IpAddr::V6(a) if a.octets()[1] & 0x0f == 1);
             if dev.index != 1 && ttl != 0 && !interface_local {
-                let mac = match dest.ip() {
-                    IpAddr::V4(ip) if multicast => {
-                        let [_, b, c, d] = ip.octets();
-                        [1, 0, 94, b & 127, c, d]
+                if dev.kind == DeviceKind::Tun {
+                    if !tun_output(
+                        &view.graph.read().unwrap(),
+                        view.namespace,
+                        dev.index,
+                        packet,
+                        &mut fabric.notifications,
+                    ) {
+                        fabric.stats.dropped += 1;
                     }
-                    IpAddr::V4(_) => [255; 6],
-                    IpAddr::V6(ip) => {
-                        let b = ip.octets();
-                        [0x33, 0x33, b[12], b[13], b[14], b[15]]
-                    }
-                };
+                    continue;
+                }
+                let mac = destination_mac(dest.ip());
                 let actions = view.graph.read().unwrap().ethernet_datagrams(
                     view.namespace,
                     dev.index,
@@ -513,7 +557,7 @@ impl Inner {
         }) {
             return;
         }
-        if !view.graph.read().unwrap().udp_group_hooks(
+        if !view.graph.read().unwrap().group_hooks(
             view.namespace,
             index,
             Some(packet_type),
@@ -533,19 +577,7 @@ impl Inner {
         if !transport::valid_checksum(src.ip(), dst.ip(), 17, udp) {
             return;
         }
-        let membership = (group_ip, index);
-        if group_ip.is_multicast()
-            && group_ip != Ipv4Addr::new(224, 0, 0, 1)
-            && group_ip != Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)
-            && group_ip != Ipv6Addr::new(0xff01, 0, 0, 0, 0, 0, 0, 1)
-            && !node.registry.iter().filter_map(Weak::upgrade).any(|s| {
-                s.state
-                    .borrow()
-                    .multicast
-                    .as_ref()
-                    .is_some_and(|o| o.groups.contains(&membership))
-            })
-        {
+        if group_ip.is_multicast() && !node.multicast.accepts(index, group_ip, src.ip()) {
             return;
         }
         let mut meta = trames_tcpip_core::device::PacketMeta::default();
@@ -557,6 +589,10 @@ impl Inner {
             packet[1]
         };
         meta.ingress_index = index;
+        let stamp = trames_shared::time::unix_nanos();
+        let Ok(mut delivery) = udp::Fanout::new(src, dst, meta, udp, stamp) else {
+            return;
+        };
         for s in node
             .registry
             .iter()
@@ -564,19 +600,15 @@ impl Inner {
             .filter(|s| s.kind == 2 || s.raw_udp())
         {
             let state = s.state.borrow();
+            if group_ip.is_multicast() && !state.accepts_group(group_ip, index, src.ip()) {
+                continue;
+            }
             if s.raw_udp() {
-                if !v6
-                    && state.accepts_raw(header.tuple, index)
-                    && (!group_ip.is_multicast()
-                        || state
-                            .multicast
-                            .as_ref()
-                            .is_none_or(|o| o.all || o.groups.contains(&membership)))
-                {
+                if !v6 && state.accepts_raw(header.tuple, index) {
                     if let Some(handle) = state.handles.first() {
                         node.sockets
                             .get_mut::<raw::Socket>(*handle)
-                            .enqueue_ip_packet(packet, index, trames_shared::time::unix_nanos());
+                            .enqueue_ip_packet(packet, index, stamp);
                     }
                 }
                 continue;
@@ -594,13 +626,6 @@ impl Inner {
             {
                 continue;
             }
-            if group_ip.is_multicast()
-                && state.multicast.as_ref().is_some_and(|o| {
-                    !(if v6 { o.v6_all } else { o.all }) && !o.groups.contains(&membership)
-                })
-            {
-                continue;
-            }
             if let Some(&h) = state.handles.iter().find(|&&h| {
                 node.sockets
                     .get::<udp::Socket>(h)
@@ -608,13 +633,13 @@ impl Inner {
                     .addr
                     .is_some_and(|a| a.is_ipv6() == v6)
             }) {
-                let _ = node.sockets.get_mut::<udp::Socket>(h).deliver(
-                    src,
-                    dst,
-                    meta,
-                    udp,
-                    trames_shared::time::unix_nanos(),
-                );
+                let socket = node.sockets.get_mut::<udp::Socket>(h);
+                let empty = !socket.can_recv();
+                if delivery.deliver(socket) == Ok(true) && empty {
+                    if let Some(reader) = &state.udp_readable {
+                        self.notifications.push(reader.clone());
+                    }
+                }
             }
         }
     }

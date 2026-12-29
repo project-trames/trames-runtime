@@ -1594,6 +1594,16 @@ impl Socket {
         };
         s.statistics(capacity, writable)
     }
+    /// IP_MSFILTER and MCAST_MSFILTER take the group and source capacity
+    /// as input, unlike scalar getsockopt calls.
+    pub fn multicast_filter(&self, level: u32, name: u32, query: &[u8]) -> Result<Vec<u8>> {
+        let _operation = self.operation.observe();
+        match &self.backend {
+            SocketBackend::Virtual(s) => s.multicast_filter(level, name, query),
+            SocketBackend::Hybrid(s) => s.multicast_filter(level, name, query),
+            _ => Err(NetError(92)),
+        }
+    }
     pub fn packet_header_size(&self, version: u32) -> Result<u32> {
         if !matches!(self.backend, SocketBackend::Packet(_)) {
             return Err(NetError(92));
@@ -1689,5 +1699,7 @@ mod packet_tests;
 
 #[cfg(test)]
 mod ethernet_tests;
+#[cfg(test)]
+mod multicast_tests;
 #[cfg(test)]
 mod qos_tests;

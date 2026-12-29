@@ -3188,6 +3188,12 @@ impl Socket {
         if level == 0 && (self.kind == 2 || self.raw_udp()) && matches!(name, 32 | 35 | 36) {
             return self.membership(name, value);
         }
+        if (self.kind == 2 || self.raw_udp())
+            && (level == 0 && (37..=48).contains(&name)
+                || level == 41 && self.family == 10 && (42..=48).contains(&name))
+        {
+            return self.source_membership(level, name, value);
+        }
         if (level, name) == (1, 13) {
             let linger = crate::parse_linger(value)?;
             self.linger_policy

@@ -14,6 +14,11 @@ The `link` module includes Ethernet/IPv4 ARP. The `dhcpv4` module parses the pri
 
 ## Highlights
 
+`multicast` parses IGMPv1/v2/v3 and MLDv1/v2 queries and reports with borrowed
+source and record iterators. Its emitters produce complete membership reports
+with IP headers, Router Alert and checksums. See the
+[host integration guide](https://github.com/project-trames/trames-tcpip/blob/main/docs/multicast.md).
+
 As of 0.10, `dhcpv6` parses client and server messages, IA_NA and IAADDR options. `write_option` and `emit_option` build nested options in caller storage. `ndp::RouteInformation` decodes and normalizes route prefixes and preferences. `domain::SearchList` validates uncompressed DHCPv6 and DNSSL names before exposing the first label.
 
 - **Zero-Dependency `#![no_std]` Safe Rust**: Compiles cleanly for freestanding targets (`aarch64-unknown-none-softfloat`, `x86_64-unknown-none`) with `#![forbid(unsafe_code)]`.
@@ -34,7 +39,7 @@ Add `trames-tcpip-wire` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-trames-tcpip-wire = "0.10"
+trames-tcpip-wire = "0.11"
 ```
 
 Emit and parse an IPv4 UDP packet:

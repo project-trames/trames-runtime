@@ -41,6 +41,14 @@
 
 ---
 
+## Optional multicast
+
+Enable `multicast` for dual-stack UDP fan-out and an IGMPv1/v2/v3 and MLDv1/v2 host per link.
+Join on a UDP socket or set an INCLUDE or EXCLUDE source filter. The interface aggregates
+subscriptions and schedules reports through `poll` and `poll_at`. The default build
+has no membership state. The [multicast guide](docs/multicast.md) covers source selection,
+loopback, shared payloads, compatibility and [Linux TAP tests](validation/0.11/README.md).
+
 ## Optional Ethernet endpoint
 
 Enable the `ethernet` feature on `trames-tcpip-core` to put a single-host [`ethernet::Port`](crates/trames-tcpip-core/src/ethernet/mod.rs) below an IP interface. Configure the port and interface together, then use `Port::advance`, `ingest`, `Interface::poll` and `Port::front` / `complete`. A short or failed driver write keeps the frame at the front. Honor both deadlines and keep passing in control frames on backpressure. See the [TAP example](crates/trames-tcpip-core/examples/ip_echo.rs).
@@ -231,7 +239,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.10" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.11" }
 ```
 
 ### Driving an Interface
@@ -479,7 +487,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.10.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.11.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

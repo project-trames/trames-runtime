@@ -38,7 +38,8 @@ fn flow_key(p: &[u8]) -> Option<(Key, bool)> {
         return None;
     }
     let mut tuple = h.tuple;
-    let mut trackable = true;
+    // IGMP carries link-local membership reports, never a tracked flow.
+    let mut trackable = h.protocol != 2;
     if matches!(h.protocol, 1 | 58) {
         let b = p.get(h.offset..)?;
         match (h.protocol, *b.first()?) {
