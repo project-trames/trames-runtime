@@ -7,7 +7,8 @@
 //! # Overview
 //!
 //! - [`device`]: Layer-3 [`device::Device`] trait, packet metadata, retry
-//!   backpressure, [`device::Batch`], [`device::coalesce`] and TCP/UDP segmentation.
+//!   backpressure, [`device::Batch`], [`device::coalesce`], TCP/UDP segmentation
+//!   and opt-in [`device::FqCodel`] scheduling.
 //! - [`iface`]: Event-driven [`iface::Interface`], generational
 //!   [`iface::SocketSet`], [`iface::Forwarder`] flow admission, and opt-in
 //!   [`iface::VirtualTcp`] private links. [`iface::QueueMap`] steers flows.

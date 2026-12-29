@@ -340,3 +340,4 @@ fn private_gso_needs_both_an_offer_and_explicit_valid_tcp_metadata() {
     }
 }
 mod multiqueue;
+mod scheduling;

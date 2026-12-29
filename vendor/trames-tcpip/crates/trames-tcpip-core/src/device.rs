@@ -1,8 +1,10 @@
 //! Layer-three packet I/O. No blocking or implicit worker threads.
 use alloc::{collections::VecDeque, vec::Vec};
 mod batch;
+pub mod fq_codel;
 pub(crate) mod gro;
 pub use batch::Batch;
+pub use fq_codel::FqCodel;
 pub use gro::{UdpBurst, coalesce};
 pub(crate) mod udp;
 pub use udp::{UDP_MAX_SEGMENTS, UdpSegments, segment_udp};

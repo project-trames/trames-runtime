@@ -5,6 +5,8 @@ use CongestionControl::{Bbr, Cubic};
 
 #[path = "bottleneck/fifo.rs"]
 mod fifo;
+#[path = "bottleneck/fq_codel.rs"]
+mod fq_codel;
 use fifo::{Case, Endpoint, MS};
 
 const LIMIT: usize = 2 * 1024 * 1024;
@@ -38,7 +40,16 @@ struct Flow {
 
 impl Flow {
     fn new(mode: CongestionControl, id: usize, delay: u64, reply_delay: u64) -> Self {
-        let (mut sender, mut receiver) = pair(false, LIMIT);
+        Self::with_peers(mode, id, delay, reply_delay, pair(false, LIMIT))
+    }
+
+    fn with_peers(
+        mode: CongestionControl,
+        id: usize,
+        delay: u64,
+        reply_delay: u64,
+        (mut sender, mut receiver): (Side, Side),
+    ) -> Self {
         sender.socket().set_owned_buffer_budget(false, LIMIT);
         sender.socket().set_congestion_control(mode);
         sender.poll_at(Instant::ZERO);

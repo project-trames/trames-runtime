@@ -118,6 +118,12 @@ For private UDP links, [`device::UdpBurst`](crates/trames-tcpip-core/src/device/
 
 The runnable [UDP queue example](crates/trames-tcpip-core/examples/udp_queues.rs) compares three in-memory paths and verifies all bytes. Run `cargo run --release --example udp_queues -- 4 2048` to use four owners with 2,048 groups each. Each group carries 32 full 1,200-byte payloads and a 17-byte tail. The software path segments before the driver and reassembles with GRO. The private path preserves the aggregate across transfer. The timer includes worker startup and verification.
 
+### Optional FQ-CoDel scheduling
+
+For a link that builds up a transmit backlog, keep one [`device::FqCodel`](crates/trames-tcpip-core/src/device/fq_codel.rs) per output. Pass `queue.egress(now, &mut link)` to `Interface::poll`, then call `queue.drain(now, &mut link, budget)` on writable events. A refused head remains charged and is retried first. This adapter requests ordinary MTU packets. Drivers that own their offload grants can schedule tagged records directly.
+
+The scheduler shares byte credit among active flows and uses queue delay to mark ECN-capable traffic or drop packets. It needs a real constraint on downstream service. The [0.17 measurements](validation/0.17/README.md) compare UDP probe delay and bulk TCP goodput against a FIFO at two simulated rates.
+
 ### Listener overflow
 
 `Interface::new_with_isn_key` enables IPv4 and IPv6 SYN cookies under
@@ -312,7 +318,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.16" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.17" }
 ```
 
 ### Driving an Interface
@@ -565,7 +571,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.16.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.17.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

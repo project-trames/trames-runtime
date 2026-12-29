@@ -660,7 +660,40 @@ fn udp_queue_validates_owner_and_preserves_datagrams_across_refill_and_fragments
             assert_eq!(*address.get_or_insert(addr), addr);
             peer.send_to(data, addr).unwrap();
         }
-        wait(&queues[2]);
+        // A native readiness event promises at least one reply, not
+        // a particular GRO boundary. Verify the real datagrams first.
+        let mut replies = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while replies.len() < 3 {
+            assert!(Instant::now() < deadline, "missing UDP replies");
+            wait(&queues[2]);
+            replies.extend(queues[2].poll());
+        }
+        assert_eq!(replies.len(), 3);
+        // Stage one deterministic device turn after the native relay.
+        // No host scheduler timing can separate the three records here.
+        {
+            let net = &queues[2].network;
+            let mut inner = net.0.fabric.0.borrow_mut();
+            let port = &mut inner.nodes.get_mut(&net.0.key).unwrap().port;
+            for (i, (reply, expected)) in replies
+                .iter()
+                .zip([b"AAAA".as_slice(), b"BBBB", b"cc"])
+                .enumerate()
+            {
+                let mut ip = reply.payload().to_vec();
+                assert!(packet::valid_transport(&ip));
+                let h = packet::header(&ip).unwrap();
+                assert_eq!(&ip[h.offset + 8..], expected);
+                assert_eq!(h.tuple.source, SocketAddr::new(remote, dst));
+                assert_eq!(h.tuple.destination, SocketAddr::new(guest, src));
+                if !ipv6 {
+                    ip[4..6].copy_from_slice(&(i as u16).to_be_bytes());
+                    trames_tcpip_core::wire::ip::fill_v4_checksum(&mut ip).unwrap();
+                }
+                assert!(port.receive_on(ip, 2));
+            }
+        }
         let mut offered = None;
         queues[2].poll_device(|eth, ip, h| {
             assert!(offered.is_none());
@@ -673,6 +706,11 @@ fn udp_queue_validates_owner_and_preserves_datagrams_across_refill_and_fragments
             false
         });
         assert!(offered.is_some());
+        queues[2].poll_device(|_, ip, header| {
+            assert_eq!(offered.as_deref(), Some(ip));
+            assert_eq!(header, Some(tag));
+            false
+        });
         let plain = queues[2].poll();
         assert_eq!(plain.len(), 3);
         for (frame, expected) in plain.iter().zip([b"AAAA".as_slice(), b"BBBB", b"cc"]) {

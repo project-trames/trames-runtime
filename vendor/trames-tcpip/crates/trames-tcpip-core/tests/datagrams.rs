@@ -519,6 +519,8 @@ fn ipv6_extensions_before_and_after_fragment_reassemble_in_wire_order() {
     }
 }
 
+#[path = "datagrams/fq_codel.rs"]
+mod fq_codel;
 #[path = "datagrams/offload.rs"]
 mod offload;
 #[test]

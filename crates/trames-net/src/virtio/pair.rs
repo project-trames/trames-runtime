@@ -41,6 +41,7 @@ pub(crate) struct Pair {
     pub(super) private_udp: bool,
     pub(super) udp_tx: Option<udp::Pending>,
     pub(super) backlog: VecDeque<(EthernetFrame, [u8; HEADER])>,
+    pub(super) fair: Option<Box<fair::Backlog>>,
     pub(super) returned: VecDeque<(u8, EthernetFrame)>,
     pub(crate) broken: bool,
 }
@@ -61,6 +62,7 @@ impl Pair {
             udp_tx: None,
             broken: false,
             backlog: VecDeque::new(),
+            fair: None,
             returned: VecDeque::new(),
         }
     }
@@ -93,6 +95,10 @@ impl Pair {
         }
         if !self.tx.free.is_empty() {
             self.tx.post(Some(Transmission::frame(&frame, header)));
+        } else if let Some(queue) = &mut self.fair {
+            // Report logical packet loss once at NIC flush. The discarded
+            // head may belong to a different flow or offload record.
+            queue.push(frame, header);
         } else if self.backlog.len() < usize::from(self.tx.layout.count) {
             self.backlog.push_back((frame, header));
         } else {
@@ -112,7 +118,11 @@ impl Pair {
             }
         }
         while !self.tx.free.is_empty() {
-            let Some((frame, header)) = self.backlog.pop_front() else {
+            let frame = match &mut self.fair {
+                Some(queue) => queue.pop(),
+                None => self.backlog.pop_front(),
+            };
+            let Some((frame, header)) = frame else {
                 break;
             };
             self.tx.post(Some(Transmission::frame(&frame, header)));
@@ -273,6 +283,7 @@ impl Pair {
     pub(super) fn close(&mut self) {
         self.broken = true;
         self.udp_tx = None;
+        self.fair = None;
         self.backlog.clear();
         self.returned.clear();
     }

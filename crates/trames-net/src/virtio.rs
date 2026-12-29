@@ -17,6 +17,8 @@ pub use device::Device;
 
 use trames_shared::flows::Tuple;
 use trames_tcpip_core::iface::QueueMap;
+mod fair;
+pub use trames_tcpip_core::device::fq_codel::{Config as FqCodelConfig, Stats as FqCodelStats};
 mod pair;
 pub(crate) use pair::Pair;
 pub(crate) mod udp;
@@ -271,7 +273,7 @@ pub struct Nic {
     signal: Arc<LinkSignal>,
     private_gso: bool,
     private_udp: bool,
-    udp_dropped: usize,
+    deferred_drops: usize,
     events: Option<Arc<Completions>>,
 }
 impl Nic {
@@ -350,7 +352,7 @@ impl Nic {
             signal,
             private_gso,
             private_udp,
-            udp_dropped: 0,
+            deferred_drops: 0,
             events,
         })
     }
@@ -458,7 +460,7 @@ impl Nic {
             pending = pair.flush_udp();
             op(pair)
         });
-        self.udp_dropped += pending;
+        self.deferred_drops += pending;
         dropped
     }
 }
@@ -530,11 +532,14 @@ impl ExternalLink for Nic {
         })
     }
     fn flush(&mut self) -> usize {
-        let mut dropped = core::mem::take(&mut self.udp_dropped);
+        let mut dropped = core::mem::take(&mut self.deferred_drops);
         if self.events.is_some() {
             for pair in self.pairs.iter_mut().flatten() {
                 dropped += pair.flush_udp();
                 pair.flush();
+                if let Some(queue) = &mut pair.fair {
+                    dropped = dropped.saturating_add(queue.drops());
+                }
                 if pair.broken {
                     self.close();
                     break;

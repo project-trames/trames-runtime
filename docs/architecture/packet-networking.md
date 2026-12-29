@@ -364,6 +364,27 @@ that snapshot after checking Ethernet framing. On the return path, a
 synchronous callback writes the separate headers and IP data into a Guest
 RX slot. Its slices expire when the callback returns.
 
+The default software TX backlog remains FIFO. A board can call
+`Nic::set_fq_codel(Some(config))` before `Fabric::attach_nic` to enable
+[FQ-CoDel](../../vendor/trames-tcpip/validation/0.17/README.md) independently
+on each pair. The stock Session board leaves this off. A packet with
+immediate ring credit goes straight into a descriptor. Waiting frames use
+the pair's own byte deficits, enqueue timestamps and per-flow delay
+controllers. There is no new worker, timer or board capability.
+
+`virtio::FqCodelConfig` sets the byte budget per pair. The software record
+limit is also capped at one ring depth. A tagged batch occupies one record
+but pays for every segment's headers, including Ethernet and VLAN. Marking
+ECN on a shared frame preserves earlier observer snapshots. A borrowed TCP
+owner takes the entire scheduler with the pair. Changing or disabling the
+policy requires all pairs back with empty software queues and no pending
+UDP aggregate. A successful change resets the per-pair counters.
+
+`Nic::fq_codel_stats(index)` counts only queued traffic and returns `None`
+for a disabled or borrowed pair. `Nic::flush` reports deferred losses once,
+in logical packets. Service depends on ring completions. Delay after the
+device takes ownership remains outside the controller.
+
 After policy checks and earlier input, an eligible receiver can pass a
 checked IP record directly to `Interface::receive_tcp`. This still runs
 TCP sequence, timestamp, checksum and window checks and accounts for the
@@ -536,6 +557,9 @@ including throughput, CPU cost, concurrent echo latency and mixed versions.
 The [0.16 report](../validation/trames-tcpip-udp-20261230.md) covers
 Guest UDP, batch system calls, IPv4 and IPv6 HTTP/3, interactive probes
 and mixed generations of the monitor and kernel.
+The [0.17 report](../validation/trames-tcpip-fq-codel-20261230.md) covers
+the optional per-pair TX scheduler, deterministic loaded-link simulations,
+and Guest interoperability with one or eight queue pairs.
 
 ## Validation checkpoint — 2026-11-17
 

@@ -356,3 +356,64 @@ fn udp_grant_is_rechecked_when_a_packet_observer_joins_in_flight() {
         assert_eq!((stats.udp_rx_aggregates, stats.udp_rx_datagrams), (1, 3));
     });
 }
+#[test]
+fn fair_queues_keep_explicit_tcp_and_udp_tags_when_loaned_and_full() {
+    use crate::NetError;
+    grant_udp(4, |nic| {
+        let mut nic = nic.unwrap();
+        let cfg = FqCodelConfig {
+            flows: 16,
+            packet_limit: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            nic.set_fq_codel(Some(FqCodelConfig { flows: 0, ..cfg })),
+            Err(NetError(22))
+        );
+        assert!((0..4).all(|i| nic.fq_codel_stats(i).is_none()));
+        nic.set_fq_codel(Some(cfg)).unwrap();
+        let index = 2;
+        let t = flow(index, false);
+        let frame = tcp(t, 0x18, &[9; 4096]);
+        let tcp_tag = frame.tcp_gso_header().unwrap();
+        let rx = &nic.pairs[usize::from(index)].as_ref().unwrap().rx;
+        // SAFETY: the fixture owns both ends until the backend is dropped.
+        let mut host = unsafe { Device::new(rx.base as *mut u8, rx.dma, rx.layout) }.unwrap();
+        let mut pair = nic.take_pair(index).unwrap();
+        assert_eq!(nic.set_fq_codel(None), Err(NetError(16)));
+        assert_eq!(nic.fq_codel_stats(0).unwrap().queued, 0);
+        for i in 0..4 {
+            assert_eq!(pair.submit(super::super::frame(i), [0; HEADER]), 0);
+        }
+        assert_eq!(pair.submit(frame.clone(), tcp_tag), 0);
+        nic.put_pair(pair, vec![]);
+        let stats = nic.fq_codel_stats(index).unwrap();
+        assert_eq!((stats.queued, stats.bytes), (1, 4096 + 3 * 54));
+        let u = datagram(t, 12, b"aaaabbbbcc");
+        assert_eq!(
+            nic.pairs[usize::from(index)]
+                .as_mut()
+                .unwrap()
+                .submit(u.clone(), udp::header(0x0800, 4)),
+            0
+        );
+        assert_eq!(nic.flush(), 3);
+        assert_eq!(nic.flush(), 0);
+        let stats = nic.fq_codel_stats(index).unwrap();
+        assert_eq!(
+            (stats.queued, stats.bytes, stats.dropped_limit),
+            (1, 10 + 3 * 42, 3)
+        );
+        for i in 0..4 {
+            assert_eq!(host.pop_tx().unwrap().unwrap().0, super::super::frame(i).0);
+        }
+        assert_eq!(nic.flush(), 0);
+        let (tag, f) = host.pop_record(true).unwrap().unwrap();
+        assert_eq!(tag, udp::header(0x0800, 4));
+        assert_eq!(f.0, u.0);
+        assert_eq!(nic.fq_codel_stats(index).unwrap().transmitted, 3);
+        assert_eq!(nic.flush(), 0);
+        nic.set_fq_codel(None).unwrap();
+        assert!((0..4).all(|i| nic.fq_codel_stats(i).is_none()));
+    });
+}
