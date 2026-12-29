@@ -15,6 +15,9 @@ pub use storage::{
 pub(crate) use storage::{Installation, RunStorage};
 
 const GUARD: usize = 65536;
+// Preserve the guest's 2 MiB region alignment without leaving a nearly
+// window-sized hole between neighbouring reservations and their guards.
+const COMPACT_ALIGNMENT: usize = 2 << 20;
 const BASE_BUDGET: usize = 128 * 1024 * 1024 * 1024;
 static USED: AtomicUsize = AtomicUsize::new(0);
 static MAPPED_END: AtomicUsize = AtomicUsize::new(0);
@@ -37,18 +40,24 @@ fn budget(mapped_end: usize, limit: usize, capacity: usize) -> usize {
     BASE_BUDGET.max(expansion).min(limit)
 }
 
-// Android may hide max_map_count from apps. Keep half of the observed
-// address range free and budget 512 MiB of RAM per 16 GiB window. Any
-// finite process limit still bounds cache expansion to a quarter of it.
+// Android may hide max_map_count from apps. Keep the old half-range limit
+// for naturally aligned windows. Compact windows can temporarily use up
+// to four fifths of the observed VA, still allowing 512 MiB of physical RAM
+// per 16 GiB window and respecting a quarter of any finite process limit.
 #[cfg(any(test, target_os = "android"))]
-fn mobile_budget(mapped_end: usize, limit: usize, physical: usize) -> usize {
-    let expansion = (mapped_end / 2)
+fn mobile_budget(mapped_end: usize, limit: usize, physical: usize, compact: bool) -> usize {
+    let address_space = if compact {
+        mapped_end - mapped_end / 5
+    } else {
+        mapped_end / 2
+    };
+    let expansion = address_space
         .min(limit / 4)
         .min(physical.saturating_mul(32));
     BASE_BUDGET.max(expansion).min(limit)
 }
 
-fn reservation_budget() -> usize {
+fn reservation_budget(_compact: bool) -> usize {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -66,9 +75,21 @@ fn reservation_budget() -> usize {
     let limit = limit.rlim_cur as usize;
     #[cfg(target_os = "android")]
     if maps.is_none() {
-        return mobile_budget(mapped_end, limit, physical);
+        return mobile_budget(mapped_end, limit, physical, _compact);
     }
     budget(mapped_end, limit, expansion_capacity(physical, maps))
+}
+
+// None allows ordinary growth. Some(n) asks the caller to try reusing a
+// cold window and returning n more if they are also cold. This is a hint:
+// the shared reservation counter independently enforces the hard ceiling.
+#[cfg(any(test, target_os = "android"))]
+fn idle_surplus(used: usize, limit: usize, length: usize) -> Option<usize> {
+    let idle = (limit / 2).max(BASE_BUDGET);
+    if idle >= limit || used.saturating_add(length) <= idle {
+        return None;
+    }
+    Some((used / length).saturating_sub(idle / length))
 }
 
 pub struct FastmemReservation {
@@ -88,6 +109,32 @@ impl FastmemReservation {
     /// Reserve inaccessible VA only. Standard Android starts at 16GiB; callers
     /// may request 8GiB or 32GiB. The shared budget includes both guard regions.
     pub fn new(bits: u8) -> trames_shared::io::Result<Self> {
+        Self::reserve(bits, false)
+    }
+
+    /// For base-plus-offset addressing. The full extent and both guards
+    /// remain reserved, but the base need only be aligned to 2 MiB.
+    pub fn compact(bits: u8) -> trames_shared::io::Result<Self> {
+        Self::reserve(bits, true)
+    }
+
+    /// Check for idle windows to reuse before growing the mobile cache.
+    /// Called only when assigning an mm that has no resident window.
+    pub fn compact_idle_surplus(bits: u8) -> Option<usize> {
+        #[cfg(target_os = "android")]
+        if (33..=35).contains(&bits) {
+            let length = (1usize << bits) + 2 * GUARD;
+            let used = USED.load(Ordering::Relaxed);
+            if used.saturating_add(length) > BASE_BUDGET {
+                return idle_surplus(used, reservation_budget(true), length);
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = bits;
+        None
+    }
+
+    fn reserve(bits: u8, compact: bool) -> trames_shared::io::Result<Self> {
         if !(33..=35).contains(&bits) {
             return Err(trames_shared::io::Error::other(
                 "unsupported fastmem geometry",
@@ -95,8 +142,9 @@ impl FastmemReservation {
         }
         let size = 1usize << bits;
         let length = size + 2 * GUARD;
-        let reserved = length + size;
-        let budget = reservation_budget();
+        let alignment = if compact { COMPACT_ALIGNMENT } else { size };
+        let reserved = length + alignment;
+        let budget = reservation_budget(compact);
         if reserved > budget {
             return Err(trames_shared::io::Error::other("fastmem VA limit"));
         }
@@ -123,10 +171,8 @@ impl FastmemReservation {
             USED.fetch_sub(reserved, Ordering::Relaxed);
             return Err(trames_shared::io::Error::last_os_error());
         }
-        // Align membase to its full power-of-two extent. The low address bits
-        // can then be inserted into a known arena pointer with one BFXIL; upper
-        // guest bits are still checked before every new base is used.
-        let base = (raw as usize + GUARD).next_multiple_of(size);
+        // Charge the alignment scratch until both ends have been trimmed.
+        let base = (raw as usize + GUARD).next_multiple_of(alignment);
         let start = base - GUARD;
         let prefix = start - raw as usize;
         let suffix = reserved - prefix - length;
@@ -138,7 +184,7 @@ impl FastmemReservation {
                 libc::munmap((start + length) as *mut _, suffix);
             }
         }
-        USED.fetch_sub(size, Ordering::Relaxed);
+        USED.fetch_sub(alignment, Ordering::Relaxed);
         let raw = start as *mut libc::c_void;
         let Some(registration) = crate::mmu::NativeDataRange::new(raw as usize, length) else {
             unsafe {
@@ -409,12 +455,44 @@ mod tests {
     fn mobile_windows_leave_space_for_host_mappings_and_alignment() {
         let gib = 1usize << 30;
         let ram = 12 * gib;
-        assert_eq!(mobile_budget(0, usize::MAX, ram), BASE_BUDGET);
-        assert_eq!(mobile_budget(416 * gib, usize::MAX, ram), 208 * gib);
-        assert_eq!(mobile_budget(416 * gib, usize::MAX, 0), BASE_BUDGET);
-        assert_eq!(mobile_budget(416 * gib, 64 * gib, ram), 64 * gib);
-        assert_eq!(mobile_budget(416 * gib, 512 * gib, ram), BASE_BUDGET);
-        assert_eq!(mobile_budget(1 << 47, usize::MAX, ram), 384 * gib);
+        for compact in [false, true] {
+            let size = |va, limit, ram| mobile_budget(va, limit, ram, compact);
+            assert_eq!(size(0, usize::MAX, ram), BASE_BUDGET);
+            assert_eq!(size(416 * gib, usize::MAX, 0), BASE_BUDGET);
+            assert_eq!(size(416 * gib, 64 * gib, ram), 64 * gib);
+            assert_eq!(size(416 * gib, 512 * gib, ram), BASE_BUDGET);
+            assert_eq!(size(1 << 47, usize::MAX, ram), 384 * gib);
+        }
+        assert_eq!(mobile_budget(416 * gib, usize::MAX, ram, false), 208 * gib);
+        let peak = mobile_budget(420 * gib, usize::MAX, ram, true);
+        assert_eq!(peak, 336 * gib);
+        let length = 16 * gib + 2 * GUARD;
+        assert_eq!(idle_surplus(9 * length, peak, length), None);
+        assert_eq!(idle_surplus(10 * length, peak, length), Some(0));
+        assert_eq!(idle_surplus(16 * length, peak, length), Some(6));
+        assert_eq!(idle_surplus(7 * length, BASE_BUDGET, length), None);
+        assert!(20 * length + COMPACT_ALIGNMENT <= peak);
+        assert!(21 * length > peak);
+    }
+
+    #[test]
+    fn compact_windows_preserve_both_guards_and_the_entire_guest_extent() {
+        let first = FastmemReservation::compact(34).unwrap();
+        let mut second = FastmemReservation::compact(34).unwrap();
+        let extent = |window: &FastmemReservation| {
+            let base = window.base();
+            assert!(base.is_multiple_of(COMPACT_ALIGNMENT));
+            assert_eq!(window.size(), 1 << 34);
+            assert_eq!(window.pointer.as_ptr() as usize, base - GUARD);
+            assert_eq!(window.length, window.size() + 2 * GUARD);
+            base - GUARD..base + window.size() + GUARD
+        };
+        let (a, b) = (extent(&first), extent(&second));
+        assert!(a.end <= b.start || b.end <= a.start);
+        assert!(second.revoke(0));
+        assert!(second.revoke((second.size() - second.granule) as u64));
+        assert!(!second.revoke(second.size() as u64));
+        assert!(!second.revoke(u64::MAX));
     }
 
     #[test]

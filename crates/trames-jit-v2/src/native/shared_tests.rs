@@ -591,7 +591,7 @@ fn fastmem_handoff_preserves_warm_local_reads_writes_and_fork() {
 #[test]
 fn rotating_live_mms_keep_native_execution_and_private_data() {
     // Run with a 512 GiB host AS limit to exercise the 39-bit budget on
-    // wide development machines. The alignment scratch makes six residents.
+    // wide development machines. Both guards and alignment leave seven residents.
     let mut registry = Cpu::memory_context();
     let mut engine = super::super::Engine::default();
     engine.set_statistics(true);

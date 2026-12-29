@@ -131,7 +131,7 @@ impl Arena {
         if !FastmemStorage::available() {
             return Err(std::io::Error::other("fastmem alias/revoke unavailable"));
         }
-        let reservation = FastmemReservation::new(ARENA_BITS as u8)?;
+        let reservation = FastmemReservation::compact(ARENA_BITS as u8)?;
         let membase = Arc::new(AtomicUsize::new(reservation.base()));
         Ok(Self {
             membase: membase.clone(),

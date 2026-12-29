@@ -224,7 +224,7 @@ fn compile_loop(
         }
         if producer.is_none() {
             // Extra register facts are strictly straight-line. Proof::covers
-            // allows an edge to supply only the current x30 base and prefix.
+            // allows an edge to supply only the current x30 base.
             base_cache.checked = 0;
             a.join();
         }
@@ -541,14 +541,12 @@ struct Proof {
 impl Proof {
     fn covers(self, required: Self) -> bool {
         (!required.fp_loaded || self.fp_loaded)
-            && (!required.address.arena_prefix || self.address.arena_prefix)
             && (required.address.base.is_none() || self.address.base == required.address.base)
     }
 }
 #[derive(Clone, Copy, Default)]
 struct BaseCache {
     base: Option<usize>,
-    arena_prefix: bool,
     // Guest registers whose bits 34..55 are known zero on this path.
     // This is not a page or permission grant; every access can fault.
     checked: u32,
@@ -599,12 +597,22 @@ impl BaseCache {
         (bounds, 17)
     }
     fn select(&mut self, a: &mut Assembler, rn: u8, base: Option<usize>) {
-        if !self.arena_prefix {
-            a.mov(reg(30), reg(27));
-        }
-        a.emit(0xb3400000 | ((super::fastmem::ARENA_BITS - 1) << 10) | ((rn as u32) << 5) | 30); // BFXIL x30,rn,#0,#34
-        self.arena_prefix = true;
+        // translate or the straight-line register proof has ruled out bits
+        // 34..55. Linux/AArch64 ignores bits 56..63 on user data accesses.
+        // Keep the tag out of imported mappings on MTE-capable hosts.
+        // No guest tag is passed to a syscall or used as a Rust pointer.
+        const HWCAP2_MTE: u64 = 1 << 18;
+        add_checked_offset(a, rn, super::features::host().hwcap2 & HWCAP2_MTE != 0);
         self.base = base;
+    }
+}
+
+fn add_checked_offset(a: &mut Assembler, rn: u8, strip_tag: bool) {
+    if strip_tag {
+        a.extract(reg(30), reg(rn), 0, super::fastmem::ARENA_BITS);
+        a.add(reg(30), reg(27), reg(30));
+    } else {
+        a.add(reg(30), reg(27), reg(rn));
     }
 }
 
@@ -1933,18 +1941,19 @@ mod tests {
             assert_eq!(cache.base, Some(12), "{word:08x}");
         }
         cache.apply(plain(&mut a, 0x9b0e3db0, 0).unwrap()); // three cold MADD inputs
-        assert!(!cache.arena_prefix);
+        assert_eq!(cache.base, None);
+        assert_eq!(cache.checked, 0);
         assert!(load.emit(&mut a, 0, 0, &mut cache, None).bounds.is_some());
         cache.apply(system(&mut a, 0xd53bd04c, &mut false).unwrap());
         assert_eq!(cache.base, None); // MRS x12,TPIDR_EL0
-        assert!(cache.arena_prefix);
+        assert_eq!(cache.checked & (1 << 12), 0);
         let sp = MemoryOp::decode(0xf94003e3).unwrap();
         assert!(sp.emit(&mut a, 0, 0, &mut cache, None).bounds.is_some());
         cache.apply(plain(&mut a, 0xf10023ff, 0).unwrap());
         assert_eq!(cache.base, Some(31));
         cache.apply(plain(&mut a, 0x910043ff, 0).unwrap());
         assert_eq!(cache.base, None);
-        assert!(cache.arena_prefix);
+        assert_eq!(cache.checked & (1 << 31), 0);
     }
 
     #[test]
@@ -1990,7 +1999,17 @@ mod tests {
     }
 
     #[test]
-    fn indexed_addresses_reuse_the_prefix_and_write_back_only_after_access() {
+    fn checked_address_addition_keeps_the_guest_register_and_flags() {
+        let mut a = Assembler::new();
+        add_checked_offset(&mut a, 16, false);
+        assert_eq!(a.words, [0x8b10037e]); // ADD x30,x27,x16
+        let mut a = Assembler::new();
+        add_checked_offset(&mut a, 16, true);
+        assert_eq!(a.words, [0xd340861e, 0x8b1e037e]); // UBFX #0,#34; ADD
+    }
+
+    #[test]
+    fn indexed_addresses_reuse_the_base_and_write_back_only_after_access() {
         let mut a = Assembler::new();
         let mut cache = BaseCache::default();
         for (word, checked, base) in [
@@ -2005,7 +2024,6 @@ mod tests {
             let site = op.emit(&mut a, 0, 0, &mut cache, None);
             assert_eq!(site.bounds.is_some(), checked, "{word:08x}");
             assert_eq!(cache.base, base);
-            assert!(cache.arena_prefix);
             if op.writeback {
                 // Cold Rn = x12. Only a successful access reaches STR x16,[x28].
                 let wb = a.words[before..]
@@ -2015,8 +2033,11 @@ mod tests {
                 assert!(site.instruction < before + wb);
             }
         }
-        assert_eq!(a.words.iter().filter(|&&w| w == 0xaa1b03fe).count(), 1); // MOV x30,x27
-        assert_eq!(a.words.iter().filter(|&&w| w == 0xb340861e).count(), 3); // BFXIL x30,x16,#0,#34
+        let adds = a
+            .words
+            .iter()
+            .filter(|&&w| w == 0x8b10037e || w == 0x8b1e037e);
+        assert_eq!(adds.count(), 3);
     }
 
     #[test]
@@ -2036,9 +2057,10 @@ mod tests {
                 preheader.iter().filter(|&&w| w == 0xd63f0200).count(),
                 usize::from(fp)
             );
-            assert!(preheader.contains(&0xb340843e)); // BFXIL x30,x1,#0,#34
+            let select_base = |&w: &u32| w == 0x8b01037e || w == 0x8b1e037e;
+            assert!(preheader.iter().any(select_base));
             assert!(!block.words[hot..].contains(&0xd63f0200));
-            assert!(!block.words[hot..].contains(&0xb340843e));
+            assert!(!block.words[hot..].iter().any(select_base));
             assert!(compile_execution(0x1000, &words, true, false)
                 .loop_entry
                 .is_none());

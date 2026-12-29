@@ -1876,6 +1876,33 @@ fn address_cache_tracks_real_writes_and_cold_sources_between_accesses() {
 }
 
 #[test]
+fn tagged_base_cache_rechecks_skipped_or_replaced_registers() {
+    let mut s = initial();
+    s.registers[1] = 0xfe00_0000_0000_2201;
+    for high in [0, 1u64 << 34, 1u64 << 55] {
+        let tagged = 0xab00_0000_0000_2340 | high;
+        for skip in [0, 1] {
+            s.registers[0] = skip;
+            s.registers[12] = tagged;
+            // Both edges carry x1 in the host base, but CBZ skips checking
+            // x12. Its later use must reject high bits even on the side edge.
+            let words = [
+                0xf9400023, 0xb4000060, 0xf9400184, 0xf9400025, 0xf9400186, 0xf9000426, 0xd4000001,
+            ];
+            compare_cooperative_data(&words, &s);
+            compare_with_data(&words, &s, 100, true);
+        }
+        // Validate x12, switch to x1, then overwrite the cold guest register
+        // while x1 remains cached. MOV must kill the old range proof.
+        s.registers[12] = 0xff00_0000_0000_2400;
+        s.registers[13] = tagged;
+        let words = [0xf9400184, 0xf9400025, 0xaa0d03ec, 0xf9400186, 0xd4000001];
+        compare_cooperative_data(&words, &s);
+        compare_with_data(&words, &s, 100, true);
+    }
+}
+
+#[test]
 fn pre_index_pairs_keep_tagged_bases_and_commit_only_after_a_complete_access() {
     let mut s = initial();
     s.sp = 0x2400;
