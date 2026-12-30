@@ -369,9 +369,8 @@ impl Nic {
     pub fn queue_pairs(&self) -> u16 {
         self.pairs.len() as u16
     }
-    pub(crate) fn flow_pair(&self, flow: Tuple) -> Option<u16> {
-        (self.events.is_some() && self.queue_pairs() > 1)
-            .then(|| tcp_pair(self.queue_pairs(), flow))
+    pub(crate) fn flow_pair_count(&self) -> Option<u16> {
+        (self.events.is_some() && self.queue_pairs() > 1).then(|| self.queue_pairs())
     }
     pub(crate) fn pair_signal(&self, index: u16) -> Option<Arc<LinkSignal>> {
         Some(

@@ -24,6 +24,9 @@ fn gateway_tcp_socket(#[cfg(test)] buffer: usize) -> tcp::Socket {
 #[path = "gateway_capacity_tests.rs"]
 mod capacity_tests;
 #[cfg(test)]
+#[path = "gateway_loopback.rs"]
+mod loopback;
+#[cfg(test)]
 #[path = "gateway_wan_benchmark.rs"]
 mod wan_benchmark;
 fn set_tcp_class(socket: &native::Socket, class: u8) -> Result<()> {

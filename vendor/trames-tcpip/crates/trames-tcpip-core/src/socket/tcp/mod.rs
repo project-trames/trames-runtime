@@ -82,6 +82,31 @@ pub enum Failure {
     TimedOut,
 }
 
+/// A read-only snapshot of TCP estimates and queue state. Reading it neither
+/// updates the estimators nor schedules work. Byte counts exclude headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TransportMetrics {
+    /// Current retransmission timeout, including backoff.
+    pub rto: Duration,
+    /// Smoothed round-trip time, absent until a sample is available.
+    pub smoothed_rtt: Option<Duration>,
+    /// Mean deviation used to compute the timeout, zero before sampling.
+    pub rtt_variance: Duration,
+    /// Current maximum TCP payload per ordinary segment, in bytes.
+    pub send_mss: usize,
+    /// Controller window before peer window and pacing constraints.
+    pub congestion_window_bytes: usize,
+    /// Remaining credit in the last advertised receive window.
+    pub receive_credit_bytes: usize,
+    /// Payload awaiting cumulative acknowledgement, including SACKed
+    /// bytes and Fast Open data awaiting the handshake ACK.
+    pub unacked_bytes: usize,
+    /// Payload queued outside the current flight. Includes any Fast Open
+    /// data returned to the ordinary send queue after the handshake.
+    pub unsent_bytes: usize,
+}
+
 #[derive(Debug, Default)]
 struct Transmit {
     data: VecDeque<u8>,
@@ -768,14 +793,40 @@ impl Socket {
         n.saturating_sub(if self.timestamp_enabled() { 12 } else { 0 })
             .max(1)
     }
+    /// Inspect the transport without allocating or mutating this socket.
+    /// `unacked_bytes + unsent_bytes` equals [`Self::send_queue`].
+    pub fn transport_metrics(&self) -> TransportMetrics {
+        // SYN and SYN-ACK payloads are tracked separately until the
+        // handshake ACK. Afterwards FastOpenInfo holds historical counts.
+        let unacked_bytes = match self.state {
+            State::SynSent | State::SynReceived => self.fast_open_info().sent,
+            _ => self.tx.flight,
+        };
+        TransportMetrics {
+            rto: self.path.rto(),
+            smoothed_rtt: (self.path.srtt_us != 0)
+                .then(|| Duration::from_micros(self.path.srtt_us)),
+            rtt_variance: Duration::from_micros(self.path.variance_us),
+            send_mss: self.send_mss(),
+            congestion_window_bytes: self.path.cwnd,
+            receive_credit_bytes: self.rx.credit,
+            unacked_bytes,
+            unsent_bytes: self.send_queue() - unacked_bytes,
+        }
+    }
+    /// Compatibility array of RTO, smoothed RTT (zero if absent), RTT
+    /// deviation, send MSS, congestion window and remaining receive credit.
+    /// The first three entries are microseconds, the last three are bytes.
+    /// Prefer [`Self::transport_metrics`] for named, full-width values.
     pub fn transport_info(&self) -> [u32; 6] {
+        let m = self.transport_metrics();
         [
-            self.path.rto().as_micros() as u32,
-            self.path.srtt_us as u32,
-            self.path.variance_us as u32,
-            self.send_mss() as u32,
-            self.path.cwnd as u32,
-            self.rx.credit as u32,
+            m.rto.as_micros() as u32,
+            m.smoothed_rtt.unwrap_or_default().as_micros() as u32,
+            m.rtt_variance.as_micros() as u32,
+            m.send_mss as u32,
+            m.congestion_window_bytes as u32,
+            m.receive_credit_bytes as u32,
         ]
     }
 }

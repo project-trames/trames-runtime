@@ -1,6 +1,10 @@
 //! Establish a large dual-stack population, then move bytes on a sparse
-//! subset. No host sockets, external traffic or sleeping. Timings use a
+//! subset. No host sockets or external traffic. Timings use a
 //! wall clock, TCP uses the same synthetic clock at both endpoints.
+//!
+//! `connection_scale PAIRS ROUNDS forward|listen` keeps 64 senders active.
+//! `connection_scale soak SHORT_PAIRS SECONDS PAUSE_MS` exchanges tagged
+//! data on every connection, then closes the short flows and reuses their slots.
 use std::{
     collections::VecDeque,
     net::{IpAddr, SocketAddr},
@@ -18,6 +22,7 @@ use trames_tcpip_core::{
 };
 
 const BATCH: usize = 128;
+const MAX_PAIRS: usize = 100_000;
 const BUFFER: usize = 4096;
 const ACTIVE: usize = 64;
 type Frame = (Vec<u8>, PacketMeta);
@@ -111,48 +116,40 @@ fn rss_kib() -> Option<usize> {
     None
 }
 
-fn main() {
-    let mut args = std::env::args().skip(1);
-    let count = args
-        .next()
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(10_000usize);
-    let rounds = args.next().map(|s| s.parse().unwrap()).unwrap_or(256usize);
-    let queued = match args.next().as_deref() {
-        None | Some("forward") => false,
-        Some("listen") => true,
-        _ => panic!("choose forward or listen"),
-    };
-    assert!((BATCH..=10_000).contains(&count));
-    assert!((1..=65_536).contains(&rounds));
-    let mut a = Side::new("192.0.2.1", "2001:db8::1");
-    let mut b = Side::new("192.0.2.2", "2001:db8::2");
-    let start_rss = rss_kib();
-    let mut handles = Vec::with_capacity(count);
-    let time = Wall::now();
+type Pair = (SocketHandle, SocketHandle);
+
+fn establish(
+    a: &mut Side,
+    b: &mut Side,
+    handles: &mut Vec<Pair>,
+    count: usize,
+    queued: bool,
+    start: u64,
+) -> u64 {
+    let offset = handles.len();
     let now = Instant::from_millis;
     if queued {
-        for i in 0..count {
+        for i in offset..offset + count {
             let mut s = socket();
             s.listen_queued(b.addr(i, true), count.div_ceil(2)).unwrap();
             b.set.add(s);
         }
     }
     for first in (0..count).step_by(BATCH) {
-        let epoch = (first / BATCH) as u64 * 4;
+        let epoch = start + (first / BATCH) as u64 * 4;
         let last = (first + BATCH).min(count);
-        for i in first..last {
+        for i in offset + first..offset + last {
             let mut tcp = socket();
             let (local, peer) = (a.addr(i, false), b.addr(i, true));
             tcp.connect(a.iface.context(), peer, local).unwrap();
             a.set.add(tcp);
         }
-        a.pass(&mut b, now(epoch));
-        b.pass(&mut a, now(epoch + 1));
-        a.pass(&mut b, now(epoch + 2));
-        b.pass(&mut a, now(epoch + 3));
+        a.pass(b, now(epoch));
+        b.pass(a, now(epoch + 1));
+        a.pass(b, now(epoch + 2));
+        b.pass(a, now(epoch + 3));
         while b.iface.pop_filled_listener().is_some() {}
-        for i in first..last {
+        for i in offset + first..offset + last {
             let (local, peer) = (a.addr(i, false), b.addr(i, true));
             let client = a.set.tcp_flow(now(epoch + 3), local, peer, 0).unwrap();
             let server = b.set.tcp_flow(now(epoch + 3), peer, local, 0).unwrap();
@@ -166,7 +163,35 @@ fn main() {
             handles.push((client, server));
         }
     }
-    let epoch = count.div_ceil(BATCH) as u64 * 4;
+    start + count.div_ceil(BATCH) as u64 * 4
+}
+
+#[path = "connection_scale/soak.rs"]
+mod soak;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let first = args.next();
+    if first.as_deref() == Some("soak") {
+        return soak::run(args);
+    }
+    let count = first.map(|s| s.parse().unwrap()).unwrap_or(10_000usize);
+    let rounds = args.next().map(|s| s.parse().unwrap()).unwrap_or(256usize);
+    let queued = match args.next().as_deref() {
+        None | Some("forward") => false,
+        Some("listen") => true,
+        _ => panic!("choose forward or listen"),
+    };
+    assert!(args.next().is_none());
+    assert!((BATCH..=MAX_PAIRS).contains(&count));
+    assert!((1..=65_536).contains(&rounds));
+    let mut a = Side::new("192.0.2.1", "2001:db8::1");
+    let mut b = Side::new("192.0.2.2", "2001:db8::2");
+    let start_rss = rss_kib();
+    let mut handles = Vec::with_capacity(count);
+    let time = Wall::now();
+    let now = Instant::from_millis;
+    let epoch = establish(&mut a, &mut b, &mut handles, count, queued, 0);
     let setup_us = time.elapsed().as_micros();
     for s in [&mut a, &mut b] {
         assert_eq!(s.set.len(), count);

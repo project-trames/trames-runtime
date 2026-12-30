@@ -323,6 +323,8 @@ fn queue_owns_the_original_generation_and_rejects_cross_table_returns() {
     assert_eq!(fixed.len(), 1);
     assert!(!fixed.has_room());
     assert!(fixed.try_get::<Socket>(h).is_none());
+    assert!(fixed.try_remove(h).is_none());
+    assert!(fixed.try_add(Socket::new(8, 8)).is_err());
     assert!(fixed.iter().next().is_none());
     assert!(!q.restore(&mut a.iface, &mut b.set));
     assert!(!q.restore(&mut b.iface, &mut fixed));
@@ -337,6 +339,28 @@ fn queue_owns_the_original_generation_and_rejects_cross_table_returns() {
     assert!(!q.attach(&mut fixed, h));
     assert!(!q.attach(&mut fixed, next));
     assert!(fixed.contains(next));
+}
+
+#[test]
+fn bounded_insert_returns_the_original_socket_and_stale_cleanup_is_harmless() {
+    let mut slots = [SocketStorage::EMPTY];
+    let mut set = SocketSet::new(&mut slots[..]);
+    let first = set.try_add(Socket::new(8, 8)).unwrap();
+    let mut listener = Socket::new(2048, 1024);
+    listener.listen(4040).unwrap();
+    let retry = set.try_add(listener).unwrap_err();
+    assert!(retry.is_listening());
+    assert_eq!(retry.listen_endpoint().port, 4040);
+    assert_eq!(set.len(), 1);
+    assert!(set.try_remove(first).is_some());
+    assert!(set.try_remove(first).is_none());
+    let next = set.try_add(retry).unwrap();
+    assert_eq!(first.slot(), next.slot());
+    assert_ne!(first, next);
+    assert!(set.try_remove(first).is_none());
+    assert!(set.get::<Socket>(next).is_listening());
+    assert!(set.try_remove(next).is_some());
+    assert!(set.is_empty());
 }
 
 #[test]
@@ -613,11 +637,12 @@ fn compaction_retains_loaned_slots_and_rejects_all_retired_handles() {
     let keep = old[11];
     for &h in &old {
         if h != keep {
-            a.set.remove(h);
+            assert!(a.set.try_remove(h).is_some());
         }
     }
     a.set.shrink_to_fit();
     assert_eq!(a.set.len(), 2);
+    assert!(a.set.try_remove(*old.last().unwrap()).is_none());
     assert!(a.set.capacity() > keep.slot() && a.set.capacity() < old.len());
     assert!(a.set.contains(keep));
     a.set.remove(keep);

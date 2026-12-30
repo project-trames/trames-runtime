@@ -645,7 +645,13 @@ impl Socket {
         }
         Some(slot)
     }
-    fn choose_port(&self, n: &Node, ip: IpAddr, usage: PortUse) -> Result<(u16, PortSlot)> {
+    fn choose_port(
+        &self,
+        n: &Node,
+        ip: IpAddr,
+        usage: PortUse,
+        pairs: Option<u16>,
+    ) -> Result<(u16, PortSlot)> {
         // Ping identifiers use their full nonzero 16-bit space, independently
         // of the TCP/UDP ip_local_port_range sysctl.
         let range = if self.kind == 3 {
@@ -653,7 +659,35 @@ impl Socket {
         } else {
             self.network.port_range()
         };
-        if let Some(slot) = choose_ephemeral(&self.network.0.ephemeral_port, range, |p| {
+        let cursor = &self.network.0.ephemeral_port;
+        // Consecutive ports already stripe a burst to one peer. For a new
+        // peer, start at a port that continues the previous queue rotation.
+        // A hint only changes search order. Every port remains eligible and
+        // undergoes the same bind, four-tuple and TIME_WAIT checks.
+        let preferred = match (usage, pairs, n.next_tcp_pair) {
+            (PortUse::Connect(peer, _), Some(width), Some(next)) => {
+                let [low, high] = range;
+                let first = cursor.get();
+                if (low..=high).contains(&first) {
+                    (first..=high)
+                        .chain(low..first)
+                        // The stripe starts over at a 256-port boundary.
+                        // Allow a second stripe if the first is split.
+                        .take(2 * usize::from(width))
+                        .find(|&port| {
+                            let tuple = Tuple {
+                                source: SocketAddr::new(ip, port),
+                                destination: peer,
+                            };
+                            crate::virtio::tcp_pair(width, tuple) == next
+                        })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(slot) = choose_ephemeral(cursor, range, preferred, |p| {
             self.port_slot(n, SocketAddr::new(ip, p), usage)
         })? {
             return Ok(slot);
@@ -781,7 +815,7 @@ impl Socket {
             } else {
                 PortUse::Ephemeral
             };
-            a.set_port(self.choose_port(node, a.ip(), usage)?.0);
+            a.set_port(self.choose_port(node, a.ip(), usage, None)?.0);
         } else if !self.port_free(a, PortUse::Bind) {
             return Err(NetError(98));
         }
@@ -1269,6 +1303,16 @@ impl Socket {
             i.observe();
         }
         let now = i.now();
+        // A preceding bind(0) has already selected a port. Leave it
+        // intact but count its owner when placing subsequent flows.
+        // Gateway services are pinned to pair zero by the device ABI.
+        let pairs = if !gateway_ip(a.ip()) {
+            i.external
+                .as_ref()
+                .and_then(|link| link.tcp_pairs(bound, a))
+        } else {
+            None
+        };
         let n = i.nodes.get_mut(&self.network.0.key).ok_or(NetError(100))?;
         // Recheck after entering the fabric transaction if another opener
         // raced the route lookup on this descriptor.
@@ -1276,7 +1320,7 @@ impl Socket {
             return Ok(());
         }
         let slot = if bound.port() == 0 {
-            let (port, slot) = self.choose_port(n, bound.ip(), PortUse::Connect(a, now))?;
+            let (port, slot) = self.choose_port(n, bound.ip(), PortUse::Connect(a, now), pairs)?;
             bound.set_port(port);
             slot
         } else {
@@ -1295,6 +1339,16 @@ impl Socket {
         let mut s = state.new_tcp_socket(self.mark.get(), n.port.ip_settings.as_deref());
         s.connect(n.iface.context(), a, bound)
             .map_err(|_| NetError(22))?;
+        if let Some(width) = pairs {
+            let pair = crate::virtio::tcp_pair(
+                width,
+                Tuple {
+                    source: bound,
+                    destination: a,
+                },
+            );
+            n.next_tcp_pair = Some((pair + 1) % width);
+        }
         if let PortSlot::Recycle(index, sequence) = slot {
             s.inherit_time_wait_sequence(sequence);
             n.sockets.remove(n.detached.swap_remove(index).handle);
@@ -2759,15 +2813,19 @@ impl Socket {
                         && socket.state() != tcp::State::SynSent
                         && socket.timestamp_enabled(),
                 );
-            let [rto, rtt, variance, mss, cwnd, window] = socket.transport_info();
+            let metrics = socket.transport_metrics();
+            let rtt = metrics.smoothed_rtt.unwrap_or_default();
             for (offset, value) in [
-                (8, rto),
-                (16, mss),
+                (8, metrics.rto.as_micros() as u32),
+                (16, metrics.send_mss as u32),
                 (60, socket.path_mtu(fabric.now()) as u32),
-                (68, rtt),
-                (72, variance),
-                (80, cwnd / mss.max(1)),
-                (96, window),
+                (68, rtt.as_micros() as u32),
+                (72, metrics.rtt_variance.as_micros() as u32),
+                (
+                    80,
+                    (metrics.congestion_window_bytes / metrics.send_mss.max(1)) as u32,
+                ),
+                (96, metrics.receive_credit_bytes as u32),
             ] {
                 out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
             }

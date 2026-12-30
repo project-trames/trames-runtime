@@ -326,6 +326,22 @@ pub unsafe fn poll(fds: *mut pollfd, count: nfds_t, timeout: i32) -> i32 {
                 for (fd, write) in &self.entries {
                     self.poller.remove(*fd, *write);
                 }
+                // The one-shot IOCP is private to this call. Deleting a
+                // pending AFD request cancels it, but its completion still
+                // owns a reference to the AFD handle. Collect those packets
+                // before closing the port. Include space for simultaneous
+                // handle callbacks, already disarmed by remove above.
+                if self
+                    .entries
+                    .iter()
+                    .any(|(fd, _)| matches!(fd, RawFd::Socket(_)))
+                {
+                    let mut events = Events::with_capacity(self.entries.len().try_into().unwrap());
+                    let _ = self
+                        .poller
+                        .port
+                        .wait(&mut events, Some(std::time::Duration::ZERO));
+                }
             }
         }
         let mut retained = Registrations {
@@ -352,7 +368,9 @@ pub unsafe fn poll(fds: *mut pollfd, count: nfds_t, timeout: i32) -> i32 {
                 event.set_priority(entry.events & POLLPRI != 0);
                 vec![event]
             } else {
-                vec![Event::new(index, read, write).with_interrupt()]
+                // A waitable handle posts its registration event verbatim.
+                // An AFD interest flag here would surface as a false POLLERR.
+                vec![Event::new(index, read, write)]
             };
             for event in events {
                 unsafe {

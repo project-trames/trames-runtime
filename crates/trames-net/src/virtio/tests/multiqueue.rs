@@ -19,12 +19,124 @@ fn offer(layout: Layout, count: u16, enabled: u16) -> Grant {
 }
 
 fn grant(test: impl FnOnce(&mut Nic)) {
+    with_nic(4, |mut nic| test(&mut nic));
+}
+
+fn with_nic(width: u16, test: impl FnOnce(Nic)) {
     let layout = Layout::new(4, gso::GSO_STRIDE).unwrap();
-    let memory = offer(layout, 4, 4);
-    // SAFETY: the fixture owns four fresh, contiguous queue pairs.
-    let mut nic =
-        unsafe { Nic::new_pairs(memory.0, 0x200000, layout, 4, Arc::default(), |_| {}) }.unwrap();
-    test(&mut nic);
+    let memory = offer(layout, width, width);
+    // SAFETY: the fixture owns all the fresh, contiguous queue pairs.
+    let nic = unsafe { Nic::new_pairs(memory.0, 0x200000, layout, width, Arc::default(), |_| {}) }
+        .unwrap();
+    test(nic);
+}
+
+#[test]
+fn an_eight_flow_burst_keeps_its_rotation_across_a_port_block_boundary() {
+    use crate::{Fabric, NetError, Network, NetworkMode};
+
+    // The Guest benchmark crossed 33791 -> 33792. Consecutive source
+    // ports for this peer then placed eight data streams on five queues.
+    with_nic(8, |nic| {
+        let fabric = Fabric::new().unwrap();
+        let net = Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+        fabric.attach_nic(nic).unwrap();
+        net.set_local_port_range(33787, 33787).unwrap();
+        let destination = "192.0.2.2:61663".parse().unwrap();
+        let mut clients = Vec::new();
+        let mut owners = Vec::new();
+        for i in 0..8 {
+            let client = net.socket(2, 1, 0).unwrap();
+            assert_eq!(client.connect(destination), Err(NetError(115)));
+            let source = client.local_addr().unwrap();
+            if i == 0 {
+                assert_eq!(source.port(), 33787);
+                net.set_local_port_range(33787, 33820).unwrap();
+            }
+            owners.push(tcp_pair(
+                8,
+                Tuple {
+                    source,
+                    destination,
+                },
+            ));
+            clients.push(client);
+        }
+        assert!(owners.windows(2).all(|w| w[1] == (w[0] + 1) % 8));
+    });
+}
+
+#[test]
+fn a_busy_preferred_tcp_port_cannot_block_the_rest_of_the_range() {
+    use crate::{Fabric, NetError, Network, NetworkMode};
+
+    with_nic(4, |nic| {
+        let fabric = Fabric::new().unwrap();
+        let net = Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+        net.set_local_port_range(65532, 65535).unwrap();
+        fabric.attach_nic(nic).unwrap();
+        let peer = "192.0.2.2:4200".parse().unwrap();
+        let first = net.socket(2, 1, 0).unwrap();
+        assert_eq!(first.connect(peer), Err(NetError(115)));
+        let source = first.local_addr().unwrap();
+        let next = |port: u16| if port == 65535 { 65532 } else { port + 1 };
+        let busy = next(source.port());
+        let reserved = net.socket(2, 1, 0).unwrap();
+        reserved.bind(SocketAddr::new(source.ip(), busy)).unwrap();
+        let second = net.socket(2, 1, 0).unwrap();
+        assert_eq!(second.connect(peer), Err(NetError(115)));
+        assert_eq!(second.local_addr().unwrap().port(), next(busy));
+        assert_eq!(reserved.local_addr().unwrap().port(), busy);
+    });
+}
+
+#[test]
+fn active_opens_rotate_across_peers_without_reserving_ports_for_a_pair() {
+    use crate::{Fabric, NetError, Network, NetworkMode};
+    for (family, peer) in [(2, "192.0.2.2"), (10, "2001:db8::2")] {
+        with_nic(4, |nic| {
+            let fabric = Fabric::new().unwrap();
+            let net = Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+            net.set_local_port_range(33280, 33295).unwrap();
+            fabric.attach_nic(nic).unwrap();
+            let mut clients = Vec::new();
+            let mut pairs = Vec::new();
+            let peer = peer.parse().unwrap();
+            // With plain consecutive source ports, the descending destination
+            // ports would cancel their offsets and put all four on one pair.
+            for port in (4097..=4100).rev() {
+                let destination = SocketAddr::new(peer, port);
+                let client = net.socket(family, 1, 0).unwrap();
+                // Some clients call bind(0) before connect. Their assigned
+                // port must stay fixed and guide the next automatic open.
+                let bound = (port == 4100).then(|| {
+                    let any = if family == 2 { "0.0.0.0:0" } else { "[::]:0" };
+                    client.bind(any.parse().unwrap()).unwrap();
+                    client.local_addr().unwrap().port()
+                });
+                assert_eq!(client.connect(destination), Err(NetError(115)));
+                let source = client.local_addr().unwrap();
+                assert!(bound.is_none_or(|port| port == source.port()));
+                assert!((33280..=33295).contains(&source.port()));
+                pairs.push(tcp_pair(
+                    4,
+                    Tuple {
+                        source,
+                        destination,
+                    },
+                ));
+                clients.push(client);
+            }
+            assert!(pairs.windows(2).all(|p| p[1] == (p[0] + 1) % 4));
+            let destination = SocketAddr::new(peer, 4200);
+            net.set_local_port_range(65535, 65535).unwrap();
+            let only = net.socket(family, 1, 0).unwrap();
+            assert_eq!(only.connect(destination), Err(NetError(115)));
+            assert_eq!(only.local_addr().unwrap().port(), 65535);
+            let duplicate = net.socket(family, 1, 0).unwrap();
+            assert_eq!(duplicate.connect(destination), Err(NetError(99)));
+        });
+    }
 }
 
 #[test]

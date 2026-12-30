@@ -5,6 +5,47 @@ use trames_tcpip_core::{
 };
 
 #[test]
+fn metrics_distinguish_unsent_and_outstanding_payload_without_changing_deadlines() {
+    use std::time::Duration;
+
+    let initial = Socket::new(8192, 8192).transport_metrics();
+    assert_eq!(initial.smoothed_rtt, None);
+    assert_eq!(initial.rto, Duration::from_secs(1));
+    for v6 in [false, true] {
+        let (mut a, mut b) = connected(v6, 65536);
+        b.socket().set_quick_ack(true);
+        let m = a.set.get::<Socket>(a.h).transport_metrics();
+        assert_eq!(m.smoothed_rtt, Some(Duration::from_millis(2)));
+        assert_eq!(a.deadline(5), None);
+        assert_eq!(
+            a.socket().transport_info(),
+            [
+                m.rto.as_micros() as u32,
+                2000,
+                m.rtt_variance.as_micros() as u32,
+                m.send_mss as u32,
+                m.congestion_window_bytes as u32,
+                m.receive_credit_bytes as u32,
+            ]
+        );
+        a.socket().send_owned(vec![3; m.send_mss]).unwrap();
+        let before = a.socket().transport_metrics();
+        assert_eq!((before.unsent_bytes, before.unacked_bytes), (m.send_mss, 0));
+        a.send(&mut b, 6);
+        let timer = a.deadline(6).unwrap();
+        let sent = a.set.get::<Socket>(a.h).transport_metrics();
+        assert_eq!(a.deadline(6), Some(timer));
+        assert_eq!((sent.unsent_bytes, sent.unacked_bytes), (0, m.send_mss));
+        assert_eq!(sent.unacked_bytes, a.socket().send_queue());
+        b.send(&mut a, 7);
+        a.poll(8);
+        let done = a.socket().transport_metrics();
+        assert_eq!((done.unsent_bytes, done.unacked_bytes), (0, 0));
+        assert_eq!(a.deadline(8), None);
+    }
+}
+
+#[test]
 fn automatic_pacing_keeps_short_writes_and_low_latency_bulk_off_the_timer() {
     use CongestionControl::{Cubic, Reno};
     for cc in [Cubic, Reno] {
@@ -315,6 +356,10 @@ fn submillisecond_rtt_reaches_transport_info_pacing_and_bbr() {
         b.socket().leave_accept_queue();
         b.socket().set_quick_ack(true);
         assert_eq!(a.socket().transport_info()[1], 250);
+        assert_eq!(
+            a.socket().transport_metrics().smoothed_rtt,
+            Some(std::time::Duration::from_micros(250))
+        );
         let m = a.socket().send_mss();
         if mode == CongestionControl::Cubic {
             assert_eq!(a.socket().pacing_rate(), Some(10 * m as u64 * 8000));

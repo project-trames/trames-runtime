@@ -28,7 +28,7 @@ impl GatewayPorts {
         } else {
             IpAddr::V6(v6(1))
         };
-        choose_ephemeral(&self.cursor, self.settings.ports.range(), |port| {
+        choose_ephemeral(&self.cursor, self.settings.ports.range(), None, |port| {
             let local = SocketAddr::new(ip, port);
             (port != 53 && free(local)).then_some(local)
         })?

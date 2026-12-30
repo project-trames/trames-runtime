@@ -47,7 +47,7 @@ See [all 28 runs](samples.txt) and [the median calculation](medians.py).
 
 ## Reproduction
 
-Run in Bash on Linux at this revision. The reference is the previous
+Run in Bash on Linux from a checkout containing both commits. The reference is the previous
 [0.18 commit](https://github.com/project-trames/trames-tcpip/commit/a78e6b2d4febf5a12116be24a109b584a68c88f0)
 with exactly the same example file. Only the measured processes run under
 the 128 MiB address-space limit. Both builds run outside it.
@@ -55,13 +55,14 @@ the 128 MiB address-space limit. Both builds run outside it.
 ```bash
 set -euo pipefail
 work=$(mktemp -d)
-mkdir "$work/reference"
+mkdir "$work/reference" "$work/stack"
 git archive a78e6b2d4febf5a12116be24a109b584a68c88f0 | tar x -C "$work/reference"
+git archive 460209e8e46af5a952d69a977ea8406225852539 | tar x -C "$work/stack"
 example=crates/trames-tcpip-core/examples/connection_scale.rs
-cp "$example" "$work/reference/$example"
+cp "$work/stack/$example" "$work/reference/$example"
 export CARGO_INCREMENTAL=0
 (cd "$work/reference" && CARGO_TARGET_DIR="$work/base" cargo build --locked --release --example connection_scale)
-CARGO_TARGET_DIR="$work/current" cargo build --locked --release --example connection_scale
+(cd "$work/stack" && CARGO_TARGET_DIR="$work/current" cargo build --locked --release --example connection_scale)
 (
   ulimit -v 131072
   for run in {1..7}; do
@@ -77,7 +78,7 @@ CARGO_TARGET_DIR="$work/current" cargo build --locked --release --example connec
     done
   done
 ) > "$work/samples.txt"
-python3 -B validation/0.19/medians.py "$work/samples.txt"
+python3 -B "$work/stack/validation/0.19/medians.py" "$work/samples.txt"
 ```
 
 ## Correctness checks

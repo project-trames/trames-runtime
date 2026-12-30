@@ -46,6 +46,17 @@ Use `trim_buffers` on individual streams or `SocketSet::trim_idle_tcp_buffers`
 for an explicit pass over empty queues. Configured limits stay in effect.
 See the [connection scale example and results](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.19/README.md).
 
+## Connection lifecycle
+
+`SocketSet::try_add` gives the original socket back when a fixed table is
+full. Use `try_remove` for late events and keep each handle with its issuing
+set. A loan to `TcpQueue` keeps the slot reserved until the queue restores
+it. `Socket::transport_metrics` on TCP streams reports typed durations,
+window and segment sizes, and separate unsent and unacknowledged byte counts.
+The [lifecycle guide](https://github.com/project-trames/trames-tcpip/blob/main/docs/connections.md)
+explains how to interpret these values and drive the next poll. See also
+the [100,000-connection tests](https://github.com/project-trames/trames-tcpip/blob/main/validation/0.20/README.md).
+
 ## Highlights
 
 - **Event-Driven & Indexed**: `Interface` maintains ordered listener, active-tuple, dirty-socket, and deadline indexes. Idle interfaces arm no periodic timer (`poll_at` returns `None`), avoiding full-table scans on application I/O.
@@ -191,7 +202,7 @@ Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported
 
 ```toml
 [dependencies]
-trames-tcpip-core = "0.19"
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.20" }
 ```
 
 Implement `Device` for your layer-3 packet link, then drive `Interface` on packet arrival, socket I/O, or timer expiry:
@@ -211,7 +222,12 @@ fn drive_once<D: Device>(
 ) {
     let progress = iface.poll(now, link, sockets);
     if progress.blocked {
-        // Wait for link writability before retrying pending transmissions.
+        // Watch device writability. A retained output makes poll_at due now.
+        return;
+    }
+    if progress.budget_exhausted {
+        // Schedule another turn after other runnable work.
+        return;
     }
     if let Some(deadline) = iface.poll_at(now, sockets) {
         // Arm a one-shot timer for `deadline`; None means zero idle wakeups.
@@ -247,7 +263,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.19.0`. The optional Ethernet port handles ARP, NDP and local next hops. Enable `routing` for multi-interface unicast forwarding. Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.20.0`. The optional Ethernet port handles ARP, NDP and local next hops. Enable `routing` for multi-interface unicast forwarding. Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
 
 ## License
 

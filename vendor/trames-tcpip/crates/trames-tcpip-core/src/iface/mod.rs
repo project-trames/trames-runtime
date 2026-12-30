@@ -209,11 +209,18 @@ impl Context {
 type Output = (Vec<u8>, PacketMeta);
 pub(crate) type Segments = (alloc::vec::IntoIter<Vec<u8>>, PacketMeta);
 
+/// Outcome of one bounded protocol turn. Handle device backpressure before
+/// scheduling another turn, even if [`Interface::poll_at`] says work is due.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Progress {
+    /// Packets taken from the device.
     pub received: usize,
+    /// Packets accepted by the device.
     pub transmitted: usize,
+    /// Output could not proceed. Resume when the device can accept it.
+    /// An immediate timer alone cannot clear device backpressure.
     pub blocked: bool,
+    /// The work budget ran out. Give other work a turn, then poll again.
     pub budget_exhausted: bool,
     /// A delivered UDP datagram left at least three quarters of the byte
     /// or record budget in use, or no room for another of the same size.
@@ -400,6 +407,11 @@ impl Interface {
     pub fn pop_filled_listener(&mut self) -> Option<SocketAddr> {
         self.cx.filled.pop()
     }
+    /// Reconcile touched sockets and return the earliest pending deadline.
+    /// `None` lets the caller disarm its timer until new input, application
+    /// I/O or a configuration change. A retained transmission reports
+    /// `Some(now)` even while the device is blocked. In that case wait for
+    /// the device instead of repeatedly arming a timer for the current tick.
     pub fn poll_at(&mut self, now: Instant, sockets: &mut SocketSet<'_>) -> Option<Instant> {
         sockets.reconcile(now);
         #[cfg(feature = "multicast")]

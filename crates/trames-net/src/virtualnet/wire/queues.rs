@@ -35,6 +35,19 @@ impl Queues {
     pub(super) fn forget(&mut self, peer: u8) {
         self.peers.remove(&peer);
     }
+    pub(super) fn disconnected(&mut self, peer: u8) -> usize {
+        self.forget(peer);
+        let key = |index| QueueKey { peer, index };
+        let mut dropped = 0;
+        for (_, sender) in self
+            .tx
+            .extract_if(key(0)..=key(u16::MAX), |_, s| s.tx.peer_closed())
+        {
+            self.retired.merge(sender.tx.stalls);
+            dropped += sender.tx.queue.len();
+        }
+        dropped
+    }
     pub(super) fn advertise(directory: &Path, id: u8, width: u16) -> Option<Self> {
         Some(Self {
             _lease: discovery::advertise_queues(directory, id, width).ok()?,
@@ -533,12 +546,51 @@ mod tests {
     }
 
     #[test]
+    fn one_inbound_eof_preserves_a_live_reverse_stream_and_queued_frame() {
+        let dir = std::env::temp_dir().join(format!("tnq-half-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for width in [0, 3] {
+            let mut a = wire(&dir, 2, width);
+            let mut b = wire(&dir, 3, width);
+            let until = Instant::now() + Duration::from_secs(5);
+            assert!(a.enqueue(3, frame(2, 3, 0)));
+            assert!(b.enqueue(2, frame(3, 2, 0)));
+            assert_eq!(a.flush() + b.flush(), 0);
+            for side in [&mut a, &mut b] {
+                while side.receive(1).is_empty() {
+                    assert!(Instant::now() < until);
+                }
+            }
+            let tx = a.transmitters().next().unwrap().stream.clone();
+            assert!(a.enqueue(3, frame(2, 3, 1)));
+            b.outgoing.clear();
+            if let Some(q) = &mut b.queues {
+                q.tx.clear();
+            }
+            while !a.incoming.is_empty() {
+                assert!(a.receive(1).is_empty());
+                assert!(Instant::now() < until);
+            }
+            assert!(Arc::ptr_eq(&tx, &a.transmitters().next().unwrap().stream));
+            assert_eq!(a.flush(), 0);
+            loop {
+                if let Some((_, f)) = b.receive(1).pop() {
+                    assert_eq!(f.0, frame(2, 3, 1).0);
+                    break;
+                }
+                assert!(Instant::now() < until);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn peer_replacement_rechecks_queue_lease_in_both_directions() {
         let dir = std::env::temp_dir().join(format!("tnq-reopen-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let mut a = wire(&dir, 2, 4);
         let until = Instant::now() + Duration::from_secs(5);
-        for width in [0, 3, 0, 1] {
+        for width in [0, 3, 0, 1, 1, 0, 0] {
             let mut b = wire(&dir, 3, width);
             let f = frame(2, 3, 0);
             let t = packet::header(f.payload()).unwrap().tuple;
@@ -547,22 +599,23 @@ mod tests {
             while a.receive(1).is_empty() {
                 assert!(Instant::now() < until);
             }
-            for _ in 0..2 {
-                assert!(a.enqueue(3, f.clone()));
-                if a.flush() == 0 {
-                    break;
-                }
-            }
+            assert!(a.enqueue(3, f));
+            assert_eq!(a.flush(), 0);
             while b.receive(1).is_empty() {
                 assert!(Instant::now() < until);
             }
             assert_eq!(a.queue_key(t).is_some(), width != 0);
+            // An unflushed frame belongs to this incarnation of peer 3.
+            assert!(a.enqueue(3, frame(2, 3, 1)));
             drop(b);
             while !a.incoming.is_empty() {
                 assert!(a.receive(2).is_empty());
                 assert!(Instant::now() < until);
             }
             assert_eq!(discovery::peer_queues(&dir, 3), None);
+            assert_eq!(a.transmitters().count(), 0);
+            assert_eq!(a.flush(), 1);
+            assert_eq!(a.flush(), 0);
         }
         drop(a);
         std::fs::remove_dir_all(dir).unwrap();

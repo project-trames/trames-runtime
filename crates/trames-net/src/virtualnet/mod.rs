@@ -220,6 +220,8 @@ struct Node {
     #[cfg(not(target_os = "none"))]
     packet_endpoint: bool,
     tcp_binds: BTreeMap<u16, TcpBindBucket>,
+    // A successful private NIC open guides the next implicit TCP bind.
+    next_tcp_pair: Option<u16>,
     udp_bind_order: u64,
     udp_readers: BTreeMap<u64, Arc<trames_shared::Readiness>>,
     next_listener: u64,
@@ -496,9 +498,10 @@ fn packet_slots(bytes: usize) -> usize {
 fn choose_ephemeral<T>(
     cursor: &Cell<u16>,
     [low, high]: [u16; 2],
+    preferred: Option<u16>,
     mut available: impl FnMut(u16) -> Option<T>,
 ) -> Result<Option<(u16, T)>> {
-    let current = cursor.get();
+    let current = preferred.unwrap_or_else(|| cursor.get());
     let span = u32::from(high) - u32::from(low) + 1;
     let first = if (low..=high).contains(&current) {
         u32::from(current - low)
@@ -740,6 +743,7 @@ fn make_node(id: u8, now: trames_tcpip_core::time::Instant) -> Result<Box<Node>>
         #[cfg(not(target_os = "none"))]
         packet_endpoint: false,
         tcp_binds: BTreeMap::new(),
+        next_tcp_pair: None,
         udp_bind_order: 0,
         udp_readers: BTreeMap::new(),
         next_listener: 0,

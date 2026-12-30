@@ -352,6 +352,21 @@ impl Outbound {
     fn pending(&self) -> bool {
         self.hello_offset < 8 || !self.queue.is_empty()
     }
+    fn peer_closed(&self) -> bool {
+        // Wire streams are unidirectional. A closed reader can leave a
+        // successful first write on Winsock. Probe the unused direction
+        // only on a peer disconnect, never on the ordinary send path.
+        let mut byte = [core::mem::MaybeUninit::uninit()];
+        match socket2::SockRef::from(&*self.stream).peek(&mut byte) {
+            Ok(n) => n == 0,
+            Err(e) => matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+            ),
+        }
+    }
     fn writable(&self) -> bool {
         self.blocked
             .as_ref()
@@ -581,6 +596,7 @@ pub(super) struct Wire {
     read_scratch: Vec<u8>,
     outgoing: BTreeMap<u8, Outbound>,
     queues: Option<Queues>,
+    retired_drops: usize,
     returned: VecDeque<(u8, Frame)>,
 }
 impl Wire {
@@ -607,6 +623,7 @@ impl Wire {
                 read_scratch: vec![],
                 outgoing: BTreeMap::new(),
                 queues: None,
+                retired_drops: 0,
                 returned: VecDeque::new(),
             })
         })();
@@ -633,8 +650,19 @@ impl Wire {
         }
         self.outgoing.get_mut(&peer).unwrap().enqueue(frame)
     }
+    fn disconnected(&mut self, peer: u8) {
+        // One inbound EOF need not end the reverse path. Another stream
+        // may still be serving this peer or already belong to its successor.
+        if self.outgoing.get(&peer).is_some_and(Outbound::peer_closed) {
+            let tx = self.outgoing.remove(&peer).unwrap();
+            self.retired_drops += tx.queue.len();
+        }
+        if let Some(q) = &mut self.queues {
+            self.retired_drops += q.disconnected(peer);
+        }
+    }
     pub fn flush(&mut self) -> usize {
-        let mut dropped = 0;
+        let mut dropped = core::mem::take(&mut self.retired_drops);
         if let Some(q) = &mut self.queues {
             dropped += q.flush(&self.wait);
         }
@@ -722,8 +750,8 @@ impl Wire {
             }
             if keep {
                 self.incoming.push_back(rx);
-            } else if let (Some(q), Some(peer)) = (&mut self.queues, rx.peer) {
-                q.forget(peer);
+            } else if let Some(peer) = rx.peer {
+                self.disconnected(peer);
             }
         }
         if notified || self.accept_paused {

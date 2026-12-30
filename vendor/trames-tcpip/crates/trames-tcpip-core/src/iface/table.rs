@@ -15,6 +15,9 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
+/// A slot and its generation, valid only in the set that created it.
+/// Keep the full handle with delayed events. Two different socket sets
+/// can issue identical handles.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SocketHandle(usize, u64);
 impl SocketHandle {
@@ -108,6 +111,12 @@ impl DerefMut for Slots<'_> {
         }
     }
 }
+/// Indexed socket storage for a caller-driven interface.
+///
+/// Pass a `Vec<SocketStorage>` to grow on demand or a mutable slice for a
+/// fixed socket count. Both forms allocate indexes and socket payloads.
+/// [`Self::len`] includes slots held by TCP queues, even while those
+/// sockets are unavailable to [`Self::iter`] and [`Self::try_get`].
 pub struct SocketSet<'a> {
     slots: Slots<'a>,
     // Allocated only when TCP queues borrow slots. Two socket sets may
@@ -160,9 +169,19 @@ impl<'a> SocketSet<'a> {
         }
         set
     }
-    /// A handle is valid until removal. All queued work is retired before
-    /// recycling the slot.
+    /// Insert a socket and return its handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no slot or generation is available. Use [`Self::try_add`]
+    /// to keep the socket on capacity exhaustion.
+    #[track_caller]
     pub fn add(&mut self, socket: impl Into<Socket>) -> SocketHandle {
+        let generation = self
+            .generation
+            .checked_add(1)
+            .expect("socket generation exhausted");
+        let socket = socket.into();
         let i = self.free.pop_first().unwrap_or_else(|| {
             let Slots::Owned(items) = &mut self.slots else {
                 panic!("no available socket slots")
@@ -170,14 +189,34 @@ impl<'a> SocketSet<'a> {
             items.push(SocketStorage::EMPTY);
             items.len() - 1
         });
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .expect("socket generation exhausted");
-        self.slots[i].1 = self.generation;
-        let h = SocketHandle(i, self.generation);
-        self.put(h, socket.into());
+        self.generation = generation;
+        self.slots[i].1 = generation;
+        let h = SocketHandle(i, generation);
+        self.put(h, socket);
         h
+    }
+    /// Return the input unchanged if no slot or generation is available.
+    /// A full borrowed table rejects the socket before converting or
+    /// boxing it. Allocation failures still follow the allocator's policy.
+    ///
+    /// ```
+    /// use trames_tcpip_core::{iface::{SocketSet, SocketStorage}, socket::tcp};
+    ///
+    /// let mut slots = [SocketStorage::EMPTY];
+    /// let mut sockets = SocketSet::new(&mut slots[..]);
+    /// let first = sockets.try_add(tcp::Socket::new(4096, 4096)).unwrap();
+    /// let waiting = sockets.try_add(tcp::Socket::new(4096, 4096)).unwrap_err();
+    /// sockets.remove(first);
+    /// let current = sockets.try_add(waiting).unwrap();
+    /// assert!(sockets.try_remove(first).is_none());
+    /// assert!(sockets.contains(current));
+    /// ```
+    pub fn try_add<T: Into<Socket>>(&mut self, socket: T) -> Result<SocketHandle, T> {
+        if self.has_room() {
+            Ok(self.add(socket))
+        } else {
+            Err(socket)
+        }
     }
     pub(super) fn put(&mut self, h: SocketHandle, socket: Socket) {
         let slot = &mut self.slots[h.0];
@@ -272,13 +311,27 @@ impl<'a> SocketSet<'a> {
         }
         released
     }
+    /// Can an insertion acquire a slot and a fresh generation?
     pub fn has_room(&self) -> bool {
-        !self.free.is_empty() || matches!(self.slots, Slots::Owned(_))
+        self.generation != u64::MAX
+            && (!self.free.is_empty() || matches!(self.slots, Slots::Owned(_)))
     }
+    /// Retire the socket's indexes and queued work before recycling its slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a stale, vacant or loaned slot. Use [`Self::try_remove`]
+    /// when a callback can outlive the socket.
+    #[track_caller]
     pub fn remove(&mut self, h: SocketHandle) -> Socket {
         let socket = self.take(h);
         self.free.insert(h.0);
         socket
+    }
+    /// Remove a resident socket, returning `None` if it has been removed
+    /// or currently belongs to a TCP queue. Use handles from this set only.
+    pub fn try_remove(&mut self, h: SocketHandle) -> Option<Socket> {
+        self.contains(h).then(|| self.remove(h))
     }
     // Detach the *original* transport and all of its indexes, retaining
     // exclusive ownership of the slot. Only remove() recycles a generation.
@@ -509,6 +562,18 @@ impl SocketSet<'_> {
             }
         }
     }
+}
+
+#[test]
+fn last_socket_generation_cannot_wrap_during_fallible_insertion() {
+    use crate::socket::tcp;
+    let mut set = SocketSet::new(Vec::new());
+    set.generation = u64::MAX - 1;
+    let last = set.try_add(tcp::Socket::new(1, 1)).unwrap();
+    let socket = set.try_remove(last).unwrap();
+    assert!(!set.has_room());
+    assert!(set.try_add(socket).is_err());
+    assert!(set.is_empty() && !set.contains(last));
 }
 
 #[cfg(feature = "multicast")]

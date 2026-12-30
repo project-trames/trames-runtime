@@ -19,6 +19,7 @@ Select host6 and host6-reverse to use the IPv6 host alias and ::1.
 import argparse
 import contextlib
 import csv
+import errno
 import hashlib
 import http.server
 import json
@@ -121,14 +122,27 @@ sleep 1
 
 
 @contextlib.contextmanager
-def echo_probe(seconds, ipv6):
+def echo_probe(seconds, ipv6, peer_port=None, offset=None):
     # Keep the timing clock and the only listener on host loopback. A
     # single outstanding byte measures application latency under load.
     samples = []
     errors = []
     done = threading.Event()
     with socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET) as listener:
-        listener.bind(('::1' if ipv6 else '127.0.0.1', 0))
+        loopback = '::1' if ipv6 else '127.0.0.1'
+        if offset is None:
+            listener.bind((loopback, 0))
+        else:
+            # With eight striped queue pairs the low three port bits select
+            # the offset within a 256-port block. Keep both listeners in it.
+            for step in range(32):
+                port = (peer_port & ~255) | ((peer_port + offset + 8 * step) & 255)
+                try:
+                    listener.bind((loopback, port))
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE or step == 31:
+                        raise
         listener.listen(1)
         listener.settimeout(0.25)
         port = listener.getsockname()[1]
@@ -168,7 +182,7 @@ def echo_probe(seconds, ipv6):
         thread.start()
         try:
             yield (f'busybox nc -n {HOST6 if ipv6 else HOST} {port} -e /bin/cat >/dev/null &\n'
-                   'echo_pid=$!\ntrap \'kill "$echo_pid" 2>/dev/null || true\' EXIT\n'), samples
+                   'echo_pid=$!\ntrap \'kill "$echo_pid" 2>/dev/null || true\' EXIT\n'), samples, port
         finally:
             done.set()
             thread.join()
@@ -184,12 +198,18 @@ def iperf(run, args, case, streams):
         if start:
             script += 'wait "$pid"\ntrap - EXIT\n'
         probe = args.probe and case.startswith('host')
-        echo = echo_probe(args.seconds, address == HOST6) if probe else contextlib.nullcontext(('', []))
-        with echo as (prefix, samples):
+        echo = (echo_probe(args.seconds, address == HOST6, port, args.probe_port_offset)
+                if probe else contextlib.nullcontext(('', [], None)))
+        with echo as (prefix, samples, probe_port):
+            if probe and args.probe_port_offset is not None:
+                # Give the echo connection a head start before iperf opens
+                # its control and data connections. Check the actual queues.
+                prefix += 'busybox sleep 0.05\n'
             output = run(prefix + script, options)
         report = json.loads(output)
         if probe:
             report['echo_us'] = samples
+            report['echo_port'] = probe_port
         if 'error' in report:
             raise RuntimeError(report['error'])
         connected = report['start']['connected']
@@ -332,6 +352,8 @@ def main():
     p.add_argument('--host-iperf', type=Path, help='native iperf3 peer for host and host-reverse')
     p.add_argument('--raw', type=Path, help='directory for individual JSON reports')
     p.add_argument('--probe', action='store_true', help='sample TCP echo RTT during host iperf3')
+    p.add_argument('--probe-port-offset', type=int, choices=range(8),
+                   help='set the echo listener port offset modulo eight relative to the host iperf3 port')
     args = p.parse_args()
     if bool(args.archive) == bool(args.environment):
         p.error('specify either the Alpine archive or --environment')
@@ -343,6 +365,8 @@ def main():
         p.error('--host-iperf is required for a host peer')
     if args.probe and not args.raw:
         p.error('--probe requires --raw for the individual RTT samples')
+    if args.probe_port_offset is not None and not args.probe:
+        p.error('--probe-port-offset requires --probe')
     if args.raw:
         args.raw.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(prefix='trames-guest-net-') as tmp:

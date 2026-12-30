@@ -11,7 +11,7 @@ keywords = ["tcp", "udp", "ip", "tun", "no-std"]
 categories = ["network-programming", "no-std"]
 
 [dependencies]
-trames-tcpip-wire = { path = "../trames-tcpip-wire", version = "=0.19.0" }
+trames-tcpip-wire = { path = "../trames-tcpip-wire", version = "=0.20.0" }
 
 [features]
 default = []
@@ -22,3 +22,7 @@ autoconf = ["ethernet"]
 async = []
 dns = []
 mdns = ["dns", "multicast"]
+
+[[example]]
+name = "connection_scale"
+test = true

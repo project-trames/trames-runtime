@@ -139,6 +139,14 @@ The listener index tracks the best slot per binding and reuse-port rank
 on each port. See the [10,000-connection measurements](validation/0.19/README.md)
 for the difference between preallocated backlogs and per-flow admission.
 
+With a fixed slot slice, `SocketSet::try_add` returns the original socket
+on exhaustion, so the caller can retry or apply its admission policy.
+`try_get`, `try_get_mut` and `try_remove` return `None` for a retired handle
+or a slot currently owned by a TCP queue. Keep each handle with its original
+socket set. Independent sets can issue equal handles. The
+[connection lifecycle guide](docs/connections.md) covers backpressure,
+queue ownership and named [TCP metrics](crates/trames-tcpip-core/src/socket/tcp/mod.rs).
+
 ### Optional FQ-CoDel scheduling
 
 For a link that builds up a transmit backlog, keep one [`device::FqCodel`](crates/trames-tcpip-core/src/device/fq_codel.rs) per output. Pass `queue.egress(now, &mut link)` to `Interface::poll`, then call `queue.drain(now, &mut link, budget)` on writable events. A refused head remains charged and is retried first. This adapter requests ordinary MTU packets. Drivers that own their offload grants can schedule tagged records directly.
@@ -354,7 +362,7 @@ in `rev` in place of `branch`. The core crate re-exports
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.19" }
+trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.20" }
 ```
 
 ### Driving an Interface
@@ -380,7 +388,12 @@ fn drive_once<D: Device>(
 ) {
     let progress = iface.poll(now, link, sockets);
     if progress.blocked {
-        // Wait for link writability before retrying pending transmissions.
+        // Watch device writability. A retained output makes poll_at due now.
+        return;
+    }
+    if progress.budget_exhausted {
+        // Schedule another turn after other runnable work.
+        return;
     }
     if let Some(deadline) = iface.poll_at(now, sockets) {
         // Arm a one-shot timer for `deadline`; None means zero idle wakeups.
@@ -497,6 +510,10 @@ Because `trames-tcpip` is allocator-agnostic (`alloc`), embedding runtimes choos
 
 ## Validation
 
+The [0.20 validation report](validation/0.20/README.md) separates sparse
+traffic on 100,000 connections from waves that exercise every stream.
+It includes the connection recycling checks and the recovery sweep.
+
 Run unit tests, integration suites, and strict Clippy locally:
 
 ```sh
@@ -607,7 +624,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.19.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.20.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

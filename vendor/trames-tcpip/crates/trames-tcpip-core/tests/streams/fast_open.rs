@@ -62,10 +62,13 @@ fn second_open_can_answer_before_final_ack() {
         let listener = FastOpenListener::new([5; 16], 2).with_responder(echo);
         let (mut a, mut b) = warm(v6, &listener);
         reopen(&mut a, &mut b, Some(&listener), b"early");
+        assert_eq!(a.socket().transport_metrics().unsent_bytes, 5);
         a.send(&mut b, 8);
         let syn = segment(&b.link.rx[0]);
         assert!(!syn.options.fast_open.unwrap().is_request());
         assert_eq!(syn.payload, b"early");
+        let request = a.socket().transport_metrics();
+        assert_eq!((request.unacked_bytes, request.unsent_bytes), (5, 0));
         let want = syn.seq.wrapping_add(6);
         b.send(&mut a, 9);
         let reply = segment(&a.link.rx[0]);
@@ -74,6 +77,8 @@ fn second_open_can_answer_before_final_ack() {
         assert!(reply.options.fast_open.is_none());
         assert!(!b.socket().accept_ready());
         assert_eq!(b.socket().state(), State::SynReceived);
+        let response = b.socket().transport_metrics();
+        assert_eq!((response.unacked_bytes, response.unsent_bytes), (5, 0));
         assert_eq!(listener.pending(), 1);
         assert_eq!(b.socket().recv_queue(), 0);
         assert_eq!(b.socket().buffer_allocation(true), 0);
@@ -85,6 +90,7 @@ fn second_open_can_answer_before_final_ack() {
         b.poll(11);
         assert_eq!(listener.pending(), 0);
         assert_eq!(b.socket().send_queue(), 0);
+        assert_eq!(b.socket().transport_metrics().unacked_bytes, 0);
         assert!(b.socket().accept_ready());
         assert_eq!(b.socket().fast_open_info(), a.socket().fast_open_info());
     }
@@ -102,6 +108,9 @@ fn bounded_prefix_and_read_before_accept() {
         assert_eq!(b.link.rx.len(), 1);
         let n = segment(&b.link.rx[0]).payload.len();
         assert!(n > 1200 && n < 1500);
+        let snapshot = a.socket().transport_metrics();
+        assert_eq!(snapshot.unacked_bytes, n);
+        assert_eq!(snapshot.unsent_bytes, bytes.len() - n);
         assert_eq!(b.link.rx[0].0.len(), 1500);
         a.link.gso = 0;
         b.send(&mut a, 7);
@@ -270,6 +279,7 @@ fn only_acknowledged_bytes_can_leave_the_queue() {
     assert_eq!(a.socket().state(), State::Established);
     assert_eq!(a.socket().fast_open_info().acknowledged, 4);
     assert_eq!(a.socket().send_queue(), 3);
+    assert_eq!(a.socket().transport_metrics().unacked_bytes, 3);
     assert_eq!(segment(&b.link.rx[0]).payload, b"ial");
     assert_eq!(
         segment(&b.link.rx[0]).seq,

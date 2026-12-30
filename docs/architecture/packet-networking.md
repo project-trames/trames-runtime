@@ -56,6 +56,13 @@ opt-in for direct stack users. Runtime keeps normal application traffic
 on the standard handshake. Enabling replayable requests requires an
 application decision. No new Linux socket flags are exposed by this pin.
 
+Runtime reads the stack's named `transport_metrics()` when filling
+`TCP_INFO`. Durations are converted to microseconds at the ABI boundary
+and the congestion window to whole segments. See the
+[connection lifecycle guide](../../vendor/trames-tcpip/docs/connections.md)
+for handle lifetimes and the distinction between outstanding bytes and
+data still waiting for transmission.
+
 ## DNS
 
 The native proxy and the virtual gateway share request ownership in
@@ -206,6 +213,12 @@ uses its queue index from the SYN onwards. The extra TL2 v2 streams open
 on demand. A missing advertisement keeps the v1 protocol. ARP, neighbor
 discovery, broadcasts and datagrams retain their original link.
 
+When an identified inbound stream disconnects, Wire invalidates that
+peer's queue advertisement. A nonblocking peek on the unused direction
+of each matching sender retires confirmed closed streams, including
+cached TL2 v1 streams. The next flush accounts for the remaining frames
+once. A live reverse stream retains its write offset and queue.
+
 The fabric owns port binding, listeners, handshakes, policy and close.
 For established, accepted streams with an unchanged direct route and
 neighbor, it lends the original sockets, their timers and the matching
@@ -298,6 +311,16 @@ connection for the same tuple. Queue zero owns router traffic, publications,
 UDP ports 0 and 53, multicast, control traffic and fragment reassembly.
 A completed external IP datagram can move from queue zero to its transport
 owner after reassembly. Unnegotiated UDP stays on queue zero.
+
+On private multiqueue NICs, each successful external TCP open records
+the next queue index in its node. An implicit connect starts the ordinary
+port search at a candidate for that index, if one is found within two
+queue widths. This avoids cancellation of source and destination port
+offsets when opening successive connections to different ports. The
+hint never excludes a port. Existing bind, tuple and TIME_WAIT checks
+still apply. An explicit binding, including a port assigned by `bind(0)`,
+keeps its port and contributes its actual queue to the rotation.
+Router services and single-queue NICs keep their original selection.
 
 UDP steering and segmentation require the `TRMSUD01` image marker at
 `0x10fe0`, the earlier `TRMSMQ01` marker and a large private ring. The
@@ -590,6 +613,12 @@ and BBR after receiver stalls.
 The [0.19 report](../validation/trames-tcpip-scale-20261230.md) covers
 idle memory, receive buffers and eight concurrent Guest TCP streams
 with a stalled reader.
+The [0.20 connection tests](../../vendor/trames-tcpip/validation/0.20/README.md)
+cover tables with 100,000 connections, slot reuse and loss recovery.
+The [Guest and Windows report](../validation/trames-tcpip-placement-20261230.md)
+measures queue sharing with a simultaneous latency probe, checks native
+dual-stack gateway teardown and covers Wire reconnection and Windows
+poll handle lifetimes.
 
 ## Validation checkpoint — 2026-11-17
 

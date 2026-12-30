@@ -24,23 +24,26 @@ pub(super) enum Channel {
 }
 
 impl link::External {
-    pub(super) fn queue_key(&self, tuple: Tuple) -> Option<QueueKey> {
-        match &self.link {
-            #[cfg(not(target_os = "none"))]
-            Uplink::Wire(wire) => wire.queue_key(tuple),
-            Uplink::Nic(nic)
-                if !self.nat
-                    && gso::Device::Guest(nic.local_id())
-                        .limit(tuple.source, tuple.destination)
-                        != 0 =>
-            {
-                Some(QueueKey {
-                    peer: 1,
-                    index: nic.flow_pair(tuple)?,
-                })
-            }
-            _ => None,
+    pub(super) fn tcp_pairs(&self, source: SocketAddr, destination: SocketAddr) -> Option<u16> {
+        let Uplink::Nic(nic) = &self.link else {
+            return None;
+        };
+        if self.nat || gso::Device::Guest(nic.local_id()).limit(source, destination) == 0 {
+            return None;
         }
+        nic.flow_pair_count()
+    }
+
+    pub(super) fn queue_key(&self, tuple: Tuple) -> Option<QueueKey> {
+        #[cfg(not(target_os = "none"))]
+        if let Uplink::Wire(wire) = &self.link {
+            return wire.queue_key(tuple);
+        }
+        let width = self.tcp_pairs(tuple.source, tuple.destination)?;
+        Some(QueueKey {
+            peer: 1,
+            index: virtio::tcp_pair(width, tuple),
+        })
     }
     pub(super) fn queue_signal(&self, key: QueueKey) -> Option<Arc<LinkSignal>> {
         match &self.link {
