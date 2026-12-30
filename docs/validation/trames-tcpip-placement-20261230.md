@@ -48,7 +48,8 @@ Guest 先启动 BusyBox `nc` 回显，等 50 ms，再启动 iperf3 控制连接�
 中位数。CPU 秒/GB 统计运行器及其子进程，含启动和退出，排除宿主 iperf3
 和外部探针。
 
-当一对队列任一方向超过 1 MiB 时计为大流量队列。单流场景还要求另一对
+当一对队列任一方向的 TCP GSO 帧总计超过 1 MiB 时计为大流量队列。
+单流场景还要求另一对
 队列两个方向的描述符计数都至少达到回显采样数，才标记 `other_pair=1`。
 这是按描述符估计的分流证据。八流占满全部队列时，回显仍需与某条流共享。
 
@@ -214,8 +215,50 @@ Windows 通过 417 项。上述计数包括单元和集成测试。之后增加�
 `trames-platform` 另通过 52 项。各平台的手动 WAN 性能基准均不计入。
 Linux 使用 AArch64 虚拟机内只启用回环的独立
 网络命名空间。Windows 在本次测试目录编译所需的工作区子集，
-依赖版本与 Runtime 锁文件一致。Windows 的测试覆盖原生网络与进程间
-Wire，本报告的真实 Guest 性能数据来自 macOS。
+依赖版本与 Runtime 锁文件一致。前文的 iperf3 和回显延迟对照来自 macOS。
+
+## WHPX 与 HVF 的队列协商和回环
+
+在启用队列统计的 WHPX 监控器上，MSVC 的 `/W4 /WX` 会拒绝两个
+`getenv` 调用。Windows 下改用 `GetEnvironmentVariableA`，保留原有的
+队列宽度检查。`-NetworkStats` 仅对本次构建启用 `SESSION_NET_STATS`。
+用默认选项和统计选项分别编译并检查产物，默认产物不含这两个测试开关。
+两种配置在 Mac 也通过 C 语法检查。Linux KVM 的 vhost 路径通过语法检查。
+
+[协商测试](../../tests/abi/guest/session_net_offers.py)分别启动 8 个 vCPU、
+1 GiB 的 Alpine Guest，依次检查 1 对队列、3 对队列且关闭 UDP 卸载、
+以及默认的 8 对队列。每次都检查队列编号和每一对的 UDP 卸载状态。
+三组检查在 HVF 和 WHPX 均通过。
+
+[数据测试](../../tests/abi/guest/session_net_soak.py)保持 IPv4 和 IPv6
+各 8 条连接。每轮暂停读取其中一条，直到一次写入 500 ms 没有进展，
+核对其余 15 条回显后再读取积压，恢复该流并验证下一次回显。每轮换一条，
+交替地址族。两次短测均在全部连接上核对内容和 EOF，并确认 Guest 正常退出。
+下表为 13 秒对照，字节数包括停读期间发送的载荷。各轮等待背压的时间及
+实际积压量可变，表中数据只用于检查正确性。
+
+| 宿主与 Guest 架构 | 已恢复停读次数 | IPv4 每方向字节 | IPv6 每方向字节 | 双向 GSO 均超过 1 MiB 的队列对 |
+| --- | ---: | ---: | ---: | ---: |
+| macOS HVF · ARM64 | 22 | 97,881,411 | 95,957,797 | 8 |
+| Windows WHPX · x86-64 | 20 | 73,667,241 | 74,453,724 | 8 |
+
+Windows 在已配置 x64 原生工具的 PowerShell 中运行。`$Images` 包含
+与当前 Runtime 匹配的 amd64 Guest 模板。`$Bin` 指向独立的测试目录，
+其中的 `trames.exe` 来自同一份 Runtime。`$Target` 是测试构建输出目录。
+
+```powershell
+.\scripts\build-session-whpx.ps1 -Images $Images -Destination "$Bin\kernel" -TargetDirectory $Target -NetworkStats
+```
+
+设置 `TRAMES_HOME`，使用独立、已停止且提供 BusyBox `nc` 和 `cat` 的
+`bench` 环境。`RUNNER` 对应上述 `trames.exe` 或启用统计的 Mac 运行器。
+
+```sh
+python3 -I tests/abi/guest/session_net_offers.py "$RUNNER"
+python3 -I tests/abi/guest/session_net_soak.py "$WORK/echo" --runner "$RUNNER" \
+  --seconds 13 --stall-every 1 --period-ms 150
+python3 -I tests/abi/guest/session_net_soak.py "$WORK/echo"
+```
 
 ## 复现
 

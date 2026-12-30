@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Images,
     [Parameter(Mandatory)][string]$Destination,
     [Parameter(Mandatory)][string]$TargetDirectory,
-    [string]$DesktopLibrary
+    [string]$DesktopLibrary,
+    [switch]$NetworkStats
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -26,6 +27,8 @@ if ($DesktopLibrary) {
     cargo.exe build --manifest-path "$root\Cargo.toml" --target-dir $TargetDirectory --release --locked -p trames-vfs --example session_disk
     if ($LASTEXITCODE) { throw 'Session disk provider build failed' }
 }
+# Test builds can report queue counters and reduce the negotiated width.
+if ($NetworkStats) { $devices += '/DSESSION_NET_STATS' }
 cl.exe @devices /MD /DSESSION_DISK /DSESSION_PRODUCT /DSESSION_STREAM /DSESSION_CONSOLE /nologo /W4 /WX /O2 "/Fo$object" $source $library `
     winmm.lib WinHvPlatform.lib d3d11.lib d3dcompiler.lib dxgi.lib dxguid.lib Advapi32.lib bcrypt.lib ntdll.lib ws2_32.lib userenv.lib kernel32.lib user32.lib gdi32.lib `
     shell32.lib ole32.lib oleaut32.lib uuid.lib crypt32.lib secur32.lib iphlpapi.lib dnsapi.lib powrprof.lib `

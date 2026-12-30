@@ -205,7 +205,14 @@ static void net_open(void *ram) {
         net_pairs = net_private_pairs(ram);
 #ifdef SESSION_NET_STATS
         // A measurement build can reduce the width on a fixed CPU grant.
+#ifdef _WIN32
+        char width_value[32];
+        DWORD length = GetEnvironmentVariableA("TRAMES_TEST_NET_PAIRS", width_value, sizeof width_value);
+        if (length >= sizeof width_value) net_invalid("test pair count");
+        const char *width = length ? width_value : NULL;
+#else
         const char *width = getenv("TRAMES_TEST_NET_PAIRS");
+#endif
         if (width) {
             unsigned requested = session_seconds(width);
             if (!requested || requested > net_pairs) net_invalid("test pair count");
@@ -217,7 +224,11 @@ static void net_open(void *ram) {
         struct net_layout layout = net_reserve_pairs(ram, net_count, offer ? NET_GSO_STRIDE : NET_STRIDE, &net_pairs);
         int udp = offer && net_private_udp(ram);
 #ifdef SESSION_NET_STATS
+#ifdef _WIN32
+        if (GetEnvironmentVariableA("TRAMES_TEST_NET_LEGACY_UDP", NULL, 0)) udp = 0;
+#else
         if (getenv("TRAMES_TEST_NET_LEGACY_UDP")) udp = 0;
+#endif
 #endif
         gateway_open(layout, net_private_rx(ram), udp);
         return;
