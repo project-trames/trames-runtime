@@ -222,6 +222,10 @@ impl Socket {
         {
             self.tx.window = usize::from(t.window) << self.tx.scale;
             self.tx.last_window = Some((t.seq, t.ack));
+        } else {
+            // A retransmission can carry a fresh ACK on an older SEG.SEQ.
+            // Keep the accepted window's right edge fixed as SND.UNA moves.
+            self.tx.window = old.saturating_sub(n);
         }
         if self.tx.window != 0 {
             self.tx.blocked = None;

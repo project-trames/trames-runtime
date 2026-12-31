@@ -639,6 +639,12 @@ impl Socket {
                 }
             }
         }
+        // With a retracted window, SND.NXT may be beyond the only
+        // sequence the peer accepts. Acknowledge reverse data at its
+        // advertised receive point without rewinding the send queue.
+        if count == 0 && flags == ACK && self.tx.window == 0 && self.tx.outstanding() {
+            seq = self.tx.una;
+        }
         let mut ip = self.ip_header(local, peer);
         if !TYPED && local.is_ipv4() {
             ip.id = cx.ipv4_id(segments);

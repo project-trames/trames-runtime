@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Measurement invariants independent of the VM backend."""
+import json
+import socket
 import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import session_net_soak as soak
 from session_execution import decode
 from session_handoff import handoff_counters, idle_counters, verify as verify_handoff
 from session_writes import verify_internal, verify_mm
@@ -20,6 +24,97 @@ from arm_session_smp import verify_cpus
 
 
 class Measurements(unittest.TestCase):
+    def test_parallel_stalls_keep_first_unread_until_other_flows_finish(self):
+        streams = [Mock() for _ in range(soak.COUNT)]
+        held = [soak.target_index(i) for i in range(8)]
+        for i in held:
+            streams[i].recv.return_value = b'abc'
+        completed = []
+        with (soak.ThreadPoolExecutor(max_workers=soak.COUNT) as pool,
+              patch.object(soak, 'stall', return_value=b'abc'),
+              patch.object(soak, 'normal', side_effect=lambda sock, i, step: completed.append(i))):
+            result = soak.exchange(pool, streams, None, 0, held)
+        self.assertEqual(result, [(i, 3) for i in held])
+        self.assertEqual(completed[-1], held[0])
+        self.assertCountEqual(completed, range(soak.COUNT))
+        for i, sock in enumerate(streams):
+            self.assertEqual(sock.recv.call_count, int(i in held))
+
+    def test_parallel_stalls_rotate_and_verify_entire_group(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            queues = [dict(pair=i, pairs=8, gso=1, refill=1, rx_bytes=1, tx_bytes=1) for i in range(8)]
+            info = dict(queues=queues, seconds=1, period_ms=100, stall_every=2, stall_width=2,
+                        guest_exit=0, eof=16)
+            (path / 'complete.json').write_text(json.dumps(info))
+            (path / 'progress.csv').write_text(','.join(soak.FIELDS) + f'\n1000,3,4,10,{48*soak.BLOCK+10}\n')
+            rows = ','.join(soak.STALLS) + '\n1,0,1\n1,8,2\n3,8,3\n'
+            holds = path / 'holds.csv'
+            holds.write_text(rows + '3,1,4\n')
+            with patch('builtins.print'):
+                soak.verify(path)
+            for tail in ('', '3,8,4\n', '3,1,5\n'):
+                holds.write_text(rows + tail)
+                with self.assertRaises(ValueError):
+                    soak.verify(path)
+
+    def test_timeout_does_not_count_a_held_echo_as_recovered(self):
+        streams = [Mock() for _ in range(soak.COUNT)]
+        streams[0].recv.side_effect = socket.timeout()
+        streams[0].gettimeout.return_value = 20
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            args = SimpleNamespace(work=path, seconds=1, stall_every=1, stall_width=1, period_ms=1)
+            with (patch.object(soak, 'stall', return_value=b'pending'),
+                  patch.object(soak, 'normal') as normal,
+                  patch.object(soak, 'windows_tcp_info', side_effect=OSError()),
+                  self.assertRaises(TimeoutError)):
+                soak.exercise(args, streams)
+            self.assertCountEqual([call.args[1] for call in normal.call_args_list], range(1, soak.COUNT))
+            self.assertEqual(list(soak.table(path / 'holds.csv', soak.STALLS)), [])
+            self.assertEqual(list(soak.table(path / 'progress.csv', soak.FIELDS)), [])
+            self.assertEqual(json.loads((path / 'drain-timeout.json').read_text())['received'], 0)
+
+    def test_held_echo_timeout_preserves_partial_reads(self):
+        sock = Mock()
+        sock.gettimeout.return_value = 20
+        sock.recv.side_effect = [b'ab', b'c', socket.timeout()]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            with patch.object(soak, 'windows_tcp_info', return_value={'rcv_wnd': 0}), \
+                    self.assertRaisesRegex(TimeoutError, 'held echo stalled'):
+                soak.receive(sock, b'abcdef', path, 75000, 5)
+            failure = json.loads((path / 'drain-timeout.json').read_text())
+            self.assertEqual((failure['round'], failure['index'], failure['family']), (75001, 5, 4))
+            self.assertEqual((failure['queued'], failure['received'], failure['remaining']), (6, 3, 3))
+            self.assertEqual(failure['recv_timeout_s'], 20)
+            self.assertEqual(sock.recv.call_count, 3)
+
+    def test_same_round_drain_failures_keep_both_streams(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            sock = Mock()
+            sock.recv.side_effect = socket.timeout()
+            sock.gettimeout.return_value = 20
+            with patch.object(soak, 'windows_tcp_info', return_value={}):
+                for i in (8, 1):
+                    with self.assertRaises(TimeoutError):
+                        soak.receive(sock, b'abc', path, 0, i)
+            self.assertEqual(json.loads((path / 'drain-timeout.json').read_text())['index'], 8)
+            self.assertEqual(json.loads((path / 'drain-timeout-1.json').read_text())['index'], 1)
+
+    def test_held_echo_distinguishes_eof_and_corruption_from_timeout(self):
+        sock = Mock()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            sock.recv.side_effect = [b'a', b'bc']
+            soak.receive(sock, b'abc', path, 0, 8)
+            for chunk in (b'', b'bad'):
+                sock.recv.side_effect = [chunk]
+                with self.assertRaisesRegex(ValueError, 'wrong echo'):
+                    soak.receive(sock, b'abc', path, 0, 8)
+            self.assertEqual(list(path.iterdir()), [])
+
     def test_process_clock_requires_the_requested_deadline_and_full_delivery(self):
         def image(kind, before, target, after):
             return b'KVM_RUN=1 exit=OUT\n' * 4 + b'CAPTURE 0 32 0\n' + struct.pack('<4Q', kind, before, target, after)

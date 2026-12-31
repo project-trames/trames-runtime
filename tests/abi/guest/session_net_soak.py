@@ -30,10 +30,60 @@ def target_index(hold):
     return hold % 2 * PER_FAMILY + hold // 2 % PER_FAMILY
 
 
-def receive(sock, expected):
+def windows_tcp_info(sock):
+    """Read this test connection's TCP_INFO_v0 counters on a stalled drain."""
+    import ctypes
+    version = ctypes.c_uint(0)
+    size = ctypes.c_uint()
+    data = ctypes.create_string_buffer(128)
+    # mstcpip.h, SIO_TCP_INFO = _WSAIORW(IOC_VENDOR, 39).
+    winsock = ctypes.WinDLL('ws2_32')
+    if winsock.WSAIoctl(ctypes.c_size_t(sock.fileno()), ctypes.c_uint(0xd8000027),
+                       ctypes.byref(version), 4, data, len(data), ctypes.byref(size), None, None):
+        return {'wsa_error': winsock.WSAGetLastError()}
+    layout = struct.Struct('<IIQB3x7IQQ5IB')
+    if size.value < layout.size:
+        return {'short_reply': size.value}
+    fields = ('state mss age_ms timestamps rtt_us min_rtt_us in_flight cwnd snd_wnd rcv_wnd '
+              'rcv_buf bytes_out bytes_in bytes_reordered bytes_retrans fast_retrans '
+              'dup_acks_in timeout_episodes syn_retrans')
+    return dict(zip(fields.split(), layout.unpack_from(data)))
+
+
+def record_timeout(work, record):
+    # Concurrent drains can time out together. Keep the first failure
+    # under a stable name and retain each additional stream separately.
+    try:
+        out = (work / 'drain-timeout.json').open('x')
+    except FileExistsError:
+        out = (work / f"drain-timeout-{record['index']}.json").open('x')
+    with out:
+        out.write(json.dumps(record, indent=2) + '\n')
+
+
+def receive(sock, expected, work, step, index):
+    started = time.monotonic()
     view = memoryview(expected)
     while view:
-        chunk = sock.recv(min(len(view), 65521))
+        try:
+            chunk = sock.recv(min(len(view), 65521))
+        except socket.timeout as error:
+            # Capture the failing stream before unwinding closes the Guest.
+            # Do not write a successful hold or wake other flows with a probe.
+            record = dict(round=step + 1, index=index, family=4 if index < PER_FAMILY else 6,
+                          queued=len(expected), received=len(expected) - len(view), remaining=len(view),
+                          drain_ms=int((time.monotonic() - started) * 1000),
+                          recv_timeout_s=sock.gettimeout())
+            if os.name == 'nt':
+                try:
+                    record['host_tcp'] = windows_tcp_info(sock)
+                except (ImportError, OSError, AttributeError) as exc:
+                    record['host_tcp_error'] = type(exc).__name__
+            try:
+                record_timeout(work, record)
+            except OSError as exc:
+                record['log_error'] = exc.errno
+            raise TimeoutError(f'held echo stalled {record}') from error
         if not chunk or chunk != view[:len(chunk)]:
             raise ValueError(f'wrong echo with {len(view)} bytes left')
         view = view[len(chunk):]
@@ -81,7 +131,6 @@ def normal(sock, index, step):
 
 
 def stall(sock, index, step):
-    # Keep all echoed bytes unread until the other fifteen requests finish.
     data = bytearray()
     sock.settimeout(.5)
     try:
@@ -125,6 +174,29 @@ def listen(resources):
     return endpoints, '\n'.join(commands)
 
 
+def exchange(pool, streams, work, step, indices):
+    # Fill the selected streams together. Leave the first unread until
+    # all fifteen other requests finish, including any parallel drains.
+    def exchange_one(i):
+        if i in queued:
+            receive(streams[i], queued[i], work, step, i)
+        normal(streams[i], i, step)
+
+    if len(indices) == 1:
+        i = indices[0]
+        queued = {i: stall(streams[i], i, step)}
+    else:
+        fills = {i: pool.submit(stall, streams[i], i, step) for i in indices}
+        queued = {i: job.result() for i, job in fills.items()}
+    last = indices[0] if indices else None
+    pending = [pool.submit(exchange_one, i) for i in range(COUNT) if i != last]
+    for job in pending:
+        job.result()
+    if last is not None:
+        exchange_one(last)
+    return [(i, len(data)) for i, data in queued.items()]
+
+
 def exercise(args, streams):
     with (ThreadPoolExecutor(max_workers=COUNT) as pool,
           (args.work / 'progress.csv').open('x') as progress,
@@ -138,21 +210,15 @@ def exercise(args, streams):
         rounds, pauses, extra = 0, 0, 0
         while True:
             tick = time.monotonic()
-            held = None
+            indices = []
             if rounds % args.stall_every == 0:
-                held = target_index(pauses)
-                queued = stall(streams[held], held, rounds)
-            pending = [pool.submit(normal, sock, i, rounds) for i, sock in enumerate(streams) if i != held]
-            for job in pending:
-                job.result()
-            if held is not None:
-                receive(streams[held], queued)
-                normal(streams[held], held, rounds)
-                extra += len(queued)
+                indices = [target_index(rounds // args.stall_every + i) for i in range(args.stall_width)]
+            for held, size in exchange(pool, streams, args.work, rounds, indices):
+                extra += size
                 pauses += 1
-                holds.writerow([rounds + 1, held, len(queued)])
+                holds.writerow([rounds + 1, held, size])
+            if indices:
                 stalls.flush()
-                del queued
             rounds += 1
             now = time.monotonic()
             if now >= report and now < deadline:
@@ -210,7 +276,7 @@ def run(args):
                 queues.append(record)
             else:
                 queues[-1].update(record)
-    final = dict(queues=queues, seconds=args.seconds, stall_every=args.stall_every,
+    final = dict(queues=queues, seconds=args.seconds, stall_every=args.stall_every, stall_width=args.stall_width,
                  period_ms=args.period_ms, guest_exit=guest.returncode, eof=COUNT)
     (args.work / 'complete.json').write_text(json.dumps(final, indent=2) + '\n')
 
@@ -226,17 +292,18 @@ def table(path, fields):
 
 def verify(work):
     info = json.loads((work / 'complete.json').read_text())
+    width = info.get('stall_width', 1)
     queues = sorted(info['queues'], key=lambda q: q['pair'])
     if (info['guest_exit'] != 0 or info['eof'] != COUNT or info['seconds'] < 1
-            or info['stall_every'] < 1 or info['period_ms'] < 1
+            or info['stall_every'] < 1 or info['period_ms'] < 1 or not 1 <= width <= PER_FAMILY
             or [q['pair'] for q in queues] != list(range(8))
             or any(q['pairs'] != 8 or not q['gso'] or not q['refill'] for q in queues)):
         raise ValueError('missing Guest completion or queue negotiations')
     extra = [0] * COUNT
     held = [0]
     for step, index, size in table(work / 'holds.csv', STALLS):
-        i = len(held) - 1
-        if (step != 1 + i * info['stall_every'] or index != target_index(i)
+        group, offset = divmod(len(held) - 1, width)
+        if (step != 1 + group * info['stall_every'] or index != target_index(group + offset)
                 or not 0 < size < LIMIT):
             raise ValueError(f'inconsistent held stream {step} {index} {size}')
         held.append(held[-1] + size)
@@ -246,13 +313,13 @@ def verify(work):
         if (at < 0 or at < previous or rounds < count or not rounds
                 or (not count and rounds != 1 and at < info['seconds'] * 1000)
                 or (count and at - previous > 120000 + info['period_ms'])
-                or pauses != 1 + (rounds - 1) // info['stall_every']
+                or pauses != width * (1 + (rounds - 1) // info['stall_every'])
                 or pauses >= len(held) or size != held[pauses]
                 or total != rounds * BLOCK * COUNT + size):
             raise ValueError(f'inconsistent checkpoint at {at} ms')
         previous, count = at, rounds
     if (previous < info['seconds'] * 1000 or not count
-            or 1 + (count - 1) // info['stall_every'] != len(held) - 1):
+            or width * (1 + (count - 1) // info['stall_every']) != len(held) - 1):
         raise ValueError('missing final checkpoint')
     totals = [count * BLOCK + n for n in extra]
     active = sum(min(q['rx_bytes'], q['tx_bytes']) > (1 << 20) for q in queues)
@@ -270,6 +337,8 @@ if __name__ == '__main__':
     parser.add_argument('--seconds', type=int, default=120)
     parser.add_argument('--period-ms', type=int, default=1000)
     parser.add_argument('--stall-every', type=int, default=300)
+    parser.add_argument('--stall-width', type=int, choices=range(1, PER_FAMILY + 1), default=1,
+                        help='number of simultaneous unread streams per stall (default 1)')
     options = parser.parse_args()
     if options.runner:
         if (not 1 <= options.seconds <= 86400 or not 1 <= options.period_ms <= 60000
