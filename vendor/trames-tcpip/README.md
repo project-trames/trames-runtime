@@ -355,14 +355,12 @@ The wire crate parses borrowed packets. The core crate drives transports and opt
 
 ## Quick Start
 
-For this development series, use the Git workspace and commit the resulting
-`Cargo.lock`. To pin a particular tested snapshot, use its full commit ID
-in `rev` in place of `branch`. The core crate re-exports
+Add the published crate to your `Cargo.toml`. The core crate re-exports
 `trames_tcpip_wire` as `trames_tcpip_core::wire`.
 
 ```toml
 [dependencies]
-trames-tcpip-core = { git = "https://github.com/project-trames/trames-tcpip.git", branch = "main", version = "0.20" }
+trames-tcpip-core = "0.20.1"
 ```
 
 ### Driving an Interface
@@ -624,7 +622,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.20.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.20.1`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 
