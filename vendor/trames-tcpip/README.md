@@ -139,7 +139,10 @@ The listener index tracks the best slot per binding and reuse-port rank
 on each port. See the [10,000-connection measurements](validation/0.19/README.md)
 for the difference between preallocated backlogs and per-flow admission.
 
-With a fixed slot slice, `SocketSet::try_add` returns the original socket
+Use `SocketSet::set_socket_limit` to bound a growable table or pause new
+admissions. `SocketSet::resources` and `TcpQueue::resources` expose TCP
+payload allocation, current budgets and autotuning ceilings by owner.
+With a fixed slice or an admission limit, `SocketSet::try_add` returns the original socket
 on exhaustion, so the caller can retry or apply its admission policy.
 `try_get`, `try_get_mut` and `try_remove` return `None` for a retired handle
 or a slot currently owned by a TCP queue. Keep each handle with its original
@@ -173,9 +176,9 @@ and [Linux interoperability results](validation/0.18/README.md).
 
 [`TcpQueue`](crates/trames-tcpip-core/src/iface/tcp_queue.rs) lets an application keep one table for binding, connecting and accepting. Each queue runs on a worker supplied by the application, with its own TCP timers and packet buffers. Queues on the same interface share the IPv4 ID allocator.
 
-1. Create a queue with `TcpQueue::new(&mut iface, &mut sockets, mtu, capacity)`. After the handshake, use `map.flow(6, local, remote)` and call `queue.attach(&mut sockets, handle)` on the selected queue. The original socket moves with its buffers. Its slot stays reserved until restored.
+1. Create a queue with `TcpQueue::new(&mut iface, &mut sockets, mtu, capacity)`. After the handshake, use `map.flow(6, local, remote)` and call `queue.attach(&mut sockets, handle)` on the selected queue. The original socket moves with its buffers. Its slot stays reserved until restoration or explicit discard.
 2. Route application I/O through `queue.socket(handle)`. Submit complete data and ACK packets with `receive`, poll on device and application events, and arm the timer from `poll_at`. Drain `transmit_batch` in wire order, keeping any unwritten suffix. If the device has limited space, pass the number of packets it can accept to `poll_with_credit`. With zero credit, continue to process input and wait for writable readiness before retrying a due send. Forward `drain_ready` events using the original observer handles.
-3. Keep the first rejected packet and the rest of its batch in order. Before handling control traffic, changing policy or closing, stop steering to that queue and drain outstanding packet work. Call `queue.restore(&mut iface, &mut sockets)`, then poll the parent with the retained input. A failed restore leaves ownership with the queue. Restore all sockets before dropping the queue.
+3. Keep the first rejected packet and the rest of its batch in order. Before handling control traffic, changing policy or closing, stop steering to that queue and drain outstanding packet work. Call `queue.restore(&mut iface, &mut sockets)`, then poll the parent with the retained input. A failed restore leaves ownership with the queue. Use `try_restore` for a typed reason. Restore before dropping the queue, or use `discard` for irreversible teardown.
 
 For a reusable device buffer, call `receive_slice(now, bytes, meta)`.
 The queue checks IP and TCP checksums before copying data into its own
@@ -354,6 +357,10 @@ The wire crate parses borrowed packets. The core crate drives transports and opt
 ---
 
 ## Quick Start
+
+The published dependency below provides the 0.20 API. For the new 0.21
+interfaces on this branch, use a path dependency or pin this Git revision.
+See the [API policy and compatibility checks](docs/api.md).
 
 Add the published crate to your `Cargo.toml`. The core crate re-exports
 `trames_tcpip_wire` as `trames_tcpip_core::wire`.
@@ -622,7 +629,7 @@ See [RELEASING.md](RELEASING.md) for package verification, first-time manual `ca
 
 ## Status
 
-`trames-tcpip` is currently at workspace version **`0.20.1`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
+`trames-tcpip` is currently at workspace version **`0.21.0`**. Its first production consumer is Trames Runtime, where Ethernet switching, neighbor discovery (ARP/NDP), routing, firewall/NAT policy, and the Linux socket ABI live in the embedding layer. The crate makes no claim of full Linux or gVisor protocol parity.
 
 ---
 

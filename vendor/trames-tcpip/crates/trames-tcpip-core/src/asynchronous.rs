@@ -25,7 +25,7 @@
 //! ```
 use crate::{
     device::Device,
-    iface::{Interface, SocketHandle, SocketSet},
+    iface::{Interface, NextPoll, SocketHandle, SocketSet},
     socket::{tcp, udp},
     time::Instant,
     wire,
@@ -136,14 +136,14 @@ impl<'a, 'storage, D: AsyncDevice> Driver<'a, 'storage, D> {
             // A retained packet makes Interface::poll_at report 'now' even
             // when the driver has no TX credit. Only writability or the user
             // timeout should resume that path. Avoid a self-wake loop.
-            let next = if progress.blocked {
-                deadline
-            } else {
-                interface
+            let next = match progress.next_poll() {
+                NextPoll::WaitForDevice => deadline,
+                NextPoll::Yield => Some(now),
+                NextPoll::CheckDeadline => interface
                     .poll_at(now, sockets)
                     .into_iter()
                     .chain(deadline)
-                    .min()
+                    .min(),
             };
             if next.is_some_and(|at| at <= now) {
                 cx.waker().wake_by_ref();

@@ -119,6 +119,7 @@ impl DerefMut for Slots<'_> {
 /// sockets are unavailable to [`Self::iter`] and [`Self::try_get`].
 pub struct SocketSet<'a> {
     slots: Slots<'a>,
+    socket_limit: Option<usize>,
     // Allocated only when TCP queues borrow slots. Two socket sets may
     // contain exactly the same slot numbers and generations.
     pub(super) identity: Option<Shared<()>>,
@@ -141,6 +142,7 @@ impl<'a> SocketSet<'a> {
         let free = (0..slots.len()).collect();
         let mut set = Self {
             slots,
+            socket_limit: None,
             identity: None,
             #[cfg(feature = "multicast")]
             subscriptions: None,
@@ -169,14 +171,26 @@ impl<'a> SocketSet<'a> {
         }
         set
     }
+    /// Set an admission ceiling on occupied slots, including queue loans.
+    /// Zero pauses new admissions. Reducing the ceiling never evicts a socket
+    /// or prevents a loan from returning. A borrowed slice still imposes its
+    /// physical bound. This does not preallocate storage or cap payload bytes.
+    pub fn set_socket_limit(&mut self, limit: Option<usize>) {
+        self.socket_limit = limit;
+    }
+    /// Configured admission ceiling, independent of [Self::capacity].
+    pub fn socket_limit(&self) -> Option<usize> {
+        self.socket_limit
+    }
     /// Insert a socket and return its handle.
     ///
     /// # Panics
     ///
-    /// Panics if no slot or generation is available. Use [`Self::try_add`]
+    /// Panics at the socket limit or if no slot or generation is available. Use [`Self::try_add`]
     /// to keep the socket on capacity exhaustion.
     #[track_caller]
     pub fn add(&mut self, socket: impl Into<Socket>) -> SocketHandle {
+        assert!(self.below_limit(), "socket limit reached");
         let generation = self
             .generation
             .checked_add(1)
@@ -311,9 +325,13 @@ impl<'a> SocketSet<'a> {
         }
         released
     }
-    /// Can an insertion acquire a slot and a fresh generation?
+    fn below_limit(&self) -> bool {
+        self.socket_limit.is_none_or(|limit| self.len() < limit)
+    }
+    /// Can an insertion acquire a slot and a fresh generation within the limit?
     pub fn has_room(&self) -> bool {
         self.generation != u64::MAX
+            && self.below_limit()
             && (!self.free.is_empty() || matches!(self.slots, Slots::Owned(_)))
     }
     /// Retire the socket's indexes and queued work before recycling its slot.
@@ -333,8 +351,15 @@ impl<'a> SocketSet<'a> {
     pub fn try_remove(&mut self, h: SocketHandle) -> Option<Socket> {
         self.contains(h).then(|| self.remove(h))
     }
+    // Only a consuming queue cancellation can retire a reserved slot.
+    pub(super) fn retire_loan(&mut self, h: SocketHandle) {
+        debug_assert_eq!(self.slots[h.0].1, h.1);
+        debug_assert!(self.slots[h.0].0.is_none());
+        let inserted = self.free.insert(h.0);
+        debug_assert!(inserted);
+    }
     // Detach the *original* transport and all of its indexes, retaining
-    // exclusive ownership of the slot. Only remove() recycles a generation.
+    // exclusive ownership of the slot. Restoration preserves the generation.
     pub(super) fn take(&mut self, h: SocketHandle) -> Socket {
         assert_eq!(self.slots[h.0].1, h.1, "stale socket handle");
         let entry = self.slots[h.0].0.take().expect("socket already removed");

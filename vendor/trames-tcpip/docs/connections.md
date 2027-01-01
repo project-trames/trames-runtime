@@ -37,9 +37,57 @@ it. Apply admission policy to that result. The fallible operations do not
 catch allocator failures. For an unbounded source of opens, avoid an
 unbounded queue of rejected sockets in the caller.
 
+## Limit admission and observe payload memory
+
+`set_socket_limit(Some(n))` caps occupied slots, including listeners,
+non-TCP sockets and queue loans. It works on either storage kind.
+`Some(0)` pauses admission. Lowering the limit keeps existing sockets,
+including loans returning to their original slots. `None` removes the policy
+limit. The physical bound on a borrowed table still applies. `capacity()`
+reports storage and can exceed the admission ceiling. `has_room()` accounts
+for both limits and availability of a new generation.
+
+```rust
+use trames_tcpip_core::{iface::SocketSet, socket::tcp::{BufferBudget, Socket}};
+
+let mut set = SocketSet::new(Vec::new());
+set.set_socket_limit(Some(64));
+let rx = BufferBudget::autotuned(4096, 65536).unwrap();
+let tx = BufferBudget::fixed(8192);
+let h = set.try_add(Socket::with_buffer_budgets(rx, tx)).unwrap();
+let r = set.resources();
+assert_eq!(r.tcp_receive.limit_bytes, 4096);
+assert_eq!(r.tcp_receive.ceiling_bytes, 65536);
+assert_eq!(r.tcp_send.allocated_bytes, 0);
+assert!(set.try_remove(h).is_some());
+```
+
+The two budgets define logical payload limits before the handshake. An
+inverted range returns `wire::Error::Invalid`. Choose a nonzero initial
+budget when waiting for progress to trigger automatic growth. An explicit
+resize disables growth in that direction.
+
+`SocketSet::resources()` walks slots and TCP receive gaps without changing
+deadlines. Call it on demand. `resident + reserved` equals the table's
+`len()`. A loan's TCP bytes appear only in `TcpQueue::resources()`. For a
+consistent combined sample, keep ownership fixed across both reads.
+
+| Per-direction total | Meaning |
+| --- | --- |
+| `queued_bytes` | Readable bytes on receive, unsent plus unacknowledged bytes on send |
+| `limit_bytes` | Current logical budgets, which can shrink below outstanding data |
+| `ceiling_bytes` | Upper budgets including possible automatic growth |
+| `allocated_bytes` | Payload capacity, including out-of-order storage on receive |
+
+These measurements overlap and saturate at `usize::MAX`. They exclude
+metadata, packet rings and non-TCP payloads. A slot cap alone cannot
+bound total process memory.
+
 ## Drive the next turn
 
 After each `poll` or `poll_with_forwarder`, process application events.
+`progress.next_poll()` returns `WaitForDevice`, `Yield` or `CheckDeadline`
+in that priority order. Check `udp_pressure` independently.
 If using readiness notifications, drain the event lists each turn and
 recheck the socket state. Changes made through a mutable socket borrow
 are reconciled when calling `poll` or `poll_at`.
@@ -57,8 +105,17 @@ stream, the parent's `len` includes it and its `iter`, `contains` and
 fallible accessors cannot return it. Keep the flow on that queue.
 Finish pending I/O and restore it to its original interface and table
 before processing a control packet, changing routes or closing it.
-Dropping a nonempty queue abandons the loan. See the
-[queue contract](../crates/trames-tcpip-core/src/iface/tcp_queue.rs).
+Use `try_attach` and `try_restore` to diagnose a failed handoff. On
+`PendingInput`, poll the queue. On `PendingOutput`, drain the ordered output
+and poll with fresh device credit. A wrong table or interface leaves all
+loans in place. The boolean methods use the same checks.
+
+For irreversible shutdown only, stop steering, invalidate external packets,
+then call `queue.discard(&mut set)`. Success consumes the queue and retires
+its slots, dropping buffered data and pending work without sending FIN or RST.
+A wrong table returns the original queue in `Err`. Keep that value for retry.
+Dropping a nonempty queue without restoring or discarding leaves its slots
+reserved. See the [queue contract](../crates/trames-tcpip-core/src/iface/tcp_queue.rs).
 
 ## Interpret a stream snapshot
 

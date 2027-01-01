@@ -157,9 +157,12 @@ impl Receive {
             self.autotune = None;
         }
     }
+    pub fn ceiling(&self) -> usize {
+        self.autotune.unwrap_or(self.budget)
+    }
     pub fn scale(&self) -> u8 {
         let mut scale = 0;
-        while scale < 14 && (self.autotune.unwrap_or(self.budget) >> scale) > 65535 {
+        while scale < 14 && (self.ceiling() >> scale) > 65535 {
             scale += 1;
         }
         scale

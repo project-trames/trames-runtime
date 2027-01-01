@@ -220,7 +220,51 @@ pub struct Socket {
     tx: Transmit,
     rx: Receive,
 }
+/// Initial and maximum logical payload bytes for one TCP direction.
+/// Pass to [Socket::with_buffer_budgets] before the handshake so that
+/// receive scaling accounts for the maximum. No payload is preallocated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferBudget {
+    initial: usize,
+    maximum: usize,
+}
+
+impl BufferBudget {
+    pub const fn fixed(bytes: usize) -> Self {
+        Self {
+            initial: bytes,
+            maximum: bytes,
+        }
+    }
+
+    /// Reject an inverted range instead of silently exceeding the maximum.
+    /// Equal endpoints select a fixed budget.
+    pub const fn autotuned(initial: usize, maximum: usize) -> Result<Self> {
+        if initial > maximum {
+            return Err(Error::Invalid);
+        }
+        Ok(Self { initial, maximum })
+    }
+}
+
 impl Socket {
+    /// Configure both directions before opening or listening.
+    ///
+    /// ```
+    /// use trames_tcpip_core::socket::tcp::{BufferBudget, Socket};
+    /// let rx = BufferBudget::autotuned(4096, 65536)?;
+    /// let socket = Socket::with_buffer_budgets(rx, BufferBudget::fixed(8192));
+    /// assert_eq!(socket.buffer_limit(true), 4096);
+    /// assert_eq!(socket.buffer_ceiling(true), 65536);
+    /// # Ok::<(), trames_tcpip_core::wire::Error>(())
+    /// ```
+    pub fn with_buffer_budgets(receive: BufferBudget, send: BufferBudget) -> Self {
+        let mut socket = Self::new(receive.initial, send.initial);
+        socket.set_buffer_autotune(true, Some(receive.maximum));
+        socket.set_buffer_autotune(false, Some(send.maximum));
+        socket
+    }
+
     /// Limits are in bytes. The initial queues own no payload storage.
     pub fn new(receive: usize, send: usize) -> Self {
         Self {
@@ -656,6 +700,16 @@ impl Socket {
             self.rx.limit()
         } else {
             self.tx.budget
+        }
+    }
+    /// Maximum logical budget attainable through automatic growth, or
+    /// the current limit when tuning is disabled. This does not measure
+    /// allocated memory or the advertised receive window.
+    pub fn buffer_ceiling(&self, receive: bool) -> usize {
+        if receive {
+            self.rx.ceiling()
+        } else {
+            self.tx.autotune.unwrap_or(self.tx.budget)
         }
     }
     fn tune_send(&mut self) {

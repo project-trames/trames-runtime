@@ -406,7 +406,9 @@ impl Inner {
             drop(held);
             self.wire_tcp.active.pop();
             let node = self.nodes.get_mut(&data.node).unwrap();
-            assert!(data.queue.restore(&mut node.iface, &mut node.sockets));
+            data.queue
+                .try_restore(&mut node.iface, &mut node.sockets)
+                .expect("restore drained Wire TCP queue to its original node");
             // A nonstandard peer MSS or a path-MTU reduction may have
             // produced an aggregate outside the NIC's fixed shape. Put
             // it and its suffix back through ordinary segmentation in

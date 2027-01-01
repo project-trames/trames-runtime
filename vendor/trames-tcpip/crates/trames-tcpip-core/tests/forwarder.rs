@@ -234,3 +234,46 @@ fn udp_preserves_original_destination_and_replies_to_each_peer() {
     }
     assert_eq!(server.transport_counters().udp_no_ports, 0);
 }
+
+#[test]
+fn dynamic_limit_stops_admission_before_the_forwarder_and_reopens_after_removal() {
+    let (_, _, _, mut link) = syn(80);
+    let first = link.rx[0].clone();
+    let mut server = iface();
+    server.set_any_ip(true);
+    let mut sockets = SocketSet::new(Vec::with_capacity(16));
+    let mut app = App::default();
+    assert_eq!(sockets.socket_limit(), None);
+    sockets.set_socket_limit(Some(1));
+    let h = sockets.try_add(datagram()).unwrap();
+    let usage = sockets.resources();
+    assert_eq!((usage.resident, usage.tcp_sockets), (1, 0));
+    assert!(!sockets.has_room());
+    assert!(sockets.capacity() >= 16);
+    server.poll_with_forwarder(NOW, &mut link, &mut sockets, &mut app);
+    assert_eq!(app.requests, 0);
+    sockets.remove(h);
+    assert!(sockets.has_room());
+    link.rx.push_back(first);
+    server.poll_with_forwarder(NOW, &mut link, &mut sockets, &mut app);
+    assert_eq!(app.requests, 1);
+    assert_eq!(sockets.resources().tcp_sockets, 1);
+    sockets.set_socket_limit(None);
+    assert!(sockets.has_room());
+}
+
+#[test]
+fn borrowed_table_enforces_both_limits_and_keeps_the_rejected_socket() {
+    let mut slots = [SocketStorage::EMPTY];
+    let mut sockets = SocketSet::new(&mut slots[..]);
+    sockets.set_socket_limit(Some(0));
+    let mut udp = datagram();
+    udp.bind(1000).unwrap();
+    let udp = sockets.try_add(udp).unwrap_err();
+    assert_eq!(udp.endpoint().port, 1000);
+    sockets.set_socket_limit(Some(100));
+    sockets.add(udp);
+    assert!(!sockets.has_room());
+    sockets.set_socket_limit(None);
+    assert!(!sockets.has_room());
+}

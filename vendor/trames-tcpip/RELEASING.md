@@ -11,6 +11,10 @@ cargo +stable test --workspace --locked
 cargo +stable publish --workspace --locked --dry-run
 ```
 
+Before tagging, verify the API job on the same commit. To run it locally
+use a checkout with the `v0.20.1` tag and follow the [API check](docs/api.md).
+The job covers default and all-feature builds separately.
+
 ## First publication only
 
 [Trusted Publishing](https://crates.io/docs/trusted-publishing) requires an

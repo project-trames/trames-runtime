@@ -50,6 +50,20 @@ pub enum Error {
     Unsupported,
     Exhausted,
 }
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Short => "buffer too short",
+            Self::Invalid => "invalid input or state",
+            Self::TooLarge => "size limit exceeded",
+            Self::Unsupported => "unsupported operation",
+            Self::Exhausted => "resource exhausted",
+        })
+    }
+}
+
+impl core::error::Error for Error {}
+
 pub type Result<T> = core::result::Result<T, Error>;
 
 fn array<const N: usize>(b: &[u8], i: usize) -> [u8; N] {

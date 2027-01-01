@@ -18,13 +18,14 @@ pub use source::{Ipv6Source, select_ipv6_source};
 mod tcp_ingress;
 pub use tcp_ingress::TcpIngress;
 mod tcp_queue;
-pub use tcp_queue::TcpQueue;
+pub use tcp_queue::{QueueError, TcpQueue};
 mod virtual_tcp;
 pub use forwarder::{Decision, Flow, Forwarder};
 pub use virtual_tcp::{VirtualTcp, VirtualTransfer};
 mod input;
 #[cfg(feature = "multicast")]
 mod multicast;
+mod resources;
 mod table;
 use crate::{
     device::{Device, PacketMeta},
@@ -34,6 +35,7 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 use core::net::{IpAddr, SocketAddr};
+pub use resources::{SocketResources, TcpBufferUsage};
 pub use table::{SocketHandle, SocketSet, SocketStorage};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -227,6 +229,33 @@ pub struct Progress {
     /// A caller can give readers a turn. Drops do not request a handoff.
     pub udp_pressure: bool,
 }
+/// Scheduling decision after a bounded protocol turn. UDP pressure is an
+/// independent hint to run readers and may accompany any decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NextPoll {
+    /// Resume on device writability. An immediate retry timer alone can spin.
+    WaitForDevice,
+    /// Schedule another turn after other runnable work.
+    Yield,
+    /// Consult [Interface::poll_at] after applying application changes.
+    CheckDeadline,
+}
+
+impl Progress {
+    /// Device backpressure takes precedence over a spent turn budget.
+    #[must_use]
+    pub fn next_poll(&self) -> NextPoll {
+        if self.blocked {
+            NextPoll::WaitForDevice
+        } else if self.budget_exhausted {
+            NextPoll::Yield
+        } else {
+            NextPoll::CheckDeadline
+        }
+    }
+}
+
 pub struct Interface {
     cx: Context,
     cookies: Option<cookies::Cookies>,

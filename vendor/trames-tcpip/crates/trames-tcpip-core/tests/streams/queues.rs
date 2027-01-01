@@ -687,3 +687,112 @@ fn borrowed_storage_keeps_its_capacity_and_generation_history() {
     assert!(!set.contains(first));
     assert!(!set.has_room());
 }
+
+#[test]
+fn limits_count_loans_and_snapshots_follow_the_owner() {
+    use trames_tcpip_core::iface::QueueError;
+    let (mut a, mut b) = connected(false, 4096);
+    let mut q = TcpQueue::new(&mut a.iface, &mut a.set, 1500, 2);
+    let other = a.set.add(Socket::new(32, 16));
+    a.set.set_socket_limit(Some(2));
+    a.socket().send_slice(b"123").unwrap();
+    let usage = a.set.resources();
+    assert_eq!(
+        (usage.resident, usage.tcp_sockets, usage.reserved),
+        (2, 2, 0)
+    );
+    assert_eq!(usage.tcp_receive.limit_bytes, 4096 + 32);
+    assert_eq!(usage.tcp_send.queued_bytes, 3);
+    assert!(usage.tcp_send.allocated_bytes >= 3);
+    assert_eq!(q.try_attach(&mut b.set, b.h), Err(QueueError::WrongTable));
+    assert_eq!(q.try_attach(&mut a.set, other), Err(QueueError::Ineligible));
+    q.try_attach(&mut a.set, a.h).unwrap();
+    assert_eq!(q.try_attach(&mut a.set, a.h), Err(QueueError::Unavailable));
+    assert_eq!(q.len(), 1);
+    let parent = a.set.resources();
+    assert_eq!((parent.resident, parent.reserved), (1, 1));
+    assert_eq!(parent.tcp_send.limit_bytes, 16);
+    assert_eq!(parent.tcp_send.queued_bytes, 0);
+    assert_eq!(q.resources().tcp_send.queued_bytes, 3);
+    assert_eq!(
+        q.resources().tcp_send.allocated_bytes,
+        usage.tcp_send.allocated_bytes
+    );
+    assert!(!a.set.has_room());
+    a.set.set_socket_limit(Some(0));
+    assert_eq!(
+        q.try_restore(&mut b.iface, &mut a.set),
+        Err(QueueError::WrongInterface)
+    );
+    assert_eq!(
+        q.try_restore(&mut a.iface, &mut b.set),
+        Err(QueueError::WrongTable)
+    );
+    q.try_restore(&mut a.iface, &mut a.set).unwrap();
+    assert!(q.is_empty());
+    assert_eq!(a.set.resources(), usage);
+    assert!(!a.set.has_room());
+    assert_eq!(a.socket().send_queue(), 3);
+    a.set.remove(other);
+    a.set.set_socket_limit(Some(2));
+    assert!(a.set.try_add(Socket::new(4, 4)).is_ok());
+}
+
+#[test]
+fn discarding_pending_io_retires_only_the_correct_queues_handles() {
+    use trames_tcpip_core::iface::QueueError;
+    let (mut a, mut b, _, h) = two_streams();
+    a.set.set_socket_limit(Some(2));
+    let mut left = queue(&mut a, 1);
+    let mut right = TcpQueue::new(&mut a.iface, &mut a.set, 1500, 8);
+    right.try_attach(&mut a.set, h).unwrap();
+    left.socket(a.h).unwrap().send_slice(b"pending").unwrap();
+    left.poll(Instant::from_millis(10));
+    assert_eq!(
+        left.try_restore(&mut a.iface, &mut a.set),
+        Err(QueueError::PendingOutput)
+    );
+    let left = left.discard(&mut b.set).err().unwrap();
+    assert_eq!(left.resources().tcp_send.queued_bytes, 7);
+    assert!(b.set.contains(b.h));
+    assert_eq!(a.set.resources().reserved, 2);
+    assert_eq!(left.discard(&mut a.set).ok(), Some(1));
+    a.set.shrink_to_fit();
+    let replacement = a.set.try_add(Socket::new(32, 32)).unwrap();
+    assert_eq!(replacement.slot(), a.h.slot());
+    assert_ne!(replacement, a.h);
+    assert!(a.set.try_remove(a.h).is_none());
+    assert!(!a.set.has_room());
+    assert_eq!(a.set.resources().reserved, 1);
+    right.try_restore(&mut a.iface, &mut a.set).unwrap();
+    assert!(a.set.contains(h));
+    assert_eq!(a.set.resources().reserved, 0);
+}
+
+#[test]
+fn failed_handoff_preserves_pending_input_and_receive_allocations() {
+    use trames_tcpip_core::iface::QueueError;
+    let (mut a, mut b) = connected(true, 65536);
+    let now = Instant::from_millis(11);
+    let mut q = queue(&mut b, 4);
+    let mss = a.socket().send_mss();
+    a.socket().send_slice(&vec![1; 2 * mss]).unwrap();
+    a.send(&mut b, 10);
+    q.receive(now, b.link.rx.pop_back().unwrap()).unwrap();
+    assert_eq!(
+        q.try_restore(&mut b.iface, &mut b.set),
+        Err(QueueError::PendingInput)
+    );
+    assert_eq!(q.poll(now).received, 1);
+    let gap = q.resources().tcp_receive;
+    assert_eq!(gap.queued_bytes, 0);
+    assert!(gap.allocated_bytes >= mss);
+    q.receive(now, b.link.rx.pop_front().unwrap()).unwrap();
+    q.poll(now);
+    q.transmit_batch(&mut a.link.rx);
+    let before = q.resources();
+    assert_eq!(before.tcp_receive.queued_bytes, 2 * mss);
+    q.try_restore(&mut b.iface, &mut b.set).unwrap();
+    assert_eq!(before, b.set.resources());
+    assert_eq!(b.socket().peek(2 * mss).unwrap(), vec![1; 2 * mss]);
+}

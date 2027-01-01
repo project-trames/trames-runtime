@@ -59,7 +59,9 @@ payload wraps in a separate ring buffer.
 
 ## Quick Start
 
-Add `trames-tcpip-wire` to your `Cargo.toml`:
+The example uses the published 0.20 series. If you also use core, prefer
+its `trames_tcpip_core::wire` re-export so the packet types match. See the
+[API policy](https://github.com/project-trames/trames-tcpip/blob/main/docs/api.md).
 
 ```toml
 [dependencies]

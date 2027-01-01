@@ -31,6 +31,7 @@ pub mod asynchronous;
 pub mod device;
 #[cfg(feature = "dns")]
 pub mod dns;
+mod errors;
 #[cfg(feature = "ethernet")]
 pub mod ethernet;
 pub mod iface;

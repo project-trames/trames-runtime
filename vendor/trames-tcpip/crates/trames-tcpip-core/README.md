@@ -48,10 +48,11 @@ See the [connection scale example and results](https://github.com/project-trames
 
 ## Connection lifecycle
 
-`SocketSet::try_add` gives the original socket back when a fixed table is
-full. Use `try_remove` for late events and keep each handle with its issuing
-set. A loan to `TcpQueue` keeps the slot reserved until the queue restores
-it. `Socket::transport_metrics` on TCP streams reports typed durations,
+`SocketSet::try_add` gives the original socket back when the table or
+its configured socket limit is full. Use `try_remove` for late events and keep each handle with its issuing
+set. A loan to `TcpQueue` keeps the slot reserved until restoration or
+explicit discard. Use `resources()` on each owner to inspect TCP payload
+allocation, current budgets and autotuning ceilings. `Socket::transport_metrics` on TCP streams reports typed durations,
 window and segment sizes, and separate unsent and unacknowledged byte counts.
 The [lifecycle guide](https://github.com/project-trames/trames-tcpip/blob/main/docs/connections.md)
 explains how to interpret these values and drive the next poll. See also
@@ -198,6 +199,9 @@ unevenly. See the [measurements and limitations](https://github.com/project-tram
 
 ## Quick Start
 
+The dependency below selects the published 0.20 series. For 0.21 APIs,
+use a checkout of this branch. See the [API policy](https://github.com/project-trames/trames-tcpip/blob/main/docs/api.md).
+
 Add `trames-tcpip-core` to your `Cargo.toml` (`trames-tcpip-wire` is re-exported as `trames_tcpip_core::wire`):
 
 ```toml
@@ -263,7 +267,7 @@ See the [main repository README](https://github.com/project-trames/trames-tcpip#
 - [Release Guide (`RELEASING.md`)](https://github.com/project-trames/trames-tcpip/blob/main/RELEASING.md)
 - [AI Agent Consent (`AGENT-CONSENT.md`)](https://github.com/project-trames/trames-tcpip/blob/main/AGENT-CONSENT.md)
 
-`trames-tcpip-core` has workspace version `0.20.1`. The optional Ethernet port handles ARP, NDP and local next hops. Enable `routing` for multi-interface unicast forwarding. Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
+`trames-tcpip-core` has workspace version `0.21.0`. The optional Ethernet port handles ARP, NDP and local next hops. Enable `routing` for multi-interface unicast forwarding. Ethernet switching, firewall policy and host socket lifecycles belong to the embedding application.
 
 ## License
 

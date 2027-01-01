@@ -56,6 +56,26 @@ impl IpIds {
     }
 }
 
+/// Reason a TCP queue handoff did not change ownership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum QueueError {
+    /// Use the socket table supplied to [TcpQueue::new].
+    WrongTable,
+    /// Restore on the interface from which the queue was created.
+    WrongInterface,
+    /// No resident TCP socket at this handle, including an existing loan.
+    Unavailable,
+    /// The socket is not an accepted, aggregatable stream.
+    Ineligible,
+    /// The local queue cannot allocate another handle.
+    Exhausted,
+    /// Poll queued input before restoring.
+    PendingInput,
+    /// Poll and drain pending device output before restoring.
+    PendingOutput,
+}
+
 /// An independently polled set of established TCP flows on one interface.
 ///
 /// After admission, [Self::attach] moves the original transport into this
@@ -68,7 +88,8 @@ impl IpIds {
 /// control packet, installing an observer, changing the route or closing a
 /// socket, finish pending I/O and call [Self::restore]. Never send a packet
 /// for a borrowed flow through the parent's demultiplexer until then.
-/// Dropping a nonempty queue abandons the transports and their reserved slots.
+/// For irreversible teardown use [Self::discard]. Dropping a nonempty queue
+/// without its parent abandons both transports and reserved slots.
 #[must_use = "restore borrowed TCP sockets before dropping their queue"]
 pub struct TcpQueue {
     parent: Shared<()>,
@@ -119,16 +140,45 @@ impl TcpQueue {
     /// Fail without changing either owner for a stale handle, wrong table,
     /// listener, unaccepted stream or socket needing per-segment processing.
     pub fn attach(&mut self, parent: &mut SocketSet<'_>, h: SocketHandle) -> bool {
-        if !self.owns(parent)
-            || !parent
-                .try_get::<tcp::Socket>(h)
-                .is_some_and(tcp::Socket::can_aggregate)
-        {
-            return false;
+        self.try_attach(parent, h).is_ok()
+    }
+
+    /// Like [Self::attach], with a reason for rejection. The handle must
+    /// come from `parent`. A loan continues to count against its socket limit.
+    pub fn try_attach(
+        &mut self,
+        parent: &mut SocketSet<'_>,
+        h: SocketHandle,
+    ) -> Result<(), QueueError> {
+        if !self.owns(parent) {
+            return Err(QueueError::WrongTable);
+        }
+        let socket = parent
+            .try_get::<tcp::Socket>(h)
+            .ok_or(QueueError::Unavailable)?;
+        if !socket.can_aggregate() {
+            return Err(QueueError::Ineligible);
+        }
+        if !self.sockets.has_room() {
+            return Err(QueueError::Exhausted);
         }
         let local = self.sockets.add(parent.take(h));
         self.handles.insert(h, local);
-        true
+        Ok(())
+    }
+
+    /// Number of transports on loan to this queue.
+    pub fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+
+    /// Scan the borrowed TCP sockets. Excludes device rings and pending packets.
+    pub fn resources(&self) -> super::SocketResources {
+        self.sockets.resources()
     }
 
     pub fn socket(&mut self, h: SocketHandle) -> Option<&mut tcp::Socket> {
@@ -336,24 +386,56 @@ impl TcpQueue {
     /// device work leaves the queue untouched. Poll the parent again to
     /// rearm its deadline.
     pub fn restore(&mut self, parent: &mut Interface, set: &mut SocketSet<'_>) -> bool {
+        self.try_restore(parent, set).is_ok()
+    }
+
+    /// Like [Self::restore], with actionable ownership and device errors.
+    /// On error no socket, packet or readiness notification moves.
+    pub fn try_restore(
+        &mut self,
+        parent: &mut Interface,
+        set: &mut SocketSet<'_>,
+    ) -> Result<(), QueueError> {
+        if !self.owns(set) {
+            return Err(QueueError::WrongTable);
+        }
+        if !self.iface.cx.next_id.same(&parent.cx.next_id) {
+            return Err(QueueError::WrongInterface);
+        }
+        if !self.link.rx.is_empty() || self.iface.ingress.is_some() {
+            return Err(QueueError::PendingInput);
+        }
         let (a, b) = self.link.pending();
-        if !self.owns(set)
-            || !self.iface.cx.next_id.same(&parent.cx.next_id)
-            || !self.link.rx.is_empty()
-            || !a.is_empty()
+        if !a.is_empty()
             || !b.is_empty()
             || self.iface.retry.is_some()
             || self.iface.segments.is_some()
             || self.iface.fragments.is_some()
-            || self.iface.ingress.is_some()
         {
-            return false;
+            return Err(QueueError::PendingOutput);
         }
         for (original, local) in core::mem::take(&mut self.handles) {
             set.put(original, self.sockets.remove(local));
         }
         self.direct = 0;
         self.iface.cx.flush_tcp(&mut parent.cx);
-        true
+        Ok(())
+    }
+
+    /// Permanently discard all transports and pending I/O, releasing their
+    /// parent slots. Sends no FIN or RST. Stop steering and invalidate any
+    /// externally queued packets first. For graceful handoff use [Self::restore].
+    ///
+    /// Returns the number of retired handles, or the original queue intact
+    /// if the table is wrong. Old handles cannot name recycled slots.
+    #[allow(clippy::result_large_err)] // Return the queue without allocating on failure.
+    pub fn discard(self, set: &mut SocketSet<'_>) -> Result<usize, Self> {
+        if !self.owns(set) {
+            return Err(self);
+        }
+        for &h in self.handles.keys() {
+            set.retire_loan(h);
+        }
+        Ok(self.len())
     }
 }
