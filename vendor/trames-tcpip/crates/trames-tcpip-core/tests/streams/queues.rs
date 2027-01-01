@@ -796,3 +796,25 @@ fn failed_handoff_preserves_pending_input_and_receive_allocations() {
     assert_eq!(before, b.set.resources());
     assert_eq!(b.socket().peek(2 * mss).unwrap(), vec![1; 2 * mss]);
 }
+
+#[test]
+fn abandoned_slots_require_the_last_queue_to_be_gone() {
+    let (mut a, _) = connected(false, 4096);
+    let old = a.h;
+    let live = a.set.add(Socket::new(1024, 1024));
+    let spare = a.set.add(Socket::new(16, 16));
+    a.set.remove(spare);
+    let queue = queue(&mut a, 2);
+    let empty = TcpQueue::new(&mut a.iface, &mut a.set, 1500, 2);
+    assert_eq!(a.set.reclaim_abandoned_tcp(), None);
+    drop(queue);
+    assert_eq!(a.set.reclaim_abandoned_tcp(), None);
+    drop(empty);
+    assert_eq!(a.set.reclaim_abandoned_tcp(), Some(1));
+    assert_eq!(a.set.reclaim_abandoned_tcp(), Some(0));
+    assert_eq!(a.set.len(), 1);
+    assert!(a.set.contains(live));
+    let replacement = a.set.add(Socket::new(64, 64));
+    assert_eq!(old.slot(), replacement.slot());
+    assert!(!a.set.contains(old));
+}

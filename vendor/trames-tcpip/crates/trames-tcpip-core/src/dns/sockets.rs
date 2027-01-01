@@ -2,25 +2,9 @@
 use super::*;
 use crate::{
     iface::{Interface, SocketHandle, SocketSet},
-    socket::{Socket, tcp, udp},
+    socket::{tcp, udp},
     storage::PacketQueue,
 };
-
-pub(super) fn port(set: &SocketSet<'_>, tcp: bool, seed: u16) -> Option<u16> {
-    let start = seed & 0x3fff;
-    (0..16384u16)
-        .map(|i| 49152 + ((start + i) & 0x3fff))
-        .find(|p| {
-            !set.iter().any(|(_, s)| match s {
-                Socket::Tcp(s) if tcp => {
-                    s.local_endpoint().is_some_and(|a| a.port() == *p)
-                        || s.listen_endpoint().port == *p
-                }
-                Socket::Udp(s) if !tcp => s.endpoint().port == *p,
-                _ => false,
-            })
-        })
-}
 
 struct Stream {
     key: Token,
@@ -81,7 +65,7 @@ impl Sockets {
             return Err(Error::Full);
         }
         let mut s = udp::Socket::new(PacketQueue::new(32, 65536), PacketQueue::new(32, 16384));
-        s.bind(port(set, false, seed).ok_or(Error::Full)?)
+        s.bind(set.ephemeral_port(false, seed).ok_or(Error::Full)?)
             .map_err(|_| Error::Configuration)?;
         Ok(Self {
             udp: set.add(s),
@@ -200,7 +184,7 @@ impl Sockets {
                             }
                             if set.has_room() {
                                 let mut tcp = tcp::Socket::new(16384, 1024);
-                                if let Some(p) = port(set, true, random())
+                                if let Some(p) = set.ephemeral_port(true, random())
                                     && tcp.connect(iface.context(), tx.server, p).is_ok()
                                 {
                                     self.streams.push(Stream {

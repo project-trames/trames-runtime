@@ -89,7 +89,8 @@ pub enum QueueError {
 /// socket, finish pending I/O and call [Self::restore]. Never send a packet
 /// for a borrowed flow through the parent's demultiplexer until then.
 /// For irreversible teardown use [Self::discard]. Dropping a nonempty queue
-/// without its parent abandons both transports and reserved slots.
+/// abandons its transports. After dropping all queues the parent can call
+/// [SocketSet::reclaim_abandoned_tcp] to release any abandoned slots.
 #[must_use = "restore borrowed TCP sockets before dropping their queue"]
 pub struct TcpQueue {
     parent: Shared<()>,

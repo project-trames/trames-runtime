@@ -276,3 +276,6 @@ fn tcp_stream_prefix_ack_and_half_close_use_the_same_queues() {
     assert_eq!(ready(driver.read(a, &mut buf, None)), Ok(4));
     assert_eq!(&buf[..4], b"tail");
 }
+
+#[path = "async/stack.rs"]
+mod stack;

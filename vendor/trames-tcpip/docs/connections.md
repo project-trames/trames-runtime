@@ -5,6 +5,15 @@ with its event loop. Use the same monotonic time origin for all of its
 queues. An application may choose a fixed socket count even when it has
 an allocator.
 
+For serial client or server applications the [async stack](async.md) owns
+these components. Use this lower layer for custom scheduling and handoff.
+
+`tcp::Socket::try_connect` returns a typed `tcp::ConnectError` before
+starting a handshake. The existing `connect` maps these precondition errors
+to `wire::Error::Invalid`. Inspect `failure()` for later network errors.
+Use `recv_buffer_limit()` and `send_buffer_limit()` to read the current
+logical budgets without passing a direction flag.
+
 ## Choose a table and handle delayed events
 
 A mutable slice of `SocketStorage` fixes the slot count. A `Vec` can grow.
@@ -115,7 +124,11 @@ then call `queue.discard(&mut set)`. Success consumes the queue and retires
 its slots, dropping buffered data and pending work without sending FIN or RST.
 A wrong table returns the original queue in `Err`. Keep that value for retry.
 Dropping a nonempty queue without restoring or discarding leaves its slots
-reserved. See the [queue contract](../crates/trames-tcpip-core/src/iface/tcp_queue.rs).
+reserved. To recover after a worker exits, stop steering and drop all
+queues belonging to this table. `set.reclaim_abandoned_tcp()` returns
+`None` while any queue survives. Otherwise it returns `Some(count)` with
+the number of newly freed slots. Lost transports cannot be recovered.
+See the [queue contract](../crates/trames-tcpip-core/src/iface/tcp_queue.rs).
 
 ## Interpret a stream snapshot
 

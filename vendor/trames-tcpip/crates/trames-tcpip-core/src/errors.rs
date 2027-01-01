@@ -21,6 +21,19 @@ impl fmt::Display for QueueError {
 }
 impl Error for QueueError {}
 
+impl fmt::Display for crate::socket::tcp::ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InUse => "TCP socket already in use",
+            Self::InvalidLocalPort => "TCP local port is zero",
+            Self::InvalidRemoteAddress => "TCP destination is unspecified or multicast",
+            Self::NoSourceAddress => "no TCP source address for destination",
+            Self::AddressFamilyMismatch => "TCP source and destination address families differ",
+        })
+    }
+}
+impl Error for crate::socket::tcp::ConnectError {}
+
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

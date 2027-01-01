@@ -102,3 +102,46 @@ fn budgets_distinguish_autotuning_from_allocated_bytes() {
     assert_eq!(total.tcp_receive.ceiling_bytes, usize::MAX);
     assert_eq!(total.tcp_receive.allocated_bytes, 0);
 }
+
+#[test]
+fn active_open_errors_leave_closed_sockets_reusable() {
+    use trames_tcpip_core::{
+        iface::{Interface, IpCidr},
+        socket::tcp::ConnectError::*,
+        time::Instant,
+    };
+    let mut iface = Interface::new(Default::default(), Instant::ZERO);
+    let dest: std::net::SocketAddr = "192.0.2.1:80".parse().unwrap();
+    let mut s = tcp::Socket::new(1234, 5678);
+    assert_eq!((s.recv_buffer_limit(), s.send_buffer_limit()), (1234, 5678));
+    assert_eq!(
+        s.try_connect(iface.context(), dest, 0),
+        Err(InvalidLocalPort)
+    );
+    assert_eq!(
+        s.try_connect(iface.context(), dest, 123),
+        Err(NoSourceAddress)
+    );
+    assert_eq!(
+        s.try_connect(iface.context(), ([0, 0, 0, 0], 80), 123),
+        Err(InvalidRemoteAddress)
+    );
+    assert_eq!(
+        s.try_connect(
+            iface.context(),
+            dest,
+            ("::1".parse::<std::net::IpAddr>().unwrap(), 123)
+        ),
+        Err(AddressFamilyMismatch)
+    );
+    assert_eq!(
+        s.connect(iface.context(), dest, 123),
+        Err(wire::Error::Invalid)
+    );
+    assert_eq!(s.state(), tcp::State::Closed);
+    assert_eq!(iface.transport_counters().active_opens, 0);
+    iface.update_ip_addrs(|v| v.push(IpCidr::new("192.0.2.2".parse().unwrap(), 24)));
+    s.try_connect(iface.context(), dest, 123).unwrap();
+    assert_eq!(s.try_connect(iface.context(), dest, 123), Err(InUse));
+    assert_eq!(iface.transport_counters().active_opens, 1);
+}

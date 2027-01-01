@@ -101,6 +101,11 @@ The Rust peer starts with no addresses. The test checks the acquired addresses, 
 
 ## Async adapters
 
+For one endpoint at a time, use [`asynchronous::Stack`](docs/async.md) in 0.21.
+The builder owns the device and creates the interface and socket table.
+Use `connect`, `listen` and `bind_udp` directly. Add `dns` for `connect_host`.
+The guide includes client and echo server examples.
+
 The optional `async` feature provides [`asynchronous::Driver`](crates/trames-tcpip-core/src/asynchronous.rs). Implement `AsyncDevice` over a device with a monotonic clock, a replaceable readiness registration and cancellation. Register the waker and recheck the condition so that an event arriving during registration is observed. Merge link timers into the requested deadline. A retained transmission waits for writable readiness. No polling task is spawned.
 
 One owner drives all sockets. The driver supports opening, accepting, reading, writing and draining TCP, UDP send and receive, and multiplexed `until` operations. A write accepts a prefix into the socket queue. Keep driving until the data is acknowledged. A cancelled pending read leaves the data available and cancels the wait. For custom operations, defer consuming data until returning `Ready`. The [tests](crates/trames-tcpip-core/tests/async.rs) exercise cancellation, racing readiness, slot reuse, deadlines, backpressure and half-close.

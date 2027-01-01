@@ -216,7 +216,7 @@ Runtime is maintained in this repository.
 
 | Component | Version / source | Terms and distribution |
 | --- | --- | --- |
-| trames-tcpip | 0.21.0, `vendor/trames-tcpip` ([revision](https://github.com/project-trames/trames-tcpip/commit/4dc96270d2c7956d24ed290c196651750122cdb7)) | Apache-2.0 OR MIT. MIT selected. |
+| trames-tcpip | 0.21.0, `vendor/trames-tcpip` ([revision](https://github.com/project-trames/trames-tcpip/commit/e4b3a75472c4a4cc370df929de89cade3d996e87)) | Apache-2.0 OR MIT. MIT selected. |
 | wayland-backend | 0.3.17, `vendor/wayland-backend` | MIT; includes documented Trames platform adaptations. |
 | ext4-view | 1.0.0, `vendor/ext4-view` | MIT OR Apache-2.0; MIT selected. |
 | musl | 1.2.5, `crates/trames-native/upstream/musl-1.2.5` | MIT and file-level Arm notices; retain `COPYRIGHT`. Trames wrappers have their own GPL terms. |

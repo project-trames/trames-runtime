@@ -220,6 +220,17 @@ pub struct Socket {
     tx: Transmit,
     rx: Receive,
 }
+/// An active open was rejected before changing the socket or sending a SYN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConnectError {
+    InUse,
+    InvalidLocalPort,
+    InvalidRemoteAddress,
+    NoSourceAddress,
+    AddressFamilyMismatch,
+}
+
 /// Initial and maximum logical payload bytes for one TCP direction.
 /// Pass to [Socket::with_buffer_budgets] before the handshake so that
 /// receive scaling accounts for the maximum. No payload is preallocated.
@@ -230,6 +241,14 @@ pub struct BufferBudget {
 }
 
 impl BufferBudget {
+    /// Initial logical payload budget in bytes.
+    pub const fn initial_bytes(self) -> usize {
+        self.initial
+    }
+    /// Upper bound after automatic growth.
+    pub const fn maximum_bytes(self) -> usize {
+        self.maximum
+    }
     pub const fn fixed(bytes: usize) -> Self {
         Self {
             initial: bytes,
@@ -446,21 +465,35 @@ impl Socket {
         remote: impl Into<SocketAddr>,
         local: impl Into<Binding>,
     ) -> Result<()> {
+        self.try_connect(cx, remote, local)
+            .map_err(|_| Error::Invalid)
+    }
+    /// Start an active open, reporting the failed precondition. Success
+    /// enters SYN-SENT. Keep driving the interface to finish the handshake.
+    pub fn try_connect(
+        &mut self,
+        cx: &mut Context,
+        remote: impl Into<SocketAddr>,
+        local: impl Into<Binding>,
+    ) -> core::result::Result<(), ConnectError> {
         let remote = remote.into();
         let local = local.into();
+        if self.state != State::Closed || self.local.is_some() {
+            return Err(ConnectError::InUse);
+        }
+        if local.port == 0 {
+            return Err(ConnectError::InvalidLocalPort);
+        }
+        if remote.ip().is_unspecified() || remote.ip().is_multicast() {
+            return Err(ConnectError::InvalidRemoteAddress);
+        }
         let addr = local
             .addr
             .filter(|a| !a.is_unspecified())
             .or_else(|| cx.source_for(remote.ip()))
-            .ok_or(Error::Invalid)?;
-        if local.port == 0
-            || remote.ip().is_unspecified()
-            || remote.ip().is_multicast()
-            || remote.is_ipv4() != addr.is_ipv4()
-            || self.state != State::Closed
-            || self.local.is_some()
-        {
-            return Err(Error::Invalid);
+            .ok_or(ConnectError::NoSourceAddress)?;
+        if remote.is_ipv4() != addr.is_ipv4() {
+            return Err(ConnectError::AddressFamilyMismatch);
         }
         let local = SocketAddr::new(addr, local.port);
         self.fast_open = None;
@@ -694,12 +727,20 @@ impl Socket {
             self.tx.autotune = maximum.filter(|&n| n > self.tx.budget);
         }
     }
+    /// Current receive payload budget in bytes.
+    pub fn recv_buffer_limit(&self) -> usize {
+        self.rx.limit()
+    }
+    /// Current send payload budget in bytes.
+    pub fn send_buffer_limit(&self) -> usize {
+        self.tx.budget
+    }
     /// Current byte budget, independent of lazy payload allocation.
     pub fn buffer_limit(&self, receive: bool) -> usize {
         if receive {
-            self.rx.limit()
+            self.recv_buffer_limit()
         } else {
-            self.tx.budget
+            self.send_buffer_limit()
         }
     }
     /// Maximum logical budget attainable through automatic growth, or

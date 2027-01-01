@@ -116,6 +116,11 @@ Without optional features, `iface::select_ipv6_source` ranks usable sources on t
 
 ## Optional async support
 
+For one endpoint at a time, use [`asynchronous::Stack`](https://github.com/project-trames/trames-tcpip/blob/main/docs/async.md) in 0.21.
+The builder owns the device and creates the interface and socket table.
+Use `connect`, `listen` and `bind_udp` directly. Add `dns` for `connect_host`.
+The guide includes client and echo server examples.
+
 The `async` feature exposes `asynchronous::Driver` and `AsyncDevice` without adding an executor dependency. Each owner combines device readiness with protocol and application deadlines. Cancelling a pending operation removes the wait registration and preserves queued data. `SocketSet::try_get` and `try_get_mut` check both the socket generation and transport.
 
 ## Batch I/O

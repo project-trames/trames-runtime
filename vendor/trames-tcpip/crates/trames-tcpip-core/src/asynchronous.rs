@@ -1,6 +1,9 @@
 //! Executor-independent, single-owner async I/O. No runtime or background
 //! tasks are required. The caller provides a readiness source and clock.
 //!
+//! Use [Stack] for one stream at a time, or [Driver] for existing tables
+//! and multiplexed operations. Enable `dns` to add `Stack::connect_host`.
+//!
 //! The driver exchanges a bounded batch, then tries the requested operation.
 //! A ready operation gets a final exchange to flush writes and window updates.
 //! An operation can finish with data still queued for transmission. Continue
@@ -8,7 +11,7 @@
 //! [`Driver::drain_tcp`]. Independent connections can be multiplexed with
 //! [`Driver::until`] in the same task.
 //!
-//! Pending built-in operations have not consumed application data. Dropping
+//! Pending single reads and writes have not consumed application data. Dropping
 //! one cancels the readiness registration. It does not rewind network input,
 //! abort a connection or discard outstanding output.
 //!
@@ -23,6 +26,7 @@
 //!     driver.send_to(socket, &bytes, meta.endpoint, Some(deadline)).await
 //! }
 //! ```
+mod stack;
 use crate::{
     device::Device,
     iface::{Interface, NextPoll, SocketHandle, SocketSet},
@@ -36,6 +40,7 @@ use core::{
     net::SocketAddr,
     task::{Context, Poll},
 };
+pub use stack::{Stack, StackBuilder, StackError, TcpListener, TcpStream, UdpSocket, WriteError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Interest {
@@ -112,6 +117,22 @@ impl<'a, 'storage, D: AsyncDevice> Driver<'a, 'storage, D> {
         deadline: Option<Instant>,
         mut op: impl FnMut(Instant, usize, &mut SocketSet<'storage>) -> Poll<Result<T>>,
     ) -> Result<T> {
+        self.drive(deadline, |now, mtu, _, sockets| {
+            (op(now, mtu, sockets), None)
+        })
+        .await
+    }
+    // Resolver and transport timers share one readiness registration.
+    async fn drive<T, E: From<Error>>(
+        &mut self,
+        deadline: Option<Instant>,
+        mut op: impl FnMut(
+            Instant,
+            usize,
+            &mut Interface,
+            &mut SocketSet<'storage>,
+        ) -> (Poll<core::result::Result<T, E>>, Option<Instant>),
+    ) -> core::result::Result<T, E> {
         let mut registration = Registration {
             device: &mut *self.device,
             armed: false,
@@ -123,7 +144,8 @@ impl<'a, 'storage, D: AsyncDevice> Driver<'a, 'storage, D> {
             device.prepare(interface);
             let now = device.now();
             let progress = interface.poll(now, device, sockets);
-            if let Poll::Ready(value) = op(now, device.mtu(), sockets) {
+            let (value, timer) = op(now, device.mtu(), interface, sockets);
+            if let Poll::Ready(value) = value {
                 if !progress.blocked {
                     interface.poll(device.now(), device, sockets);
                 }
@@ -131,7 +153,7 @@ impl<'a, 'storage, D: AsyncDevice> Driver<'a, 'storage, D> {
             }
             let now = device.now();
             if deadline.is_some_and(|d| now >= d) {
-                return Poll::Ready(Err(Error::Timeout));
+                return Poll::Ready(Err(Error::Timeout.into()));
             }
             // A retained packet makes Interface::poll_at report 'now' even
             // when the driver has no TX credit. Only writability or the user
@@ -142,6 +164,7 @@ impl<'a, 'storage, D: AsyncDevice> Driver<'a, 'storage, D> {
                 NextPoll::CheckDeadline => interface
                     .poll_at(now, sockets)
                     .into_iter()
+                    .chain(timer)
                     .chain(deadline)
                     .min(),
             };

@@ -49,6 +49,7 @@ pub struct Connect {
     port: u16,
     active: Vec<SocketHandle>,
     timing: Timing,
+    pub(crate) buffers: [tcp::BufferBudget; 2],
     deadline: Instant,
     wait_v6: Option<Instant>,
     started: Option<Instant>,
@@ -83,6 +84,7 @@ impl Connect {
             port,
             active: Vec::new(),
             timing,
+            buffers: [tcp::BufferBudget::fixed(65536); 2],
             deadline: now + timing.timeout,
             wait_v6: None,
             started: None,
@@ -226,9 +228,9 @@ impl Connect {
             let dest = self.endpoints[family].pop_front().unwrap();
             self.next = 1 - family;
             self.started = Some(now);
-            let mut s = tcp::Socket::new(65536, 65536);
+            let mut s = tcp::Socket::with_buffer_budgets(self.buffers[0], self.buffers[1]);
             s.set_handshake_timeout(self.timing.attempt_timeout);
-            if let Some(p) = sockets::port(set, true, seed)
+            if let Some(p) = set.ephemeral_port(true, seed)
                 && s.connect(iface.context(), dest, p).is_ok()
             {
                 self.active.push(set.add(s))

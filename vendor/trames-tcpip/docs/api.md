@@ -5,6 +5,9 @@ series as distinct, so update both dependencies together if you use both
 directly. Importing packet types through `trames_tcpip_core::wire` always
 uses the version selected by core. Mixing versions creates distinct Rust types.
 
+For one endpoint at a time start with [the async stack](async.md).
+For explicit scheduling and multiple queues see [connection management](connections.md).
+
 ## Compatibility policy
 
 The following surfaces are candidates for the 1.0 contract. The source
@@ -17,7 +20,7 @@ compatibility check covers both crates, including optional features.
 | `core::iface` | Configuration, scheduling, socket generations, flow admission, queue loans and counters |
 | `core::socket` | TCP, UDP, ICMP, raw sockets, typed errors and byte budgets |
 | `ethernet`, `autoconf`, `routing`, `multicast` | Opt-in link handling, address configuration, route selection and group membership |
-| `dns`, `mdns`, `async` | Opt-in resolvers, service discovery and the `asynchronous` driver |
+| `dns`, `mdns`, `async` | Opt-in resolvers, service discovery and [async sockets](async.md) |
 
 Here `core` denotes the trames-tcpip-core crate. Both crates use `no_std`
 with `alloc`. The current Rust floor is 1.88.0. The compiler check covers

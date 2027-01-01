@@ -15,6 +15,8 @@
 //! - [`socket`]: TCP (SACK, timestamps, window scaling, Reno/CUBIC, optional BBR, validated
 //!   `TIME_WAIT` reuse), UDP, ICMP, and raw IP sockets.
 //! - [`storage`]: Bounded byte/record queues and ring buffers.
+//! - Optional `async` for a single-owner `asynchronous::Stack` with TCP and
+//!   UDP operations, or a borrow-based driver for multiplexing handles.
 //! - Optional `multicast` feature for IGMP, MLD and shared UDP delivery.
 //! - Optional `routing` feature for multiple links, policy routing and
 //!   IPv4 and IPv6 unicast forwarding.

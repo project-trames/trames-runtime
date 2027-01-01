@@ -325,6 +325,23 @@ impl<'a> SocketSet<'a> {
         }
         released
     }
+    #[cfg(any(feature = "async", feature = "dns"))]
+    pub(crate) fn ephemeral_port(&self, tcp: bool, seed: u16) -> Option<u16> {
+        let start = seed & 0x3fff;
+        (0..16384u16)
+            .map(|i| 49152 + ((start + i) & 0x3fff))
+            .find(|p| {
+                !self.iter().any(|(_, s)| match s {
+                    Socket::Tcp(s) if tcp => {
+                        s.local_endpoint().is_some_and(|a| a.port() == *p)
+                            || s.listen_endpoint().port == *p
+                    }
+                    Socket::Udp(s) if !tcp => s.endpoint().port == *p,
+                    _ => false,
+                })
+            })
+    }
+
     fn below_limit(&self) -> bool {
         self.socket_limit.is_none_or(|limit| self.len() < limit)
     }
@@ -351,7 +368,25 @@ impl<'a> SocketSet<'a> {
     pub fn try_remove(&mut self, h: SocketHandle) -> Option<Socket> {
         self.contains(h).then(|| self.remove(h))
     }
-    // Only a consuming queue cancellation can retire a reserved slot.
+    /// Recover reserved slots after a worker dropped its TCP queue. Stop
+    /// steering and drop all queues for this table first. Returns `None`
+    /// without changing the table while any queue still exists, even an
+    /// empty one. This explicit scan cannot recover the lost transports.
+    pub fn reclaim_abandoned_tcp(&mut self) -> Option<usize> {
+        let Some(token) = self.identity.as_mut() else {
+            return Some(0);
+        };
+        Shared::get_mut(token)?;
+        let before = self.free.len();
+        for (index, slot) in self.slots.iter().enumerate() {
+            if slot.0.is_none() {
+                self.free.insert(index);
+            }
+        }
+        self.identity = None;
+        Some(self.free.len() - before)
+    }
+
     pub(super) fn retire_loan(&mut self, h: SocketHandle) {
         debug_assert_eq!(self.slots[h.0].1, h.1);
         debug_assert!(self.slots[h.0].0.is_none());
